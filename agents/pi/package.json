@@ -11,7 +11,7 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@earendil-works/pi-durable": "1.6.1",
+    "@earendil-works/pi-durable": "1.7.0",
     "@earendil-works/pi-ai": "1.6.1",
     "@earendil-works/chord": "1.6.1"
   },
@@ -19,7 +19,7 @@
     "esbuild": "0.28.2"
   },
   "overrides": {
-    "@earendil-works/pi-durable": "1.6.1",
+    "@earendil-works/pi-durable": "1.7.0",
     "@earendil-works/pi-ai": "1.6.1",
     "@earendil-works/chord": "1.6.1"
   }
