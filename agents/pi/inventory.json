@@ -19,7 +19,7 @@
     "image": "docker.io/library/node@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5",
     "sha256": "d931c649850ffa7155b8ceffb400dc916ef325866e509cc52ae36e33e8fbb9a9"
   },
-  "package_lock_sha256": "8bd9de49fae00173216f169c22c2e24c7d856542ae3e904f5a6718b8ab802fba",
+  "package_lock_sha256": "ce837dc5368655280bf8afb82043a8874731e13c47e9cb8446f1ce9142588711",
   "model_catalog_sha256": "a242d1cba9e54d0d3c69ae35f586452fc9c60959cb2b83e00fe7accda4020388",
   "third_party_notices_sha256": "328883830f2103daddd1aae737ad4c0af6586a8066c2a7fe74c98726bf153480",
   "qualification": "Pi 1.6.1 is a patch line over the 1.5 engine contract; the watch-based audit adapter, durable retry budget and usage accounting are unchanged and the 17-runner regression suite passes with --test-concurrency=1 in Cube. Host-side parallel runs are timing-sensitive for pi 1.5.0 and 1.6.1 alike."
