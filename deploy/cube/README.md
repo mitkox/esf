@@ -67,5 +67,28 @@ and Kubernetes. Templates and image digests change only with requalification.
 Linux/arm64 agent packages and runner checksums need their own inventory and
 acceptance results before an arm64 template is supported.
 
+## Host egress configuration
+
+CubeSandbox's one-click upgrade rewrites `/etc/cubeegress/l7-marks.conf` from
+the merged `.one-click.env` and replaces the install prefix, which deletes any
+operator wrapper under `scripts/cube-egress/`. Without the wrapper the
+`cube-sandbox-cube-egress-net` unit fails and marked sandbox traffic never
+reaches the proxy; the failure is silent from inside the sandbox.
+
+Configure and verify the host with:
+
+```sh
+make cube-egress-check                              # read-only
+sudo ./deploy/cube/cube-egress-configure.sh --apply # repair after an upgrade
+```
+
+`--apply` installs `cube-egress-net-init-scoped.sh` at the stable path
+`/usr/local/lib/esf/cube-egress-net-init.sh`, writes the operator marks, and
+persists `CUBE_EGRESS_NET_INIT` and `CUBE_L7_MARK_*` in `.one-click.env` so the
+next upgrade keeps them. Pass `--http`, `--https` and `--mask` when the host's
+marks differ from the defaults, and `--dry-run` to preview. `factory doctor`
+performs the same read-only check and fails when the marks, wrapper, unit or
+scoped rules are inconsistent.
+
 Cube's [template guide](https://github.com/TencentCloud/CubeSandbox/blob/master/docs/guide/templates.md)
 describes the OCI image build, snapshot, and READY lifecycle.

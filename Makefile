@@ -142,6 +142,13 @@ cube-netprobe: ## Discover the effective egress policy of this deployment
 cube-agent-spike: ## Prove the coding agent runs inside a Cube microVM
 	$(GO) run ./tools/cube-agent-spike -e2e -opencode-binary $(OPENCODE_BINARY)
 
+.PHONY: cube-egress-check cube-egress-apply
+cube-egress-check: ## Verify the host CubeEgress wrapper, marks and scoped rules
+	./deploy/cube/cube-egress-configure.sh --check
+
+cube-egress-apply: ## Print the root command that repairs host CubeEgress after an upgrade
+	@echo "run as root: sudo ./deploy/cube/cube-egress-configure.sh --apply"
+
 .PHONY: cube-sandboxes
 cube-sandboxes: build ## List live CubeSandboxes (leak check)
 	$(FACTORY) sandboxes
