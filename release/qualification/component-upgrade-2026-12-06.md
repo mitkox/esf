@@ -152,7 +152,9 @@ code ran on the host.
   under `runtime_validation`.
 - `make lint` (gofmt, go vet, shellcheck) passed; the Temporal schema-safety
   suite passed 6/6; the CycloneDX 1.6 SBOM was regenerated.
-- Console unit tests 17/17 and a production build; the Pi runner suite 17/17;
+- Console unit tests 17/17 and a production build; the Pi runner suite 17/17
+  (CI runs the documented serial invocation, `--test-concurrency=1`, because
+  the suite is timing-sensitive in parallel mode on a contended runner);
   optional Python suites 8/8 and 7/7 with `uv pip check` clean.
 - Release assets: two independent `scripts/release.sh v1.0.0-rc.3` builds were
   byte-identical across all four targets, the manifest, the inventory copy and

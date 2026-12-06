@@ -104,7 +104,9 @@ jobs:
           npm ci --ignore-scripts
           npm run build
           node export-catalog.mjs
-          npm test
+          # The Pi suite is timing-sensitive when its tests run in parallel on a
+          # contended runner; the qualified invocation is serial.
+          node --test --test-concurrency=1 test/*.test.mjs
           npm audit --audit-level=high
           git diff --exit-code -- dist ../../internal/agentharness/pi-catalog.json
 
