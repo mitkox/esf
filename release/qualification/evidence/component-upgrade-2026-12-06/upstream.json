@@ -256,5 +256,8 @@
       "libapt-pkg6.0=2.4.15ubuntu0.1"
     ],
     "notes": "openssl/libssl3 moved from 3.0.2-0ubuntu1.30 to .31 in the Cube base package index; the other pins still resolve"
-  }
+  },
+  "candidate_commit": "4712f518658f0dc3d71abc6361f5cdff91d16b99",
+  "git_tree_sha": "1e84efe2b4e4488e7b1798e78d440a9a2131e71b",
+  "baseline_note": "the plan records 7d27f841 as the baseline; execution re-baselined to de8762ed, which is 7d27f841 plus the two commits of Dependabot PR #79 (lucide-react 1.82.0) that merged after the plan was written"
 }

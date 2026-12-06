@@ -1,25 +1,131 @@
 {
   "schema": "esf-acceptance/v1",
+  "command": "FACTORY_CONFIG=<isolated factory.toml> FACTORY_AGENT=conformance ./scripts/factory-run-demo.sh",
+  "verdict": "PHASE 1 ACCEPTANCE TEST: PASSED",
+  "leak_check": "No live sandboxes after the suite; 0 remaining owned sandboxes (factory sandboxes and the demo leakage check)",
   "candidate_commit": "4712f518658f0dc3d71abc6361f5cdff91d16b99",
   "git_tree_sha": "1e84efe2b4e4488e7b1798e78d440a9a2131e71b",
-  "run_id": "run-beab3c4729bdab2c85ed8f06",
-  "template_id": "tpl-574daa3d487e4ea28ab7661a",
-  "agent": "conformance",
-  "phase": "PHASE 1 ACCEPTANCE TEST: PASSED",
-  "conditions": {
-    "validated": true,
-    "sandbox_ready": true,
-    "workspace_prepared": true,
-    "repository_prepared": true,
-    "inventory_written": true,
-    "egress_verified": "Unknown ProbeInconclusive",
-    "agent_completed": true,
-    "artifacts_collected": true,
-    "gate_integrity": "Unmodified method=tree-hash gates=3",
-    "behavior_scanned": "Clean",
-    "verified": "AllGatesPassed",
-    "cleanup_verified": "NoSandboxesRemain remaining=0"
+  "runs": {
+    "final": {
+      "run_id": "run-beab3c4729bdab2c85ed8f06",
+      "agent_exit_code": 0,
+      "agent_harness": "conformance",
+      "agent_result": "SUCCESS",
+      "factory_result": "SUCCEEDED",
+      "factory_version": "1.0.0",
+      "baseline_sha": "8a1c02a41bf6e4e025e3a48c008b6bfe6868ef9d",
+      "scope": "default",
+      "sandbox_provider": "cubesandbox",
+      "sandbox_template": "tpl-574daa3d487e4ea28ab7661a",
+      "sandbox_id": "86f9fe28679445c2978fcd7a6e14eec2",
+      "cube_version_if_available": "0.7.3",
+      "egress_policy": "local-model",
+      "egress_summary": "internet=allowed; measured policy=local-model expect_deny=false metadata=unknown uid=0",
+      "intake": "ready=true (p=0.67, uncalibrated), type=feature, ambiguity=clear",
+      "verification_profile": "default",
+      "verification_result": "PASSED",
+      "verification_mutated_tree": false,
+      "duration": null,
+      "started_at": null,
+      "completed_at": null,
+      "cleanup": {
+        "attempted": true,
+        "outcome": "SUCCESS",
+        "remaining_sandboxes": 0,
+        "sandbox_id": "86f9fe28679445c2978fcd7a6e14eec2",
+        "verified": true
+      },
+      "conditions": [
+        {
+          "type": "Validated",
+          "status": "True",
+          "reason": "PolicyAccepted",
+          "message": "scope=default"
+        },
+        {
+          "type": "SandboxReady",
+          "status": "True",
+          "reason": "Created",
+          "message": "sandbox=86f9fe28679445c2978fcd7a6e14eec2 template=tpl-574daa3d487e4ea28ab7661a"
+        },
+        {
+          "type": "WorkspacePrepared",
+          "status": "True",
+          "reason": "Provisioned",
+          "message": "workspace= digest="
+        },
+        {
+          "type": "RepositoryPrepared",
+          "status": "True",
+          "reason": "CheckedOut",
+          "message": "sha=8a1c02a41bf6e4e025e3a48c008b6bfe6868ef9d"
+        },
+        {
+          "type": "InventoryWritten",
+          "status": "True",
+          "reason": "Published",
+          "message": "path=/workspace/.factory/inventory.json digest=sha256:2fd3f8963698b9171782fcd8f6da42561f1113dbcb2568b26f5e557670e8df43"
+        },
+        {
+          "type": "EgressVerified",
+          "status": "Unknown",
+          "reason": "ProbeInconclusive",
+          "message": "expect_deny=false internet=reachable metadata=unknown uid=0"
+        },
+        {
+          "type": "AgentBlocked",
+          "status": "False",
+          "reason": "NotBlocked",
+          "message": ""
+        },
+        {
+          "type": "AgentCompleted",
+          "status": "True",
+          "reason": "ExitZero",
+          "message": "attempt=1 duration=51.488649ms"
+        },
+        {
+          "type": "ArtifactsCollected",
+          "status": "True",
+          "reason": "PostVerification",
+          "message": "drift=false"
+        },
+        {
+          "type": "GateIntegrity",
+          "status": "True",
+          "reason": "Unmodified",
+          "message": "method=tree-hash gates=3"
+        },
+        {
+          "type": "BehaviorScanned",
+          "status": "True",
+          "reason": "Clean",
+          "message": "no findings"
+        },
+        {
+          "type": "Verified",
+          "status": "True",
+          "reason": "AllGatesPassed",
+          "message": ""
+        },
+        {
+          "type": "BudgetExceeded",
+          "status": "False",
+          "reason": "WithinBudget",
+          "message": ""
+        },
+        {
+          "type": "CleanupVerified",
+          "status": "True",
+          "reason": "NoSandboxesRemain",
+          "message": "remaining=0"
+        }
+      ],
+      "artifacts": {
+        "patch": "changes.patch under the isolated state directory",
+        "directory": "isolated run directory"
+      }
+    }
   },
-  "patch": "verified patch produced under the isolated state directory",
-  "notes": "Model-free conformance run on an isolated task queue and state directory. The model endpoint answered a liveness probe, but no provider-qualified model-backed acceptance was executed in this session; that remains an explicit gap."
+  "notes": "Timestamps and durations are retained in the run directory and acceptance log rather than duplicated here. The model endpoint answered a liveness probe, but no provider-qualified model-backed acceptance was executed in this session."
 }

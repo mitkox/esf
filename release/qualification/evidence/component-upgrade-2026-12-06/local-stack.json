@@ -46,5 +46,74 @@
     "run_id": "run-beab3c4729bdab2c85ed8f06",
     "agent": "conformance",
     "cleanup_remaining": 0
+  },
+  "git_tree_sha": "1e84efe2b4e4488e7b1798e78d440a9a2131e71b",
+  "runtime_validation": {
+    "candidate_commit": "4712f518658f0dc3d71abc6361f5cdff91d16b99",
+    "doctor": {
+      "command": "./bin/factory doctor",
+      "exit_code": 0,
+      "result": "Factory doctor: all checks passed.",
+      "checks_ok": 11,
+      "harnesses": [
+        "claude",
+        "codex",
+        "conformance",
+        "harness-opt-fix",
+        "noop",
+        "opencode2",
+        "pi",
+        "unreal"
+      ]
+    },
+    "agents_verify": {
+      "command": "./bin/factory agents verify",
+      "exit_code": 0,
+      "matches": [
+        {
+          "agent": "claude",
+          "sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282"
+        },
+        {
+          "agent": "codex",
+          "sha256": "3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f"
+        },
+        {
+          "agent": "harness-opt-fix",
+          "sha256": "f343b3e119a68a7980428c89a9bba5014821eb24d521e83d9f384221b8852889"
+        },
+        {
+          "agent": "opencode2",
+          "sha256": "2447043d446e3de367d76f2b9b46983d317c53ec058e020178b13ec096c02181"
+        },
+        {
+          "agent": "pi",
+          "sha256": "4cdea4e5faef7af2081d502e5a0e4cd969c86520a10a3e6e06029c52dd6aa8e7"
+        },
+        {
+          "agent": "pi-runtime",
+          "sha256": "60d8c15fd5297c82b93afb606a1031a05abff9d2b7d00dc7db1a280198a774bb"
+        },
+        {
+          "agent": "unreal",
+          "sha256": "8ca5bac4cafb48720ed2d251ac315192c7b4becf04c550c2bda10619874971c1"
+        }
+      ]
+    },
+    "cube_smoke": {
+      "command": "set -a; . ./.env; set +a; ./bin/cube-smoke",
+      "exit_code": 0,
+      "result": "CUBESANDBOX INTEGRATION OK",
+      "template_id": "tpl-574daa3d487e4ea28ab7661a",
+      "node": "v26.14.0",
+      "python3": "3.10.12",
+      "user": "root",
+      "cleanup": "0 sandbox(es), none leaked"
+    },
+    "sandboxes": {
+      "command": "./bin/factory sandboxes",
+      "result": "No live sandboxes."
+    },
+    "env_note": ".env and deployments/dev/temporal/.env were repointed to the rc.3 template and UI version during validation; both are local-only files. The earlier smoke run that reported node v26.13.1 used the stale local template id and was replaced by the run above."
   }
 }

@@ -7,6 +7,21 @@ implementation candidate is frozen at
 documentation only. The baseline is `origin/master` at
 `de8762ede6f4ff91077c605e21a64c8173fa4fb6`.
 
+Execution re-baselined from the plan's `7d27f841` to `de8762ed`, which is that
+commit plus the two commits of Dependabot PR #79 (lucide-react 1.82.0) merged
+before the branch was cut.
+
+## Built commit and delta
+
+The release assets were built from `fb742620` in two independent runs. The
+runtime and intake images were built from the frozen candidate `4712f518`; the
+Cube template was built from `0bb55947`, where `deploy/cube/Dockerfile` and
+`deploy/cube/Dockerfile.pi-v1` are byte-identical to the frozen candidate. The
+frozen-to-built path delta is the six evidence files in `fb742620`; the later
+commits (`15dbd7e1` and the review-fix commits) change only `docs/` and
+`release/qualification/` paths. No tracked functional path changed after the
+freeze, so no scan or validation was invalidated.
+
 The binary, archive, chart and Python distribution version stays **1.0.0**;
 `v1.0.0-rc.3` is the distribution label. No factory behaviour, configuration
 schema, workflow contract or result schema changed.
@@ -118,15 +133,23 @@ code ran on the host.
   `503f233a-…`, artifact `rfs-b042d467…`, DNS 1.1.1.1, ports 49999/49983,
   `--enable-inject-envd=false`, CubeEgress CA baked). The rc.2 template
   `tpl-1f8854d780e7427da2d505c6` remains the rollback target.
-- In-Cube suite (`bin/cube-test`) in sandbox `a17525a0…`: **15 compiled Go test
+  The image keeps the vendor base label `io.cubesandbox.envd.ref=2026.16`
+  inherited from `cubesandbox-base` 2026.16; the authoritative `io.esf.envd.*`
+  labels record the rebuilt 2026.30 payload.
+- In-Cube suite (`bin/cube-test`) in sandbox `ffeb4ebb5bda4b08a63c77210a99f372`:
+  **15 compiled Go test
   binaries plus the two release checks, 692 passing test records, every run exit
   0**, the inventory and qualification-boundary checks passed in the same
   sandbox, gitleaks 8.30.1 scanned the 8.72 MB exported tracked tree with no
   findings, and cleanup was verified with zero remaining owned sandboxes.
-- `factory doctor` passed; `factory agents verify` matched claude, codex,
+- `factory doctor` passed (11 checks, all eight configured harnesses);
+  `factory agents verify` matched claude, codex,
   harness-opt-fix, opencode2, pi (including the Pi runtime self-check) and
   unreal on the new template; `make cube-smoke` on the release template
-  reported node v26.14.0 and zero leaks.
+  reported node v26.14.0 and zero leaks. The exact commands, template id,
+  agent digests and smoke output are retained in
+  `release/qualification/evidence/component-upgrade-2026-12-06/local-stack.json`
+  under `runtime_validation`.
 - `make lint` (gofmt, go vet, shellcheck) passed; the Temporal schema-safety
   suite passed 6/6; the CycloneDX 1.6 SBOM was regenerated.
 - Console unit tests 17/17 and a production build; the Pi runner suite 17/17;
@@ -184,8 +207,10 @@ The deterministic evidence above does not replace it.
   published through the working local registry on `127.0.0.1:32001` (32000
   still refuses connections). This is a local environment workaround, not a
   product requirement.
-- `factory.toml` and `deployments/dev/temporal/.env` were repointed to the new
-  template and UI version; both are local-only files.
+- `factory.toml`, `.env` and `deployments/dev/temporal/.env` were repointed to
+  the new template and UI version; all are local-only files. A stale
+  `cube-smoke` run that reported the rollback template's node v26.13.1 was
+  replaced by the run recorded in `local-stack.json`.
 - `bin/factory` was built from the candidate and installed locally from the
   published release asset; see the publication section.
 
@@ -193,7 +218,7 @@ The deterministic evidence above does not replace it.
 
 The candidate diff is reviewed by an independent reviewer against the plan and
 this record. Findings and dispositions are recorded in
-[the review receipt](../docs/review-v1.0.0-rc.3.md).
+[the review receipt](../../docs/review-v1.0.0-rc.3.md).
 
 ## Publication
 

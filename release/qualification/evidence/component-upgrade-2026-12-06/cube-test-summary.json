@@ -1,20 +1,134 @@
 {
-  "schema": "esf-cube-test-summary/v1",
+  "schema": "esf-cube-test/v1",
   "candidate_commit": "4712f518658f0dc3d71abc6361f5cdff91d16b99",
-  "sandbox_id": "ffeb4ebb5bda4b08a63c77210a99f372",
-  "template_id": "tpl-574daa3d487e4ea28ab7661a",
+  "git_tree_sha": "1e84efe2b4e4488e7b1798e78d440a9a2131e71b",
+  "all_exit_zero": true,
+  "binaries": [
+    {
+      "binary": "cmd_factory.test",
+      "duration": "22.551018ms",
+      "exit_code": 0,
+      "sha256": "789b33db28a8e7bcc30aa555f9f13daace97f8ff2bc372a3168baf5e4254b469"
+    },
+    {
+      "binary": "cmd_turn-executor.test",
+      "duration": "30.948649ms",
+      "exit_code": 0,
+      "sha256": "98ee711c4d823f0b924c2644103b45c9de8a9fc1e87ff3e2c9ba2c0f0541023a"
+    },
+    {
+      "binary": "internal_agentharness.test",
+      "duration": "24.248382ms",
+      "exit_code": 0,
+      "sha256": "d02e52df2d7ea30d2f9e9a2ed402380a28e0dcfa5b5a3136830dd119dc04177c"
+    },
+    {
+      "binary": "internal_console.test",
+      "duration": "210.684491ms",
+      "exit_code": 0,
+      "sha256": "ce52cecfd404290c7d61ac1df7aa86b11b46982f602af965b0ad491ebc18f5d7"
+    },
+    {
+      "binary": "internal_factoryartifacts.test",
+      "duration": "111.52729ms",
+      "exit_code": 0,
+      "sha256": "ce1e3b06be37fb6767e5ef5b373034c0d1830729fbdd25ac5f387360232bee4c"
+    },
+    {
+      "binary": "internal_factory.test",
+      "duration": "3.243068325s",
+      "exit_code": 0,
+      "sha256": "d2a5c1a9e48b4adaaf1cf9b4e3914804d60e5c16c007b44746691314651bb758"
+    },
+    {
+      "binary": "internal_httpsecurity.test",
+      "duration": "35.369083ms",
+      "exit_code": 0,
+      "sha256": "ffd69e234d78521126e4aef5b3fa8d69d035f2a4f6e8b7aee3c4317adc1e5501"
+    },
+    {
+      "binary": "internal_notify.test",
+      "duration": "135.412365ms",
+      "exit_code": 0,
+      "sha256": "94efc826d94d54959f0db59abd0d73be162b561536275f6a0f3c6f169135427f"
+    },
+    {
+      "binary": "internal_repository.test",
+      "duration": "47.698235ms",
+      "exit_code": 0,
+      "sha256": "c68a1e271008b8044c3fbb85a007ca2ba67656b09381e2bc3906925d1b666f81"
+    },
+    {
+      "binary": "internal_sandbox_cube.test",
+      "duration": "49.107085ms",
+      "exit_code": 0,
+      "sha256": "259410f200896861c27236a9cb58b1c90279d302d96b86f1993b2a6a0e1719f0"
+    },
+    {
+      "binary": "internal_sandbox.test",
+      "duration": "11.742625ms",
+      "exit_code": 0,
+      "sha256": "903feb73a2c1a1bc9dee874e113eb1c0a2804aae1393952ecfe65418699a3488"
+    },
+    {
+      "binary": "internal_secretfile.test",
+      "duration": "11.618782ms",
+      "exit_code": 0,
+      "sha256": "0afe3bff7c6682f355497c35944ad87aa33d857833612f30975c1bf1c3860bc9"
+    },
+    {
+      "binary": "internal_threatmon.test",
+      "duration": "17.354689ms",
+      "exit_code": 0,
+      "sha256": "d5b7f4a5742a40a81e22cb9ecb9c9f6b4f9fd7399d107d6e804082af695a2780"
+    },
+    {
+      "binary": "internal_turnexec.test",
+      "duration": "1.500586499s",
+      "exit_code": 0,
+      "sha256": "1417f9df8382dfea618dfc8d36f11a730e34872bf7f5fe5678f976180eb4c67a"
+    },
+    {
+      "binary": "internal_verification.test",
+      "duration": "13.287973ms",
+      "exit_code": 0,
+      "sha256": "523918a66f40da847b6eb2ba2ecdf1b122ec6ff95b2109fc75ae3c59ed5932a4"
+    }
+  ],
   "binary_count": 15,
   "check_count": 2,
+  "checks": [
+    {
+      "check": [
+        "/workspace/python-runtime/bin/python3.12"
+      ],
+      "duration": "279.45687ms",
+      "exit_code": 0
+    },
+    {
+      "check": [
+        "/workspace/python-runtime/bin/python3.12"
+      ],
+      "duration": "323.93681ms",
+      "exit_code": 0
+    }
+  ],
+  "cleanup_verified": true,
+  "completed_at": "2026-12-06T16:52:18.226507877Z",
+  "python_runtime_sha256": "d74a1e0756fbef5f767e48d52d30bb697d6476865dbe0caaed728bbf40ed7567",
+  "remaining_owned": 0,
   "run_count": 17,
   "passed_test_records": 692,
-  "all_exit_zero": true,
+  "sandbox_id": "ffeb4ebb5bda4b08a63c77210a99f372",
+  "scanner_sha256": "88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509",
   "secret_scan": {
     "exit_code": 0,
-    "findings": 0
+    "report": [],
+    "stderr": "\u001b[90m4:52PM\u001b[0m \u001b[32mINF\u001b[0m \u001b[1mscanned ~8716846 bytes (8.72 MB) in 454ms\u001b[0m\n\u001b[90m4:52PM\u001b[0m \u001b[32mINF\u001b[0m \u001b[1mno leaks found\u001b[0m\n",
+    "stdout": ""
   },
-  "cleanup_verified": true,
-  "remaining_owned": 0,
+  "source_commit": "4712f518658f0dc3d71abc6361f5cdff91d16b99",
   "source_sha256": "b92dbf858aa10dbea419251659a72f53639559cf06852382ac2327a82a1ca336",
-  "python_runtime_sha256": "d74a1e0756fbef5f767e48d52d30bb697d6476865dbe0caaed728bbf40ed7567",
-  "scanner_sha256": "88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509"
+  "started_at": "2026-12-06T16:52:08.933552594Z",
+  "template": "tpl-574daa3d487e4ea28ab7661a"
 }

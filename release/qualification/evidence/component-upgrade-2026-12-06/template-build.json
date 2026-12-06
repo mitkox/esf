@@ -82,5 +82,6 @@
     "cubemastercli": "local"
   },
   "built_from_commit": "0bb559475e0b38f4741c16d885334558a9d9a52e",
-  "candidate_note": "the template chain was built before the final evidence-only commits; deploy/cube/Dockerfile, deploy/cube/Dockerfile.pi-v1 and deploy/images/* are byte-identical between the build commit and the frozen candidate, and the recipe hashes below match the frozen tree"
+  "candidate_note": "the template chain was built from commit 0bb55947. deploy/cube/Dockerfile and deploy/cube/Dockerfile.pi-v1 are byte-identical between that commit and the frozen candidate, so the recorded recipe hashes and payload digests apply to the frozen tree. deploy/images/Dockerfile.intake changed afterwards in 22d86a09, but it is the intake image recipe and is not part of the template chain.",
+  "vendor_label_note": "the image keeps the vendor base label io.cubesandbox.envd.ref=2026.16 inherited from cubesandbox-base 2026.16; the authoritative io.esf.envd.* labels record the rebuilt 2026.30 payload"
 }
