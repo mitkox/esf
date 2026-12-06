@@ -449,6 +449,7 @@ func (s *workflowState) run(ctx workflow.Context, acts *Activities, req RunReque
 		RunID:      req.RunID,
 		SandboxID:  s.sandboxID,
 		Harness:    req.AgentHarness,
+		Network:    s.resources.Egress,
 		ExpectDeny: !s.resources.Egress.AllowsInternet(),
 		Policy:     s.resources.EgressPolicy,
 	}).Get(ctx, &lockdown)

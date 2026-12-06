@@ -42,7 +42,9 @@ func TestCreateSendsCamelCaseInternetDenial(t *testing.T) {
 	if allowed, ok := payload["allowInternetAccess"].(bool); !ok || allowed {
 		t.Fatalf("allowInternetAccess = %#v, want false", payload["allowInternetAccess"])
 	}
-	if _, found := payload["allow_internet_access"]; found {
-		t.Fatalf("legacy snake_case field is still sent: %#v", payload)
+	// CubeAPI v1's create decoder reads only the snake_case spelling; without
+	// this alias the denial is dropped and the sandbox keeps public egress.
+	if denied, ok := payload["allow_internet_access"].(bool); !ok || denied {
+		t.Fatalf("allow_internet_access = %#v, want false", payload["allow_internet_access"])
 	}
 }

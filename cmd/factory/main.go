@@ -720,6 +720,27 @@ func newDoctorCommand(configPath *string) *cobra.Command {
 			}
 			fmt.Println()
 
+			fmt.Println("Cube egress:")
+			egress := factory.CheckCubeEgress(ctx, factory.EgressCheckOptions{})
+			if !egress.Checked {
+				fmt.Println("  [skip] no local CubeSandbox egress configuration")
+			} else {
+				for _, problem := range egress.Problems {
+					fmt.Printf("  [FAIL] %s\n", problem)
+					problems++
+				}
+				if len(egress.Problems) == 0 {
+					fmt.Println("  [ok]   marks, wrapper, unit and scoped rules are consistent")
+				}
+				for _, warning := range egress.Warnings {
+					fmt.Printf("  [WARN] %s\n", warning)
+				}
+			}
+			for _, note := range egress.Notes {
+				fmt.Printf("  [note] %s\n", note)
+			}
+			fmt.Println()
+
 			fmt.Println("Temporal:")
 			if offline {
 				fmt.Println("  [skip] connectivity check disabled (--offline)")

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mitkox/esf/internal/sandbox/cube"
 	cubesandbox "github.com/tencentcloud/CubeSandbox/sdk/go"
 )
 
@@ -122,6 +123,7 @@ func run(bind, apiURL, templateID, hostIP string) error {
 
 	failures := 0
 	for _, sc := range scenarios {
+		sc.opts = cube.ApplyCreateCompatibility(sc.opts)
 		fmt.Printf("=== scenario: %s ===\n", sc.name)
 		reachable, internet, sandboxID, err := probeScenario(ctx, client, sc.opts, hostIP, port, publicIP)
 		if err != nil {

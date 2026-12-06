@@ -290,6 +290,10 @@ type ApplyRuntimeNetworkInput struct {
 	RunID     string `json:"run_id"`
 	SandboxID string `json:"sandbox_id"`
 	Harness   string `json:"harness"`
+	// Network is the resolved egress policy this run selected. It is applied at
+	// runtime for any default-deny policy, not only for cube_egress harnesses,
+	// because harnesses with environment credentials have no other lockdown.
+	Network sandbox.Network `json:"network,omitempty"`
 	// ExpectDeny records that the caller believes public egress must be
 	// blocked. It is set from the resolved egress policy; an egress-managed
 	// harness implies it. When true, a reachable canary fails the run.
@@ -810,15 +814,24 @@ func (a *Activities) ApplyRuntimeNetwork(ctx context.Context, in ApplyRuntimeNet
 	defer span.End()
 
 	out := ApplyRuntimeNetworkOutput{}
-	network, applies, err := a.cfg.runtimeNetworkForHarness(in.Harness)
+	credentialNetwork, credentialApplies, err := a.cfg.runtimeNetworkForHarness(in.Harness)
 	if err != nil {
 		span.RecordError(err)
 		return out, err
 	}
+	network := in.Network
+	if credentialApplies {
+		network = mergeRuntimeNetworks(network, credentialNetwork)
+	}
+	if in.ExpectDeny && network.AllowInternet == nil {
+		deny := false
+		network.AllowInternet = &deny
+	}
+	applies := credentialApplies || in.ExpectDeny
 	if applies {
 		// Register the just-resolved values too, so credential rotation cannot
 		// leave a new key unredacted in a control-plane error response.
-		for _, rule := range network.Rules {
+		for _, rule := range credentialNetwork.Rules {
 			for _, injection := range rule.Action.Inject {
 				a.redactor.Add(injection.Secret)
 			}
@@ -842,10 +855,15 @@ func (a *Activities) ApplyRuntimeNetwork(ctx context.Context, in ApplyRuntimeNet
 		a.log.InfoContext(ctx, "sandbox runtime network locked down",
 			slog.String("run.id", in.RunID),
 			slog.String("harness", in.Harness),
-			slog.Int("additional_allow_out", len(network.AllowOut)))
+			slog.String("egress.policy", in.Policy),
+			slog.Int("allow_out", len(network.AllowOut)),
+			slog.Int("rules", len(network.Rules)))
 	}
 
 	if !a.cfg.Hardening.EgressProbeEnabled() {
+		if in.ExpectDeny && !out.Applied {
+			return out, fmt.Errorf("egress policy %q denies internet but no runtime lockdown was applied and the egress probe is disabled; refusing to run unmeasured", in.Policy)
+		}
 		return out, nil
 	}
 

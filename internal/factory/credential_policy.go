@@ -181,3 +181,33 @@ func validateCredentialControlPlane(rawURL string) error {
 }
 
 func boolPointer(value bool) *bool { return &value }
+
+// mergeRuntimeNetworks layers the resolved cube_egress credential policy over
+// the run's selected egress policy. The credential network always denies
+// public internet and adds the proxy injection rule; the run policy contributes
+// the destinations setup and the agent actually need.
+func mergeRuntimeNetworks(policy, credential sandbox.Network) sandbox.Network {
+	merged := policy
+	if credential.AllowInternet != nil {
+		merged.AllowInternet = credential.AllowInternet
+	}
+	merged.AllowOut = mergeNetworkEntries(policy.AllowOut, credential.AllowOut)
+	merged.DenyOut = mergeNetworkEntries(policy.DenyOut, credential.DenyOut)
+	merged.Rules = append(append([]sandbox.NetworkRule{}, policy.Rules...), credential.Rules...)
+	return merged
+}
+
+func mergeNetworkEntries(base, extra []string) []string {
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, values := range [][]string{base, extra} {
+		for _, value := range values {
+			if value == "" || seen[value] {
+				continue
+			}
+			seen[value] = true
+			out = append(out, value)
+		}
+	}
+	return out
+}
