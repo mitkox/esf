@@ -1,0 +1,260 @@
+{
+  "schema": "esf-component-upgrade-audit/v1",
+  "baseline": "de8762ede6f4ff91077c605e21a64c8173fa4fb6",
+  "candidate": "v1.0.0-rc.3 component refresh (binary version 1.0.0)",
+  "queried_at": "2026-12-06T16:30:00Z",
+  "sources": {
+    "docker_hub": "docker buildx imagetools inspect (index digest)",
+    "ghcr": "ghcr.io v2 tags/list and manifest HEAD",
+    "github": "https://api.github.com/repos/<owner>/<repo>/releases/latest",
+    "go_download": "https://go.dev/dl/?mode=json",
+    "go_proxy": "https://proxy.golang.org/<module>/@v/list",
+    "node_dist": "https://nodejs.org/dist/index.json",
+    "npm": "https://registry.npmjs.org dist-tags.latest",
+    "pypi": "https://pypi.org/pypi/<name>/json info.version"
+  },
+  "held": {
+    "cubesandbox": {
+      "latest": "0.8.0",
+      "pinned": "0.7.3 (server and Go SDK)",
+      "reason": "the local host stack is 0.7.3; upgrading the installed CubeMaster/Cubelet services needs administrator rights, and internal/sandbox/cube/create_compat.go gates create options on 0.7.2/0.7.3, so a paired server+SDK upgrade plus template and lifecycle requalification is required"
+    },
+    "dspy": {
+      "latest": "3.5.0",
+      "pinned": "3.4.1",
+      "reason": "dspy 3.5.0 removed dspy.experimental.TypeSafe, which tools/intake/esf_intake/decision.py imports for typed decisions; the migration is an intake behaviour change, not a pin refresh"
+    }
+  },
+  "unchanged": [
+    "Go 1.27.4",
+    "Python 3.15.2",
+    "grpc 1.85.0",
+    "protobuf 1.36.12",
+    "golang.org/x/net 0.63.0",
+    "Temporal server/admin tools 1.32.2",
+    "PostgreSQL 18.7",
+    "Unreal 0.3.1 (template payload rebuilt to the same digest)",
+    "CubeSandbox base image 2026.16",
+    "gcr.io/distroless/static-debian13 runtime base digest",
+    "react/react-dom 19.3.1",
+    "esbuild 0.28.2",
+    "clsx 2.1.1",
+    "tailwindcss 4.3.5",
+    "govulncheck 1.10.0",
+    "gitleaks 8.30.1",
+    "pip-audit 2.10.1",
+    "helm 4.3.2",
+    "kubectl 1.37.3"
+  ],
+  "upgrades": {
+    "actions": {
+      "actions/setup-go": {
+        "previous": "v7.0.0",
+        "candidate": "v7.1.0"
+      },
+      "actions/setup-node": {
+        "previous": "v7.1.0",
+        "candidate": "v7.2.0"
+      },
+      "astral-sh/setup-uv": {
+        "previous": "v10.3.3",
+        "candidate": "v10.4.2"
+      },
+      "docker/login-action": {
+        "previous": "v4.7.0",
+        "candidate": "v4.8.0"
+      },
+      "anchore/sbom-action": {
+        "previous": "v0.24.3",
+        "candidate": "v0.24.4"
+      },
+      "openai/codex-action": {
+        "previous": "v1",
+        "candidate": "v1.14"
+      },
+      "notes": "all pinned by full commit SHA with a version comment"
+    },
+    "claude": {
+      "previous": "2.1.332",
+      "candidate": "2.1.337",
+      "archive_url": "https://github.com/anthropics/claude-code/releases/download/v2.1.337/claude-linux-x64.tar.gz",
+      "archive_sha256": "9aabbc5c3ee3c6e3bc2af573ee547ce209f6d5d763cf27096693d6da6b9bd978",
+      "binary_sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282",
+      "sha256sums_sha256": "885baaa03a3e3d98eeed11463116eb66a29c864c5caf8636483afbdedcf017c0",
+      "notes": "archive digest matches the published SHASUMS256.txt entry; signature not verified in this session"
+    },
+    "codex": {
+      "previous": "0.172.0",
+      "candidate": "0.174.0",
+      "archive_url": "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-x86_64-unknown-linux-musl.tar.gz",
+      "archive_sha256": "f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1",
+      "binary_sha256": "3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f",
+      "notes": "release publishes no checksum file for this asset; archive digest recorded from the downloaded asset"
+    },
+    "console": {
+      "lucide-react": {
+        "previous": "1.82.0",
+        "candidate": "1.88.0"
+      },
+      "vite": {
+        "previous": "8.4.0",
+        "candidate": "8.4.1"
+      },
+      "@vitejs/plugin-react": {
+        "previous": "6.3.0",
+        "candidate": "6.3.1"
+      },
+      "notes": "rc.2 shipped lucide-react 1.81.0; the branch baseline already carried the Dependabot 1.82.0 bump. The tracked dist was rebuilt with vite 8.4.1 and the npm audit reports zero findings."
+    },
+    "envd": {
+      "previous": "2026.16 (e2b-dev/infra b8ca332f)",
+      "candidate": "2026.30 (e2b-dev/runtime f32ee8a2)",
+      "source_repo": "https://github.com/e2b-dev/runtime",
+      "commit": "f32ee8a2a50052f32e3632ceb451111a98dd5104",
+      "source_archive_sha256": "2a99173a6a633c51ecd73f7c23b2cc1c5d30f6e5b20bd57094a121d9c7ba4698",
+      "binary_sha256": "c90b89e823a23ba661fe2e896d3cc71cc018067d0c528da567c886d0d9e6b413",
+      "security_patch": "golang.org/x/crypto v0.60.0 + x/mod v0.43.0 + x/net v0.63.0 + x/sync v0.25.0 + x/sys v0.50.0 + x/text v0.44.0 + x/tools v0.53.0",
+      "notes": "the 2026.30 source tree carries a go.work file, so the module is built with GOWORK=off; the binary is built with -buildvcs=false and reproduced identically by two host builds and the Docker stage"
+    },
+    "esf_release": {
+      "previous": "v1.0.0-rc.2",
+      "candidate": "v1.0.0-rc.3",
+      "note": "distribution label only; binary, chart and pyproject version stay 1.0.0"
+    },
+    "node": {
+      "previous": "26.13.1",
+      "candidate": "26.14.0",
+      "image": "docker.io/library/node@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a",
+      "node_binary_sha256": "60d8c15fd5297c82b93afb606a1031a05abff9d2b7d00dc7db1a280198a774bb"
+    },
+    "opencode": {
+      "previous": "2.4.2",
+      "candidate": "2.4.5",
+      "npm_integrity": "sha512-d0nMv6t2MkMUrY4nu/bRw3xizU17+ftkoZf6opt7ze+4DtoK5QIe/UWEkk6zfsUA8NZPbGk+GDhpD8ZSEACknQ==",
+      "linux_amd64_npm_integrity": "sha512-sJn71wR2ue+dbYnmykn8yQ8CCJCp+zRGQA9T0lI5dIiNKDoD41CQCwxwXEpYx8TnjLoZ4yuyeMFNXxRdbe9Z2A==",
+      "linux_amd64_binary_sha256": "2447043d446e3de367d76f2b9b46983d317c53ec058e020178b13ec096c02181",
+      "notes": "package installed with --ignore-scripts; the baseline platform binary is verified by digest inside the template build"
+    },
+    "otel": {
+      "previous": "1.47.0",
+      "candidate": "1.48.0",
+      "notes": "seven-module family moved together"
+    },
+    "pi": {
+      "previous": "1.6.1",
+      "candidate": "1.8.0",
+      "packages": [
+        "@earendil-works/pi-durable",
+        "@earendil-works/pi-ai",
+        "@earendil-works/chord"
+      ],
+      "git_commit": "867444aa64f64a5dd69efe74a620530fa5fd37ea",
+      "runner_sha256": "4cdea4e5faef7af2081d502e5a0e4cd969c86520a10a3e6e06029c52dd6aa8e7",
+      "catalog_sha256": "5ce8914ad65bfba2b0a86220be812af23309c9fda0f7237178fdb815703355cf",
+      "notes": "the root override pins ws 8.23.1, clearing the high audit advisory that failed the rc.2 master CI; the 17-runner regression suite passes with --test-concurrency=1 and the watch/submit/usage contract is unchanged"
+    },
+    "python_lock": {
+      "boto3": {
+        "previous": "1.44.12",
+        "candidate": "1.44.19"
+      },
+      "botocore": {
+        "previous": "1.44.12",
+        "candidate": "1.44.19"
+      },
+      "filelock": {
+        "previous": "4.3.1",
+        "candidate": "4.3.3"
+      },
+      "litellm": {
+        "previous": "1.111.0",
+        "candidate": "1.112.2"
+      },
+      "openai": {
+        "previous": "3.60.0",
+        "candidate": "3.65.0"
+      },
+      "pydantic-settings": {
+        "previous": "2.16.3",
+        "candidate": "2.16.4"
+      },
+      "regex": {
+        "previous": "2026.11.25",
+        "candidate": "2026.12.2"
+      },
+      "notes": "certifi stayed 2026.11.20 (also current upstream); dspy stayed 3.4.1 by constraint"
+    },
+    "temporal_go_api": {
+      "previous": "1.64.3",
+      "candidate": "1.64.4"
+    },
+    "temporal_ui": {
+      "previous": "2.58.1",
+      "candidate": "2.59.0",
+      "index_digest": "sha256:ab8e1e9a4e7b06a297dc25f6eff131a5a1b83338d7e88341bd25f5e9ef10db89"
+    },
+    "uv": {
+      "previous": "0.13.10",
+      "candidate": "0.13.13",
+      "asset": "uv-x86_64-unknown-linux-gnu.tar.gz",
+      "bundle_checksum": "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9",
+      "notes": "checksum matches the release .sha256; the CI setup-uv checksum input and the intake image pin were refreshed to this value"
+    }
+  },
+  "images": {
+    "go_builder": {
+      "previous": "docker.io/library/golang@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666",
+      "candidate": "docker.io/library/golang@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5",
+      "tag": "golang:1.27.4"
+    },
+    "node": {
+      "previous": "docker.io/library/node@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5",
+      "candidate": "docker.io/library/node@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a",
+      "tag": "node:26.14.0"
+    },
+    "python_builder": {
+      "previous": "docker.io/library/python@sha256:63bb298d2b7b88f176f51b5189f54ce6535c997682ea70885d2132f5d473a8a5",
+      "candidate": "docker.io/library/python@sha256:011aa1ec1331c5ebb4a68eb52c64fe5c8d086f3cd7c2b3ea059cf73e17a7a054",
+      "tag": "python:3.15.2"
+    },
+    "intake_runtime": {
+      "previous": "docker.io/library/alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
+      "candidate": "gcr.io/distroless/cc-debian13@sha256:2ff50a5ca32d33e00b1889977ea63e1baec14ae20cc6e0d4eb7559cf788934a0",
+      "notes": "the uv-managed CPython is glibc-linked; the Alpine/musl final stage could not execute it, so the intake image moved to the distroless glibc base and dropped pip/ensurepip"
+    },
+    "temporal_server": {
+      "candidate": "docker.io/temporalio/server@sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670",
+      "tag": "1.32.2",
+      "notes": "no newer stable release"
+    },
+    "temporal_admin_tools": {
+      "candidate": "docker.io/temporalio/admin-tools@sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754",
+      "tag": "1.32.2",
+      "notes": "no newer stable release"
+    },
+    "postgresql": {
+      "candidate": "docker.io/library/postgres@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71",
+      "tag": "18.7-alpine",
+      "notes": "no newer stable release"
+    },
+    "cube_base": {
+      "candidate": "ghcr.io/tencentcloud/cubesandbox-base@sha256:a1dd972a4eef85448f967daed3bda42c6be2b7f42bf64c1f4d38e63b3e935472",
+      "tag": "2026.16",
+      "notes": "no newer published base tag"
+    },
+    "runtime_base": {
+      "candidate": "gcr.io/distroless/static-debian13@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a",
+      "notes": "unchanged; live latest tag resolves to the same digest"
+    }
+  },
+  "resolved_at_runtime": {
+    "ubuntu_security_pins": [
+      "openssl=3.0.2-0ubuntu1.31",
+      "libssl3=3.0.2-0ubuntu1.31",
+      "libbrotli1=1.0.9-2ubuntu0.1",
+      "apt=2.4.15ubuntu0.1",
+      "libapt-pkg6.0=2.4.15ubuntu0.1"
+    ],
+    "notes": "openssl/libssl3 moved from 3.0.2-0ubuntu1.30 to .31 in the Cube base package index; the other pins still resolve"
+  }
+}

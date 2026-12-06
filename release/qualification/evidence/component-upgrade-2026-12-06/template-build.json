@@ -1,0 +1,84 @@
+{
+  "schema": "esf-template-build/v1",
+  "candidate_commit": "0bb559475e0b38f4741c16d885334558a9d9a52e",
+  "git_tree_sha": "096a47adfc4524e5903b8dbaa356bb3a1ef1d6df",
+  "built_at": "2026-12-06T16:45:00Z",
+  "recipe_sha256": "3e93a69ea048630926489c8a6cfe6ae220916765cfd7ac1c3ad1240b6819fcdc",
+  "pi_recipe_sha256": "714ccf6c118db7dde6c92c61a97d011344dc4f47841bbae6000fd628dadeb180",
+  "images": {
+    "cube_base": {
+      "reference": "127.0.0.1:32001/esf-cube-base:rc3",
+      "digest": "sha256:0a4afd8007791293d54d40303b9ac5b0065df234a7903dbbd9be06706ccea10a"
+    },
+    "native_cli_overlay": {
+      "reference": "127.0.0.1:32001/esf-native:rc3",
+      "digest": "sha256:17e3a5e6c79773a1e43d37b5384bf6d726a554da082023d7e73885dbf4185518",
+      "note": "operator overlay adding digest-verified Claude Code 2.1.337 and Codex 0.174.0 for local acceptance"
+    },
+    "pi_enabled": {
+      "reference": "127.0.0.1:32001/esf-native-pi:rc3",
+      "digest": "sha256:1e6a263e6888e327862af64f3e4db02bc86b119f03ac2373118dd3feff447f88"
+    }
+  },
+  "payload_sha256": {
+    "claude": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282",
+    "codex": "3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f",
+    "envd": "c90b89e823a23ba661fe2e896d3cc71cc018067d0c528da567c886d0d9e6b413",
+    "node": "60d8c15fd5297c82b93afb606a1031a05abff9d2b7d00dc7db1a280198a774bb",
+    "opencode2": "2447043d446e3de367d76f2b9b46983d317c53ec058e020178b13ec096c02181",
+    "pi_runner": "4cdea4e5faef7af2081d502e5a0e4cd969c86520a10a3e6e06029c52dd6aa8e7",
+    "unreal_agent_runner": "8ca5bac4cafb48720ed2d251ac315192c7b4becf04c550c2bda10619874971c1"
+  },
+  "repo_rebuilds": {
+    "envd": {
+      "source": "github.com/e2b-dev/runtime 2026.30 f32ee8a2",
+      "toolchain": "go1.27.4",
+      "security_patch": "golang.org/x/crypto v0.60.0 + x/mod v0.43.0 + x/net v0.63.0 + x/sync v0.25.0 + x/sys v0.50.0 + x/text v0.44.0 + x/tools v0.53.0",
+      "reproducible": "two independent host builds produced the identical binary digest; the Docker stage reproduced it from the pinned source archive",
+      "note": "built with GOWORK=off and -buildvcs=false so the 2026.30 go.work and the enclosing checkout cannot alter the payload"
+    },
+    "unreal": {
+      "source": "github.com/unreallabsai/unreal-agent v0.3.1 55747f5f",
+      "toolchain": "go1.27.4",
+      "reproducible": "two independent host builds produced the identical binary digest; the Docker stage reproduced it",
+      "note": "built with -buildvcs=false; the recorded digest matches the rc.2 payload"
+    }
+  },
+  "templates": {
+    "final": {
+      "alias": "esf-rc3-native-pi-20261206",
+      "artifact_id": "rfs-b042d4671a09509bf86ac5ca-3cd0a71a",
+      "dns": "1.1.1.1",
+      "exposed_ports": [
+        49999,
+        49983
+      ],
+      "image": "127.0.0.1:32001/esf-native-pi@sha256:1e6a263e6888e327862af64f3e4db02bc86b119f03ac2373118dd3feff447f88",
+      "inject_envd": false,
+      "job_id": "503f233a-7484-476a-b834-7d5173412fd7",
+      "probe_port": 49983,
+      "status": "READY",
+      "template_id": "tpl-574daa3d487e4ea28ab7661a",
+      "cube_egress_ca": "baked=true fingerprint=818709d3f538834a targets_written=2"
+    },
+    "superseded": [
+      {
+        "alias": "esf-rc2b-native-20261126",
+        "reason": "v1.0.0-rc.2 rollback target",
+        "template_id": "tpl-1f8854d780e7427da2d505c6"
+      }
+    ]
+  },
+  "ubuntu_security_pins": [
+    "openssl=3.0.2-0ubuntu1.31",
+    "libssl3=3.0.2-0ubuntu1.31",
+    "libbrotli1=1.0.9-2ubuntu0.1",
+    "apt=2.4.15ubuntu0.1",
+    "libapt-pkg6.0=2.4.15ubuntu0.1"
+  ],
+  "tool_versions": {
+    "go": "go1.27.4",
+    "docker": "29.1.3",
+    "cubemastercli": "local"
+  }
+}
