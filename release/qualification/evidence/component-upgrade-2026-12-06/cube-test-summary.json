@@ -100,14 +100,22 @@
   "checks": [
     {
       "check": [
-        "/workspace/python-runtime/bin/python3.12"
+        "/workspace/python-runtime/bin/python3.12",
+        "scripts/verify-release-inventory.py"
       ],
       "duration": "279.45687ms",
       "exit_code": 0
     },
     {
       "check": [
-        "/workspace/python-runtime/bin/python3.12"
+        "/workspace/python-runtime/bin/python3.12",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/tests",
+        "-p",
+        "test_*.py"
       ],
       "duration": "323.93681ms",
       "exit_code": 0
@@ -125,7 +133,8 @@
     "exit_code": 0,
     "report": [],
     "stderr": "\u001b[90m4:52PM\u001b[0m \u001b[32mINF\u001b[0m \u001b[1mscanned ~8716846 bytes (8.72 MB) in 454ms\u001b[0m\n\u001b[90m4:52PM\u001b[0m \u001b[32mINF\u001b[0m \u001b[1mno leaks found\u001b[0m\n",
-    "stdout": ""
+    "stdout": "",
+    "findings": 0
   },
   "source_commit": "4712f518658f0dc3d71abc6361f5cdff91d16b99",
   "source_sha256": "b92dbf858aa10dbea419251659a72f53639559cf06852382ac2327a82a1ca336",

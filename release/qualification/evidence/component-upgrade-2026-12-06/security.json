@@ -63,7 +63,8 @@
         "note": "local build from the frozen candidate; not pushed to a registry"
       }
     },
-    "history": "the candidate fixed the Cube base openssl/libssl3 pins (3.0.2-0ubuntu1.30 no longer resolves; refreshed to .31) and removed the pip-vendored setuptools metadata reported as CVE-2025-47273 by moving the intake image to a glibc distroless base and dropping pip/ensurepip"
+    "history": "the candidate fixed the Cube base openssl/libssl3 pins (3.0.2-0ubuntu1.30 no longer resolves; refreshed to .31) and removed the pip-vendored setuptools metadata reported as CVE-2025-47273 by moving the intake image to a glibc distroless base and dropping pip/ensurepip",
+    "image": "127.0.0.1:32001/esf-native-pi:rc3"
   },
   "source_secret_scan": {
     "tool": "gitleaks 8.30.1",

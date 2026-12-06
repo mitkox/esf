@@ -19,8 +19,11 @@ Cube template was built from `0bb55947`, where `deploy/cube/Dockerfile` and
 `deploy/cube/Dockerfile.pi-v1` are byte-identical to the frozen candidate. The
 frozen-to-built path delta is the six evidence files in `fb742620`; the later
 commits (`15dbd7e1` and the review-fix commits) change only `docs/` and
-`release/qualification/` paths. No tracked functional path changed after the
-freeze, so no scan or validation was invalidated.
+`release/qualification/` paths, except `d05960d4`, which changes only
+`.github/workflows/ci.yml` to run the Pi suite with its qualified serial
+invocation. `.github/` is not part of any release archive, runtime image or
+template, so that CI-only change is artifact-neutral; no release artifact
+changed after the freeze and no scan or validation was invalidated.
 
 The binary, archive, chart and Python distribution version stays **1.0.0**;
 `v1.0.0-rc.3` is the distribution label. No factory behaviour, configuration
