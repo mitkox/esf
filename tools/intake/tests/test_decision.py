@@ -42,15 +42,30 @@ class DecisionTests(unittest.TestCase):
             key_file = Path(directory) / "key"
             key_file.write_text("sentinel-private-key\n")
             key_file.chmod(0o600)
-            with patch.dict(os.environ, {}, clear=False), patch("esf_intake.decision.TypeSafe") as client, patch("esf_intake.decision.dspy.configure"):
+            with patch.dict(os.environ, {}, clear=False), patch("esf_intake.decision.dspy.LM") as client, patch("esf_intake.decision.dspy.configure"):
                 configure(key_file, "jev-latest")
                 self.assertEqual(os.environ["TYPESAFE_API_KEY"], "sentinel-private-key")
-                client.assert_called_once_with("jev-latest")
+                client.assert_called_once_with("typesafe:jev-latest", api_key="sentinel-private-key")
                 self.assertFalse(dspy.cache.enable_disk_cache)
                 self.assertEqual(dspy.cache.memory_cache.maxsize, 1024)
             key_file.chmod(0o644)
             with self.assertRaises(ValueError):
                 configure(key_file, "jev-latest")
+
+    def test_base_url_is_forwarded_explicitly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            key_file = Path(directory) / "key"
+            key_file.write_text("sentinel-private-key\n")
+            key_file.chmod(0o600)
+            with patch.dict(os.environ, {"TYPESAFE_BASE_URL": "http://127.0.0.1:10000"}, clear=False), \
+                    patch("esf_intake.decision.dspy.LM") as client, \
+                    patch("esf_intake.decision.dspy.configure"):
+                configure(key_file, "jev-latest")
+                client.assert_called_once_with(
+                    "typesafe:jev-latest",
+                    api_key="sentinel-private-key",
+                    base_url="http://127.0.0.1:10000",
+                )
 
     def test_program_digest_matches_loaded_bytes(self):
         with tempfile.TemporaryDirectory() as directory:

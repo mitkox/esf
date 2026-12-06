@@ -1,0 +1,52 @@
+{
+  "schema": "esf-component-upgrade-audit/v1",
+  "baseline": "2b76aa0e0a859176edc5f675fd6977543458ec60",
+  "candidate_commit": "ff227cffb878cd8bfcd6e6aac0549890896ca1de",
+  "git_tree_sha": "c4f152dfee2f55849a894845045991e6903515ee",
+  "queried_at": "2026-12-06T17:35:00Z",
+  "sources": {
+    "github": "https://api.github.com/repos/tencentcloud/CubeSandbox/releases/tags/v0.8.0",
+    "github_bundle": "cube-sandbox-one-click-v0.8.0-amd64.tar.gz release asset",
+    "go_proxy": "https://proxy.golang.org/github.com/tencentcloud/!cube!sandbox/sdk/go/@v/v0.8.0.info",
+    "pypi": "https://pypi.org/pypi/dspy/json"
+  },
+  "upgrades": {
+    "cubesandbox": {
+      "previous": "0.7.3",
+      "candidate": "0.8.0",
+      "release_version": "v0.8.0-amd64",
+      "commit": "41748bb78d6384962b4e417ff9215720ea7472fd",
+      "built_at": "2026-11-12T13:30:51Z",
+      "bundle_sha256": "06e0cce7b43cbff831504a3cb21687c69841d6be743125bc32a138929b796ad3",
+      "go_sdk": "v0.8.0",
+      "components": {
+        "cubemaster": "v0.8.0",
+        "cubemastercli": "v0.8.0",
+        "templatecenter": "v0.8.0",
+        "cubelet": "v0.8.0",
+        "cube-api": "v0.8.0",
+        "cubeops": "v0.8.0",
+        "cube-proxy": "v0.8.0",
+        "cube-lifecycle-manager": "v0.8.0",
+        "cube-egress": "v0.8.0"
+      },
+      "notes": "config-preserving one-click upgrade (--mode=upgrade); MySQL/template data preserved and a config backup written under /usr/local/services/cubetoolbox/.backup"
+    },
+    "dspy": {
+      "previous": "3.4.1",
+      "candidate": "3.5.0",
+      "changes": [
+        "the experimental TypeSafe client and dspy[typesafe] extra were removed; the LM is now dspy.LM('typesafe:<model>', api_key=..., base_url=...)",
+                "the lock dropped 44 packages including litellm, openai, typesafe-sdk and their transitive dependencies",
+        "the intake runtime was rebuilt on CPython 3.15.2 with the new lock"
+      ],
+      "notes": "both tool pins moved together; the decision program keeps the same signature and serialized output shape"
+    }
+  },
+  "held": {
+    "unreal": "0.3.1",
+    "temporal": "1.32.2 / 1.32.2 / UI 2.59.0",
+    "react": "19.3.1",
+    "tailwindcss": "4.3.5"
+  }
+}

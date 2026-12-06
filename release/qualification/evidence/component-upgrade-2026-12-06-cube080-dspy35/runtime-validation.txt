@@ -1,0 +1,53 @@
+# Runtime validation, candidate e19a73cf5d8689cd9535f08f756235c9b0aab771
+
+$ ./bin/factory doctor
+Configuration:
+  data dir:        /home/mitko/dev/esf/.factory
+  cube api:        http://127.0.0.1:4000
+  cube template:   tpl-fadb0b212ff64bfd8356c215
+  cube api key:    unset
+  temporal:        127.0.0.1:7233 (namespace default)
+  task queue:      factory
+  remote repos:    [https://github.com/mitkox/]
+
+Hardening:
+  egress probe:    true
+  behavior monitor:true (trip at HIGH)
+  gate self-mod:   false
+  require non-root:false
+  alerts:          false
+  open egress ack: true
+  [WARN] hardening.acknowledge_open_egress is true: at least one egress policy permits the public internet
+  [WARN] no hardening.alert_webhook_url is configured: security alerts are recorded in evidence but never delivered
+  [WARN] hardening.require_non_root is false: a template that runs the agent as uid 0 is accepted
+
+CubeSandbox:
+  [ok]   provider cubesandbox reachable, template tpl-fadb0b212ff64bfd8356c215 exists
+  [ok]   0 live sandbox(es)
+
+Temporal:
+  [ok]   127.0.0.1:7233 reachable
+
+Harnesses:
+  [ok]   claude (model deepseek-v4.1-flash)
+  [ok]   codex (model deepseek-v4.1-flash)
+  [ok]   conformance (model )
+  [ok]   harness-opt-fix (model )
+  [ok]   noop (model )
+  [ok]   opencode2 (model opencode-go/deepseek-v4.1-flash)
+  [ok]   pi (model deepseek-v4.1-flash)
+  [ok]   unreal (model deepseek-v4.1-flash)
+
+Factory doctor: all checks passed.
+
+$ ./bin/factory agents verify
+[ok] claude: template sha256 e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282
+[ok] codex: template sha256 3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f
+[ok] harness-opt-fix: sha256 f343b3e119a68a7980428c89a9bba5014821eb24d521e83d9f384221b8852889
+[ok] opencode2: template sha256 2447043d446e3de367d76f2b9b46983d317c53ec058e020178b13ec096c02181
+[ok] pi: template sha256 4cdea4e5faef7af2081d502e5a0e4cd969c86520a10a3e6e06029c52dd6aa8e7
+[ok] pi: runtime digest and runner self-check
+[ok] unreal: template sha256 8ca5bac4cafb48720ed2d251ac315192c7b4becf04c550c2bda10619874971c1
+
+$ ./bin/factory sandboxes
+No live sandboxes.

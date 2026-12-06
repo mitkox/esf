@@ -1,6 +1,6 @@
 # ESF v1.0.0-rc.3 Helm chart
 
-This chart runs one factory worker. CubeSandbox 0.7.3, Temporal 1.32.2, and
+This chart runs one factory worker. CubeSandbox 0.8.0, Temporal 1.32.2, and
 PostgreSQL 18.7 are operator-managed dependencies. The chart deliberately has
 no public UI or Service: the factory is driven by the `factory` CLI. If the
 operator runs Temporal's UI, it provides workflow-state visibility; it does not
