@@ -59,7 +59,7 @@ preflight.
   error, so a host that cannot apply the policy fails the run.
 - A remote repository cannot be cloned under a policy that denies internet
   from create. The workflow now rejects that combination before creating a
-  sandbox and tells the operator to use a local/snapshot source or a setup
+  sandbox and tells the operator to use a local source or a setup
   policy that permits the clone.
 - `deploy/cube/cube-egress-configure.sh` installs the scoped wrapper at
   `/usr/local/lib/esf/cube-egress-net-init.sh` (outside the upgrade-wiped
@@ -113,7 +113,7 @@ preflight.
   `sudo ./deploy/cube/cube-egress-configure.sh --apply` once to migrate; until
   then `factory doctor` reports the warning above.
 - Remote repositories under a closed policy are rejected rather than prepared
-  with a separate setup policy. Operators must use a local/snapshot source or
+  with a separate setup policy. Operators must use a local source or
   an open setup policy until that split exists.
 - The create-field workaround is required until CubeAPI accepts camelCase on
   create. Re-run the live denial probe after every CubeSandbox server upgrade.
