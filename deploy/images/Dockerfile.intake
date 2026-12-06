@@ -1,15 +1,17 @@
 # ESF intake/tooling image.
 #
-# Runtime base is pinned Alpine with no distribution Python packages; the
-# interpreter is a uv-managed CPython 3.15.2 download, so the OS package
-# surface exposed to image scanners is empty instead of the Debian/Alpine
-# python-* package chain. The uv.lock closure is unchanged and installed with
-# --locked. Keep the pinned uv version equal to release/inventory.json
-# toolchains.uv.
+# Runtime base is a pinned distroless Debian image with no package manager and
+# no distribution Python packages. The interpreter is a uv-managed CPython
+# 3.15.2 download, which is glibc-linked: the earlier Alpine final stage copied
+# a glibc interpreter into a musl image, so the shipped venv could not execute.
+# The uv.lock closure is installed with --locked. pip and ensurepip are removed
+# from the shipped interpreter because the runtime has no package-install use
+# for them; that also removes the stale setuptools metadata pip vendors.
+# Keep the pinned uv version equal to release/inventory.json toolchains.uv.
 ARG GO_BUILDER=docker.io/library/golang@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5
 # Build-only interpreter used to run uv; the shipped image does not contain it.
 ARG PYTHON_BUILDER=docker.io/library/python@sha256:011aa1ec1331c5ebb4a68eb52c64fe5c8d086f3cd7c2b3ea059cf73e17a7a054
-ARG ALPINE_BASE=docker.io/library/alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+ARG RUNTIME_BASE=gcr.io/distroless/cc-debian13@sha256:2ff50a5ca32d33e00b1889977ea63e1baec14ae20cc6e0d4eb7559cf788934a0
 FROM --platform=$BUILDPLATFORM ${GO_BUILDER} AS build
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -34,14 +36,18 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/python \
 RUN python -m pip install --no-cache-dir uv==0.13.13 && \
     uv python install 3.15.2 && \
     uv sync --locked --python 3.15.2 --no-install-project && \
-    .venv/bin/python -c 'import sys; assert sys.version_info[:3] == (3,15,2), sys.version'
+    .venv/bin/python -c 'import sys; assert sys.version_info[:3] == (3,15,2), sys.version' && \
+    rm -rf /opt/python/cpython-*/lib/python3.15/site-packages/pip \
+           /opt/python/cpython-*/lib/python3.15/site-packages/pip-*.dist-info \
+           /opt/python/cpython-*/lib/python3.15/ensurepip \
+           /opt/python/cpython-*/bin/pip \
+           /opt/python/cpython-*/bin/pip3 \
+           /opt/python/cpython-*/bin/pip3.15
 
-FROM ${ALPINE_BASE} AS intake
-RUN apk add --no-cache ca-certificates && \
-    adduser -u 10001 -D -H -s /sbin/nologin esf
+FROM ${RUNTIME_BASE} AS intake
 COPY --from=build /out/factory /usr/local/bin/factory
 COPY --from=python-tools /opt/python /opt/python
 COPY --from=python-tools /opt/esf/.venv /opt/esf/.venv
-USER 10001:10001
+USER 65532:65532
 ENV PATH=/opt/esf/.venv/bin:/opt/python/bin:$PATH HOME=/tmp
 ENTRYPOINT ["/usr/local/bin/factory"]

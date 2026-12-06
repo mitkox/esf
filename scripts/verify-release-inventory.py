@@ -71,7 +71,7 @@ def main() -> int:
     require(f"node-version: {inventory['toolchains']['node']}" in ci, "CI Node differs from inventory")
     require(f"@v{inventory['security_tools']['govulncheck']}" in ci, "CI vulnerability scanner differs from inventory")
     require(f"@v{inventory['security_tools']['gitleaks']}" in ci, "CI secret scanner differs from inventory")
-    for name, bases in (("runtime", ("go", "runtime")), ("intake", ("go", "python", "alpine"))):
+    for name, bases in (("runtime", ("go", "runtime")), ("intake", ("go", "python", "intake_runtime"))):
         source = (ROOT / f"deploy/images/Dockerfile.{name}").read_text()
         for base in bases:
             require(inventory["build_bases"][base] in source, f"{name} {base} base differs from inventory")
