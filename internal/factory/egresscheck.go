@@ -70,12 +70,18 @@ func CheckCubeEgress(ctx context.Context, opts EgressCheckOptions) EgressReport 
 
 	marksData, marksErr := os.ReadFile(marksFile)
 	marksMissing := marksErr != nil
+	loadOut, loadErr := run(ctx, "systemctl", "show", "-p", "LoadState", "--value", unit)
+	loadState := strings.TrimSpace(string(loadOut))
+	if loadErr != nil {
+		loadState = ""
+	}
 	unitOut, unitErr := run(ctx, "systemctl", "is-active", unit)
 	unitState := strings.TrimSpace(string(unitOut))
-	unitKnown := unitErr == nil || unitState != ""
-	if marksMissing && !unitKnown {
-		// No marks file and no unit on this host: the local host stack is not
-		// installed, so there is nothing to verify.
+	if marksMissing && loadState != "loaded" {
+		// No marks file and no loaded unit on this host: the local host stack is
+		// not installed, so there is nothing to verify. `systemctl is-active`
+		// prints "inactive" for unknown units on ordinary systemd machines, so
+		// unit presence must come from LoadState, not from that output.
 		return report
 	}
 	report.Checked = true
@@ -101,13 +107,17 @@ func CheckCubeEgress(ctx context.Context, opts EgressCheckOptions) EgressReport 
 		report.Problems = append(report.Problems, fmt.Sprintf("egress wrapper is missing at %s and %s; the network unit cannot install rules. Run deploy/cube/cube-egress-configure.sh --apply", stable, legacy))
 	}
 
-	switch unitState {
-	case "active":
-	case "":
-		report.Warnings = append(report.Warnings, fmt.Sprintf("cannot read %s state (%v); rules not verified", unit, unitErr))
-		unitState = "unknown"
-	default:
-		report.Problems = append(report.Problems, fmt.Sprintf("egress network unit %s is %s; run deploy/cube/cube-egress-configure.sh --apply", unit, unitState))
+	if loadState == "not-found" {
+		report.Problems = append(report.Problems, fmt.Sprintf("egress network unit %s is not installed; run deploy/cube/cube-egress-configure.sh --apply", unit))
+	} else {
+		switch unitState {
+		case "active":
+		case "":
+			report.Warnings = append(report.Warnings, fmt.Sprintf("cannot read %s state (%v); rules not verified", unit, unitErr))
+			unitState = "unknown"
+		default:
+			report.Problems = append(report.Problems, fmt.Sprintf("egress network unit %s is %s; run deploy/cube/cube-egress-configure.sh --apply", unit, unitState))
+		}
 	}
 
 	if _, err := run(ctx, "ip", "link", "show", "cube-dev"); err != nil {

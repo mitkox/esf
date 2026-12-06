@@ -729,7 +729,7 @@ func newDoctorCommand(configPath *string) *cobra.Command {
 					fmt.Printf("  [FAIL] %s\n", problem)
 					problems++
 				}
-				if len(egress.Problems) == 0 {
+				if len(egress.Problems) == 0 && len(egress.Warnings) == 0 {
 					fmt.Println("  [ok]   marks, wrapper, unit and scoped rules are consistent")
 				}
 				for _, warning := range egress.Warnings {

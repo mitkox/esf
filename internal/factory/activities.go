@@ -861,9 +861,6 @@ func (a *Activities) ApplyRuntimeNetwork(ctx context.Context, in ApplyRuntimeNet
 	}
 
 	if !a.cfg.Hardening.EgressProbeEnabled() {
-		if in.ExpectDeny && !out.Applied {
-			return out, fmt.Errorf("egress policy %q denies internet but no runtime lockdown was applied and the egress probe is disabled; refusing to run unmeasured", in.Policy)
-		}
 		return out, nil
 	}
 

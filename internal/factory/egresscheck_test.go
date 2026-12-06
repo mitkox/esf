@@ -44,7 +44,8 @@ func healthyEgressOptions(t *testing.T, dir string) EgressCheckOptions {
 		StableWrapper: writeEgressExecutable(t, dir, "stable-init.sh", "#!/bin/sh\n"),
 		LegacyWrapper: filepath.Join(dir, "legacy-init.sh"),
 		Run: fakeEgressRunner{
-			"systemctl is-active cube-sandbox-cube-egress-net.service": "active\n",
+			"systemctl show -p LoadState --value cube-sandbox-cube-egress-net.service": "loaded\n",
+			"systemctl is-active cube-sandbox-cube-egress-net.service":                 "active\n",
 			"ip link show cube-dev": "2: cube-dev: <BROADCAST> mtu 1500\n",
 			"ip -4 rule show": "5208: from all fwmark 0xcf000000/0xff000000 iif cube-dev lookup 100\n" +
 				"5209: from all fwmark 0xce000000/0xff000000 iif cube-dev lookup 100\n",
@@ -69,7 +70,8 @@ func TestCheckCubeEgressDetectsTheUpgradeRegression(t *testing.T) {
 		StableWrapper: filepath.Join(dir, "missing-stable.sh"),
 		LegacyWrapper: filepath.Join(dir, "missing-legacy.sh"),
 		Run: fakeEgressRunner{
-			"systemctl is-active cube-sandbox-cube-egress-net.service": "failed\n",
+			"systemctl show -p LoadState --value cube-sandbox-cube-egress-net.service": "loaded\n",
+			"systemctl is-active cube-sandbox-cube-egress-net.service":                 "failed\n",
 			"ip link show cube-dev": "2: cube-dev: <BROADCAST> mtu 1500\n",
 			"ip -4 rule show":       "",
 		}.run,
@@ -93,7 +95,12 @@ func TestCheckCubeEgressSkipsHostsWithoutTheStack(t *testing.T) {
 		MarksFile:     filepath.Join(t.TempDir(), "absent.conf"),
 		StableWrapper: filepath.Join(t.TempDir(), "absent.sh"),
 		LegacyWrapper: filepath.Join(t.TempDir(), "absent-legacy.sh"),
-		Run:           fakeEgressRunner{}.run,
+		// An ordinary systemd machine prints "inactive" for an unknown unit;
+		// LoadState is what proves the unit is absent.
+		Run: fakeEgressRunner{
+			"systemctl show -p LoadState --value cube-sandbox-cube-egress-net.service": "not-found\n",
+			"systemctl is-active cube-sandbox-cube-egress-net.service":                 "inactive\n",
+		}.run,
 	})
 	if report.Checked {
 		t.Fatalf("expected the check to be skipped, got %+v", report)
@@ -103,7 +110,8 @@ func TestCheckCubeEgressSkipsHostsWithoutTheStack(t *testing.T) {
 func TestCheckCubeEgressDetectsRuleMarkMismatch(t *testing.T) {
 	opts := healthyEgressOptions(t, t.TempDir())
 	opts.Run = fakeEgressRunner{
-		"systemctl is-active cube-sandbox-cube-egress-net.service": "active\n",
+		"systemctl show -p LoadState --value cube-sandbox-cube-egress-net.service": "loaded\n",
+		"systemctl is-active cube-sandbox-cube-egress-net.service":                 "active\n",
 		"ip link show cube-dev": "2: cube-dev: <BROADCAST> mtu 1500\n",
 		"ip -4 rule show": "5208: from all fwmark 0xce010000/0xffff0000 iif cube-dev lookup 100\n" +
 			"5209: from all fwmark 0xce020000/0xffff0000 iif cube-dev lookup 100\n",

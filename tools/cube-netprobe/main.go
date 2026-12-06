@@ -87,10 +87,11 @@ func run(bind, apiURL, templateID, hostIP string) error {
 	}
 
 	type scenario struct {
-		name         string
-		opts         cubesandbox.CreateOptions
-		wantHost     bool
-		wantInternet *bool
+		name          string
+		opts          cubesandbox.CreateOptions
+		runtimeUpdate *cubesandbox.UpdateNetworkOptions
+		wantHost      bool
+		wantInternet  *bool
 	}
 
 	scenarios := []scenario{
@@ -119,13 +120,23 @@ func run(bind, apiURL, templateID, hostIP string) error {
 			wantHost:     true,
 			wantInternet: boolPtr(false),
 		},
+		{
+			name: "runtime update: deny internet after an open create",
+			opts: cubesandbox.CreateOptions{TemplateID: templateID, Timeout: cubesandbox.DurationPtr(5 * time.Minute)},
+			runtimeUpdate: &cubesandbox.UpdateNetworkOptions{
+				AllowInternetAccess: boolPtr(false),
+				NetworkOptions:      cubesandbox.NetworkOptions{AllowOut: []string{hostIP}},
+			},
+			wantHost:     true,
+			wantInternet: boolPtr(false),
+		},
 	}
 
 	failures := 0
 	for _, sc := range scenarios {
 		sc.opts = cube.ApplyCreateCompatibility(sc.opts)
 		fmt.Printf("=== scenario: %s ===\n", sc.name)
-		reachable, internet, sandboxID, err := probeScenario(ctx, client, sc.opts, hostIP, port, publicIP)
+		reachable, internet, sandboxID, err := probeScenario(ctx, client, sc.opts, sc.runtimeUpdate, hostIP, port, publicIP)
 		if err != nil {
 			fmt.Printf("  error: %v\n\n", err)
 			failures++
@@ -153,7 +164,7 @@ func run(bind, apiURL, templateID, hostIP string) error {
 }
 
 // probeScenario creates one sandbox, tests reachability, and always destroys it.
-func probeScenario(ctx context.Context, client *cubesandbox.Client, opts cubesandbox.CreateOptions, hostIP, port, publicIP string) (reachable, internet bool, sandboxID string, err error) {
+func probeScenario(ctx context.Context, client *cubesandbox.Client, opts cubesandbox.CreateOptions, update *cubesandbox.UpdateNetworkOptions, hostIP, port, publicIP string) (reachable, internet bool, sandboxID string, err error) {
 	before, err := client.List(ctx)
 	if err != nil {
 		return false, false, "", fmt.Errorf("list before create: %w", err)
@@ -164,6 +175,11 @@ func probeScenario(ctx context.Context, client *cubesandbox.Client, opts cubesan
 		return false, false, "", fmt.Errorf("create: %w", err)
 	}
 	sandboxID = sandbox.SandboxID
+	if update != nil {
+		if err := sandbox.UpdateNetwork(ctx, *update); err != nil {
+			return false, false, sandboxID, fmt.Errorf("runtime network update: %w", err)
+		}
+	}
 
 	defer func() {
 		killCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

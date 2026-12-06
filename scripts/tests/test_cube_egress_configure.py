@@ -126,6 +126,43 @@ class CubeEgressConfigureTest(unittest.TestCase):
         self.assertFalse(self.marks.exists())
         self.assertIn("no changes", result.stdout)
 
+    def test_marks_are_read_from_env_before_the_reset_marks_file(self):
+        self.marks.write_text(
+            "CUBE_L7_MARK_HTTP=0xCE010000\n"
+            "CUBE_L7_MARK_HTTPS=0xCE020000\n"
+            "CUBE_L7_MARK_MASK=0xFFFF0000\n"
+        )
+        self.env_file.write_text(
+            "ONE_CLICK_DEPLOY_ROLE=control\n"
+            "CUBE_L7_MARK_HTTP=0xCE000000\n"
+            "CUBE_L7_MARK_HTTPS=0xCF000000\n"
+            "CUBE_L7_MARK_MASK=0xFF000000\n"
+        )
+        self.stable.parent.mkdir(parents=True)
+        self.stable.write_text("#!/bin/sh\n")
+        self.stable.chmod(0o755)
+
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Calico", result.stderr)
+        self.assertIn("http=0xCE000000", result.stdout)
+
+    def test_modes_are_mutually_exclusive(self):
+        result = self.run_script("--check", "--apply")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("only one of", result.stderr)
+
+    def test_apply_refuses_colliding_defaults_on_a_fresh_host(self):
+        self.env_file.unlink()
+        result = self.run_script(
+            "--apply",
+            ESF_EGRESS_ALLOW_UNPRIVILEGED="1",
+            ESF_EGRESS_NO_RESTART="1",
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("refusing to persist colliding", result.stderr)
+        self.assertFalse(self.stable.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

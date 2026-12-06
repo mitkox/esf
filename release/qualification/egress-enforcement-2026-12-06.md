@@ -55,8 +55,12 @@ preflight.
 - `ApplyRuntimeNetwork` now receives the resolved policy and applies
   `UpdateNetwork` whenever the policy denies internet, regardless of credential
   mode. For `cube_egress` harnesses it merges the credential rule over the
-  policy instead of replacing it. A deny policy that cannot be applied while
-  the probe is disabled fails the run instead of proceeding unmeasured.
+  policy instead of replacing it. A failed update propagates as an activity
+  error, so a host that cannot apply the policy fails the run.
+- A remote repository cannot be cloned under a policy that denies internet
+  from create. The workflow now rejects that combination before creating a
+  sandbox and tells the operator to use a local/snapshot source or a setup
+  policy that permits the clone.
 - `deploy/cube/cube-egress-configure.sh` installs the scoped wrapper at
   `/usr/local/lib/esf/cube-egress-net-init.sh` (outside the upgrade-wiped
   prefix), writes the marks, persists `CUBE_EGRESS_NET_INIT` and
@@ -65,8 +69,9 @@ preflight.
   Calico/Tailscale collision warnings.
 - `factory doctor` gains a read-only `Cube egress` section that checks the
   marks, wrapper, unit and scoped rules, skips hosts without the stack, and
-  fails before a run when they are inconsistent. The structured production
-  doctor gains the same `cube_egress` check.
+  fails before a run when they are inconsistent. A legacy wrapper is reported
+  as a warning, and the section prints no `[ok]` line while that warning is
+  present. The structured production doctor gains the same `cube_egress` check.
 - `make cube-egress-check` and `make cube-egress-apply` expose the operator
   entry points; the routing and deploy docs now describe the script rather than
   manual host edits.
@@ -74,28 +79,42 @@ preflight.
 ## Validation
 
 - **Live denial probe:** `tools/cube-netprobe` (with the compatibility alias)
-  reports `NETPROBE OK` on the 0.8.0 stack. The denied scenario
+  reports `NETPROBE OK` on the 0.8.0 stack. The denied create scenario
   (`allow_internet=false`, `allow_out=[host]`) reached the host service but
-  **not** `https://example.com/`; all sandboxes were destroyed.
+  **not** `https://example.com/`, and the runtime-update scenario (open create,
+  then `UpdateNetwork` deny with `allow_out=[host]`) also reached the host but
+  not the internet. All sandboxes were destroyed.
 - **Closed-policy run:** a conformance run under a new `[egress.closed]`
   policy reports `EGRESS: closed (internet=denied)` and `PHASE 1 ACCEPTANCE
   TEST: PASSED`, with `CleanupVerified=True remaining=0`. The worker log
   records `sandbox runtime network locked down ... egress.policy=closed` for a
-  non-`cube_egress` harness, proving the policy-driven path.
+  non-`cube_egress` harness; the excerpt is retained in the evidence.
 - **Host check:** `cube-egress-configure.sh --check` passes on the live host
   (marks `0xCE000000/0xCF000000` mask `0xFF000000`, unit active, both scoped
-  rules matching), and `factory doctor` reports the same result.
+  rules matching). `factory doctor` reports the same checks and a warning that
+  the wrapper is still at the legacy path; it prints no `[ok]` line for that
+  state.
 - **Tests:** create-payload alias tests, policy-driven runtime lockdown tests,
-  the doctor egress tests and four configure-script tests (broken check,
-  healthy check, idempotent apply in a test root, dry-run) pass; full
-  `go test ./...`, `go vet` and `make lint` pass.
+  the remote/closed-policy rejection, the doctor egress tests and seven
+  configure-script tests (broken, healthy, env precedence, mode exclusivity,
+  idempotent apply, dry-run and fresh-host collision refusal) pass; full
+  `go test ./...`, `go test -race` on the changed packages, `go vet`,
+  `make lint` and shellcheck pass.
 
 ## Limits
 
-- The closed-policy run's per-run probe reported `internet=UNKNOWN` because the
-  template lacks a probe client the script can use; the decisive denial
-  evidence is the live netprobe, not that run's probe. A template with `curl`
-  would make the per-run probe decisive.
+- The closed-policy run's per-run probe reported `internet=UNKNOWN`: curl was
+  present but timed out (`curl_rc=28`), and the probe classifies a timeout as
+  undecided rather than blocked. The decisive denial evidence is the live
+  netprobe (four scenarios), not that run's probe.
+- The live host still selects the legacy wrapper path. `--apply` was validated
+  against a disposable test root and the live script check, not executed on
+  the host, because that needs root. Run
+  `sudo ./deploy/cube/cube-egress-configure.sh --apply` once to migrate; until
+  then `factory doctor` reports the warning above.
+- Remote repositories under a closed policy are rejected rather than prepared
+  with a separate setup policy. Operators must use a local/snapshot source or
+  an open setup policy until that split exists.
 - The create-field workaround is required until CubeAPI accepts camelCase on
   create. Re-run the live denial probe after every CubeSandbox server upgrade.
 - Single-node VM validation only; Kubernetes and 24-hour soak gates remain

@@ -37,14 +37,20 @@ egress_unit=cube-sandbox-cube-egress.service
 cubelet_unit=cube-sandbox-cubelet.service
 
 mode=check
+mode_seen=0
+explicit_marks=0
 while [[ $# -gt 0 ]]; do
   case $1 in
-    --check) mode=check ;;
-    --apply) mode=apply ;;
-    --dry-run) mode=dry-run ;;
-    --http) http_mark=$2; shift ;;
-    --https) https_mark=$2; shift ;;
-    --mask) mask=${2}; shift ;;
+    --check|--apply|--dry-run)
+      if [[ $mode_seen -eq 1 ]]; then
+        echo "only one of --check, --dry-run or --apply may be given" >&2
+        exit 2
+      fi
+      mode=${1#--}
+      mode_seen=1 ;;
+    --http) http_mark=$2; explicit_marks=1; shift ;;
+    --https) https_mark=$2; explicit_marks=1; shift ;;
+    --mask) mask=${2}; explicit_marks=1; shift ;;
     -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -58,11 +64,36 @@ note() { echo "note: $*"; }
 read_marks() {
   local key=$1 default=$2
   local value=${!key:-}
-  if [[ -z $value && -f $marks_file ]]; then
-    value=$(sed -n "s/^${key}=//p" "$marks_file" | tail -1)
+  if [[ -z $value && -r $env_file ]]; then
+    value=$(sed -n "s/^${key}=//p" "$env_file" 2>/dev/null | tail -1)
+  fi
+  if [[ -z $value && -r $marks_file ]]; then
+    value=$(sed -n "s/^${key}=//p" "$marks_file" 2>/dev/null | tail -1)
   fi
   printf '%s' "${value:-$default}"
 }
+
+load_marks_set() {
+  local file=$1 http https mark
+  [[ -r $file ]] || return 1
+  http=$(sed -n 's/^CUBE_L7_MARK_HTTP=//p' "$file" 2>/dev/null | tail -1)
+  https=$(sed -n 's/^CUBE_L7_MARK_HTTPS=//p' "$file" 2>/dev/null | tail -1)
+  mark=$(sed -n 's/^CUBE_L7_MARK_MASK=//p' "$file" 2>/dev/null | tail -1)
+  [[ -n $http && -n $https && -n $mark ]] || return 1
+  printf '%s %s %s' "$http" "$https" "$mark"
+}
+
+# Take the three marks as a set from the first complete source. Mixing keys
+# from two files can produce a mark outside its mask after an upgrade resets
+# one of them.
+if [[ -z ${http_mark:-} && -z ${https_mark:-} && -z ${mask:-} ]]; then
+  for candidate in "$env_file" "$marks_file"; do
+    if marks_values=$(load_marks_set "$candidate"); then
+      read -r http_mark https_mark mask <<<"$marks_values"
+      break
+    fi
+  done
+fi
 
 http_mark=${http_mark:-$(read_marks CUBE_L7_MARK_HTTP 0xCE010000)}
 https_mark=${https_mark:-$(read_marks CUBE_L7_MARK_HTTPS 0xCE020000)}
@@ -94,10 +125,13 @@ https_hex=$(printf '0x%x' "$https_dec")
 mask_hex=$(printf '0x%x' "$mask_dec")
 
 collision_warnings() {
+  collision=0
   if (( (http_dec & 0x000F0000) != 0 || (https_dec & 0x000F0000) != 0 )); then
+    collision=1
     warn "L7 marks overlap Calico's 0x000F0000 cleared bits; interception can fail on this host"
   fi
   if (( (http_dec & 0x00FF0000) != 0 || (https_dec & 0x00FF0000) != 0 )); then
+    collision=1
     warn "L7 marks overlap Tailscale's 0x00FF0000 bits; interception can fail on this host"
   fi
 }
@@ -182,6 +216,10 @@ apply() {
   echo "  stable wrapper:  $stable_wrapper"
   echo "  marks:           http=$http_mark https=$https_mark mask=$mask"
   collision_warnings
+  if [[ ${collision:-0} -eq 1 && $explicit_marks -ne 1 && ! -f $env_file && ! -f $marks_file ]]; then
+    echo "refusing to persist colliding vendor-default marks; pass --http/--https/--mask" >&2
+    exit 2
+  fi
 
   if [[ ${ESF_EGRESS_NO_RESTART:-0} != 1 ]]; then
     echo "  stopping egress units"
