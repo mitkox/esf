@@ -573,6 +573,9 @@ func (c Config) Validate() error {
 	if err := c.Identity.Validate(); err != nil {
 		problems = append(problems, err.Error())
 	}
+	if err := c.validateIdentityCredentialIsolation(); err != nil {
+		problems = append(problems, err.Error())
+	}
 	if err := c.Lifecycle.Validate(); err != nil {
 		problems = append(problems, "lifecycle: "+err.Error())
 	}
@@ -747,6 +750,45 @@ func (c Config) Validate() error {
 	}
 	if len(problems) > 0 {
 		return fmt.Errorf("invalid factory configuration: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// validateIdentityCredentialIsolation keeps a control-plane identity token out
+// of any file the harness may stage into a sandbox. The identity loader already
+// rejects duplicate identity paths; this check covers the cross-surface case.
+func (c Config) validateIdentityCredentialIsolation() error {
+	if !c.Identity.Enabled {
+		return nil
+	}
+	identityPaths := map[string]string{}
+	for _, entry := range c.Identity.CredentialFiles() {
+		if strings.TrimSpace(entry.Path) != "" {
+			identityPaths[filepath.Clean(entry.Path)] = string(entry.Role)
+		}
+	}
+	check := func(surface, path string) error {
+		if strings.TrimSpace(path) == "" {
+			return nil
+		}
+		role, ok := identityPaths[filepath.Clean(path)]
+		if !ok {
+			return nil
+		}
+		return fmt.Errorf("identity.%s_token_file must not reuse the %s credential file %s", role, surface, path)
+	}
+	for name, harness := range c.Harnesses {
+		if err := check("harness "+name+" api_key_file", harness.APIKeyFile); err != nil {
+			return err
+		}
+		for inSandbox, hostPath := range harness.ProviderFiles {
+			if err := check("harness "+name+" provider_files["+inSandbox+"]", hostPath); err != nil {
+				return err
+			}
+		}
+	}
+	if err := check("hardening.alert_webhook_token_file", c.Hardening.AlertWebhookTokenFile); err != nil {
+		return err
 	}
 	return nil
 }

@@ -22,11 +22,18 @@ func TestAppendAuditRedactsEveryFreeFormField(t *testing.T) {
 	}
 	secret := "sk-1234567890abcdefghijklmnop" // gitleaks:allow -- synthetic redaction fixture, never a credential
 	entry := AuditEntry{
-		Action:  AuditReviewDecision,
-		Actor:   "operator-" + secret,
-		Error:   "request failed with " + secret,
-		Detail:  map[string]any{"note": "please inspect " + secret, "nested": map[string]any{"token": secret}},
-		Outcome: AuditOutcomeAttempted,
+		Action:         AuditReviewDecision,
+		Actor:          "operator-" + secret,
+		ActorID:        "actor-" + secret,
+		ActorSource:    "forge",
+		Verified:       true,
+		Channel:        "channel-" + secret,
+		ArtifactDigest: "artifact-" + secret,
+		PolicyDigest:   "policy-" + secret,
+		ActionID:       "action-" + secret,
+		Error:          "request failed with " + secret,
+		Detail:         map[string]any{"note": "please inspect " + secret, "nested": map[string]any{"token": secret}},
+		Outcome:        AuditOutcomeAttempted,
 	}
 	if err := AppendAudit(store, entry, NewRedactor(secret)); err != nil {
 		t.Fatalf("AppendAudit: %v", err)

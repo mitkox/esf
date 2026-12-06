@@ -144,7 +144,7 @@ func (a Actor) Validate() error {
 // A service token, a local CLI user, a webhook or a system actor never
 // satisfies a human-required tier.
 func (a Actor) HumanApprovalEligible() bool {
-	return a.Verified && a.Source == SourceForge
+	return a.Validate() == nil && a.Verified && a.Source == SourceForge
 }
 
 // ServiceActor returns the verified actor a configured role token
@@ -162,6 +162,10 @@ const (
 	// human-required lifecycle tier needs a provider-verified human actor, and
 	// no service role is granted a lifecycle approve action.
 	ActionApprove Action = "approve"
+	// ActionLifecycleApprove answers a human-required lifecycle tier. No
+	// service role is granted it; the approval must come from a provider-verified
+	// human actor through the forge or Teams path.
+	ActionLifecycleApprove Action = "lifecycle-approve"
 	// ActionSubmit creates a run or change through an authenticated surface.
 	ActionSubmit Action = "submit"
 	// ActionRead reads lifecycle state and evidence for any principal.

@@ -41,6 +41,7 @@ func TestIdentityAuthorizationMatrix(t *testing.T) {
 		ActionApprove, ActionSubmit, ActionRead, ActionReadOwn,
 		ActionMerge, ActionDeploy, ActionRollback, ActionCancel,
 		ActionReopen, ActionSupersede, ActionReconcile,
+		ActionLifecycleApprove,
 	}
 	expected := map[Role]map[Action]bool{
 		RoleOperator: {
@@ -99,6 +100,7 @@ func TestIdentityNoServiceActorCanSatisfyAHumanApproval(t *testing.T) {
 		want  bool
 	}{
 		{"verified forge identity", Actor{ID: "alice@example.org", Source: SourceForge, Verified: true}, true},
+		{"forge identity without an id", Actor{Source: SourceForge, Verified: true}, false},
 		{"unverified forge identity", Actor{ID: "forged", Source: SourceForge}, false},
 		{"verified CLI identity", Actor{ID: "local-user", Source: SourceCLI, Verified: true}, false},
 		{"webhook automation", Actor{ID: "scheduler", Source: SourceWebhook, Verified: true}, false},

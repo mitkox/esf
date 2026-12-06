@@ -166,7 +166,7 @@ direct-run factory review path keeps its current local OS-actor behavior.`,
 			report := identityReportFor(cfg)
 			printIdentityReport(cmd.OutOrStdout(), report)
 			if !report.valid() {
-				return fmt.Errorf("identity configuration is invalid; fix the token files reported above")
+				return fmt.Errorf("identity configuration is invalid; fix the identity settings reported above")
 			}
 			return nil
 		},

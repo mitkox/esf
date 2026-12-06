@@ -794,6 +794,42 @@ func TestIdentityConfigurationAddsNoSandboxCredentialSurface(t *testing.T) {
 	}
 }
 
+// TestIdentityPathsCannotReuseSandboxCredentialFiles covers the cross-surface
+// case: an identity token file must never be the same file a harness stages
+// into a sandbox or the alert webhook authenticates with.
+func TestIdentityPathsCannotReuseSandboxCredentialFiles(t *testing.T) {
+	fixture := newIdentityTestFixture(t)
+	cfg := fixture.config
+	name := ""
+	for harnessName := range cfg.Harnesses {
+		name = harnessName
+		break
+	}
+	if name == "" {
+		t.Fatal("test fixture has no harness")
+	}
+	harness := cfg.Harnesses[name]
+	harness.APIKeyFile = fixture.paths[identity.RoleOperator]
+	cfg.Harnesses[name] = harness
+	if err := cfg.validateIdentityCredentialIsolation(); err == nil || !strings.Contains(err.Error(), "must not reuse") {
+		t.Fatalf("identity/harness credential collision was not rejected: %v", err)
+	}
+
+	cfg = fixture.config
+	harness = cfg.Harnesses[name]
+	harness.ProviderFiles = map[string]string{"/run/provider.json": fixture.paths[identity.RolePipeline]}
+	cfg.Harnesses[name] = harness
+	if err := cfg.validateIdentityCredentialIsolation(); err == nil || !strings.Contains(err.Error(), "must not reuse") {
+		t.Fatalf("identity/provider-file collision was not rejected: %v", err)
+	}
+
+	cfg = fixture.config
+	cfg.Hardening.AlertWebhookTokenFile = fixture.paths[identity.RoleReadOnly]
+	if err := cfg.validateIdentityCredentialIsolation(); err == nil || !strings.Contains(err.Error(), "must not reuse") {
+		t.Fatalf("identity/webhook credential collision was not rejected: %v", err)
+	}
+}
+
 // ── Change lifecycle configuration ─────────────────────────────────────────
 
 func TestLifecycleConfigurationIsDisabledByDefault(t *testing.T) {

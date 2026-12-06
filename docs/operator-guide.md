@@ -490,9 +490,9 @@ behavior.
 ```toml
 [identity]
 enabled              = true
-operator_token_file  = "/run/credentials/factory-worker.service/operator.token"
-pipeline_token_file  = "/run/credentials/factory-worker.service/pipeline.token"
-read_only_token_file = "/run/credentials/factory-worker.service/read-only.token"
+operator_token_file  = "/etc/factory/identity/operator.token"
+pipeline_token_file  = "/etc/factory/identity/pipeline.token"
+read_only_token_file = "/etc/factory/identity/read-only.token"
 automation_sponsor   = "platform-owner@example.org"
 ```
 
