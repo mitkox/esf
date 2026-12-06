@@ -152,19 +152,19 @@ var allowedLifecycleTransitions = map[ChangeState]map[ChangeState]bool{
 	},
 	LifecycleImplementing: {
 		LifecycleVerifying: true, LifecycleVerificationFailed: true, LifecycleNeedsHuman: true,
-		LifecycleBlocked: true, LifecycleCancelled: true, LifecycleFailed: true,
+		LifecycleBlocked: true, LifecycleCancelled: true, LifecycleAbandoned: true, LifecycleFailed: true,
 	},
 	LifecycleVerifying: {
 		LifecycleReview: true, LifecycleVerificationFailed: true, LifecycleNeedsHuman: true,
-		LifecycleBlocked: true, LifecycleCancelled: true, LifecycleFailed: true,
+		LifecycleBlocked: true, LifecycleCancelled: true, LifecycleAbandoned: true, LifecycleFailed: true,
 	},
 	LifecycleReview: {
 		LifecycleMergeReady: true, LifecycleRejected: true, LifecycleApprovalExpired: true,
-		LifecycleNeedsHuman: true, LifecycleBlocked: true, LifecycleCancelled: true, LifecycleFailed: true,
+		LifecycleNeedsHuman: true, LifecycleBlocked: true, LifecycleCancelled: true, LifecycleAbandoned: true, LifecycleFailed: true,
 	},
 	LifecycleMergeReady: {
 		LifecycleMerging: true, LifecycleReview: true, LifecycleApprovalExpired: true,
-		LifecycleNeedsHuman: true, LifecycleBlocked: true, LifecycleCancelled: true, LifecycleFailed: true,
+		LifecycleNeedsHuman: true, LifecycleBlocked: true, LifecycleCancelled: true, LifecycleAbandoned: true, LifecycleFailed: true,
 	},
 	LifecycleMerging: {
 		LifecycleMerged: true, LifecycleMergeReady: true, LifecycleReconciling: true,
@@ -340,8 +340,10 @@ type ChangeEvidence struct {
 // ChangeLifecycle is the authoritative lifecycle record on a Change.
 //
 // Every field except state and time is additive and optional, so records
-// written by older binaries load and records written by newer binaries keep
-// data this binary does not understand.
+// written by older binaries load and records written by newer binaries remain
+// readable. Standard JSON decoding does not preserve unknown fields across a
+// read-modify-write, so a rolling upgrade is read-compatible, not
+// unknown-field-preserving.
 type ChangeLifecycle struct {
 	Stage    ChangeStage `json:"stage,omitempty"`
 	State    ChangeState `json:"state,omitempty"`
@@ -390,6 +392,24 @@ func (l ChangeLifecycle) Validate() error {
 		return fmt.Errorf("lifecycle: legacy status %q cannot be stored as a lifecycle state", l.State)
 	}
 	return nil
+}
+
+// AllowsNoActivations reports whether the record can legitimately exist before
+// its first implementation activation. A change may be rejected, abandoned,
+// blocked, cancelled or failed during intake, triage or spec review; those are
+// real outcomes even though no run ever started. An active, reconciling or
+// successful terminal state with no activation is inconsistent and is refused.
+func (l ChangeLifecycle) AllowsNoActivations() bool {
+	if !l.State.PreActivation() && !l.State.Terminal() {
+		return false
+	}
+	for _, transition := range l.History {
+		switch transition.To.Stage() {
+		case StageActive, StageReconciling, StageSuccessfulTerminal:
+			return false
+		}
+	}
+	return true
 }
 
 // Advance applies one normal lifecycle edge. It is the only way workflow code

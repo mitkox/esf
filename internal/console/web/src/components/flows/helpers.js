@@ -43,7 +43,7 @@ export const CHANGE_STATUS_ORDER = [
 ];
 
 const CHANGE_STATUS_GROUPS = {
-  review: ["IN_REVIEW", "REVIEW", "MERGE_READY"],
+  review: ["IN_REVIEW", "REVIEW"],
   active: [
     "OPEN",
     "INTAKE",
@@ -54,6 +54,7 @@ const CHANGE_STATUS_GROUPS = {
     "VERIFYING",
     "MERGING",
     "MERGED",
+    "MERGE_READY",
     "DEPLOYING",
     "POST_DEPLOY_VERIFY",
     "RECONCILING",
@@ -130,8 +131,9 @@ export function reviewStateMeta(change) {
     case "ABANDONED":
       return { label: "No decision pending", tone: "muted", hint: "The change was abandoned before a decision." };
     case "REVIEW":
-    case "MERGE_READY":
       return { label: "Awaiting approval", tone: "warning", hint: "The change is waiting on its lifecycle approval." };
+    case "MERGE_READY":
+      return { label: "Ready to merge", tone: "info", hint: "The change is approved and waiting for merge dispatch." };
     case "NEEDS_HUMAN":
     case "BLOCKED":
     case "APPROVAL_EXPIRED":

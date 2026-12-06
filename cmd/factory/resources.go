@@ -241,7 +241,7 @@ func getChanges(runtime *factory.Runtime, scope, name string, asJSON bool) error
 	fmt.Printf("%-28s %-10s %-6s %-10s %-8s %s\n", "CHANGE", "STATUS", "TRIES", "LAST", "COST", "REPO")
 	for _, c := range filtered {
 		fmt.Printf("%-28s %-10s %-6d %-10s %-8.4f %s\n",
-			truncate(c.ChangeID, 28), c.Status, c.Attempts, orDash(string(c.LastResult)),
+			truncate(c.ChangeID, 28), c.EffectiveState(), c.Attempts, orDash(string(c.LastResult)),
 			c.TotalCostUSD, truncate(c.Repository, 40))
 	}
 	return nil
@@ -495,7 +495,10 @@ func describeChange(runtime *factory.Runtime, changeID string, asJSON bool) erro
 		return printJSON(change)
 	}
 	fmt.Printf("Change:      %s\n", change.ChangeID)
-	fmt.Printf("Status:      %s\n", change.Status)
+	fmt.Printf("Status:      %s\n", change.EffectiveState())
+	if change.HasLifecycle() && change.Status != "" {
+		fmt.Printf("Legacy:      %s (run-derived; not a lifecycle completion)\n", change.Status)
+	}
 	fmt.Printf("Scope:       %s\n", orDash(change.Scope))
 	fmt.Printf("Repository:  %s @ %s\n", change.Repository, change.RequestedRevision)
 	fmt.Printf("Task hash:   %s\n", orDash(change.TaskHash))

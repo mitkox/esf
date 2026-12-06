@@ -161,7 +161,7 @@ export function ChangesPage() {
         value: formatNumber(statusGroups.review),
         tone: "warning",
         sub: "legacy review or lifecycle approval",
-        hint: "Legacy IN_REVIEW changes plus lifecycle changes in REVIEW or MERGE_READY.",
+        hint: "Legacy IN_REVIEW changes plus lifecycle changes in REVIEW.",
       },
       {
         key: "active",
@@ -169,15 +169,15 @@ export function ChangesPage() {
         value: formatNumber(statusGroups.active),
         tone: "info",
         sub: "moving through the lifecycle",
-        hint: "Legacy OPEN changes plus pre-activation, implementation and shipping states.",
+        hint: "Legacy OPEN changes plus pre-activation, implementation, merge-ready and shipping states.",
       },
       {
         key: "completed",
-        label: "Completed",
+        label: "Approved or shipped",
         value: formatNumber(statusGroups.completed),
         tone: "success",
-        sub: "successful terminal states",
-        hint: "Legacy DONE plus DEPLOYED, MERGED_NO_DEPLOY and ROLLED_BACK.",
+        sub: "legacy approval or lifecycle completion",
+        hint: "Legacy DONE (approved patch) plus DEPLOYED, MERGED_NO_DEPLOY and ROLLED_BACK.",
       },
       {
         key: "stopped",

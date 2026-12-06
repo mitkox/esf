@@ -429,6 +429,86 @@ func TestChangeStoreRefusesZeroActivationsOutsidePreActivation(t *testing.T) {
 	}
 }
 
+// TestChangeStoreSavesPreActivationTerminalOutcomes proves a change can be
+// rejected, abandoned, cancelled, blocked or failed before its first run. Those
+// are real outcomes with no activation, and they must not be discarded by the
+// zero-activation guard.
+func TestChangeStoreSavesPreActivationTerminalOutcomes(t *testing.T) {
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	for i, target := range []ChangeState{
+		LifecycleRejected,
+		LifecycleAbandoned,
+		LifecycleCancelled,
+		LifecycleBlocked,
+		LifecycleFailed,
+	} {
+		t.Run(string(target), func(t *testing.T) {
+			store, _ := newChangeFixture(t)
+			lifecycle := NewChangeLifecycle(now)
+			id := "pre-activation-" + string(target)
+			_, created, err := store.OpenChange(Change{
+				ChangeID: id, Repository: "https://github.com/acme/api",
+				RequestedRevision: "main", Task: "withdraw before the first run",
+				TaskHash: "hash", CreatedAt: now, UpdatedAt: now,
+				Status: ChangeOpen, Lifecycle: &lifecycle,
+			})
+			if err != nil || !created {
+				t.Fatalf("OpenChange: created=%v err=%v", created, err)
+			}
+			_, err = store.AdvanceLifecycle(id, target, "operator@example.com", "closed before implementation", now.Add(time.Duration(i+1)*time.Minute))
+			if err != nil {
+				t.Fatalf("AdvanceLifecycle(%q): %v", target, err)
+			}
+			loaded, err := store.Load(id)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if loaded.Lifecycle == nil || loaded.Lifecycle.State != target {
+				t.Fatalf("lifecycle = %+v, want state %q", loaded.Lifecycle, target)
+			}
+			if len(loaded.Activations) != 0 {
+				t.Fatalf("activations = %d, want zero", len(loaded.Activations))
+			}
+		})
+	}
+}
+
+// TestChangeStoreAbandonLifecycle proves the legacy Abandon path cannot close a
+// lifecycle change silently, and the audited path can.
+func TestChangeStoreAbandonLifecycle(t *testing.T) {
+	store, _ := newChangeFixture(t)
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	lifecycle := NewChangeLifecycle(now)
+	_, created, err := store.OpenChange(Change{
+		ChangeID: "abandon-lifecycle", Repository: "https://github.com/acme/api",
+		RequestedRevision: "main", Task: "close me", TaskHash: "hash",
+		CreatedAt: now, UpdatedAt: now, Status: ChangeOpen, Lifecycle: &lifecycle,
+	})
+	if err != nil || !created {
+		t.Fatalf("OpenChange: created=%v err=%v", created, err)
+	}
+	if err := store.Abandon("abandon-lifecycle", now); err == nil {
+		t.Fatal("legacy Abandon closed a lifecycle change")
+	}
+	loaded, err := store.Load("abandon-lifecycle")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Lifecycle == nil || loaded.Lifecycle.State != LifecycleIntake {
+		t.Fatalf("legacy Abandon changed lifecycle state: %+v", loaded.Lifecycle)
+	}
+	if _, err := store.AbandonLifecycle("abandon-lifecycle", "operator@example.com", "duplicate request", now.Add(time.Minute)); err != nil {
+		t.Fatalf("AbandonLifecycle: %v", err)
+	}
+	loaded, err = store.Load("abandon-lifecycle")
+	if err != nil {
+		t.Fatalf("Load after audited abandon: %v", err)
+	}
+	if loaded.Lifecycle == nil || loaded.Lifecycle.State != LifecycleAbandoned {
+		t.Fatalf("lifecycle = %+v, want ABANDONED", loaded.Lifecycle)
+	}
+}
+
 // TestRecordRunDoesNotOverwriteLifecycle is the compatibility guard: a child
 // run completion derives the legacy status but never rewrites the authoritative
 // lifecycle record with IN_REVIEW or DONE.

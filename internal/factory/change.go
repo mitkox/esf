@@ -295,14 +295,15 @@ func (s *ChangeStore) save(c Change) error {
 			c.Lifecycle.Stage = c.Lifecycle.State.Stage()
 		}
 	}
-	// A change may exist before its first activation, but only while intake,
-	// triage or spec review is in progress. An active or terminal state with no
-	// activation would list work that never ran, so it stays refused.
+	// A change may exist before its first activation, including a pre-activation
+	// rejection or withdrawal. An active, reconciling or successful terminal
+	// state with no activation would list work that never ran, so it stays
+	// refused.
 	if len(c.Activations) == 0 {
 		if c.Lifecycle == nil || c.Lifecycle.State == "" {
 			return errors.New("change store: refusing to save a change with no activations")
 		}
-		if !c.Lifecycle.State.PreActivation() {
+		if !c.Lifecycle.AllowsNoActivations() {
 			return fmt.Errorf("change store: refusing to save a change with no activations in state %q", c.Lifecycle.State)
 		}
 	}
@@ -486,7 +487,9 @@ func (s *ChangeStore) RecordRun(manifest RunManifest) (Change, error) {
 	return change, nil
 }
 
-// Abandon retains concurrent activations and their authoritative evidence.
+// Abandon retains concurrent activations and their authoritative evidence for a
+// legacy change. A lifecycle change must use its audited AbandonLifecycle path,
+// so an operator cannot close it while the lifecycle still believes it is live.
 func (s *ChangeStore) Abandon(changeID string, now time.Time) error {
 	unlock, err := s.lockChange(changeID)
 	if err != nil {
@@ -497,8 +500,20 @@ func (s *ChangeStore) Abandon(changeID string, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	if change.HasLifecycle() {
+		return fmt.Errorf("change store: change %s has a lifecycle record; use the audited lifecycle abandon path", changeID)
+	}
 	change.Status, change.UpdatedAt = ChangeAbandoned, now
 	return s.save(change)
+}
+
+// AbandonLifecycle closes a change as an audited lifecycle transition. It is
+// valid before merge; after merge the change must be cancelled, rolled back or
+// superseded instead.
+func (s *ChangeStore) AbandonLifecycle(changeID, actor, reason string, now time.Time) (Change, error) {
+	return s.updateLifecycle(changeID, now, func(lifecycle *ChangeLifecycle) error {
+		return lifecycle.Advance(LifecycleAbandoned, actor, reason, now)
+	})
 }
 
 // AdvanceLifecycle applies one normal lifecycle edge and persists the result.

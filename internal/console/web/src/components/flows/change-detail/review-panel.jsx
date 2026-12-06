@@ -28,8 +28,8 @@ export function ReviewPanel({ change, review, latestRun }) {
     <Card className="overflow-hidden">
       <CardHeader
         icon={<ClipboardCheck />}
-        title="Human review"
-        description="Decisions stay in the authenticated factory CLI; this console is a read-only evidence surface."
+        title="Run review gate"
+        description="Legacy run-review decisions for a direct run. Lifecycle approvals are recorded on the change and come from the forge or Teams, not this panel."
         actions={
           pending ? (
             <Badge variant="warning" size="sm" dot>
@@ -54,7 +54,7 @@ export function ReviewPanel({ change, review, latestRun }) {
               {globalEnabled ? "Enabled" : "Disabled"}
             </Badge>
           </Fact>
-          <Fact label="Decision pending" title="Derived from the durable change status: IN_REVIEW means a decision is pending.">
+          <Fact label="Run decision pending" title="Derived from the legacy run-derived change status: IN_REVIEW means a direct-run review is pending.">
             <Badge variant={pending ? "warning" : "muted"} size="xs" dot>
               {pending ? "Yes" : "No"}
             </Badge>
