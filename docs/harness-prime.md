@@ -91,6 +91,24 @@ and the bundled assets; production should preinstall the whole payload.
 already contains `prime-agent-runtime`; Prime cannot bootstrap a kernel inside
 the deny-by-default agent sandbox.
 
+## Template build
+
+`deploy/cube/Dockerfile.prime-v1` extends an operator-selected, digest-pinned
+ESF template with the pinned Prime archive, a pinned `uv`, and the prewarmed
+kernel. The overlay creates
+`/opt/esf/agents/prime-agent/kernel/bin/python` as the kernel entry point:
+
+```sh
+docker build --platform linux/amd64 \
+  -f deploy/cube/Dockerfile.prime-v1 \
+  --build-arg ESF_TEMPLATE_BASE=<registry>/<template>@sha256:<digest> \
+  -t <registry>/esf-prime-template:candidate-v1 .
+```
+
+Publish the image, then create a new Cube template from its immutable digest
+using the existing template runbook. Keep the existing template available as
+the rollback target.
+
 ## Credentials and the model endpoint
 
 `credential_mode = "cube_egress"` is the production mode. Choose exactly one
