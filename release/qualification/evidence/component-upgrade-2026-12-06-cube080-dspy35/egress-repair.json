@@ -1,0 +1,33 @@
+{
+  "schema": "esf-egress-repair/v1",
+  "candidate_commit": "ff227cffb878cd8bfcd6e6aac0549890896ca1de",
+  "discovered_at": "2026-12-06T17:44:00Z",
+  "symptom": "the first model-backed run after the upgrade hung after the sandbox was created; the conformance run then failed the leak check because the concurrent model sandbox was still alive",
+  "root_cause": [
+    "the 0.8.0 one-click upgrade rewrote /etc/cubeegress/l7-marks.conf with the vendor defaults 0xCE010000/0xCE020000 mask 0xFFFF0000, overriding this host's Calico-safe 0xCE000000/0xCF000000 mask 0xFF000000",
+    "the upgrade did not preserve the operator scoped wrapper at /usr/local/services/cubetoolbox/scripts/cube-egress/esf-net-init.sh, and 0.8.0 renamed the shipped base script to cube-egress-iptables-init.sh; the egress-net unit failed and no scoped table-100 rules were installed"
+  ],
+  "repair": [
+    "installed the updated deploy/cube/cube-egress-net-init-scoped.sh as esf-net-init.sh (accepts both base-script names)",
+    "restored the operator marks and persisted CUBE_EGRESS_NET_INIT plus CUBE_L7_MARK_* in .one-click.env",
+    "stopped egress net/proxy, restarted Cubelet, started egress net/proxy"
+  ],
+  "verification": {
+    "marks": [
+      "CUBE_L7_MARK_HTTP=0xCE000000",
+      "CUBE_L7_MARK_HTTPS=0xCF000000",
+      "CUBE_L7_MARK_MASK=0xFF000000"
+    ],
+    "units": {
+      "cube-sandbox-cubelet": "active",
+      "cube-sandbox-cube-egress-net": "active",
+      "cube-sandbox-cube-egress": "active"
+    },
+    "rules": [
+      "5208: from all fwmark 0xcf000000/0xff000000 iif cube-dev lookup 100",
+      "5209: from all fwmark 0xce000000/0xff000000 iif cube-dev lookup 100"
+    ],
+    "model_call": "the opencode-go run completed with a verified patch after the repair"
+  },
+  "note": "the repair used an explicitly authorized privileged container with the host filesystem mounted, because the root-owned deployment cannot be changed from the agent sandbox"
+}

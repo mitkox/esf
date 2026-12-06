@@ -1,0 +1,39 @@
+{
+  "schema": "esf-acceptance/v1",
+  "candidate_commit": "ff227cffb878cd8bfcd6e6aac0549890896ca1de",
+  "git_tree_sha": "c4f152dfee2f55849a894845045991e6903515ee",
+  "command": "FACTORY_CONFIG=<isolated config> FACTORY_AGENT=conformance|opencode2 ./scripts/factory-run-demo.sh",
+  "verdict": "PHASE 1 ACCEPTANCE TEST: PASSED",
+  "leak_check": "No live sandboxes after both runs",
+  "runs": {
+    "conformance": {
+      "run_id": "run-f5ec25b7651339036c2554d1",
+      "agent_harness": "conformance",
+      "factory_result": "SUCCEEDED",
+      "agent_result": "SUCCESS",
+      "verification_result": "PASSED",
+      "gate_integrity": "Unmodified method=tree-hash gates=3",
+      "behavior_scanned": "Clean",
+      "cleanup": {
+        "verified": true,
+        "remaining_sandboxes": 0
+      },
+      "template": "tpl-fadb0b212ff64bfd8356c215"
+    },
+    "model": {
+      "run_id": "run-919718eec41447f7fefa2b51",
+      "agent_harness": "opencode2",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "factory_result": "SUCCEEDED",
+      "agent_result": "SUCCESS",
+      "verification_result": "PASSED",
+      "gate_integrity": "Unmodified method=tree-hash gates=3",
+      "behavior_scanned": "Clean",
+      "cleanup": {
+        "verified": true,
+        "remaining_sandboxes": 0
+      },
+      "template": "tpl-fadb0b212ff64bfd8356c215"
+    }
+  }
+}
