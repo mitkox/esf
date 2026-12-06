@@ -3,8 +3,9 @@
 The opt-in Pi Durable v1 candidate uses `Dockerfile.pi-v1` and a separate
 candidate inventory. See
 [Pi installation and qualification](../../docs/harness-pi.md).
-Prime is not baked into the main recipe either: provision it as an
-operator-owned overlay or dedicated template, like Pi Durable. See
+Prime is not baked into the main recipe either: `Dockerfile.prime-v1` adds the
+full Prime 0.10.5 payload, a pinned `uv`, and the prewarmed kernel to an
+operator-selected template. See
 [Prime installation and qualification](../../docs/harness-prime.md).
 
 `Dockerfile` builds the Linux/amd64 ESF v1.0.0-rc.4 template from a pinned

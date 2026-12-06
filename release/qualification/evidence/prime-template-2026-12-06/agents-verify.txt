@@ -1,0 +1,7 @@
+[ok] claude: template sha256 e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282
+[ok] codex: template sha256 3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f
+[ok] harness-opt-fix: sha256 f343b3e119a68a7980428c89a9bba5014821eb24d521e83d9f384221b8852889
+[ok] opencode2: template sha256 2447043d446e3de367d76f2b9b46983d317c53ec058e020178b13ec096c02181
+[ok] pi-durable: template sha256 4cdea4e5faef7af2081d502e5a0e4cd969c86520a10a3e6e06029c52dd6aa8e7
+[ok] pi-durable: runtime digest and runner self-check
+[ok] prime-agent: template sha256 610d957b4d5e8ff198e3b73eab85f3865fd1fccaf3483b825e130f06b2464da3

@@ -1,0 +1,46 @@
+# Extend an operator-selected, digest-pinned ESF template with the complete
+# Prime Agent 0.10.5 payload and a prewarmed Python kernel. Historical
+# templates and release inventories keep their original contents.
+ARG ESF_TEMPLATE_BASE
+FROM ${ESF_TEMPLATE_BASE} AS prime-template-v1
+
+ARG TARGETARCH
+ARG PRIME_VERSION=0.10.5
+ARG PRIME_ARCHIVE_SHA256=b9f653f4c32e83a2270f0b52edea6a72c7bdbd1f7b5c3e64c55e75157094f3b3
+ARG PRIME_BINARY_SHA256=610d957b4d5e8ff198e3b73eab85f3865fd1fccaf3483b825e130f06b2464da3
+ARG UV_VERSION=0.13.13
+ARG UV_ARCHIVE_SHA256=f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9
+
+# The archive is the Rust distribution, not the npm/TypeScript package. It
+# extracts flat: prime-agent, prime-agent-runtime/, models.bundled.json,
+# skills/, and the bundled license notices.
+ADD --checksum=sha256:${PRIME_ARCHIVE_SHA256} \
+    https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/releases/v${PRIME_VERSION}/prime-agent-${PRIME_VERSION}-linux-x64.tar.gz \
+    /tmp/prime-agent.tar.gz
+ADD --checksum=sha256:${UV_ARCHIVE_SHA256} \
+    https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz \
+    /tmp/uv.tar.gz
+
+RUN test "$TARGETARCH" = amd64 && \
+    tar -xzf /tmp/uv.tar.gz -C /usr/local/bin --strip-components=1 && \
+    mkdir -p /opt/esf/agents/prime-agent && \
+    tar -xzf /tmp/prime-agent.tar.gz -C /opt/esf/agents/prime-agent && \
+    rm -f /tmp/prime-agent.tar.gz /tmp/uv.tar.gz && \
+    chmod 0755 /opt/esf/agents/prime-agent/prime-agent && \
+    echo "${PRIME_BINARY_SHA256}  /opt/esf/agents/prime-agent/prime-agent" | sha256sum -c - && \
+    uv --version && \
+    HOME=/root PATH=/usr/local/bin:$PATH /opt/esf/agents/prime-agent/prime-agent --prime-agent-bootstrap && \
+    for skill in /opt/esf/agents/prime-agent/skills/*; do \
+      if [ -f "$skill/pyproject.toml" ]; then \
+        uv pip install --python /root/.prime/agent/kernel-venv/bin/python -e "$skill"; \
+      fi; \
+    done && \
+    ln -sfn /root/.prime/agent/kernel-venv /opt/esf/agents/prime-agent/kernel && \
+    /opt/esf/agents/prime-agent/kernel/bin/python -c 'import rlm; import edit; print("prime kernel ready")'
+
+LABEL org.opencontainers.image.title="ESF Prime template v1 candidate" \
+      io.esf.prime.contract="esf/prime/v1" \
+      io.esf.prime.version="${PRIME_VERSION}" \
+      io.esf.prime.archive_sha256="${PRIME_ARCHIVE_SHA256}" \
+      io.esf.prime.binary_sha256="${PRIME_BINARY_SHA256}" \
+      io.esf.prime.kernel_python="/opt/esf/agents/prime-agent/kernel/bin/python"
