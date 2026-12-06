@@ -2,12 +2,12 @@
   "release": "v1.0.0",
   "release_profile": "binary-preview",
   "qualification_mode": "companion-manifest",
-  "baseline": "de8762ede6f4ff91077c605e21a64c8173fa4fb6",
+  "baseline": "2b76aa0e0a859176edc5f675fd6977543458ec60",
   "dependencies": {
     "cubesandbox": {
-      "release": "0.7.3",
-      "go_sdk": "v0.7.3",
-      "qualification": "Go SDK lifecycle compatibility passed against local 0.7.3 stack; production deployment qualification pending"
+      "release": "0.8.0",
+      "go_sdk": "v0.8.0",
+      "qualification": "Go SDK lifecycle compatibility passed against the local 0.8.0 stack; production deployment qualification pending"
     },
     "temporal": {
       "server": "1.32.2",
@@ -46,7 +46,7 @@
     },
     "grpc": "1.85.0",
     "otel": "1.48.0",
-    "dspy": "3.4.1",
+    "dspy": "3.5.0",
     "postgresql": "18.7",
     "x_net": "0.63.0",
     "envd": {
