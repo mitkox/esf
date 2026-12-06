@@ -25,9 +25,11 @@ callback fixture is no longer required. The recorded validation used a
 temporary rule; persistence remained pending approval at delivery time.
 
 Load the local `.env` values before running smoke or network probes. The probe
-also needs `CUBE_PROBE_HOST_IP=192.168.0.16`. The 0.8.0 create API reads the
-camelCase `allowInternetAccess` field directly, so no version compatibility
-flag is needed.
+also needs `CUBE_PROBE_HOST_IP=192.168.0.16`. CubeAPI v1's create decoder reads
+only the snake_case `allow_internet_access` field, while the 0.8.0 Go SDK sends
+the camelCase spelling, so ESF adds the snake_case alias to every denied
+create. Do not remove that alias without a live denial test: the field is
+otherwise dropped and the sandbox keeps public egress.
 
 Require all three probe scenarios to pass: host access blocked without an
 allowlist, allowed with an explicit host entry, and still allowed with public
@@ -68,15 +70,25 @@ configuration; retain the existing Calico and Tailscale rules.
 
 The one-click installer rewrites `/etc/cubeegress/l7-marks.conf` from the
 merged `.one-click.env` and does not preserve an operator wrapper under
-`scripts/cube-egress/`. After every CubeSandbox install or upgrade, reinstall
-[the wrapper](../deploy/cube/cube-egress-net-init-scoped.sh) as
-`/usr/local/services/cubetoolbox/scripts/cube-egress/esf-net-init.sh`
-(mode 0755), and keep `CUBE_EGRESS_NET_INIT` and the three `CUBE_L7_MARK_*`
-keys in `/usr/local/services/cubetoolbox/.one-click.env` so the next upgrade
-merges them instead of the defaults. Restart Cubelet, then the egress network
-and proxy units, and confirm the `iif cube-dev` rules before running a
-sandbox. CubeSandbox 0.8.0 renamed the shipped init script to
-`cube-egress-iptables-init.sh`; the wrapper accepts either name.
+`scripts/cube-egress/`. Use
+[the configure script](../deploy/cube/cube-egress-configure.sh) instead of
+editing the host by hand:
+
+```sh
+make cube-egress-check                      # read-only; safe as any user
+sudo ./deploy/cube/cube-egress-configure.sh --apply
+```
+
+The script installs the wrapper at the stable path
+`/usr/local/lib/esf/cube-egress-net-init.sh` (outside the prefix the upgrade
+replaces), writes the marks, and persists `CUBE_EGRESS_NET_INIT` plus the
+three `CUBE_L7_MARK_*` keys in `.one-click.env` so the next upgrade merges them
+instead of the defaults. It refuses to run without an explicit `--apply`, warns
+when marks overlap Calico's or Tailscale's bits, and fails if the scoped
+`iif cube-dev` rules do not match the configured marks. CubeSandbox 0.8.0
+renamed the shipped init script to `cube-egress-iptables-init.sh`; the wrapper
+accepts either name. `factory doctor` runs the same verification read-only and
+fails a broken host before a run starts.
 
 ## Scope policy routing to Cube's ingress interface
 

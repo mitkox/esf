@@ -263,6 +263,16 @@ type blockedSandbox struct {
 	sentinel string
 }
 
+// UpdateNetwork forwards runtime lockdowns so a default-deny policy can be
+// applied to a blocked-agent test sandbox, just as the real provider does.
+func (b blockedSandbox) UpdateNetwork(ctx context.Context, network sandbox.Network) error {
+	updater, ok := b.Sandbox.(sandbox.NetworkUpdater)
+	if !ok {
+		return fmt.Errorf("fake sandbox does not support runtime network updates")
+	}
+	return updater.UpdateNetwork(ctx, network)
+}
+
 func (b blockedSandbox) ReadFile(ctx context.Context, path string) ([]byte, error) {
 	if strings.HasSuffix(path, BlockedFileName) {
 		return []byte(b.sentinel), nil

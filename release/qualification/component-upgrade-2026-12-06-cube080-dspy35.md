@@ -29,6 +29,14 @@ Machine-readable evidence is in
   0.8.0 create API reads `allowInternetAccess` directly, so the 0.7.2/0.7.3
   snake_case shim (`create_compat.go`) and its test were removed, and the
   netprobe's version flag went with it.
+
+> **Correction (2026-12-06 follow-up):** that inference was wrong. CubeAPI v1's
+> create decoder reads only the snake_case `allow_internet_access` field, so
+> removing the shim dropped the denial and left denied sandboxes with public
+> egress. The alias is restored unconditionally, runtime lockdown now applies
+> to every default-deny policy rather than only `cube_egress` harnesses, and a
+> live netprobe plus a closed-policy run cover the regression. See
+> [the egress enforcement record](egress-enforcement-2026-12-06.md).
 - **Template:** the image recipe is unchanged; a fresh template was created on
   the 0.8.0 TemplateCenter from the same digest-pinned image. Template
   `tpl-fadb0b212ff64bfd8356c215` (alias `esf-cube080-native-pi-20261206`, job

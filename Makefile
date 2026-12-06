@@ -89,7 +89,7 @@ test-integration: ## Run tests that need the live CubeSandbox (tagged integratio
 lint: ## Check Go formatting, vet, and shell scripts without changing files
 	@out=$$(find cmd internal -name '*.go' -print0 | xargs -0 gofmt -l); if [ -n "$$out" ]; then echo "unformatted Go files:"; echo "$$out"; exit 1; fi
 	$(GO) vet ./...
-	shellcheck deployments/dev/temporal/scripts/*.sh scripts/*.sh
+	shellcheck deployments/dev/temporal/scripts/*.sh scripts/*.sh deploy/cube/*.sh
 
 .PHONY: fmt
 fmt: ## Format all Go code
@@ -141,6 +141,13 @@ cube-netprobe: ## Discover the effective egress policy of this deployment
 .PHONY: cube-agent-spike
 cube-agent-spike: ## Prove the coding agent runs inside a Cube microVM
 	$(GO) run ./tools/cube-agent-spike -e2e -opencode-binary $(OPENCODE_BINARY)
+
+.PHONY: cube-egress-check cube-egress-apply
+cube-egress-check: ## Verify the host CubeEgress wrapper, marks and scoped rules
+	./deploy/cube/cube-egress-configure.sh --check
+
+cube-egress-apply: ## Print the root command that repairs host CubeEgress after an upgrade
+	@echo "run as root: sudo ./deploy/cube/cube-egress-configure.sh --apply"
 
 .PHONY: cube-sandboxes
 cube-sandboxes: build ## List live CubeSandboxes (leak check)

@@ -121,6 +121,103 @@ func TestApplyRuntimeNetworkUsesProviderUpdater(t *testing.T) {
 	}
 }
 
+func TestApplyRuntimeNetworkAppliesDenyPolicyForEnvironmentHarness(t *testing.T) {
+	probeDisabled := false
+	provider := sandbox.NewFake()
+	sb, err := provider.Create(context.Background(), sandbox.Spec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	telemetry, err := NewTelemetry(context.Background(), ObservabilityConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acts := &Activities{
+		provider:  provider,
+		telemetry: telemetry,
+		log:       slog.New(slog.DiscardHandler),
+		cfg: Config{
+			Hardening: HardeningConfig{EgressProbe: &probeDisabled},
+			Harnesses: map[string]HarnessConfig{
+				"local": {Type: "generic", Executable: "/bin/true", CredentialMode: "environment", Timeout: tomlx.FromStd(time.Minute)},
+			},
+		},
+	}
+	deny := false
+	out, err := acts.ApplyRuntimeNetwork(context.Background(), ApplyRuntimeNetworkInput{
+		RunID: "run", SandboxID: sb.ID(), Harness: "local", ExpectDeny: true, Policy: "local-ap",
+		Network: sandbox.Network{AllowInternet: &deny, AllowOut: []string{"192.168.0.14"}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyRuntimeNetwork: %v", err)
+	}
+	if !out.Applied {
+		t.Fatal("a default-deny policy must be applied even without cube_egress credentials")
+	}
+	networks := provider.Networks(sb.ID())
+	if len(networks) != 1 {
+		t.Fatalf("networks = %v", networks)
+	}
+	if networks[0].AllowInternet == nil || *networks[0].AllowInternet {
+		t.Fatalf("runtime network did not deny internet: %+v", networks[0])
+	}
+	if len(networks[0].AllowOut) != 1 || networks[0].AllowOut[0] != "192.168.0.14" {
+		t.Fatalf("allow out = %v", networks[0].AllowOut)
+	}
+}
+
+func TestApplyRuntimeNetworkMergesCredentialRulesWithPolicy(t *testing.T) {
+	t.Setenv("TEST_MODEL_KEY", "provider-secret")
+	probeDisabled := false
+	provider := sandbox.NewFake()
+	sb, err := provider.Create(context.Background(), sandbox.Spec{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	telemetry, err := NewTelemetry(context.Background(), ObservabilityConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acts := &Activities{
+		provider:  provider,
+		telemetry: telemetry,
+		log:       slog.New(slog.DiscardHandler),
+		cfg: Config{
+			Sandbox:   SandboxConfig{RuntimeAllowOut: []string{"proxy.golang.org"}},
+			Hardening: HardeningConfig{EgressProbe: &probeDisabled},
+			Harnesses: map[string]HarnessConfig{
+				"unreal": {
+					Type: "unreal", Provider: "openai", BaseURL: "https://api.openai.com/v1",
+					APIKeyEnv: "TEST_MODEL_KEY", CredentialMode: cubeEgressCredentialMode,
+					Timeout: tomlx.FromStd(time.Minute),
+				},
+			},
+		},
+	}
+	deny := false
+	out, err := acts.ApplyRuntimeNetwork(context.Background(), ApplyRuntimeNetworkInput{
+		RunID: "run", SandboxID: sb.ID(), Harness: "unreal", ExpectDeny: true, Policy: "local-model",
+		Network: sandbox.Network{AllowInternet: &deny, AllowOut: []string{"192.168.0.14"}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyRuntimeNetwork: %v", err)
+	}
+	if !out.Applied {
+		t.Fatal("expected the merged network to be applied")
+	}
+	networks := provider.Networks(sb.ID())
+	if len(networks) != 1 {
+		t.Fatalf("networks = %v", networks)
+	}
+	got := networks[0]
+	if len(got.AllowOut) != 2 || got.AllowOut[0] != "192.168.0.14" || got.AllowOut[1] != "proxy.golang.org" {
+		t.Fatalf("allow out = %v", got.AllowOut)
+	}
+	if len(got.Rules) != 1 || len(got.Rules[0].Action.Inject) != 1 || got.Rules[0].Action.Inject[0].Secret != "provider-secret" {
+		t.Fatalf("credential rule missing: %+v", got.Rules)
+	}
+}
+
 func TestCubeEgressConfigRejectsUnsafeEndpoint(t *testing.T) {
 	cfg := testValidConfigForCredentialPolicy()
 	cfg.Harnesses["unreal"] = HarnessConfig{

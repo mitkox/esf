@@ -1,0 +1,14 @@
+# Egress tests, candidate 671d98f20f1ea069af8ffea0ad664978f48e45ce
+
+$ go test ./internal/sandbox/cube ./internal/factory -run "TestApplyCreateCompatibility|TestCreateSendsCamelCase|TestCheckCubeEgress|TestApplyRuntimeNetwork|TestWorkflowRejectsRemoteRepositoryUnderDenyPolicy" -count=1
+mise WARN  tracking config: Read-only file system (os error 30)
+ok  	github.com/mitkox/esf/internal/sandbox/cube	0.003s
+ok  	github.com/mitkox/esf/internal/factory	0.051s
+
+$ python3 -m unittest scripts.tests.test_cube_egress_configure
+mise WARN  tracking config: Read-only file system (os error 30)
+.......
+----------------------------------------------------------------------
+Ran 7 tests in 0.135s
+
+OK

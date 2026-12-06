@@ -10,9 +10,9 @@ import (
 	"github.com/mitkox/esf/internal/sandbox"
 )
 
-// The 0.8.0 create API reads allowInternetAccess directly. This asserts the
-// provider path still sends the camelCase denial field and never the legacy
-// snake_case alias that the removed 0.7.x shim used to add.
+// CubeAPI v1's create decoder reads only snake_case allow_internet_access,
+// while the 0.8.0 SDK sends camelCase allowInternetAccess. The provider must
+// send both spellings so the denial survives the API boundary.
 func TestCreateSendsCamelCaseInternetDenial(t *testing.T) {
 	payloads := make(chan map[string]any, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -42,7 +42,9 @@ func TestCreateSendsCamelCaseInternetDenial(t *testing.T) {
 	if allowed, ok := payload["allowInternetAccess"].(bool); !ok || allowed {
 		t.Fatalf("allowInternetAccess = %#v, want false", payload["allowInternetAccess"])
 	}
-	if _, found := payload["allow_internet_access"]; found {
-		t.Fatalf("legacy snake_case field is still sent: %#v", payload)
+	// CubeAPI v1's create decoder reads only the snake_case spelling; without
+	// this alias the denial is dropped and the sandbox keeps public egress.
+	if denied, ok := payload["allow_internet_access"].(bool); !ok || denied {
+		t.Fatalf("allow_internet_access = %#v, want false", payload["allow_internet_access"])
 	}
 }
