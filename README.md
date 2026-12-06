@@ -58,7 +58,7 @@ pins, security validation and outstanding GA gates.
 ## Quick start
 
 Requirements for v1.0.0-rc.3 development: Go 1.27.4, Node.js 26.14.0 (console,
-agent and Pi packaging), Git, an existing CubeSandbox 0.7.3 deployment with a
+agent and Pi packaging), Git, an existing CubeSandbox 0.8.0 deployment with a
 READY template, and Temporal. Python tools use the frozen `uv.lock`; they are
 optional. Docker Compose can run the included local Temporal stack.
 
