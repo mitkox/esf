@@ -23,7 +23,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mitkox/esf/internal/sandbox/cube"
 	cubesandbox "github.com/tencentcloud/CubeSandbox/sdk/go"
 )
 
@@ -32,16 +31,15 @@ func main() {
 	apiURL := flag.String("api-url", envOr("CUBE_API_URL", "http://127.0.0.1:4000"), "Cube API URL")
 	templateID := flag.String("template", os.Getenv("CUBE_TEMPLATE_ID"), "Cube template ID")
 	hostIP := flag.String("host-ip", envOr("CUBE_PROBE_HOST_IP", "192.0.2.10"), "host address to reach from the sandbox")
-	version := flag.String("cube-version", os.Getenv("FACTORY_CUBE_VERSION"), "operator-recorded Cube release (enables release compatibility)")
 	flag.Parse()
 
-	if err := run(*bind, *apiURL, *templateID, *hostIP, *version); err != nil {
+	if err := run(*bind, *apiURL, *templateID, *hostIP); err != nil {
 		fmt.Fprintf(os.Stderr, "\nNETPROBE FAILED: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(bind, apiURL, templateID, hostIP, version string) error {
+func run(bind, apiURL, templateID, hostIP string) error {
 	if templateID == "" {
 		return errors.New("CUBE_TEMPLATE_ID is required")
 	}
@@ -124,7 +122,6 @@ func run(bind, apiURL, templateID, hostIP, version string) error {
 
 	failures := 0
 	for _, sc := range scenarios {
-		sc.opts = cube.CompatibleCreateOptions(sc.opts, version)
 		fmt.Printf("=== scenario: %s ===\n", sc.name)
 		reachable, internet, sandboxID, err := probeScenario(ctx, client, sc.opts, hostIP, port, publicIP)
 		if err != nil {
