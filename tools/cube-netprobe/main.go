@@ -32,16 +32,15 @@ func main() {
 	apiURL := flag.String("api-url", envOr("CUBE_API_URL", "http://127.0.0.1:4000"), "Cube API URL")
 	templateID := flag.String("template", os.Getenv("CUBE_TEMPLATE_ID"), "Cube template ID")
 	hostIP := flag.String("host-ip", envOr("CUBE_PROBE_HOST_IP", "192.0.2.10"), "host address to reach from the sandbox")
-	version := flag.String("cube-version", os.Getenv("FACTORY_CUBE_VERSION"), "operator-recorded Cube release (enables release compatibility)")
 	flag.Parse()
 
-	if err := run(*bind, *apiURL, *templateID, *hostIP, *version); err != nil {
+	if err := run(*bind, *apiURL, *templateID, *hostIP); err != nil {
 		fmt.Fprintf(os.Stderr, "\nNETPROBE FAILED: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(bind, apiURL, templateID, hostIP, version string) error {
+func run(bind, apiURL, templateID, hostIP string) error {
 	if templateID == "" {
 		return errors.New("CUBE_TEMPLATE_ID is required")
 	}
@@ -88,10 +87,11 @@ func run(bind, apiURL, templateID, hostIP, version string) error {
 	}
 
 	type scenario struct {
-		name         string
-		opts         cubesandbox.CreateOptions
-		wantHost     bool
-		wantInternet *bool
+		name          string
+		opts          cubesandbox.CreateOptions
+		runtimeUpdate *cubesandbox.UpdateNetworkOptions
+		wantHost      bool
+		wantInternet  *bool
 	}
 
 	scenarios := []scenario{
@@ -120,13 +120,23 @@ func run(bind, apiURL, templateID, hostIP, version string) error {
 			wantHost:     true,
 			wantInternet: boolPtr(false),
 		},
+		{
+			name: "runtime update: deny internet after an open create",
+			opts: cubesandbox.CreateOptions{TemplateID: templateID, Timeout: cubesandbox.DurationPtr(5 * time.Minute)},
+			runtimeUpdate: &cubesandbox.UpdateNetworkOptions{
+				AllowInternetAccess: boolPtr(false),
+				NetworkOptions:      cubesandbox.NetworkOptions{AllowOut: []string{hostIP}},
+			},
+			wantHost:     true,
+			wantInternet: boolPtr(false),
+		},
 	}
 
 	failures := 0
 	for _, sc := range scenarios {
-		sc.opts = cube.CompatibleCreateOptions(sc.opts, version)
+		sc.opts = cube.ApplyCreateCompatibility(sc.opts)
 		fmt.Printf("=== scenario: %s ===\n", sc.name)
-		reachable, internet, sandboxID, err := probeScenario(ctx, client, sc.opts, hostIP, port, publicIP)
+		reachable, internet, sandboxID, err := probeScenario(ctx, client, sc.opts, sc.runtimeUpdate, hostIP, port, publicIP)
 		if err != nil {
 			fmt.Printf("  error: %v\n\n", err)
 			failures++
@@ -154,7 +164,7 @@ func run(bind, apiURL, templateID, hostIP, version string) error {
 }
 
 // probeScenario creates one sandbox, tests reachability, and always destroys it.
-func probeScenario(ctx context.Context, client *cubesandbox.Client, opts cubesandbox.CreateOptions, hostIP, port, publicIP string) (reachable, internet bool, sandboxID string, err error) {
+func probeScenario(ctx context.Context, client *cubesandbox.Client, opts cubesandbox.CreateOptions, update *cubesandbox.UpdateNetworkOptions, hostIP, port, publicIP string) (reachable, internet bool, sandboxID string, err error) {
 	before, err := client.List(ctx)
 	if err != nil {
 		return false, false, "", fmt.Errorf("list before create: %w", err)
@@ -165,6 +175,11 @@ func probeScenario(ctx context.Context, client *cubesandbox.Client, opts cubesan
 		return false, false, "", fmt.Errorf("create: %w", err)
 	}
 	sandboxID = sandbox.SandboxID
+	if update != nil {
+		if err := sandbox.UpdateNetwork(ctx, *update); err != nil {
+			return false, false, sandboxID, fmt.Errorf("runtime network update: %w", err)
+		}
+	}
 
 	defer func() {
 		killCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

@@ -1,9 +1,9 @@
-# ESF v1.0.0-rc.2 Helm chart
+# ESF v1.0.0-rc.3 Helm chart
 
 This chart runs the factory appliance: one factory worker Deployment, one
 execution API Deployment and Service, and one connector intake Deployment. The
 worker is the only Temporal poller; the connector serves authenticated forge
-webhooks and reconciliation and executes no run steps. CubeSandbox 0.7.3,
+webhooks and reconciliation and executes no run steps. CubeSandbox 0.8.0,
 Temporal 1.32.2, and PostgreSQL 18.7 are operator-managed dependencies. The
 factory CLI remains the operator control plane; the API is the versioned `/v1`
 integration surface. If the operator runs Temporal's UI, it provides
@@ -102,4 +102,4 @@ restore drill in an isolated namespace and storage set before production use.
 This chart and its rendered manifests are not Kubernetes/Helm qualification.
 Production qualification needs the matching attested companion manifest,
 including Kubernetes acceptance, restore, performance, and 24-hour soak
-evidence. See [the release procedure](../../../docs/release-v1.0.0-rc.2.md).
+evidence. See [the release procedure](../../../docs/release-v1.0.0-rc.3.md).

@@ -289,6 +289,30 @@ func TestWorkflowSucceedsOnVerifiedChange(t *testing.T) {
 	}
 }
 
+// TestWorkflowRejectsRemoteRepositoryUnderDenyPolicy pins the setup/agent
+// policy split: a closed policy cannot clone a remote repository inside the
+// sandbox, so the run fails before creating one instead of hanging in the
+// clone.
+func TestWorkflowRejectsRemoteRepositoryUnderDenyPolicy(t *testing.T) {
+	req := baseRequest(t)
+	req.LocalPath = ""
+	req.Repository = "https://github.com/mitkox/harness-opt"
+	req.RepositoryKind = "remote"
+	req.Revision = "main"
+
+	manifest, err := runWorkflowOpts(t, sandbox.NewFake(), req, workflowRunOptions{
+		mutateConfig: func(cfg *Config) {
+			deny := false
+			cfg.Repositories.Allowed = []string{"https://github.com/mitkox/"}
+			cfg.Egress = map[string]EgressPolicyConfig{"closed": {AllowInternet: &deny}}
+			cfg.Scopes = map[string]ScopeConfig{"default": {Egress: "closed"}}
+		},
+	})
+	if manifest.FactoryResult != StateInvalidRequest {
+		t.Fatalf("result = %s err = %v, want %s", manifest.FactoryResult, err, StateInvalidRequest)
+	}
+}
+
 // TestWorkflowExecutesResolvedModel proves a named resource affects execution,
 // not only the manifest. The raw resource name must never be handed to the
 // harness as though it were a provider model ID.

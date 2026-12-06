@@ -1,0 +1,36 @@
+{
+  "schema": "esf-template-build/v1",
+  "candidate_commit": "ff227cffb878cd8bfcd6e6aac0549890896ca1de",
+  "git_tree_sha": "c4f152dfee2f55849a894845045991e6903515ee",
+  "built_at": "2026-12-06T17:40:34Z",
+  "recipe_sha256": "3e93a69ea048630926489c8a6cfe6ae220916765cfd7ac1c3ad1240b6819fcdc",
+  "pi_recipe_sha256": "714ccf6c118db7dde6c92c61a97d011344dc4f47841bbae6000fd628dadeb180",
+  "note": "the image recipe is unchanged from rc.3; the template was re-created on the 0.8.0 TemplateCenter from the same digest-pinned image, so the payload digests are unchanged",
+  "image": "127.0.0.1:32001/esf-native-pi@sha256:1e6a263e6888e327862af64f3e4db02bc86b119f03ac2373118dd3feff447f88",
+  "template": {
+    "template_id": "tpl-fadb0b212ff64bfd8356c215",
+    "alias": "esf-cube080-native-pi-20261206",
+    "job_id": "5d53b6de-f3de-46d1-b7eb-a4eed482c2a1",
+    "artifact_sha256": "71259a4d4e4198e484a448b8dca70be91c896997be79bdddc195bf4e12f566d1",
+    "template_spec_fingerprint": "cae4b96f2d0ba5846f0207e75756c2d3387ea50c22f70c2bbd1a171c3e7f945e",
+    "status": "READY",
+    "dns": "1.1.1.1",
+    "exposed_ports": [
+      49999,
+      49983
+    ],
+    "probe_port": 49983,
+    "inject_envd": false,
+    "cube_egress_ca": "baked=true fingerprint=818709d3f538834a targets_written=2"
+  },
+  "rollback_template": "tpl-574daa3d487e4ea28ab7661a",
+  "payload_sha256": {
+    "envd": "c90b89e823a23ba661fe2e896d3cc71cc018067d0c528da567c886d0d9e6b413",
+    "unreal_agent_runner": "8ca5bac4cafb48720ed2d251ac315192c7b4becf04c550c2bda10619874971c1",
+    "opencode2": "2447043d446e3de367d76f2b9b46983d317c53ec058e020178b13ec096c02181",
+    "node": "60d8c15fd5297c82b93afb606a1031a05abff9d2b7d00dc7db1a280198a774bb",
+    "pi_runner": "4cdea4e5faef7af2081d502e5a0e4cd969c86520a10a3e6e06029c52dd6aa8e7",
+    "claude": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282",
+    "codex": "3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f"
+  }
+}

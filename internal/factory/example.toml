@@ -8,7 +8,7 @@
 schema_version = 1
 
 [cube]
-version         = "0.7.3"
+version         = "0.8.0"
 # Set the API URL to match your operator-managed Cube deployment.
 api_url         = "https://cube.example.org"
 template_id     = "tpl-your-ready-template"
@@ -187,7 +187,7 @@ preinstalled = true
 packages    = []
 pass_env    = []
 catalog_cache = ""
-binary_sha256 = "523b1502d1d556998b0904235cef65eb1d8cf8362b4e2faa7ae7a170c9a44cd4"
+binary_sha256 = "2447043d446e3de367d76f2b9b46983d317c53ec058e020178b13ec096c02181"
 provider    = "openrouter"
 base_url    = "https://openrouter.ai/api/v1"
 model       = "openrouter/<model>"

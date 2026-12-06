@@ -1,0 +1,1 @@
+time=2026-12-06T20:46:18.512+02:00 level=INFO msg="sandbox runtime network locked down" run.id=run-18358fbeb4fe1e70d88fe06d harness=conformance egress.policy=closed allow_out=0 rules=0

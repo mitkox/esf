@@ -5,9 +5,11 @@ Everything an operator needs to run, inspect, and extend the factory.
 Before deployment, review [production readiness](production-readiness.md) for
 validated behavior, deployment boundaries, and live acceptance checks.
 
-The current candidate is ESF 1.0.0-rc.1, a release candidate with outstanding GA gates; see
-the [1.0.0-rc.1 release notes](release-v1.0.0-rc.1.md) for release status,
-the Harness2 improvement PoC removal and the operator migration steps.
+The current candidate is ESF 1.0.0-rc.3, a component refresh with no behavior
+change and the same outstanding GA gates; see
+the [1.0.0-rc.3 release notes](release-v1.0.0-rc.3.md) for release status and
+refreshed pins. The Harness2 improvement PoC removal and its operator migration
+steps remain recorded in the [1.0.0-rc.1 release notes](release-v1.0.0-rc.1.md).
 
 ---
 
@@ -25,7 +27,7 @@ or deletes templates.
 | Template | `cubemastercli tpl list`, pick a `READY` row | `tpl-your-ready-template` |
 | Proxy node | data-plane host for `Host: <port>-<id>.cube.app` | `192.0.2.10` |
 | Proxy port | `ss -tlnp` on the proxy node | `80` |
-| Version | `/usr/local/services/cubetoolbox/VERSION.txt` | `v0.7.3-amd64` |
+| Version | `/usr/local/services/cubetoolbox/VERSION.txt` | `v0.8.0-amd64` |
 
 ```bash
 # Confirm the endpoint first: the SDK's default is port 3000, which is NOT this

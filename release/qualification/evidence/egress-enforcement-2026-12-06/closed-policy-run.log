@@ -1,0 +1,61 @@
+== preparing fixture repository ==
+   path: /home/mitko/dev/esf/testdata/e2e-repo-work
+   sha:  a6d96db1e8c078aa1c5d7b929554822792b06f52
+   prerequisite: register this exact path in factory.toml [repositories].local_paths
+
+== building factory ==
+mise WARN  tracking config: Read-only file system (os error 30)
+mise WARN  tracking config: Read-only file system (os error 30)
+mise WARN  tracking config: Read-only file system (os error 30)
+mise WARN  tracking config: Read-only file system (os error 30)
+   ok
+
+== starting factory worker ==
+   ready (pid 407)
+
+== submitting task ==
+Run ID:      run-18358fbeb4fe1e70d88fe06d
+Workflow ID: factory-run-run-18358fbeb4fe1e70d88fe06d
+Repository:  local:/home/mitko/dev/esf/testdata/e2e-repo-work @ a6d96db1e8c078aa1c5d7b929554822792b06f52
+Agent:       conformance
+Verification:default
+Template:    tpl-fadb0b212ff64bfd8356c215
+
+Waiting for the run to complete...
+
+FACTORY RESULT: SUCCEEDED
+AGENT RESULT:   SUCCESS
+SCOPE:          default
+EGRESS:         closed (internet=denied)
+INTAKE:          ready=true (p=0.65, uncalibrated), type=feature, ambiguity=clear
+EGRESS:         measured (policy=closed expect_deny=true internet=UNKNOWN metadata=UNKNOWN uid=0)
+BEHAVIOR:       clean (16 lines scanned, ruleset 1)
+GATE INTEGRITY: unchanged (tree-hash, 3 gate program(s) checked)
+VERIFICATION:   PASSED
+CLEANUP:        PASSED
+
+Conditions:
+  Validated              True    PolicyAccepted — scope=default
+  SandboxReady           True    Created — sandbox=ad5d70aea3844f51bde86689d10a8a5a template=tpl-fadb0b212ff64bfd8356c215
+  WorkspacePrepared      True    Provisioned — workspace= digest=
+  RepositoryPrepared     True    CheckedOut — sha=a6d96db1e8c078aa1c5d7b929554822792b06f52
+  InventoryWritten       True    Published — path=/workspace/.factory/inventory.json digest=sha256:20a1b274fcb2e9aff33f8c13b9c380299613d212cdd7ac51f743a68cebe8802d
+  EgressVerified         Unknown ProbeInconclusive — expect_deny=true internet=unknown metadata=unknown uid=0
+  AgentBlocked           False   NotBlocked
+  AgentCompleted         True    ExitZero — attempt=1 duration=52.187032ms
+  ArtifactsCollected     True    PostVerification — drift=false
+  GateIntegrity          True    Unmodified — method=tree-hash gates=3
+  BehaviorScanned        True    Clean — no findings
+  Verified               True    AllGatesPassed
+  BudgetExceeded         False   WithinBudget
+  CleanupVerified        True    NoSandboxesRemain — remaining=0
+
+Patch:
+/home/mitko/dev/esf/.factory/cube-egress-validation/state/runs/run-18358fbeb4fe1e70d88fe06d/changes.patch
+Artifacts:
+/home/mitko/dev/esf/.factory/cube-egress-validation/state/runs/run-18358fbeb4fe1e70d88fe06d
+
+== leakage check ==
+No live sandboxes.
+
+PHASE 1 ACCEPTANCE TEST: PASSED

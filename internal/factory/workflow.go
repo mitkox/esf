@@ -411,6 +411,15 @@ func (s *workflowState) run(ctx workflow.Context, acts *Activities, req RunReque
 	}
 	s.setCondition(ctx, ConditionValidated, ConditionTrue, "PolicyAccepted",
 		"scope="+s.resources.Scope)
+	// Repository preparation clones a remote repository inside the sandbox.
+	// A policy that denies internet from create therefore cannot prepare one;
+	// fail before creating a sandbox instead of hanging in the clone.
+	if !s.resources.Egress.AllowsInternet() && s.validate.Kind == "remote" {
+		s.status.State = StateInvalidRequest
+		err := fmt.Errorf("repository %s is remote but egress policy %q denies internet; a closed policy requires a local source or a setup policy that permits the clone", s.validate.Repository, s.resources.EgressPolicy)
+		s.setCondition(ctx, ConditionValidated, ConditionFalse, "EgressSetupConflict", err.Error())
+		return err
+	}
 	req.AgentTimeout = validated.AgentTimeout
 	req.VerificationTimeout = validated.VerificationTimeout
 	req.TotalTimeout = validated.TotalTimeout
@@ -552,6 +561,7 @@ func (s *workflowState) run(ctx workflow.Context, acts *Activities, req RunReque
 		RunID:      req.RunID,
 		SandboxID:  s.sandboxID,
 		Harness:    req.AgentHarness,
+		Network:    s.resources.Egress,
 		ExpectDeny: !s.resources.Egress.AllowsInternet(),
 		Policy:     s.resources.EgressPolicy,
 	}).Get(ctx, &lockdown)

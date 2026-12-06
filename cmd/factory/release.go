@@ -591,6 +591,14 @@ func runStructuredDoctor(ctx context.Context, configPath, profile, output string
 		} else {
 			add("cube_data_tls", nil)
 		}
+		egress := factory.CheckCubeEgress(ctx, factory.EgressCheckOptions{})
+		if egress.Checked {
+			if len(egress.Problems) > 0 {
+				add("cube_egress", fmt.Errorf("%s", strings.Join(egress.Problems, "; ")))
+			} else {
+				add("cube_egress", nil)
+			}
+		}
 		names := make([]string, 0, len(cfg.Harnesses))
 		for name := range cfg.Harnesses {
 			names = append(names, name)

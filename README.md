@@ -38,15 +38,17 @@ factory is now the only product surface. See [upstream history](docs/upstream.md
 This is actively developed software. Review the [validated behavior and
 operational requirements](docs/production-readiness.md) before deployment.
 ESF produces changes for review; it does not decide what ships.
-ESF 1.0.0-rc.1 is the first release candidate of 1.0.0: a production-oriented candidate, not
-a production qualification. It removes the experimental Harness2 improvement
-proof of concept, so an existing installation must drop that configuration
-before upgrading. The enterprise console and production-TLS work build on the
-[latest component refresh record](release/qualification/component-upgrade-2026-11-04.md).
+ESF 1.0.0-rc.3 is the current release candidate of 1.0.0: a production-oriented
+candidate, not a production qualification. It is a component refresh of the
+1.0.0-rc.2 candidate with no factory behavior change. The 1.0.0-rc.1 release
+removed the experimental Harness2 improvement proof of concept, so an existing
+installation from before that release must drop the configuration before
+upgrading. The enterprise console and production-TLS work build on the
+[latest component refresh record](release/qualification/component-upgrade-2026-12-06.md).
 Production qualification requires a matching, attested companion manifest for
 its exact source and asset digests. The
-[1.0.0-rc.1 release notes](docs/release-v1.0.0-rc.1.md) record the changes,
-migration steps, security validation and outstanding GA gates.
+[1.0.0-rc.3 release notes](docs/release-v1.0.0-rc.3.md) record the refreshed
+pins, security validation and outstanding GA gates.
 
 > **Upgrading:** the factory now refuses to start when an egress policy leaves
 > public internet possible unless you set `hardening.acknowledge_open_egress =
@@ -55,8 +57,8 @@ migration steps, security validation and outstanding GA gates.
 
 ## Quick start
 
-Requirements for v1.0.0-rc.2 development: Go 1.27.4, Node.js 26.13.1 (console,
-agent and Pi packaging), Git, an existing CubeSandbox 0.7.3 deployment with a
+Requirements for v1.0.0-rc.3 development: Go 1.27.4, Node.js 26.14.0 (console,
+agent and Pi packaging), Git, an existing CubeSandbox 0.8.0 deployment with a
 READY template, and Temporal. Python tools use the frozen `uv.lock`; they are
 optional. Docker Compose can run the included local Temporal stack.
 
@@ -160,7 +162,7 @@ reverse-proxy examples, throttling and operator workflows.
 | [DSPy brief lab](tools/brief_lab/README.md) | Offline, evidence-scored implementation brief experiments |
 | [Production deployment](docs/production-deployment.md) | Service setup, TLS, encryption and recovery |
 | [Readiness review](docs/production-readiness.md) | Validation and operational requirements |
-| [1.0.0-rc.1 release notes](docs/release-v1.0.0-rc.1.md) | Release-candidate status, Harness2 removal and migration, security validation, GA gates |
+| [1.0.0-rc.3 release notes](docs/release-v1.0.0-rc.3.md) | Component refresh, refreshed pins, security validation, upgrade notes |
 | [Documentation index](docs/README.md) | All guides, harnesses and design records |
 | [Architecture decisions](docs/adr/) | Design rationale |
 

@@ -8,7 +8,7 @@ import stat
 from pathlib import Path
 
 import dspy
-from dspy.experimental import Choice, Noul, Score, TypeSafe
+from dspy.experimental import Choice, Noul, Score
 
 from . import PROGRAM_VERSION
 
@@ -46,7 +46,13 @@ def configure(key_file: Path, model: str) -> None:
     if not key:
         raise ValueError("credential file is empty")
     os.environ["TYPESAFE_API_KEY"] = key
-    dspy.configure(lm=TypeSafe(model))
+    # DSPy 3.5 folded the experimental TypeSafe client into the model string.
+    # Keep the endpoint explicit when the factory supplies one.
+    options: dict[str, object] = {"api_key": key}
+    base_url = os.environ.get("TYPESAFE_BASE_URL", "").strip()
+    if base_url:
+        options["base_url"] = base_url
+    dspy.configure(lm=dspy.LM(f"typesafe:{model}", **options))
 
 
 def predictor(program_path: Path | None = None) -> tuple[dspy.Predict, str]:

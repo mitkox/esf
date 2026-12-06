@@ -1,0 +1,81 @@
+{
+  "schema": "esf-local-stack/v1",
+  "candidate_commit": "ff227cffb878cd8bfcd6e6aac0549890896ca1de",
+  "git_tree_sha": "c4f152dfee2f55849a894845045991e6903515ee",
+  "recorded_at": "2026-12-06T17:52:00Z",
+  "cubesandbox": {
+    "release_version": "v0.8.0-amd64",
+    "commit": "41748bb78d6384962b4e417ff9215720ea7472fd",
+    "cli": "cubemastercli v0.8.0 (41748bb7)",
+    "services": {
+      "cubemaster": "active",
+      "cubelet": "active",
+      "cube-api": "active",
+      "templatecenter": "active",
+      "cubeops": "active",
+      "cube-proxy": "v0.8.0 active",
+      "cube-lifecycle-manager": "v0.8.0 active",
+      "cube-egress": "v0.8.0 active"
+    },
+    "api_health": "ok"
+  },
+  "template": {
+    "template_id": "tpl-fadb0b212ff64bfd8356c215",
+    "alias": "esf-cube080-native-pi-20261206",
+    "status": "READY",
+    "rollback_template": "tpl-574daa3d487e4ea28ab7661a"
+  },
+  "dspy": {
+    "version": "3.5.0",
+    "runtime": ".factory/runtimes/intake-20261206-3.15.2 (CPython 3.15.2)"
+  },
+  "temporal_dev_stack": {
+    "server": "1.32.2",
+    "admin_tools": "1.32.2",
+    "ui": "2.59.0",
+    "postgresql": "18.7-alpine",
+    "ui_http": 200
+  },
+  "toolchains": {
+    "go": "go1.27.4",
+    "node": "v26.14.0",
+    "npm": "11.21.3",
+    "python": "3.15.2",
+    "uv": "0.13.13",
+    "docker": "29.1.3",
+    "trivy": "0.76.2",
+    "gitleaks": "8.30.1",
+    "cubemastercli": "v0.8.0"
+  },
+  "registry_workaround": "CubeSandbox images were pulled by the vendor installer; template images use the local registry on 127.0.0.1:32001",
+  "runtime_validation": {
+    "doctor": {
+      "exit_code": 0,
+      "result": "Factory doctor: all checks passed."
+    },
+    "agents_verify": {
+      "exit_code": 0,
+      "agents": [
+        "claude",
+        "codex",
+        "harness-opt-fix",
+        "opencode2",
+        "pi",
+        "unreal"
+      ]
+    },
+    "cube_smoke": {
+      "exit_code": 0,
+      "node": "v26.14.0",
+      "cleanup": "0 sandbox(es), none leaked",
+      "template": "tpl-fadb0b212ff64bfd8356c215"
+    },
+    "acceptance": {
+      "conformance_run": "run-f5ec25b7651339036c2554d1",
+      "model_run": "run-919718eec41447f7fefa2b51",
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    "log": "runtime-validation.txt",
+    "image_build_commit": "e19a73cf5d8689cd9535f08f756235c9b0aab771"
+  }
+}
