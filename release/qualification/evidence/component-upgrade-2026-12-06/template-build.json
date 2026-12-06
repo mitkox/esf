@@ -1,7 +1,7 @@
 {
   "schema": "esf-template-build/v1",
-  "candidate_commit": "0bb559475e0b38f4741c16d885334558a9d9a52e",
-  "git_tree_sha": "096a47adfc4524e5903b8dbaa356bb3a1ef1d6df",
+  "candidate_commit": "4712f518658f0dc3d71abc6361f5cdff91d16b99",
+  "git_tree_sha": "1e84efe2b4e4488e7b1798e78d440a9a2131e71b",
   "built_at": "2026-12-06T16:45:00Z",
   "recipe_sha256": "3e93a69ea048630926489c8a6cfe6ae220916765cfd7ac1c3ad1240b6819fcdc",
   "pi_recipe_sha256": "714ccf6c118db7dde6c92c61a97d011344dc4f47841bbae6000fd628dadeb180",
@@ -80,5 +80,7 @@
     "go": "go1.27.4",
     "docker": "29.1.3",
     "cubemastercli": "local"
-  }
+  },
+  "built_from_commit": "0bb559475e0b38f4741c16d885334558a9d9a52e",
+  "candidate_note": "the template chain was built before the final evidence-only commits; deploy/cube/Dockerfile, deploy/cube/Dockerfile.pi-v1 and deploy/images/* are byte-identical between the build commit and the frozen candidate, and the recipe hashes below match the frozen tree"
 }

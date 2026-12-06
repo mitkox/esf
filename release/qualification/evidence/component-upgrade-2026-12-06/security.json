@@ -1,0 +1,143 @@
+{
+  "schema": "esf-security-evidence/v1",
+  "candidate_commit": "4712f518658f0dc3d71abc6361f5cdff91d16b99",
+  "git_tree_sha": "1e84efe2b4e4488e7b1798e78d440a9a2131e71b",
+  "scanned_at": "2026-12-06T16:53:00Z",
+  "tool_versions": {
+    "govulncheck": "1.10.0",
+    "npm": "11.21.3 (node 26.14.0)",
+    "pip-audit": "2.10.1",
+    "trivy": "0.76.2",
+    "gitleaks": "8.30.1",
+    "python": "3.15.2",
+    "go": "go1.27.4"
+  },
+  "govulncheck": {
+    "module_graph": {
+      "command": "govulncheck ./...",
+      "exit_code": 0,
+      "result": "No vulnerabilities found."
+    },
+    "built_binary": {
+      "command": "govulncheck -mode=binary ./bin/factory",
+      "exit_code": 0,
+      "result": "No vulnerabilities found."
+    }
+  },
+  "npm_audit": {
+    "internal/console/web": {
+      "audit_level": "high",
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 0,
+        "critical": 0,
+        "total": 0
+      }
+    },
+    "agents/opencode": {
+      "audit_level": "high",
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 0,
+        "critical": 0,
+        "total": 0
+      }
+    },
+    "agents/pi": {
+      "audit_level": "high",
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 0,
+        "critical": 0,
+        "total": 0
+      },
+      "notes": "the root override pins ws 8.23.1; before that override the graph reported the high advisory that failed the rc.2 master CI"
+    }
+  },
+  "pip_audit": {
+    "command": "pip-audit -r <frozen uv export> --no-deps --disable-pip --ignore-vuln PYSEC-2026-2447 --ignore-vuln GHSA-w8v5-vhqr-4h9v",
+    "exit_code": 0,
+    "result": "No known vulnerabilities found, 2 ignored",
+    "ignored_advisories": [
+      {
+        "id": "PYSEC-2026-2447",
+        "package": "diskcache 5.6.3",
+        "status": "unfixed upstream",
+        "disposition": "the pinned DSPy entry points disable the on-disk cache, so the vulnerable path is not reachable; retained with the documented mitigation"
+      },
+      {
+        "id": "GHSA-w8v5-vhqr-4h9v",
+        "package": "diskcache 5.6.3",
+        "status": "same unfixed advisory, GitHub identifier",
+        "disposition": "same as PYSEC-2026-2447"
+      }
+    ]
+  },
+  "trivy": {
+    "severity_filter": [
+      "HIGH",
+      "CRITICAL"
+    ],
+    "images": {
+      "cube_template": {
+        "reference": "127.0.0.1:32001/esf-native-pi@sha256:1e6a263e6888e327862af64f3e4db02bc86b119f03ac2373118dd3feff447f88",
+        "template_id": "tpl-574daa3d487e4ea28ab7661a",
+        "high": 0,
+        "critical": 0
+      },
+      "runtime": {
+        "reference": "esf/runtime:rc3",
+        "image_id": "sha256:c3e2f21f4c24c59e90eb6d1e55582b41c9e149f5a37b95d9fe8a59eed5a4a1a8",
+        "high": 0,
+        "critical": 0,
+        "note": "local build from deploy/images/Dockerfile.runtime at the frozen candidate; not pushed to a registry"
+      },
+      "intake": {
+        "reference": "esf/intake:rc3",
+        "image_id": "sha256:5ca60d53388ef2ce1ff6d32b71b35b3c255a8aa0349b454c7437b7073138a9ab",
+        "high": 0,
+        "critical": 0,
+        "note": "local build from deploy/images/Dockerfile.intake at the frozen candidate; not pushed to a registry"
+      }
+    }
+  },
+  "gitleaks": {
+    "target": "git archive of the frozen commit exported to a disposable directory (8,716,846 bytes)",
+    "command": "gitleaks 8.30.1 dir --redact --no-banner <export>",
+    "exit_code": 0,
+    "report": [],
+    "result": "no leaks found"
+  },
+  "findings_and_dispositions": [
+    {
+      "finding": "CVE-2025-47273: pip vendored setuptools metadata reported at 70.3.0 (HIGH) in the intake image",
+      "action": "the intake image now ships on a glibc distroless base and drops pip/ensurepip from the runtime interpreter, so the scanner-visible metadata and the unused package installer are both gone; rescan is 0 HIGH/CRITICAL",
+      "status": "fixed"
+    },
+    {
+      "finding": "Ubuntu openssl/libssl3 pins 3.0.2-0ubuntu1.30 no longer resolve in the Cube base package index",
+      "action": "refreshed the pins to 3.0.2-0ubuntu1.31; the template image rescan is 0 HIGH/CRITICAL",
+      "status": "fixed"
+    },
+    {
+      "finding": "Pi runner graph reported a high ws advisory in rc.2 (master CI red)",
+      "action": "Pi 1.8.0 plus a root override pins ws 8.23.1; npm audit reports 0",
+      "status": "fixed"
+    },
+    {
+      "finding": "diskcache 5.6.3 unfixed advisory",
+      "action": "documented ignore with a reachability argument",
+      "status": "accepted with mitigation"
+    }
+  ],
+  "ai_assisted_coverage": {
+    "status": "incomplete",
+    "reason": "the configured OpenCyber/OpenCode source-security path needs the hosted agent payload under /opt/esf/agents, which is absent in this environment; the model endpoint answered a liveness probe, but no AI-assisted source security review was executed. This is not a pass and does not replace deterministic evidence."
+  }
+}

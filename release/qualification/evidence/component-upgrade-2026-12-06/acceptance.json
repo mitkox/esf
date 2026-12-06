@@ -1,0 +1,25 @@
+{
+  "schema": "esf-acceptance/v1",
+  "candidate_commit": "4712f518658f0dc3d71abc6361f5cdff91d16b99",
+  "git_tree_sha": "1e84efe2b4e4488e7b1798e78d440a9a2131e71b",
+  "run_id": "run-beab3c4729bdab2c85ed8f06",
+  "template_id": "tpl-574daa3d487e4ea28ab7661a",
+  "agent": "conformance",
+  "phase": "PHASE 1 ACCEPTANCE TEST: PASSED",
+  "conditions": {
+    "validated": true,
+    "sandbox_ready": true,
+    "workspace_prepared": true,
+    "repository_prepared": true,
+    "inventory_written": true,
+    "egress_verified": "Unknown ProbeInconclusive",
+    "agent_completed": true,
+    "artifacts_collected": true,
+    "gate_integrity": "Unmodified method=tree-hash gates=3",
+    "behavior_scanned": "Clean",
+    "verified": "AllGatesPassed",
+    "cleanup_verified": "NoSandboxesRemain remaining=0"
+  },
+  "patch": "verified patch produced under the isolated state directory",
+  "notes": "Model-free conformance run on an isolated task queue and state directory. The model endpoint answered a liveness probe, but no provider-qualified model-backed acceptance was executed in this session; that remains an explicit gap."
+}

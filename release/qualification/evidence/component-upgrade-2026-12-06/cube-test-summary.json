@@ -1,0 +1,20 @@
+{
+  "schema": "esf-cube-test-summary/v1",
+  "candidate_commit": "4712f518658f0dc3d71abc6361f5cdff91d16b99",
+  "sandbox_id": "ffeb4ebb5bda4b08a63c77210a99f372",
+  "template_id": "tpl-574daa3d487e4ea28ab7661a",
+  "binary_count": 15,
+  "check_count": 2,
+  "run_count": 17,
+  "passed_test_records": 692,
+  "all_exit_zero": true,
+  "secret_scan": {
+    "exit_code": 0,
+    "findings": 0
+  },
+  "cleanup_verified": true,
+  "remaining_owned": 0,
+  "source_sha256": "b92dbf858aa10dbea419251659a72f53639559cf06852382ac2327a82a1ca336",
+  "python_runtime_sha256": "d74a1e0756fbef5f767e48d52d30bb697d6476865dbe0caaed728bbf40ed7567",
+  "scanner_sha256": "88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509"
+}
