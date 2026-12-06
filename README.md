@@ -21,7 +21,9 @@ factory is now the only product surface. See [upstream history](docs/upstream.md
 - Named, operator-configured agent harnesses and repository policies.
 - Opt-in [Claude Code and Codex CLI agents](docs/harness-claude-codex.md)
   with stdin prompts and CubeEgress credential support.
-- Opt-in [Pi v1 harness candidate](docs/harness-pi.md) with bounded recovery
+- Opt-in [Pi Durable harness candidate](docs/harness-pi.md) with bounded recovery
+- Opt-in [headless Prime Agent harness](docs/harness-prime.md) with an
+  operator-supplied model and CubeEgress-managed credential
   inside the same Cube microVM.
 - Isolated execution in an existing CubeSandbox deployment.
 - Deterministic verification gates; agent success alone is not factory success.
@@ -38,17 +40,18 @@ factory is now the only product surface. See [upstream history](docs/upstream.md
 This is actively developed software. Review the [validated behavior and
 operational requirements](docs/production-readiness.md) before deployment.
 ESF produces changes for review; it does not decide what ships.
-ESF 1.0.0-rc.3 is the current release candidate of 1.0.0: a production-oriented
-candidate, not a production qualification. It is a component refresh of the
-1.0.0-rc.2 candidate with no factory behavior change. The 1.0.0-rc.1 release
-removed the experimental Harness2 improvement proof of concept, so an existing
-installation from before that release must drop the configuration before
-upgrading. The enterprise console and production-TLS work build on the
+ESF 1.0.0-rc.4 is the current release candidate of 1.0.0: a production-oriented
+candidate, not a production qualification. It removes the Unreal harness, adds
+headless Prime Agent, exposes the Pi harness as `pi-durable`, and carries the
+post-rc.3 CubeSandbox, DSPy and egress-enforcement fixes. The 1.0.0-rc.1
+release removed the experimental Harness2 improvement proof of concept, so an
+existing installation from before that release must drop the configuration
+before upgrading. The enterprise console and production-TLS work build on the
 [latest component refresh record](release/qualification/component-upgrade-2026-12-06.md).
 Production qualification requires a matching, attested companion manifest for
 its exact source and asset digests. The
-[1.0.0-rc.3 release notes](docs/release-v1.0.0-rc.3.md) record the refreshed
-pins, security validation and outstanding GA gates.
+[1.0.0-rc.4 release notes](docs/release-v1.0.0-rc.4.md) record the agent-lineup
+change, validation and outstanding GA gates.
 
 > **Upgrading:** the factory now refuses to start when an egress policy leaves
 > public internet possible unless you set `hardening.acknowledge_open_egress =
@@ -57,7 +60,7 @@ pins, security validation and outstanding GA gates.
 
 ## Quick start
 
-Requirements for v1.0.0-rc.3 development: Go 1.27.4, Node.js 26.14.0 (console,
+Requirements for v1.0.0-rc.4 development: Go 1.27.4, Node.js 26.14.0 (console,
 agent and Pi packaging), Git, an existing CubeSandbox 0.8.0 deployment with a
 READY template, and Temporal. Python tools use the frozen `uv.lock`; they are
 optional. Docker Compose can run the included local Temporal stack.
@@ -162,7 +165,7 @@ reverse-proxy examples, throttling and operator workflows.
 | [DSPy brief lab](tools/brief_lab/README.md) | Offline, evidence-scored implementation brief experiments |
 | [Production deployment](docs/production-deployment.md) | Service setup, TLS, encryption and recovery |
 | [Readiness review](docs/production-readiness.md) | Validation and operational requirements |
-| [1.0.0-rc.3 release notes](docs/release-v1.0.0-rc.3.md) | Component refresh, refreshed pins, security validation, upgrade notes |
+| [1.0.0-rc.4 release notes](docs/release-v1.0.0-rc.4.md) | Agent lineup, post-rc.3 fixes, validation, upgrade notes |
 | [Documentation index](docs/README.md) | All guides, harnesses and design records |
 | [Architecture decisions](docs/adr/) | Design rationale |
 

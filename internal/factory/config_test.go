@@ -208,64 +208,98 @@ func TestBuildHarnessesRegistersConfiguredNames(t *testing.T) {
 	}
 }
 
-func TestBuildHarnessesCreatesUnrealHarness(t *testing.T) {
+func TestBuildHarnessesCreatesPrimeHarness(t *testing.T) {
 	t.Parallel()
 	cfg := hardenedDefaults()
 	cfg.Harnesses = map[string]HarnessConfig{
-		"unreal": {
-			Type: "unreal", Binary: "/host/unreal-agent-runner",
+		"prime-agent": {
+			Type: "prime", Binary: "/opt/esf/agents/prime-agent/prime-agent",
+			Preinstalled: true,
 			BinarySHA256: strings.Repeat("a", 64),
-			Provider:     "openrouter", BaseURL: "https://openrouter.ai/api/v1",
-			Model: "vendor/model", APIKeyEnv: "OPENROUTER_API_KEY",
-			ThinkingLevel: "high", Timeout: tomlx.FromStd(time.Minute),
+			Provider:     "opencode-go", BaseURL: "https://opencode.ai/zen/go/v1",
+			Model: "deepseek-v4.1-flash", APIKeyEnv: "OPENCODE_GO_KEY",
+			CredentialMode: cubeEgressCredentialMode,
+			ThinkingLevel:  "high", Timeout: tomlx.FromStd(time.Minute),
+			KernelPython: "/opt/esf/agents/prime-agent/kernel/bin/python",
 		},
 	}
 	registry, err := cfg.BuildHarnesses()
 	if err != nil {
 		t.Fatalf("BuildHarnesses: %v", err)
 	}
-	harness, err := registry.Resolve("unreal")
+	harness, err := registry.Resolve("prime-agent")
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	generic, ok := harness.(*agentharness.GenericCommandHarness)
+	prime, ok := harness.(*agentharness.PrimeHarness)
 	if !ok {
-		t.Fatalf("harness type = %T, want *agentharness.GenericCommandHarness", harness)
+		t.Fatalf("harness type = %T, want *agentharness.PrimeHarness", harness)
 	}
-	if got := generic.Spec().Executable; got != agentharness.UnrealBinaryPath {
-		t.Fatalf("unreal executable = %q", got)
+	if got := prime.Spec().Provision.BinaryDest; got != "/opt/esf/agents/prime-agent/prime-agent" {
+		t.Fatalf("prime binary destination = %q", got)
 	}
 }
 
-func TestBuildHarnessesRejectsUnrealPassEnv(t *testing.T) {
+func TestBuildHarnessesRejectsPrimePassEnv(t *testing.T) {
 	t.Parallel()
 	cfg := hardenedDefaults()
 	cfg.Harnesses = map[string]HarnessConfig{
-		"unreal": {
-			Type: "unreal", Binary: "/host/runner", Provider: "openai",
+		"prime-agent": {
+			Type: "prime", Binary: "/opt/esf/agents/prime-agent/prime-agent", Provider: "opencode-go",
 			BinarySHA256: strings.Repeat("a", 64),
-			Model:        "model", APIKeyEnv: "OPENAI_API_KEY",
+			Model:        "deepseek-v4.1-flash", APIKeyEnv: "OPENCODE_GO_KEY",
 			PassEnv: []string{"HOME"}, Timeout: tomlx.FromStd(time.Minute),
 		},
 	}
-	if _, err := cfg.BuildHarnesses(); err == nil || !strings.Contains(err.Error(), "does not accept pass_env") {
+	if _, err := cfg.BuildHarnesses(); err == nil || !strings.Contains(err.Error(), "invocation is fixed") {
 		t.Fatalf("BuildHarnesses error = %v", err)
 	}
 }
 
-func TestBuildHarnessesRejectsCustomUnrealInvocation(t *testing.T) {
+func TestBuildHarnessesRejectsCustomPrimeInvocation(t *testing.T) {
 	t.Parallel()
 	cfg := hardenedDefaults()
 	cfg.Harnesses = map[string]HarnessConfig{
-		"unreal": {
-			Type: "unreal", Binary: "/host/runner", Provider: "openai",
+		"prime-agent": {
+			Type: "prime", Binary: "/opt/esf/agents/prime-agent/prime-agent", Provider: "opencode-go",
 			BinarySHA256: strings.Repeat("a", 64),
-			Model:        "model", APIKeyEnv: "OPENAI_API_KEY", Executable: "/bin/sh",
+			Model:        "deepseek-v4.1-flash", APIKeyEnv: "OPENCODE_GO_KEY", Executable: "/bin/sh",
 			Timeout: tomlx.FromStd(time.Minute),
 		},
 	}
 	if _, err := cfg.BuildHarnesses(); err == nil || !strings.Contains(err.Error(), "invocation is fixed") {
 		t.Fatalf("BuildHarnesses error = %v", err)
+	}
+}
+
+func TestBuildHarnessesRejectsPrimeOnlyFieldsOnOtherTypes(t *testing.T) {
+	t.Parallel()
+	cfg := hardenedDefaults()
+	cfg.Harnesses = map[string]HarnessConfig{
+		"pi-durable": {
+			Type: "pi", Binary: "/opt/esf/agents/pi-runner.mjs", BinarySHA256: strings.Repeat("a", 64),
+			RuntimeBinary: "/opt/esf/agents/node", RuntimeSHA256: strings.Repeat("b", 64),
+			Provider: "local", BaseURL: "http://192.168.0.14:8000/v1", Model: "model",
+			Timeout: tomlx.FromStd(time.Minute), KernelPython: "/opt/esf/agents/prime-agent/kernel/bin/python",
+		},
+	}
+	if _, err := cfg.BuildHarnesses(); err == nil || !strings.Contains(err.Error(), "kernel_python and agent_dir") {
+		t.Fatalf("BuildHarnesses error = %v", err)
+	}
+}
+
+func TestValidateRejectsUnknownHarnessType(t *testing.T) {
+	cfg := hardenedDefaults()
+	cfg.Cube.APIURL = "http://127.0.0.1:4000"
+	cfg.Cube.TemplateID = "tpl-test"
+	cfg.Harnesses = map[string]HarnessConfig{
+		"legacy": {
+			Type: "unreal", Binary: "/opt/esf/agents/unreal-agent-runner",
+			BinarySHA256: strings.Repeat("a", 64), Timeout: tomlx.FromStd(time.Minute),
+		},
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "unknown type") {
+		t.Fatalf("Validate error = %v", err)
 	}
 }
 

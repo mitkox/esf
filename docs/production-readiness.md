@@ -17,9 +17,10 @@ are development configuration.
 > [the 1.0.0-rc.1 release notes](release-v1.0.0-rc.1.md). Toolchain versions
 > quoted below are historical.
 >
-> **Update 2026-12-06:** ESF 1.0.0-rc.3 is the current release candidate, a
-> component refresh of 1.0.0-rc.2 with no behavior change. See
-> [the 1.0.0-rc.3 release notes](release-v1.0.0-rc.3.md).
+> **Update 2026-12-06:** ESF 1.0.0-rc.4 is the current release candidate. It
+> removes the Unreal harness, adds headless Prime Agent and includes the
+> post-rc.3 CubeSandbox, DSPy and egress-enforcement fixes. See
+> [the 1.0.0-rc.4 release notes](release-v1.0.0-rc.4.md).
 
 ## Corrections made
 
@@ -72,7 +73,8 @@ A Go dependency vulnerability scan was also completed (see below).
 - A hardened systemd worker unit and a deployment/credential-rotation/recovery
   guide are included. CI builds both factory and Machinist binaries and runs
   a pinned Go vulnerability checker.
-- The Unreal harness supports CubeEgress credential injection. The provider key
+- The OpenCode, Pi, Prime, Claude and Codex harnesses support CubeEgress
+  credential injection. The provider key
   is resolved only inside the worker activity, never serialized through
   Temporal, and never exposed to the microVM. Runtime egress changes to
   deny-by-default before the agent starts.

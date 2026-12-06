@@ -1,9 +1,9 @@
 # Deploying the factory worker
 
-The 1.0.0-rc.3 candidate requires an attested companion qualification manifest
+The 1.0.0-rc.4 candidate requires an attested companion qualification manifest
 for the exact source and built assets before production use. It is a release candidate: the
 outstanding GA gates in the
-[1.0.0-rc.3 release notes](release-v1.0.0-rc.3.md) remain open. This guide
+[1.0.0-rc.4 release notes](release-v1.0.0-rc.4.md) remain open. This guide
 describes the deployment configuration; it does not qualify a deployment.
 Complete the live, security, backup, restore, migration, load and soak checks in
 those release notes. Input versions remain recorded in the
@@ -78,22 +78,19 @@ key. Restart clients/workers so all can decrypt both keys. Then change `active`
 and restart again. Retain old keys for at least the history and backup lifetime.
 Losing a required key makes that history unrecoverable.
 
-For Unreal provider keys, use `credential_mode = "cube_egress"` with a
+For Prime provider keys, use `credential_mode = "cube_egress"` with a
 file-backed secret. A systemd drop-in can load the source without placing its
 value in `worker.env`:
 
 ```ini
 [Service]
-LoadCredential=unreal-provider-key:/etc/factory/secrets/openrouter-key
+LoadCredential=prime-provider-key:/etc/factory/secrets/openrouter-key
 ```
 
-Then configure:
-
-```toml
-[harnesses.unreal]
-credential_mode = "cube_egress"
-api_key_file = "/run/credentials/factory-worker.service/unreal-provider-key"
-```
+Then set the harness's `credential_mode = "cube_egress"` and point its
+`api_key_file` at
+`/run/credentials/factory-worker.service/prime-provider-key`. See the
+[Prime harness](harness-prime.md) for the complete harness table.
 
 The source file should be root-owned and mode `0600`; systemd exposes the
 credential read-only to the service. A Vault Agent-rendered owner-only file can

@@ -70,9 +70,3 @@ separate private configuration and run
 `FACTORY_AGENT=opencode2 bash scripts/factory-run-demo.sh`. Check the run's verification and cleanup
 conditions and confirm `factory sandboxes` reports no live sandboxes. Usage
 and monetary budgets remain advisory unless the provider enforces them.
-
-The earlier Unreal 0.2.0 assessment found a `/responses` endpoint in its
-[OpenRouter client](https://github.com/unreallabsai/unreal-agent/blob/v0.2.0/harness/llm/clients/openrouter/client.go).
-OpenCode Go documents a `/chat/completions` endpoint for this model, so the
-same Go profile is for OpenCode V2; Unreal requires a compatible provider or
-an operator-controlled adapter.

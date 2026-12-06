@@ -180,30 +180,26 @@ api_key_file = "/run/credentials/factory-worker.service/opencode-provider-key"
 # base_url = "https://api.openai.com/v1"
 # timeout = "30m"
 
-# ── unreal-agent (async harness, no Go dependency) ───────────────────────────
-# ESF invokes the template's standalone runner using its JSON protocol. It
-# does not import the unreal-agent Go module and needs no shell/Python adapter.
-# See docs/harness-unreal.md for the full operator guide and benchmarks.
+# ── Prime Agent (headless) ───────────────────────────────────────────────────
+# Prime Agent runs in print/JSON mode with the task on stdin. The operator
+# supplies the provider, model, base_url and credential source; CubeEgress
+# injects the real key and the VM sees only a placeholder. The template must
+# contain the complete Prime payload and a prewarmed Python kernel.
+# See docs/harness-prime.md.
 #
-# [harnesses.unreal]
-# type           = "unreal"
-# binary         = "/opt/esf/agents/unreal-agent-runner"
-# preinstalled   = true
-# binary_sha256  = "d289aa2046bb79d2b063679c6e0e6b714c759f8a5ed6f969d3b3ea1eeeec03ee"
-# provider       = "openrouter"
-# base_url       = "https://openrouter.ai/api/v1"
-# model          = "<provider-model-id>"
-# api_key_file   = "/run/credentials/factory-worker.service/openrouter-key"
-# api_key_env    = "OPENROUTER_API_KEY" # compatibility; choose exactly one
+# [harnesses.prime-agent]
+# type = "prime"
+# binary = "/opt/esf/agents/prime-agent/prime-agent"
+# preinstalled = true
+# binary_sha256 = "610d957b4d5e8ff198e3b73eab85f3865fd1fccaf3483b825e130f06b2464da3"
+# provider = "opencode-go"
+# base_url = "https://opencode.ai/zen/go/v1"
+# model = "deepseek-v4.1-flash"
+# thinking_level = "low"
+# kernel_python = "/opt/esf/agents/prime-agent/kernel/bin/python"
 # credential_mode = "cube_egress"
-# thinking_level = "high"
-# timeout        = "30m"
-#
-# `cube_egress` is the production mode: the worker sends the real value directly
-# to CubeEgress after repository preparation, runtime egress becomes
-# deny-by-default, and the runner sees only a harmless placeholder. The secret
-# never enters the microVM or Temporal history. `environment` is the legacy
-# compatibility mode and exposes the key to sandbox code.
+# api_key_file = "/run/credentials/factory-worker.service/opencode-go"
+# timeout = "30m"
 
 # A credential-free conformance harness is available in the end-to-end test
 # fixture. Add it to a development-only configuration when testing locally.
@@ -305,7 +301,7 @@ description = "repository test script"
 
 # Opt-in Pi v1 candidate; requires a separately qualified READY template.
 # See docs/harness-pi.md. OpenCode remains the automatic default.
-# [harnesses.pi]
+# [harnesses.pi-durable]
 # type = "pi"
 # preinstalled = true
 # binary = "/opt/esf/agents/pi-runner.mjs"

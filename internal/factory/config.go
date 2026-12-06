@@ -177,7 +177,7 @@ type ObservabilityConfig struct {
 //
 // A caller names one of these keys. It can never supply an executable.
 type HarnessConfig struct {
-	// Type selects "opencode", "unreal", "pi", "claude", "codex", or "generic".
+	// Type selects "opencode", "pi", "prime", "claude", "codex", or "generic".
 	Type string `toml:"type"`
 	// Pi runs a pinned Node interpreter and a bundled runner, with an explicit
 	// OpenAI-compatible protocol and bounded in-sandbox process recovery.
@@ -194,10 +194,16 @@ type HarnessConfig struct {
 	// Model is the default model.
 	Model string `toml:"model"`
 	// Provider selects the model provider for harnesses with a native provider
-	// abstraction (Unreal and Pi).
+	// abstraction (Pi and Prime).
 	Provider string `toml:"provider"`
-	// ThinkingLevel controls reasoning effort for Unreal and Pi.
+	// ThinkingLevel controls reasoning effort for Pi and Prime.
 	ThinkingLevel string `toml:"thinking_level"`
+	// KernelPython is an absolute in-sandbox interpreter path for Prime's
+	// persistent Python kernel. It must already contain prime-agent-runtime.
+	KernelPython string `toml:"kernel_python"`
+	// AgentDir is the in-sandbox Prime Agent state directory. Empty uses the
+	// harness default.
+	AgentDir string `toml:"agent_dir"`
 	// Timeout bounds one agent run.
 	Timeout tomlx.Duration `toml:"timeout"`
 	// Binary is a host path in staging mode, or a sandbox path when preinstalled.
@@ -422,10 +428,18 @@ func (c Config) Validate() error {
 				problems = append(problems, err.Error())
 			}
 		}
+		if strings.EqualFold(strings.TrimSpace(h.Type), "prime") {
+			if _, err := buildPrimeHarness(name, h); err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
+		if !strings.EqualFold(strings.TrimSpace(h.Type), "prime") && (strings.TrimSpace(h.KernelPython) != "" || strings.TrimSpace(h.AgentDir) != "") {
+			problems = append(problems, fmt.Sprintf("harness %q: kernel_python and agent_dir are valid only for type prime", name))
+		}
 		if h.Preinstalled {
 			kind := strings.ToLower(strings.TrimSpace(h.Type))
 			if !supportsManagedHarness(kind) {
-				problems = append(problems, fmt.Sprintf("harness %q: preinstalled is supported only for opencode, unreal, pi, claude, and codex", name))
+				problems = append(problems, fmt.Sprintf("harness %q: preinstalled is supported only for opencode, pi, prime, claude, and codex", name))
 			}
 			if !filepath.IsAbs(h.Binary) || len(h.BinarySHA256) != 64 || len(h.Packages) != 0 {
 				problems = append(problems, fmt.Sprintf("harness %q: preinstalled requires an absolute sandbox binary path, a SHA-256 digest, and no packages", name))
@@ -433,6 +447,11 @@ func (c Config) Validate() error {
 		}
 		if strings.TrimSpace(h.Type) == "" {
 			problems = append(problems, fmt.Sprintf("harness %q: type is required", name))
+		}
+		switch strings.ToLower(strings.TrimSpace(h.Type)) {
+		case "", "opencode", "generic", "pi", "prime", "claude", "codex":
+		default:
+			problems = append(problems, fmt.Sprintf("harness %q: unknown type %q", name, h.Type))
 		}
 		if h.Timeout <= 0 {
 			problems = append(problems, fmt.Sprintf("harness %q: timeout must be positive", name))
@@ -442,7 +461,7 @@ func (c Config) Validate() error {
 			problems = append(problems, fmt.Sprintf("harness %q: credential_mode must be environment or cube_egress", name))
 		}
 		if mode == "cube_egress" && !supportsManagedHarness(h.Type) {
-			problems = append(problems, fmt.Sprintf("harness %q: cube_egress credential mode requires unreal, opencode, pi, claude, or codex", name))
+			problems = append(problems, fmt.Sprintf("harness %q: cube_egress credential mode requires opencode, pi, prime, claude, or codex", name))
 		}
 		if strings.TrimSpace(h.APIKeyFile) != "" && mode != "cube_egress" {
 			problems = append(problems, fmt.Sprintf("harness %q: api_key_file requires credential_mode = cube_egress", name))
@@ -565,6 +584,9 @@ func (c Config) BuildHarnesses() (*agentharness.Registry, error) {
 	// Deterministic order so error messages and logs are reproducible.
 	for _, name := range sortedHarnessNames(c.Harnesses) {
 		hc := c.Harnesses[name]
+		if !strings.EqualFold(strings.TrimSpace(hc.Type), "prime") && (strings.TrimSpace(hc.KernelPython) != "" || strings.TrimSpace(hc.AgentDir) != "") {
+			return nil, fmt.Errorf("harness %q: kernel_python and agent_dir are valid only for type prime", name)
+		}
 		var (
 			harness agentharness.Harness
 			err     error
@@ -608,27 +630,8 @@ func (c Config) BuildHarnesses() (*agentharness.Registry, error) {
 				spec.Provision = agentharness.Provision{Packages: hc.Packages, BinarySHA256: hc.BinarySHA256}
 			}
 			harness, err = agentharness.NewGeneric(spec)
-		case "unreal":
-			if len(hc.PassEnv) != 0 {
-				return nil, fmt.Errorf("harness %q: unreal does not accept pass_env; use api_key_env for the credential", name)
-			}
-			if hc.Executable != "" || len(hc.Args) != 0 || hc.ModelFlag != "" || hc.PromptMode != "" || hc.CatalogCache != "" || len(hc.ProviderFiles) != 0 {
-				return nil, fmt.Errorf("harness %q: unreal invocation is fixed; executable, args, model_flag, prompt_mode, catalog_cache, and provider_files are not allowed", name)
-			}
-			harness, err = agentharness.NewUnreal(agentharness.UnrealOptions{
-				Name:          name,
-				Binary:        hc.Binary,
-				BinarySHA256:  hc.BinarySHA256,
-				Preinstalled:  hc.Preinstalled,
-				Provider:      hc.Provider,
-				BaseURL:       hc.BaseURL,
-				Model:         hc.Model,
-				APIKeyEnv:     hc.APIKeyEnv,
-				EgressManaged: strings.EqualFold(strings.TrimSpace(hc.CredentialMode), "cube_egress"),
-				ThinkingLevel: hc.ThinkingLevel,
-				Timeout:       hc.Timeout.Std(),
-				Packages:      hc.Packages,
-			})
+		case "prime":
+			harness, err = buildPrimeHarness(name, hc)
 		case "claude", "codex":
 			harness, err = buildNativeCLIHarness(name, hc)
 		case "pi":
@@ -648,7 +651,7 @@ func (c Config) BuildHarnesses() (*agentharness.Registry, error) {
 
 func supportsManagedHarness(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "opencode", "unreal", "pi", "claude", "codex":
+	case "opencode", "pi", "prime", "claude", "codex":
 		return true
 	default:
 		return false
@@ -699,6 +702,34 @@ func buildPiHarness(name string, hc HarnessConfig) (*agentharness.PiHarness, err
 		APIKeyEnv: hc.APIKeyEnv, ThinkingLevel: hc.ThinkingLevel, CatalogCache: hc.CatalogCache,
 		EgressManaged: strings.EqualFold(strings.TrimSpace(hc.CredentialMode), "cube_egress"),
 		Timeout:       hc.Timeout.Std(), MaxProcessRestarts: hc.MaxProcessRestarts,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("harness %q: %w", name, err)
+	}
+	return h, nil
+}
+
+func buildPrimeHarness(name string, hc HarnessConfig) (*agentharness.PrimeHarness, error) {
+	if hc.Executable != "" || len(hc.Args) != 0 || hc.ModelFlag != "" || hc.PromptMode != "" ||
+		len(hc.PassEnv) != 0 || len(hc.ProviderFiles) != 0 || hc.CatalogCache != "" ||
+		hc.RuntimeBinary != "" || hc.RuntimeSHA256 != "" || hc.API != "" || hc.MaxProcessRestarts != nil {
+		return nil, fmt.Errorf("harness %q: prime invocation is fixed; executable, args, model_flag, prompt_mode, pass_env, provider_files, catalog_cache, runtime options, and pi api controls are not allowed", name)
+	}
+	h, err := agentharness.NewPrime(agentharness.PrimeOptions{
+		Name:          name,
+		Binary:        hc.Binary,
+		BinarySHA256:  hc.BinarySHA256,
+		Preinstalled:  hc.Preinstalled,
+		Provider:      hc.Provider,
+		BaseURL:       hc.BaseURL,
+		Model:         hc.Model,
+		APIKeyEnv:     hc.APIKeyEnv,
+		EgressManaged: strings.EqualFold(strings.TrimSpace(hc.CredentialMode), cubeEgressCredentialMode),
+		ThinkingLevel: hc.ThinkingLevel,
+		Timeout:       hc.Timeout.Std(),
+		KernelPython:  hc.KernelPython,
+		AgentDir:      hc.AgentDir,
+		Packages:      hc.Packages,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("harness %q: %w", name, err)

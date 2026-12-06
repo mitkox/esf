@@ -5,13 +5,10 @@
 #   unit tests for agentharness + factory config
 #   factory build timing
 #   fixture materialisation timing
-#   unreal overlay config validation (needs UNREAL_* env + runner binary,
-#     but with SKIP_SMOKE=1 DRY_RUN=1 it burns no quota and starts no worker)
 #
 # Live (needs Cube + Temporal + credentials):
 #   ./benchmarks/harness-compare.sh --live
-#   runs noop + conformance through the e2e fixture and, when UNREAL_* is set,
-#   the unreal harness via scripts/unreal-demo.sh
+#   runs noop + conformance through the e2e fixture
 #
 # Results are printed as a timing table; live runs also report
 # factory/agent/verification outcomes from each run manifest.
@@ -62,18 +59,6 @@ report_row "agentharness unit tests" "$UNIT_HARNESS_MS" "go test ./internal/agen
 report_row "factory unit tests" "$UNIT_FACTORY_MS" "go test ./internal/factory/..."
 report_row "factory build" "$BUILD_MS" "make build"
 report_row "e2e fixture" "$FIXTURE_MS" "scripts/make-e2e-repo.sh"
-
-echo
-echo "-- unreal overlay validation --"
-if [ -n "${UNREAL_HARNESS_LLM_PROVIDER:-}" ] && [ -n "${UNREAL_HARNESS_LLM_BASE_URL:-}" ] && [ -n "${UNREAL_HARNESS_LLM_MODEL:-}" ]; then
-  t0=$(now_ns)
-  SKIP_SMOKE=1 DRY_RUN=1 ./scripts/unreal-demo.sh >"$BENCH_TMP/unreal-dry.log" 2>&1
-  t1=$(now_ns)
-  report_row "unreal DRY_RUN doctor" "$(ms "$t0" "$t1")" "SKIP_SMOKE=1 DRY_RUN=1 scripts/unreal-demo.sh"
-  grep -E "doctor|valid|overlay" "$BENCH_TMP/unreal-dry.log" | tail -3 || true
-else
-  echo "  skipped: UNREAL_HARNESS_LLM_* not set (offline validation needs provider/base_url/model)"
-fi
 
 if [ "$LIVE" = "0" ]; then
   echo
@@ -135,10 +120,4 @@ if ! ./bin/factory sandboxes; then
 fi
 echo "LEAK CHECK: PASSED"
 
-if [ -n "${UNREAL_HARNESS_LLM_PROVIDER:-}" ]; then
-  kill "$WPID" 2>/dev/null || true
-  wait "$WPID" 2>/dev/null || true
-  WPID=""
-  ./scripts/unreal-demo.sh
-fi
 echo "LIVE BENCHMARK: DONE"

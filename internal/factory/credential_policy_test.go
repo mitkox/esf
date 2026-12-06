@@ -13,19 +13,19 @@ import (
 	"github.com/mitkox/esf/internal/tomlx"
 )
 
-func TestRuntimeNetworkForUnrealKeepsCredentialAtEgress(t *testing.T) {
+func TestRuntimeNetworkForPrimeKeepsCredentialAtEgress(t *testing.T) {
 	t.Setenv("TEST_MODEL_KEY", "provider-secret")
 	cfg := Config{
 		Sandbox: SandboxConfig{RuntimeAllowOut: []string{"proxy.golang.org"}},
 		Harnesses: map[string]HarnessConfig{
-			"unreal": {
-				Type: "unreal", Provider: "openrouter",
+			"prime": {
+				Type: "prime", Provider: "openrouter",
 				BaseURL: "https://openrouter.ai/api/v1", APIKeyEnv: "TEST_MODEL_KEY",
 				CredentialMode: cubeEgressCredentialMode,
 			},
 		},
 	}
-	network, applies, err := cfg.runtimeNetworkForHarness("unreal")
+	network, applies, err := cfg.runtimeNetworkForHarness("prime")
 	if err != nil {
 		t.Fatalf("runtimeNetworkForHarness: %v", err)
 	}
@@ -53,12 +53,12 @@ func TestRuntimeNetworkReadsOwnerOnlyCredentialFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{Harnesses: map[string]HarnessConfig{
-		"unreal": {
-			Type: "unreal", Provider: "openai", BaseURL: "https://api.openai.com/v1",
+		"prime": {
+			Type: "prime", Provider: "openai", BaseURL: "https://api.openai.com/v1",
 			APIKeyFile: path, CredentialMode: cubeEgressCredentialMode,
 		},
 	}}
-	network, applies, err := cfg.runtimeNetworkForHarness("unreal")
+	network, applies, err := cfg.runtimeNetworkForHarness("prime")
 	if err != nil {
 		t.Fatalf("runtimeNetworkForHarness: %v", err)
 	}
@@ -68,7 +68,7 @@ func TestRuntimeNetworkReadsOwnerOnlyCredentialFile(t *testing.T) {
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := cfg.runtimeNetworkForHarness("unreal"); err == nil || !strings.Contains(err.Error(), "permissions") {
+	if _, _, err := cfg.runtimeNetworkForHarness("prime"); err == nil || !strings.Contains(err.Error(), "permissions") {
 		t.Fatalf("world-readable credential accepted: %v", err)
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
@@ -78,11 +78,11 @@ func TestRuntimeNetworkReadsOwnerOnlyCredentialFile(t *testing.T) {
 	if err := os.Symlink(path, link); err != nil {
 		t.Fatal(err)
 	}
-	cfg.Harnesses["unreal"] = HarnessConfig{
-		Type: "unreal", Provider: "openai", BaseURL: "https://api.openai.com/v1",
+	cfg.Harnesses["prime"] = HarnessConfig{
+		Type: "prime", Provider: "openai", BaseURL: "https://api.openai.com/v1",
 		APIKeyFile: link, CredentialMode: cubeEgressCredentialMode,
 	}
-	if _, _, err := cfg.runtimeNetworkForHarness("unreal"); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if _, _, err := cfg.runtimeNetworkForHarness("prime"); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("symlink credential accepted: %v", err)
 	}
 }
@@ -101,8 +101,8 @@ func TestApplyRuntimeNetworkUsesProviderUpdater(t *testing.T) {
 	acts := &Activities{
 		provider: provider,
 		cfg: Config{Harnesses: map[string]HarnessConfig{
-			"unreal": {
-				Type: "unreal", Provider: "openai", BaseURL: "https://api.openai.com/v1",
+			"prime": {
+				Type: "prime", Provider: "openai", BaseURL: "https://api.openai.com/v1",
 				APIKeyEnv: "TEST_MODEL_KEY", CredentialMode: cubeEgressCredentialMode,
 				Timeout: tomlx.FromStd(time.Minute),
 			},
@@ -111,7 +111,7 @@ func TestApplyRuntimeNetworkUsesProviderUpdater(t *testing.T) {
 		log:       slog.New(slog.DiscardHandler),
 	}
 	out, err := acts.ApplyRuntimeNetwork(context.Background(), ApplyRuntimeNetworkInput{
-		RunID: "run", SandboxID: sb.ID(), Harness: "unreal",
+		RunID: "run", SandboxID: sb.ID(), Harness: "prime",
 	})
 	if err != nil {
 		t.Fatalf("ApplyRuntimeNetwork: %v", err)
@@ -186,8 +186,8 @@ func TestApplyRuntimeNetworkMergesCredentialRulesWithPolicy(t *testing.T) {
 			Sandbox:   SandboxConfig{RuntimeAllowOut: []string{"proxy.golang.org"}},
 			Hardening: HardeningConfig{EgressProbe: &probeDisabled},
 			Harnesses: map[string]HarnessConfig{
-				"unreal": {
-					Type: "unreal", Provider: "openai", BaseURL: "https://api.openai.com/v1",
+				"prime": {
+					Type: "prime", Provider: "openai", BaseURL: "https://api.openai.com/v1",
 					APIKeyEnv: "TEST_MODEL_KEY", CredentialMode: cubeEgressCredentialMode,
 					Timeout: tomlx.FromStd(time.Minute),
 				},
@@ -196,7 +196,7 @@ func TestApplyRuntimeNetworkMergesCredentialRulesWithPolicy(t *testing.T) {
 	}
 	deny := false
 	out, err := acts.ApplyRuntimeNetwork(context.Background(), ApplyRuntimeNetworkInput{
-		RunID: "run", SandboxID: sb.ID(), Harness: "unreal", ExpectDeny: true, Policy: "local-model",
+		RunID: "run", SandboxID: sb.ID(), Harness: "prime", ExpectDeny: true, Policy: "local-model",
 		Network: sandbox.Network{AllowInternet: &deny, AllowOut: []string{"192.168.0.14"}},
 	})
 	if err != nil {
@@ -220,8 +220,8 @@ func TestApplyRuntimeNetworkMergesCredentialRulesWithPolicy(t *testing.T) {
 
 func TestCubeEgressConfigRejectsUnsafeEndpoint(t *testing.T) {
 	cfg := testValidConfigForCredentialPolicy()
-	cfg.Harnesses["unreal"] = HarnessConfig{
-		Type: "unreal", Provider: "openai", BaseURL: "http://api.openai.com/v1",
+	cfg.Harnesses["prime"] = HarnessConfig{
+		Type: "prime", Provider: "openai", BaseURL: "http://api.openai.com/v1",
 		APIKeyEnv: "OPENAI_API_KEY", CredentialMode: cubeEgressCredentialMode,
 		Binary: "/host/runner", BinarySHA256: strings.Repeat("a", 64), Model: "model",
 		Timeout: tomlx.FromStd(time.Minute),
@@ -234,8 +234,8 @@ func TestCubeEgressConfigRejectsUnsafeEndpoint(t *testing.T) {
 func TestCubeEgressConfigRejectsPlaintextRemoteControlPlane(t *testing.T) {
 	cfg := testValidConfigForCredentialPolicy()
 	cfg.Cube.APIURL = "http://cube.example.com:4000"
-	cfg.Harnesses["unreal"] = HarnessConfig{
-		Type: "unreal", Provider: "openai", BaseURL: "https://api.openai.com/v1",
+	cfg.Harnesses["prime"] = HarnessConfig{
+		Type: "prime", Provider: "openai", BaseURL: "https://api.openai.com/v1",
 		APIKeyEnv: "OPENAI_API_KEY", CredentialMode: cubeEgressCredentialMode,
 		Binary: "/host/runner", BinarySHA256: strings.Repeat("a", 64), Model: "model",
 		Timeout: tomlx.FromStd(time.Minute),

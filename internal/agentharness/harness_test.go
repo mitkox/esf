@@ -388,16 +388,19 @@ func TestOpenCodePreinstalledTemplateDoesNotInstallOrStage(t *testing.T) {
 	}
 }
 
-func TestUnrealPreinstalledTemplateUsesPinnedPath(t *testing.T) {
+func TestPrimePreinstalledTemplateUsesPinnedPath(t *testing.T) {
 	t.Parallel()
-	const binary = "/opt/esf/agents/unreal-agent-runner"
-	h, err := NewUnreal(UnrealOptions{Preinstalled: true, Binary: binary, BinarySHA256: strings.Repeat("b", 64), Provider: "ollama", Model: "model"})
+	const binary = "/opt/esf/agents/prime-agent/prime-agent"
+	h, err := NewPrime(PrimeOptions{Preinstalled: true, Binary: binary, BinarySHA256: strings.Repeat("b", 64), EgressManaged: true, BaseURL: "https://opencode.ai/zen/go/v1", Model: "deepseek-v4.1-flash", APIKeyEnv: "OPENCODE_GO_KEY", KernelPython: "/opt/esf/agents/prime-agent/kernel/bin/python"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	spec := h.Spec()
-	if spec.Executable != binary || spec.Provision.BinaryDest != binary || spec.Provision.BinarySource != "" || len(spec.Provision.Packages) != 0 {
-		t.Fatalf("unexpected Unreal template provision: %+v", spec)
+	if spec.Executable != "/bin/sh" || spec.Provision.BinaryDest != binary || spec.Provision.BinarySource != "" || len(spec.Provision.Packages) != 0 {
+		t.Fatalf("unexpected Prime template provision: %+v", spec)
+	}
+	if _, ok := spec.Provision.Files[primeWrapperPath]; !ok {
+		t.Fatal("the Prime wrapper script was not provisioned")
 	}
 }
 

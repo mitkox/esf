@@ -103,10 +103,10 @@ func TestRedactorScrubsRegisteredValues(t *testing.T) {
 }
 
 func TestCollectSecretsIncludesHarnessAPIKeyEnvironment(t *testing.T) {
-	const secret = "opaque-unreal-provider-key-9876"
-	t.Setenv("UNREAL_TEST_API_KEY", secret)
+	const secret = "opaque-prime-provider-key-9876"
+	t.Setenv("PRIME_TEST_API_KEY", secret)
 	cfg := Config{Harnesses: map[string]HarnessConfig{
-		"unreal": {APIKeyEnv: "UNREAL_TEST_API_KEY"},
+		"prime": {APIKeyEnv: "PRIME_TEST_API_KEY"},
 	}}
 	r := NewRedactor(collectSecrets(cfg, nil)...)
 	if got := r.Redact("runner echoed " + secret); strings.Contains(got, secret) {
@@ -121,7 +121,7 @@ func TestCollectSecretsIncludesHarnessAPIKeyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{Harnesses: map[string]HarnessConfig{
-		"unreal": {APIKeyFile: path},
+		"prime": {APIKeyFile: path},
 	}}
 	r := NewRedactor(collectSecrets(cfg, nil)...)
 	if got := r.Redact("runner echoed " + secret); strings.Contains(got, secret) {

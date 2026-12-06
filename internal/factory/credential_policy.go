@@ -30,7 +30,7 @@ func (c Config) runtimeNetworkForHarness(name string) (sandbox.Network, bool, er
 		return sandbox.Network{}, false, nil
 	}
 	if !supportsManagedHarness(h.Type) {
-		return sandbox.Network{}, false, fmt.Errorf("harness %q: cube_egress credential mode requires type unreal, opencode, pi, claude, or codex", name)
+		return sandbox.Network{}, false, fmt.Errorf("harness %q: cube_egress credential mode requires type opencode, pi, prime, claude, or codex", name)
 	}
 	if err := validateCubeEgressConfig(name, h); err != nil {
 		return sandbox.Network{}, false, err

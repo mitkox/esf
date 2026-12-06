@@ -102,7 +102,7 @@ type GenericCommandHarness struct {
 	// need a configuration file in addition to the model command-line flag.
 	configureModelEndpoint func(context.Context, sandbox.Sandbox, ModelEndpoint) error
 	// transformTask adapts a structured protocol before generic execution.
-	// It is configured only by factory-owned constructors such as NewUnreal.
+	// It is configured only by factory-owned constructors such as NewPrime.
 	transformTask func(Task) (Task, error)
 	// validateModel optionally enforces an adapter's operator model policy.
 	validateModel func(string) error

@@ -159,7 +159,7 @@ func NewPi(opts PiOptions) (*PiHarness, error) {
 	if !harnessNamePattern.MatchString(opts.Provider) {
 		return nil, fmt.Errorf("pi: provider is required and must be a simple identifier")
 	}
-	if _, err := validateUnrealModel(opts.Model); err != nil {
+	if err := validateModelIdentifier(opts.Model); err != nil {
 		return nil, fmt.Errorf("pi: %w", err)
 	}
 	endpoint, err := url.Parse(opts.BaseURL)

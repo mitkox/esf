@@ -1,28 +1,30 @@
 # Versioned CubeSandbox template
 
-The opt-in Pi v1 candidate uses `Dockerfile.pi-v1` and a separate candidate
-inventory. See [Pi installation and qualification](../../docs/harness-pi.md).
+The opt-in Pi Durable v1 candidate uses `Dockerfile.pi-v1` and a separate
+candidate inventory. See
+[Pi installation and qualification](../../docs/harness-pi.md).
+Prime is not baked into the main recipe either: provision it as an
+operator-owned overlay or dedicated template, like Pi Durable. See
+[Prime installation and qualification](../../docs/harness-prime.md).
 
-`Dockerfile` builds the Linux/amd64 ESF v1.0.0-rc.3 template from a pinned
+`Dockerfile` builds the Linux/amd64 ESF v1.0.0-rc.4 template from a pinned
 CubeSandbox base (`cubesandbox-base` 2026.16). It includes Git, CA certificates,
-Python, the command-output limiter tools, OpenCode 2.4.5, and Unreal 0.3.1.
-The Docker build verifies the portable glibc x64-baseline OpenCode package and
-every executable digest against the release inventory. Provider credentials
-are absent from the image; CubeEgress injects them at runtime.
+Python, and OpenCode 2.4.5. The Docker build verifies the portable glibc
+x64-baseline OpenCode package and every executable digest against the release
+inventory. Provider credentials are absent from the image; CubeEgress injects
+them at runtime.
 
-The pinned vendor base ships `envd` built with Go 1.25.4, and the published
-Unreal agent runner is built with Go 1.27.0. Both carry Go Standard Library
-advisories that have fixes only in newer toolchains. Because no newer
-`cubesandbox-base` tag exists, this recipe rebuilds both binaries from their
-pinned upstream sources with the pinned Go 1.27.4 toolchain and copies the
-rebuilt static binaries over the vendor payload. Every source archive and
+The pinned vendor base ships `envd` built with Go 1.25.4. It carries Go
+Standard Library advisories that have fixes only in newer toolchains. Because
+no newer `cubesandbox-base` tag exists, this recipe rebuilds `envd` from its
+pinned upstream source with the pinned Go 1.27.4 toolchain and copies the
+rebuilt static binary over the vendor payload. Every source archive and
 resulting binary is checksum-pinned in `Dockerfile`; the rebuild does not
 modify the rest of the vendor layer. Provenance:
 
 | Payload | Upstream source | Rebuilt with |
 | --- | --- | --- |
 | `envd` | `github.com/e2b-dev/runtime` tag `2026.30`, commit `f32ee8a2…` | Go 1.27.4, `CGO_ENABLED=0` |
-| `unreal-agent-runner` | `github.com/unreallabsai/unreal-agent` tag `v0.3.1`, commit `55747f5f…` | Go 1.27.4, `CGO_ENABLED=0` |
 
 The `2026.30` source tree carries a `go.work` file, so the `envd` stage builds
 its module with `GOWORK=off`. `envd` is rebuilt with `golang.org/x/crypto
@@ -30,23 +32,20 @@ v0.60.0` and the matching `x/mod`, `x/net`, `x/sync`, `x/sys`, `x/text` and
 `x/tools` pins; the older upstream `x/crypto v0.54.0` trails the patched SSH
 advisories.
 
-The upstream Unreal release archive/binary pins remain authoritative for the
-operator install path (`scripts/install-agents.sh`); the template payload uses
-the rebuilt binary and is verified by its own digest. If a rebuilt `envd` ever
-fails Cube sandbox lifecycle compatibility, revert this stage to the vendor
-base, record `envd` as inherited platform risk with an owner and GA gate, and
-requalify before release.
+If a rebuilt `envd` ever fails Cube sandbox lifecycle compatibility, revert
+this stage to the vendor base, record `envd` as inherited platform risk with an
+owner and GA gate, and requalify before release.
 
 Build and attest the candidate image through the `Candidate images` workflow.
 Record its immutable digest, the package versions in
-`/opt/esf/apt-package-versions.txt`, the `envd`/Unreal source and binary pins,
-and the resulting READY Cube template ID in the post-build qualification
-manifest. The source inventory records only immutable build inputs. Set the
-template's DNS resolver explicitly for the deployment; a healthy DNS service
-does not correct a template using another resolver. Create the Cube template
-from the **digest**, not a mutable tag, using the operator's
-`cubemastercli tpl create-from-image` flow. Pass `--enable-inject-envd=false` so
-the template keeps the rebuilt `envd` instead of replacing it with the CLI's
+`/opt/esf/apt-package-versions.txt`, the `envd` source and binary pins, and the
+resulting READY Cube template ID in the post-build qualification manifest. The
+source inventory records only immutable build inputs. Set the template's DNS
+resolver explicitly for the deployment; a healthy DNS service does not correct
+a template using another resolver. Create the Cube template from the
+**digest**, not a mutable tag, using the operator's
+`cubemastercli tpl create-from-image` flow. Pass `--enable-inject-envd=false`
+so the template keeps the rebuilt `envd` instead of replacing it with the CLI's
 embedded binary:
 
 ```sh
@@ -58,14 +57,15 @@ cubemastercli tpl create-from-image \
 cubemastercli tpl watch --job-id <job-id>
 ```
 
-Set `cube.template_id` only after the build reports READY. Configure agents
-with `preinstalled = true` and their in-template paths. Run `factory agents
-verify` to check both hashes in a disposable sandbox. Verify `git`, CA trust,
-`sha256sum`, `head`, `mkfifo`, and Python as part of template qualification.
-Then run the full Cube 0.8.0 lifecycle and agent acceptance matrix on both VM
-and Kubernetes. Templates and image digests change only with requalification.
-Linux/arm64 agent packages and runner checksums need their own inventory and
-acceptance results before an arm64 template is supported.
+Set `cube.template_id` only after the build reports READY. Configure the
+OpenCode agent with `preinstalled = true` and its in-template path. Run
+`factory agents verify` to check the staged harness hashes in a disposable
+sandbox. Verify `git`, CA trust, `sha256sum`, `head`, `tail`, `mkfifo`, and Python as
+part of template qualification. Then run the full Cube 0.8.0 lifecycle and
+agent acceptance matrix on both VM and Kubernetes. Templates and image digests
+change only with requalification. Linux/arm64 agent packages and runner
+checksums need their own inventory and acceptance results before an arm64
+template is supported.
 
 ## Host egress configuration
 

@@ -1,6 +1,6 @@
 # Pi harness v1 candidate
 
-Select Pi explicitly with `factory run --agent pi`. OpenCode remains the
+Select Pi Durable explicitly with `factory run --agent pi-durable`. OpenCode remains the
 automatic default. Pi 1.8.0 has an experimental API; this adapter pins its
 published packages, dependency graph, ESF bundle, and Node 26.14.0 runtime.
 The candidate is opt-in until the model-backed acceptance matrix passes.
@@ -52,7 +52,7 @@ Copy the operator configuration to a private overlay, select the new READY
 template in `[cube]`, and append:
 
 ```toml
-[harnesses.pi]
+[harnesses.pi-durable]
 type = "pi"
 preinstalled = true
 binary = "/opt/esf/agents/pi-runner.mjs"
@@ -91,14 +91,14 @@ with exactly one `api_key_file` (absolute, regular, owner-only) or `api_key_env`
 The key is sent only to Cube's scoped injection policy. Pi receives
 `ESF_PI_API_KEY=cube-egress-managed-placeholder`, and Node uses the template's
 system CA trust in both supervisor and engine. The same deny-by-default policy
-and endpoint checks apply as for Unreal and OpenCode. Legacy
+and endpoint checks apply as for Prime and OpenCode. Legacy
 `credential_mode = "environment"` exposes only the configured key under the
 canonical name inside the VM and is for development. Pi accepts no `pass_env`,
 custom executable/argv, provider files, packages, or extensions.
 
 Run `factory --config <overlay> config validate`, `factory --config <overlay>
 agents verify`, then start a worker with that overlay and an isolated task
-queue. Submit through the same overlay using `--agent pi` and the existing
+queue. Submit through the same overlay using `--agent pi-durable` and the existing
 verification/review flags. Check `factory sandboxes` after every acceptance run.
 
 ## Recovery boundary
@@ -172,7 +172,7 @@ Local validation runs these suites inside Cube microVMs.
 Promotion requires model-backed factory runs on the local gateway and an HTTPS
 CubeEgress profile: verified completion, verification failure, review
 suspend/resume, audit/usage retention, and zero leaked sandboxes. Compare the
-same task/model against OpenCode and Unreal, recording completion, latency,
+same task/model against OpenCode and Prime, recording completion, latency,
 tokens, and recovery overhead. Cost comparisons require known pricing.
 
 The 2026-10-05 local candidate passed 16 runner regressions, the existing
