@@ -1,0 +1,32 @@
+{
+  "schema": "esf-egress-enforcement/v1",
+  "candidate_commit": "364b76fcc070f9ca164728dda43df079f3b5f3d8",
+  "git_tree_sha": "df73be731c2851cddeb52409b9a25555d956cb52",
+  "fixes": [
+    "snake_case allow_internet_access alias on every denied create",
+    "policy-driven UpdateNetwork for every default-deny egress policy",
+    "fail closed when a deny policy cannot be applied and the probe is disabled",
+    "stable host wrapper path with an idempotent configure/check script",
+    "factory doctor egress preflight"
+  ],
+  "live": {
+    "netprobe": {
+      "verdict": "NETPROBE OK",
+      "denied_scenario_internet": false,
+      "denied_scenario_host": true
+    },
+    "closed_policy_run": {
+      "factory_result": "SUCCEEDED",
+      "egress": "closed (internet=denied)",
+      "cleanup_remaining": 0
+    },
+    "host_check": "CubeEgress check PASSED",
+    "doctor": "Cube egress ok"
+  },
+  "artifacts": {
+    "closed-policy-run.log": "07095d11579188dfe1eb5b9a80f0a0b08612369ac92379ddc11ba00cb3abf173",
+    "host-check.txt": "0ffc0b4ba81d7709627ecf6a996b5ecd52cf787f5dbd4ccb136a8f7f0644f02a",
+    "netprobe.log": "7219345e1ae11c6a8b41f4d86171b16ee196ece8b2d1892321f8b6bfeb4c4223",
+    "tests.txt": "1bdab94c8bf45b329fe94f2196a9fb17bcb9423f53d9e39b9c62a45d07b475f7"
+  }
+}

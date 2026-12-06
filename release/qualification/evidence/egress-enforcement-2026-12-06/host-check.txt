@@ -1,0 +1,19 @@
+# Host egress verification, candidate 364b76fcc070f9ca164728dda43df079f3b5f3d8
+
+$ ./deploy/cube/cube-egress-configure.sh --check
+CubeEgress configuration:
+  marks file:      /etc/cubeegress/l7-marks.conf
+  stable wrapper:  /usr/local/lib/esf/cube-egress-net-init.sh
+  unit:            cube-sandbox-cube-egress-net.service (active)
+  marks:           http=0xCE000000 https=0xCF000000 mask=0xFF000000
+WARN: wrapper is still at the upgrade-deleted path /usr/local/services/cubetoolbox/scripts/cube-egress/esf-net-init.sh; run --apply to move it
+  egress unit:     active
+  scoped rules:    ok (http=0xCE000000 https=0xCF000000)
+CubeEgress check PASSED
+exit=0
+
+$ ./bin/factory doctor (Cube egress section)
+Cube egress:
+  [ok]   marks, wrapper, unit and scoped rules are consistent
+  [WARN] egress wrapper is still at the upgrade-deleted path /usr/local/services/cubetoolbox/scripts/cube-egress/esf-net-init.sh; run deploy/cube/cube-egress-configure.sh --apply to move it to /usr/local/lib/esf/cube-egress-net-init.sh
+
