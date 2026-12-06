@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -299,5 +300,325 @@ func TestRecomputeTotalsDoesNotCreateMissingRunDirectory(t *testing.T) {
 	path := filepath.Join(factory.Root(), "runs", "missing-run")
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("missing manifest probe created %s", path)
+	}
+}
+
+// TestLegacyDoneChangeLoadsAndRoundTrips proves a change written before the
+// lifecycle existed stays readable: its status is its state, it reports as
+// legacy, and re-encoding it invents no lifecycle block.
+func TestLegacyDoneChangeLoadsAndRoundTrips(t *testing.T) {
+	store, _ := newChangeFixture(t)
+	legacy := `{
+  "change_id": "legacy-1",
+  "scope": "default",
+  "repository": "https://github.com/acme/api",
+  "requested_revision": "abc",
+  "task": "a change from before the lifecycle",
+  "task_hash": "hash",
+  "created_at": "2026-12-01T10:00:00Z",
+  "updated_at": "2026-12-01T11:00:00Z",
+  "status": "DONE",
+  "activations": [{"run_id": "run-1", "reason": "initial", "task": "a change from before the lifecycle", "created_at": "2026-12-01T10:00:00Z"}],
+  "attempts": 1,
+  "last_run_id": "run-1"
+}`
+	if err := os.WriteFile(filepath.Join(store.Root(), "legacy-1.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write legacy change: %v", err)
+	}
+	change, err := store.Load("legacy-1")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if change.Status != ChangeDone {
+		t.Fatalf("status = %q, want DONE", change.Status)
+	}
+	if change.HasLifecycle() {
+		t.Fatalf("lifecycle = %+v, want no lifecycle record on a legacy change", change.Lifecycle)
+	}
+	if got := change.EffectiveState(); got != LifecycleLegacyDone {
+		t.Fatalf("effective state = %q, want DONE", got)
+	}
+	if got := change.EffectiveStage(); got != StageLegacy {
+		t.Fatalf("effective stage = %q, want LEGACY", got)
+	}
+	encoded, err := json.Marshal(change)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(encoded), `"lifecycle"`) {
+		t.Fatalf("re-encoded legacy change grew a lifecycle block: %s", encoded)
+	}
+}
+
+// TestChangeStoreSavesPreActivationLifecycle proves a change can exist before
+// its first activation, which is when intake, triage and spec happen.
+func TestChangeStoreSavesPreActivationLifecycle(t *testing.T) {
+	store, _ := newChangeFixture(t)
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	lifecycle := NewChangeLifecycle(now)
+	change, created, err := store.OpenChange(Change{
+		ChangeID:          "intake-1",
+		Repository:        "https://github.com/acme/api",
+		RequestedRevision: "main",
+		Task:              "add a maintenance change",
+		TaskHash:          "hash",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+		Status:            ChangeOpen,
+		Lifecycle:         &lifecycle,
+	})
+	if err != nil {
+		t.Fatalf("OpenChange: %v", err)
+	}
+	if !created || change.Lifecycle == nil || change.Lifecycle.State != LifecycleIntake {
+		t.Fatalf("opened change = %+v, want a new INTAKE change", change)
+	}
+
+	for i, step := range []struct {
+		to     ChangeState
+		actor  string
+		reason string
+	}{
+		{LifecycleTriaged, "operator@example.com", "triaged"},
+		{LifecycleSpecReview, "operator@example.com", "spec review"},
+		{LifecycleReady, "operator@example.com", "ready for an activation"},
+	} {
+		change, err = store.AdvanceLifecycle("intake-1", step.to, step.actor, step.reason, now.Add(time.Duration(i+1)*time.Minute))
+		if err != nil {
+			t.Fatalf("AdvanceLifecycle(%q): %v", step.to, err)
+		}
+	}
+	loaded, err := store.Load("intake-1")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Lifecycle == nil || loaded.Lifecycle.State != LifecycleReady {
+		t.Fatalf("lifecycle = %+v, want READY", loaded.Lifecycle)
+	}
+	if len(loaded.Lifecycle.History) != 4 {
+		t.Fatalf("history = %+v, want creation plus three transitions", loaded.Lifecycle.History)
+	}
+	if loaded.Status != ChangeOpen {
+		t.Fatalf("legacy status = %q, want OPEN when no run has completed", loaded.Status)
+	}
+
+	// The pre-activation record may not jump into implementation: an active
+	// state without an activation would claim work that never ran.
+	if _, err := store.AdvanceLifecycle("intake-1", LifecycleImplementing, "operator@example.com", "start", now.Add(time.Hour)); err == nil {
+		t.Fatal("AdvanceLifecycle(READY -> IMPLEMENTING) without an activation succeeded, want a rejection")
+	}
+	loaded, err = store.Load("intake-1")
+	if err != nil {
+		t.Fatalf("Load after refused advance: %v", err)
+	}
+	if loaded.Lifecycle == nil || loaded.Lifecycle.State != LifecycleReady {
+		t.Fatalf("refused advance mutated the stored lifecycle: %+v", loaded.Lifecycle)
+	}
+}
+
+// TestChangeStoreRefusesZeroActivationsOutsidePreActivation keeps the original
+// safety property: a record that never ran cannot be stored as if it had.
+func TestChangeStoreRefusesZeroActivationsOutsidePreActivation(t *testing.T) {
+	store, _ := newChangeFixture(t)
+	lifecycle := ChangeLifecycle{State: LifecycleImplementing, Stage: StageActive}
+	if err := store.Save(Change{ChangeID: "active-no-runs", Lifecycle: &lifecycle}); err == nil {
+		t.Fatal("Save accepted an IMPLEMENTING change with no activations")
+	}
+	if err := store.Save(Change{ChangeID: "empty", Status: ChangeOpen}); err == nil {
+		t.Fatal("Save accepted a change with no activations and no lifecycle record")
+	}
+}
+
+// TestRecordRunDoesNotOverwriteLifecycle is the compatibility guard: a child
+// run completion derives the legacy status but never rewrites the authoritative
+// lifecycle record with IN_REVIEW or DONE.
+func TestRecordRunDoesNotOverwriteLifecycle(t *testing.T) {
+	store, factory := newChangeFixture(t)
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	lifecycle := NewChangeLifecycle(now)
+	for i, to := range []ChangeState{LifecycleTriaged, LifecycleSpecReview, LifecycleReady} {
+		if err := lifecycle.Advance(to, "intake", "pre-activation", now.Add(time.Duration(i)*time.Minute)); err != nil {
+			t.Fatalf("Advance(%q): %v", to, err)
+		}
+	}
+	beforeHistory := len(lifecycle.History)
+	beforeUpdated := lifecycle.UpdatedAt
+	change := Change{
+		ChangeID:          "lifecycle-1",
+		Repository:        "https://github.com/acme/api",
+		RequestedRevision: "abc",
+		Task:              "a lifecycle change",
+		TaskHash:          "hash",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+		Status:            ChangeOpen,
+		Lifecycle:         &lifecycle,
+		Activations:       []Activation{{RunID: "run-1", Reason: ActivationInitial, CreatedAt: now}},
+		Attempts:          1,
+		LastRunID:         "run-1",
+	}
+	if err := store.Save(change); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	manifest := RunManifest{
+		RunID: "run-1", ChangeID: "lifecycle-1", Repository: "https://github.com/acme/api",
+		FactoryResult: StateSucceeded, StartedAt: now, CompletedAt: now.Add(time.Hour),
+	}
+	writeManifest(t, factory, manifest)
+	recorded, err := store.RecordRun(manifest)
+	if err != nil {
+		t.Fatalf("RecordRun: %v", err)
+	}
+	if recorded.Status != ChangeInReview {
+		t.Fatalf("legacy status = %q, want IN_REVIEW from the manifest", recorded.Status)
+	}
+	if recorded.Lifecycle == nil || recorded.Lifecycle.State != LifecycleReady {
+		t.Fatalf("lifecycle = %+v, want READY untouched by the run", recorded.Lifecycle)
+	}
+	if len(recorded.Lifecycle.History) != beforeHistory || !recorded.Lifecycle.UpdatedAt.Equal(beforeUpdated) {
+		t.Fatalf("lifecycle history/updated_at changed on RecordRun: %+v", recorded.Lifecycle)
+	}
+
+	manifest.HumanResult = HumanResultApproved
+	writeManifest(t, factory, manifest)
+	recorded, err = store.RecordRun(manifest)
+	if err != nil {
+		t.Fatalf("RecordRun approved: %v", err)
+	}
+	if recorded.Status != ChangeDone {
+		t.Fatalf("legacy status = %q, want DONE after human approval", recorded.Status)
+	}
+	if recorded.Lifecycle == nil || recorded.Lifecycle.State != LifecycleReady {
+		t.Fatalf("lifecycle = %+v, want READY untouched by the human decision", recorded.Lifecycle)
+	}
+}
+
+// TestUnknownLifecycleStateIsPreserved proves a state written by a newer
+// binary is carried through instead of being dropped or rejected.
+func TestUnknownLifecycleStateIsPreserved(t *testing.T) {
+	store, _ := newChangeFixture(t)
+	raw := `{
+  "change_id": "future-1",
+  "repository": "https://github.com/acme/api",
+  "requested_revision": "abc",
+  "task": "a change from a newer binary",
+  "task_hash": "hash",
+  "created_at": "2026-12-01T10:00:00Z",
+  "updated_at": "2026-12-01T11:00:00Z",
+  "status": "OPEN",
+  "activations": [{"run_id": "run-1", "reason": "initial", "created_at": "2026-12-01T10:00:00Z"}],
+  "attempts": 1,
+  "last_run_id": "run-1",
+  "lifecycle": {
+    "stage": "FUTURE_PHASE",
+    "state": "AWAITING_QUORUM",
+    "work_type": "feature",
+    "risk_tier": "high",
+    "updated_at": "2026-12-01T11:00:00Z"
+  }
+}`
+	if err := os.WriteFile(filepath.Join(store.Root(), "future-1.json"), []byte(raw), 0o600); err != nil {
+		t.Fatalf("write future change: %v", err)
+	}
+	change, err := store.Load("future-1")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if change.Lifecycle == nil || change.Lifecycle.State != ChangeState("AWAITING_QUORUM") {
+		t.Fatalf("lifecycle = %+v, want the unknown state preserved", change.Lifecycle)
+	}
+	if got := change.EffectiveState(); got != ChangeState("AWAITING_QUORUM") {
+		t.Fatalf("effective state = %q, want the unknown state surfaced", got)
+	}
+	if got := change.EffectiveStage(); got != StageUnknown {
+		t.Fatalf("effective stage = %q, want UNKNOWN", got)
+	}
+	if change.EffectiveState().Valid() {
+		t.Fatal("an unknown state must report as not known")
+	}
+
+	if err := store.Save(change); err != nil {
+		t.Fatalf("Save unknown state: %v", err)
+	}
+	roundTripped, err := store.Load("future-1")
+	if err != nil {
+		t.Fatalf("Load after Save: %v", err)
+	}
+	if roundTripped.Lifecycle == nil || roundTripped.Lifecycle.State != ChangeState("AWAITING_QUORUM") ||
+		roundTripped.Lifecycle.Stage != ChangeStage("FUTURE_PHASE") {
+		t.Fatalf("unknown lifecycle data was not preserved: %+v", roundTripped.Lifecycle)
+	}
+	if _, err := store.AdvanceLifecycle("future-1", LifecycleReady, "operator", "impossible", time.Now().UTC()); err == nil {
+		t.Fatal("AdvanceLifecycle from an unknown state succeeded, want a rejection")
+	}
+}
+
+// TestChangeStoreReopenAndSupersede proves the audited operator transitions are
+// persisted with their prior state, actor and reason.
+func TestChangeStoreReopenAndSupersede(t *testing.T) {
+	store, _ := newChangeFixture(t)
+	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	terminal := func(changeID string, state ChangeState, stage ChangeStage) Change {
+		return Change{
+			ChangeID:          changeID,
+			Repository:        "https://github.com/acme/api",
+			RequestedRevision: "abc",
+			Task:              "a terminal change",
+			TaskHash:          "hash",
+			CreatedAt:         now,
+			UpdatedAt:         now,
+			Status:            ChangeOpen,
+			Lifecycle: &ChangeLifecycle{
+				Stage:     stage,
+				State:     state,
+				UpdatedAt: now,
+				Approvals: []ChangeApproval{{Actor: "approver@example.com", Decision: "approved"}},
+				History:   []LifecycleTransition{{To: state, Action: LifecycleActionAdvance, At: now}},
+			},
+			Activations: []Activation{{RunID: "run-" + changeID, Reason: ActivationInitial, CreatedAt: now}},
+			Attempts:    1,
+			LastRunID:   "run-" + changeID,
+		}
+	}
+
+	if err := store.Save(terminal("reopen-1", LifecycleDeployed, StageSuccessfulTerminal)); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reopened, err := store.ReopenLifecycle("reopen-1", "operator@example.com", "deployment reverted", now.Add(time.Hour))
+	if err != nil {
+		t.Fatalf("ReopenLifecycle: %v", err)
+	}
+	if reopened.Lifecycle == nil || reopened.Lifecycle.State != LifecycleReady || reopened.Lifecycle.Stage != StagePreActivation {
+		t.Fatalf("reopened lifecycle = %+v, want READY/PRE_ACTIVATION", reopened.Lifecycle)
+	}
+	if reopened.Lifecycle.Prior == nil || reopened.Lifecycle.Prior.State != LifecycleDeployed || reopened.Lifecycle.Prior.Actor != "operator@example.com" {
+		t.Fatalf("prior = %+v, want the deployed state and the operator recorded", reopened.Lifecycle.Prior)
+	}
+	if !reopened.UpdatedAt.Equal(now.Add(time.Hour)) {
+		t.Fatalf("change updated_at = %s, want the transition time", reopened.UpdatedAt)
+	}
+
+	if err := store.Save(terminal("supersede-1", LifecycleNeedsHuman, StageRecoveryTerminal)); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	_, err = store.SupersedeLifecycle("supersede-1", "change-2", "revision-9", "operator@example.com", "replaced by a newer change", now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("SupersedeLifecycle: %v", err)
+	}
+	persisted, err := store.Load("supersede-1")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if persisted.Lifecycle == nil || persisted.Lifecycle.State != LifecycleSuperseded ||
+		persisted.Lifecycle.SupersededBy != "change-2" || persisted.Lifecycle.SupersededRevision != "revision-9" {
+		t.Fatalf("superseded lifecycle = %+v", persisted.Lifecycle)
+	}
+	if len(persisted.Lifecycle.Approvals) != 1 || persisted.Lifecycle.Approvals[0].InvalidatedAt == nil {
+		t.Fatalf("approval was not invalidated: %+v", persisted.Lifecycle.Approvals)
+	}
+	if persisted.Lifecycle.Prior == nil || persisted.Lifecycle.Prior.State != LifecycleNeedsHuman ||
+		persisted.Lifecycle.Prior.Reason != "replaced by a newer change" {
+		t.Fatalf("prior = %+v, want the prior state and reason preserved", persisted.Lifecycle.Prior)
 	}
 }

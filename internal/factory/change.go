@@ -44,8 +44,16 @@ type Change struct {
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 
-	// Status is the human-facing lifecycle of the change.
+	// Status is the legacy run-derived state of the change. It remains readable
+	// for changes written before the lifecycle existed, and DONE keeps its
+	// meaning of "a human approved the patch". It is not a lifecycle completion
+	// state; see Lifecycle for the authoritative record.
 	Status ChangeStatus `json:"status"`
+	// Lifecycle is the authoritative lifecycle record for changes that entered
+	// the factory lifecycle. It is absent on legacy changes: those keep Status
+	// as their state and are reported as legacy. A run completion updates
+	// Status but never writes this record.
+	Lifecycle *ChangeLifecycle `json:"lifecycle,omitempty"`
 	// Activations are the runs that belong to this change, oldest first.
 	Activations []Activation `json:"activations"`
 
@@ -65,7 +73,8 @@ type Change struct {
 	ReworkNote string `json:"rework_note,omitempty"`
 }
 
-// ChangeStatus is the lifecycle of a Change.
+// ChangeStatus is the legacy run-derived state of a Change. DONE means a human
+// approved the patch, which is not the same claim as a lifecycle completion.
 type ChangeStatus string
 
 const (
@@ -88,6 +97,44 @@ func (s ChangeStatus) Valid() bool {
 	default:
 		return false
 	}
+}
+
+// HasLifecycle reports whether the change carries an authoritative lifecycle
+// record. A legacy change does not, and must keep being read through Status.
+func (c Change) HasLifecycle() bool {
+	return c.Lifecycle != nil && c.Lifecycle.State != ""
+}
+
+// EffectiveState is the state a reader should display. A lifecycle change
+// reports its lifecycle state; a legacy change reports the run-derived status
+// mapped onto the same value space. An unknown lifecycle state is returned
+// verbatim so it can be surfaced as unknown rather than dropped.
+func (c Change) EffectiveState() ChangeState {
+	if c.HasLifecycle() {
+		return c.Lifecycle.State
+	}
+	switch c.Status {
+	case ChangeOpen:
+		return LifecycleLegacyOpen
+	case ChangeInReview:
+		return LifecycleLegacyInReview
+	case ChangeDone:
+		return LifecycleLegacyDone
+	case ChangeAbandoned:
+		return LifecycleAbandoned
+	default:
+		return ChangeState(c.Status)
+	}
+}
+
+// EffectiveStage is the class of EffectiveState. A change without a lifecycle
+// record reports the legacy class, including an abandoned legacy record, so a
+// reader can distinguish old data from lifecycle data.
+func (c Change) EffectiveStage() ChangeStage {
+	if c.HasLifecycle() {
+		return c.Lifecycle.State.Stage()
+	}
+	return StageLegacy
 }
 
 // Activation is one run that belongs to a Change.
@@ -237,10 +284,27 @@ func (s *ChangeStore) save(c Change) error {
 	if !c.Status.Valid() {
 		return fmt.Errorf("change store: invalid status %q", c.Status)
 	}
-	// A change with no activations is a draft, not a record; saving one would
-	// make List show work that never ran.
+	if c.Lifecycle != nil {
+		if err := c.Lifecycle.Validate(); err != nil {
+			return fmt.Errorf("change store: %w", err)
+		}
+		// Keep the stored class consistent with a recognised state. An unknown
+		// state written by a newer binary keeps its own class untouched, so a
+		// mixed-version read/write cannot silently drop it.
+		if c.Lifecycle.State.Valid() {
+			c.Lifecycle.Stage = c.Lifecycle.State.Stage()
+		}
+	}
+	// A change may exist before its first activation, but only while intake,
+	// triage or spec review is in progress. An active or terminal state with no
+	// activation would list work that never ran, so it stays refused.
 	if len(c.Activations) == 0 {
-		return errors.New("change store: refusing to save a change with no activations")
+		if c.Lifecycle == nil || c.Lifecycle.State == "" {
+			return errors.New("change store: refusing to save a change with no activations")
+		}
+		if !c.Lifecycle.State.PreActivation() {
+			return fmt.Errorf("change store: refusing to save a change with no activations in state %q", c.Lifecycle.State)
+		}
 	}
 	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
@@ -411,6 +475,10 @@ func (s *ChangeStore) RecordRun(manifest RunManifest) (Change, error) {
 	}
 	change.TotalCostUSD, change.TotalTokens = recompute.cost, recompute.tokens
 
+	// Status is the legacy view derived from this manifest. Never write
+	// change.Lifecycle here: the lifecycle record is authoritative and is only
+	// moved by its own transitions, so a child run cannot rewrite it with
+	// IN_REVIEW or DONE.
 	change.Status = deriveChangeStatus(change, manifest)
 	if err := s.save(change); err != nil {
 		return Change{}, err
@@ -431,6 +499,57 @@ func (s *ChangeStore) Abandon(changeID string, now time.Time) error {
 	}
 	change.Status, change.UpdatedAt = ChangeAbandoned, now
 	return s.save(change)
+}
+
+// AdvanceLifecycle applies one normal lifecycle edge and persists the result.
+//
+// The lock covers the read/modify/write so an operator transition and a
+// workflow activity cannot interleave and lose one edge. Refusals leave the
+// stored record untouched.
+func (s *ChangeStore) AdvanceLifecycle(changeID string, to ChangeState, actor, reason string, now time.Time) (Change, error) {
+	return s.updateLifecycle(changeID, now, func(lifecycle *ChangeLifecycle) error {
+		return lifecycle.Advance(to, actor, reason, now)
+	})
+}
+
+// ReopenLifecycle reopens a reopenable terminal change as an audited operator
+// action.
+func (s *ChangeStore) ReopenLifecycle(changeID, actor, reason string, now time.Time) (Change, error) {
+	return s.updateLifecycle(changeID, now, func(lifecycle *ChangeLifecycle) error {
+		return lifecycle.Reopen(actor, reason, now)
+	})
+}
+
+// SupersedeLifecycle marks a terminal change as replaced by a newer change and
+// invalidates its pending approvals.
+func (s *ChangeStore) SupersedeLifecycle(changeID, supersededBy, revision, actor, reason string, now time.Time) (Change, error) {
+	return s.updateLifecycle(changeID, now, func(lifecycle *ChangeLifecycle) error {
+		return lifecycle.Supersede(supersededBy, revision, actor, reason, now)
+	})
+}
+
+// updateLifecycle is the shared read/modify/write for lifecycle transitions.
+func (s *ChangeStore) updateLifecycle(changeID string, now time.Time, apply func(*ChangeLifecycle) error) (Change, error) {
+	unlock, err := s.lockChange(changeID)
+	if err != nil {
+		return Change{}, err
+	}
+	defer unlock()
+	change, err := s.Load(changeID)
+	if err != nil {
+		return Change{}, err
+	}
+	if !change.HasLifecycle() {
+		return Change{}, fmt.Errorf("change store: change %s has no lifecycle record", changeID)
+	}
+	if err := apply(change.Lifecycle); err != nil {
+		return Change{}, err
+	}
+	change.UpdatedAt = now.UTC()
+	if err := s.save(change); err != nil {
+		return Change{}, err
+	}
+	return change, nil
 }
 
 // totals is the aggregate pair recomputed across activations.

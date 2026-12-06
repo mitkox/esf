@@ -760,7 +760,7 @@ func (s *Server) handleChanges(response http.ResponseWriter, request *http.Reque
 	repositoryCounts := map[string]int{}
 	scopeCounts := map[string]int{}
 	for _, record := range base {
-		statusCounts[string(record.Change.Status)]++
+		statusCounts[string(record.Change.EffectiveState())]++
 		if record.Change.Repository != "" {
 			repositoryCounts[record.Change.Repository]++
 		}
@@ -776,7 +776,7 @@ func (s *Server) handleChanges(response http.ResponseWriter, request *http.Reque
 
 	filtered := make([]*changeRecord, 0, len(base))
 	for _, record := range base {
-		if len(statuses) > 0 && !containsValue(statuses, string(record.Change.Status)) {
+		if len(statuses) > 0 && !containsValue(statuses, string(record.Change.EffectiveState())) {
 			continue
 		}
 		if repository != "" && record.Change.Repository != repository {
@@ -847,7 +847,7 @@ func (s *Server) handleChangeDetail(response http.ResponseWriter, request *http.
 	}
 	review := ReviewContext{
 		GlobalEnabled: s.cfg.Factory.Review.Enabled,
-		Pending:       change.Status == factory.ChangeInReview || pausedRunID != "",
+		Pending:       changeAwaitsLegacyReview(change) || pausedRunID != "",
 		Actionable:    pausedRunID != "",
 	}
 	if review.Actionable {
@@ -903,7 +903,7 @@ func (s *Server) handleReviews(response http.ResponseWriter, request *http.Reque
 	pendingReview := 0
 	for _, record := range changes {
 		change := record.Change
-		if change.Status != factory.ChangeInReview {
+		if !changeAwaitsLegacyReview(change) {
 			continue
 		}
 		pendingReview++
@@ -1018,14 +1018,14 @@ func (s *Server) handleSearch(response http.ResponseWriter, request *http.Reques
 	}
 	for _, record := range orderedChanges {
 		change := record.Change
-		fields := []string{change.ChangeID, change.Repository, change.Scope, change.Task, string(change.Status), change.LastRunID}
+		fields := []string{change.ChangeID, change.Repository, change.Scope, change.Task, string(change.EffectiveState()), change.LastRunID}
 		score := searchScore(lower, fields)
 		if score == 0 {
 			continue
 		}
 		scoredResults = append(scoredResults, scored{score: score, result: SearchResult{
-			Kind: "change", ID: change.ChangeID, Title: change.ChangeID, Status: string(change.Status),
-			Subtitle: strings.TrimSpace(strings.Join(nonEmpty(change.Repository, change.Scope, string(change.Status)), " · ")),
+			Kind: "change", ID: change.ChangeID, Title: change.ChangeID, Status: string(change.EffectiveState()),
+			Subtitle: strings.TrimSpace(strings.Join(nonEmpty(change.Repository, change.Scope, string(change.EffectiveState())), " · ")),
 			Href:     detailHref("#/changes/", change.ChangeID),
 		}})
 	}
@@ -1192,7 +1192,7 @@ func changeMatchesQuery(record *changeRecord, query string) bool {
 	change := record.Change
 	return containsInsensitive(query,
 		change.ChangeID, change.Repository, change.Scope, change.Task,
-		string(change.Status), change.LastRunID,
+		string(change.EffectiveState()), change.LastRunID,
 	)
 }
 

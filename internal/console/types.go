@@ -260,25 +260,51 @@ type ActivationSummary struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// LifecycleSummary is the console projection of a change's authoritative
+// lifecycle record. A legacy change has none; its status is the legacy
+// run-derived value.
+type LifecycleSummary struct {
+	State              string     `json:"state"`
+	Stage              string     `json:"stage"`
+	Known              bool       `json:"known"`
+	Terminal           bool       `json:"terminal"`
+	Reopenable         bool       `json:"reopenable"`
+	WorkType           string     `json:"work_type,omitempty"`
+	RiskTier           string     `json:"risk_tier,omitempty"`
+	Sponsor            string     `json:"sponsor,omitempty"`
+	SourceKind         string     `json:"source_kind,omitempty"`
+	SourceID           string     `json:"source_id,omitempty"`
+	SupersededBy       string     `json:"superseded_by,omitempty"`
+	SupersededRevision string     `json:"superseded_revision,omitempty"`
+	UpdatedAt          *time.Time `json:"updated_at,omitempty"`
+}
+
 // ChangeSummary is the durable work item projection.
 type ChangeSummary struct {
-	ChangeID          string              `json:"change_id"`
-	Scope             string              `json:"scope,omitempty"`
-	Repository        string              `json:"repository"`
-	RequestedRevision string              `json:"requested_revision"`
-	TaskPreview       string              `json:"task_preview"`
-	TaskHash          string              `json:"task_hash"`
-	Status            string              `json:"status"`
-	Attempts          int                 `json:"attempts"`
-	TotalCostUSD      float64             `json:"total_cost_usd"`
-	TotalTokens       int64               `json:"total_tokens"`
-	LastRunID         string              `json:"last_run_id,omitempty"`
-	LastResult        string              `json:"last_result,omitempty"`
-	CreatedAt         time.Time           `json:"created_at"`
-	UpdatedAt         time.Time           `json:"updated_at"`
-	ReworkNote        string              `json:"rework_note,omitempty"`
-	Activations       []ActivationSummary `json:"activations"`
-	HasEvidence       bool                `json:"has_evidence"`
+	ChangeID          string `json:"change_id"`
+	Scope             string `json:"scope,omitempty"`
+	Repository        string `json:"repository"`
+	RequestedRevision string `json:"requested_revision"`
+	TaskPreview       string `json:"task_preview"`
+	TaskHash          string `json:"task_hash"`
+	// Status is the state to display: the lifecycle state when the change has a
+	// lifecycle record, otherwise the legacy run-derived status.
+	Status string `json:"status"`
+	// LegacyStatus preserves the run-derived status for a lifecycle change so
+	// an auditor can tell the two records apart. It is omitted for legacy-only
+	// changes, where Status already is that value.
+	LegacyStatus string              `json:"legacy_status,omitempty"`
+	Lifecycle    *LifecycleSummary   `json:"lifecycle,omitempty"`
+	Attempts     int                 `json:"attempts"`
+	TotalCostUSD float64             `json:"total_cost_usd"`
+	TotalTokens  int64               `json:"total_tokens"`
+	LastRunID    string              `json:"last_run_id,omitempty"`
+	LastResult   string              `json:"last_result,omitempty"`
+	CreatedAt    time.Time           `json:"created_at"`
+	UpdatedAt    time.Time           `json:"updated_at"`
+	ReworkNote   string              `json:"rework_note,omitempty"`
+	Activations  []ActivationSummary `json:"activations"`
+	HasEvidence  bool                `json:"has_evidence"`
 }
 
 // ReviewContext tells the change detail page whether a human gate applies.

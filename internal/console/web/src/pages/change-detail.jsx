@@ -134,8 +134,10 @@ export function ChangeDetailPage({ changeID }) {
         key: "status",
         label: "Status",
         value: <StatusPill kind="change" state={change.status} />,
-        sub: "durable lifecycle",
-        hint: "Durable change status from the change artifact. Review decisions never mutate it from the console.",
+        sub: change.lifecycle ? `legacy ${change.legacy_status}` : "run-derived status",
+        hint: change.lifecycle
+          ? "Authoritative lifecycle state from the change artifact; the legacy run-derived status is shown beside it. Review decisions never mutate either from the console."
+          : "Durable legacy change status from the change artifact. Review decisions never mutate it from the console.",
       },
       {
         key: "attempts",

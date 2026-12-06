@@ -184,34 +184,89 @@ export function runStateTone(state) {
   }
 }
 
+// Change status covers both the legacy run-derived states (OPEN, IN_REVIEW,
+// DONE) and the authoritative lifecycle states. Every label is explicit so a
+// lifecycle change can never be rendered with a legacy label, and an unknown
+// state from a newer factory is shown by name instead of being hidden.
+const CHANGE_STATUS_LABELS = {
+  // Legacy run-derived states.
+  OPEN: "In progress",
+  IN_REVIEW: "In review",
+  DONE: "Approved",
+  // Pre-activation.
+  INTAKE: "Intake",
+  TRIAGED: "Triaged",
+  SPEC_REVIEW: "Spec review",
+  READY: "Ready",
+  // Active and reconciling.
+  IMPLEMENTING: "Implementing",
+  VERIFYING: "Verifying",
+  REVIEW: "Review",
+  MERGE_READY: "Merge ready",
+  MERGING: "Merging",
+  MERGED: "Merged",
+  DEPLOYING: "Deploying",
+  POST_DEPLOY_VERIFY: "Post-deploy verification",
+  RECONCILING: "Reconciling",
+  // Successful terminal.
+  DEPLOYED: "Deployed",
+  MERGED_NO_DEPLOY: "Merged, no deploy",
+  ROLLED_BACK: "Rolled back",
+  // Recovery terminal.
+  ROLLBACK_FAILED: "Rollback failed",
+  VERIFICATION_FAILED: "Verification failed",
+  NEEDS_HUMAN: "Needs a human",
+  BLOCKED: "Blocked",
+  REJECTED: "Rejected",
+  APPROVAL_EXPIRED: "Approval expired",
+  SUPERSEDED: "Superseded",
+  ABANDONED: "Abandoned",
+  CANCELLED: "Cancelled",
+  FAILED: "Failed",
+};
+
+const CHANGE_STATUS_TONES = {
+  OPEN: "info",
+  IN_REVIEW: "warning",
+  DONE: "success",
+  ABANDONED: "muted",
+  INTAKE: "info",
+  TRIAGED: "info",
+  SPEC_REVIEW: "info",
+  READY: "info",
+  IMPLEMENTING: "info",
+  VERIFYING: "info",
+  REVIEW: "warning",
+  MERGE_READY: "warning",
+  MERGING: "info",
+  MERGED: "info",
+  DEPLOYING: "info",
+  POST_DEPLOY_VERIFY: "info",
+  RECONCILING: "warning",
+  DEPLOYED: "success",
+  MERGED_NO_DEPLOY: "success",
+  ROLLED_BACK: "warning",
+  ROLLBACK_FAILED: "danger",
+  VERIFICATION_FAILED: "danger",
+  NEEDS_HUMAN: "warning",
+  BLOCKED: "warning",
+  REJECTED: "danger",
+  APPROVAL_EXPIRED: "warning",
+  SUPERSEDED: "muted",
+  CANCELLED: "muted",
+  FAILED: "danger",
+};
+
+function upperStatus(status) {
+  return String(status || "").toUpperCase();
+}
+
 export function changeStatusLabel(status) {
-  switch (status) {
-    case "OPEN":
-      return "In progress";
-    case "IN_REVIEW":
-      return "In review";
-    case "DONE":
-      return "Approved";
-    case "ABANDONED":
-      return "Abandoned";
-    default:
-      return titleCase(status || "Unknown");
-  }
+  return CHANGE_STATUS_LABELS[upperStatus(status)] || titleCase(status || "Unknown");
 }
 
 export function changeStatusTone(status) {
-  switch (status) {
-    case "DONE":
-      return "success";
-    case "IN_REVIEW":
-      return "warning";
-    case "OPEN":
-      return "info";
-    case "ABANDONED":
-      return "muted";
-    default:
-      return "muted";
-  }
+  return CHANGE_STATUS_TONES[upperStatus(status)] || "muted";
 }
 
 export function cleanupTone(cleanup) {

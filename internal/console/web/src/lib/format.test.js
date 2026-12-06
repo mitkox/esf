@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  changeStatusLabel,
+  changeStatusTone,
   cleanupTone,
   formatBytes,
   formatDateTime,
@@ -22,6 +24,23 @@ import {
   truncate,
   windowLabel,
 } from "./format.js";
+
+test("change status labels cover legacy and lifecycle states", () => {
+  assert.equal(changeStatusLabel("DONE"), "Approved");
+  assert.equal(changeStatusLabel("IN_REVIEW"), "In review");
+  assert.equal(changeStatusLabel("INTAKE"), "Intake");
+  assert.equal(changeStatusLabel("READY"), "Ready");
+  assert.equal(changeStatusLabel("POST_DEPLOY_VERIFY"), "Post-deploy verification");
+  assert.equal(changeStatusLabel("DEPLOYED"), "Deployed");
+  assert.equal(changeStatusLabel("MERGED_NO_DEPLOY"), "Merged, no deploy");
+  assert.equal(changeStatusLabel("ROLLBACK_FAILED"), "Rollback failed");
+  assert.equal(changeStatusLabel("AWAITING_QUORUM"), "AWAITING QUORUM");
+  assert.equal(changeStatusTone("DONE"), "success");
+  assert.equal(changeStatusTone("REVIEW"), "warning");
+  assert.equal(changeStatusTone("DEPLOYED"), "success");
+  assert.equal(changeStatusTone("ROLLBACK_FAILED"), "danger");
+  assert.equal(changeStatusTone("CANCELLED"), "muted");
+});
 
 test("formatNumber uses separators and compact notation", () => {
   assert.equal(formatNumber(1234567), "1,234,567");

@@ -93,8 +93,8 @@ rebuilds the SPA from source and verifies the checked-in output is current.
 | Overview | Is the factory healthy, fast and safe right now? | All manifests in the window, `changes/`, live Temporal/Cube status, configuration posture |
 | Dispatch | What exact run request would I submit, and what happens next? | Loaded operator catalog and recent run evidence; generates a CLI command, never submits |
 | Runs | What happened, and why? | `runs/<id>/run.json`, conditions, verification result, patch, hardening, audit |
-| Changes | What work is in flight across attempts? | `changes/<id>.json` plus each activation's manifest |
-| Reviews | What needs a human decision? | Changes in `IN_REVIEW`, paused live workflows, per-run preview links |
+| Changes | What work is in flight across attempts? | `changes/<id>.json` (legacy status plus the authoritative lifecycle record when present) plus each activation's manifest |
+| Reviews | What needs a human decision? | Legacy changes in `IN_REVIEW`, paused live workflows, per-run preview links. Lifecycle changes report their own state and are not counted as legacy reviews. |
 | Security | Did any run step outside its boundary? | Per-run hardening evidence aggregated across the window |
 | Operations | Are sandboxes, budgets, harnesses and infrastructure in order? | Cleanup evidence, live Cube inventory, configuration, TCP probes |
 | Settings | What policy is this factory running? | Redacted `factory.toml` catalog |
@@ -102,6 +102,33 @@ rebuilds the SPA from source and verifies the checked-in output is current.
 Missing evidence is always shown as **not measured / not reported**, never as a
 zero or a pass. For example, a harness that reports no token usage contributes
 nothing to the token KPI, and the card says so.
+
+## Change lifecycle states
+
+A change that carries a lifecycle record is shown with its lifecycle state, not
+its run-derived legacy status. The API keeps both: `status` is the state to
+display (the lifecycle state when present), and `legacy_status` carries the
+run-derived value so an auditor can tell the two records apart. A legacy-only
+change has no lifecycle block and its `status` is unchanged.
+
+The console label map covers the pre-activation states (`INTAKE`, `TRIAGED`,
+`SPEC_REVIEW`, `READY`), the active states (`IMPLEMENTING`, `VERIFYING`,
+`REVIEW`, `MERGE_READY`, `MERGING`, `MERGED`, `DEPLOYING`,
+`POST_DEPLOY_VERIFY`), `RECONCILING`, the successful terminals (`DEPLOYED`,
+`MERGED_NO_DEPLOY`, `ROLLED_BACK`) and every recovery terminal
+(`ROLLBACK_FAILED`, `VERIFICATION_FAILED`, `NEEDS_HUMAN`, `BLOCKED`,
+`REJECTED`, `APPROVAL_EXPIRED`, `SUPERSEDED`, `ABANDONED`, `CANCELLED`,
+`FAILED`). A lifecycle state written by a newer binary is displayed by name and
+marked unknown; it is never hidden behind `IN_REVIEW` or `DONE`.
+
+The change portfolio offers a filter for every status value the API reports, so
+a new lifecycle state does not require a console change. The stat strip groups
+the values as awaiting decision, in progress, completed and stopped.
+
+The review queue remains the legacy durable-review view. A lifecycle change may
+still have a run-derived `IN_REVIEW` status from its activation, but the
+overview review count and attention panel exclude it: its lifecycle state is the
+authority, and it appears on the change pages.
 
 ## Data refresh and scale
 
@@ -265,7 +292,7 @@ WantedBy=default.target
 | "Live orchestration unavailable" | Temporal unreachable or TLS/mTLS misconfigured | Fix Temporal connectivity, or run with `--live=false` |
 | "Not reported" cost/tokens | The harness did not report usage | Expected for conformance and some harnesses; never estimated |
 | Run opens with a "live orchestration state" banner | The workflow is still executing | The durable manifest appears when the run finishes |
-| Review list is very large | The deployment accumulated `IN_REVIEW` changes; the queue is intentionally not windowed | Page through the queue and clear decisions in the CLI |
+| Review list is very large | The deployment accumulated legacy `IN_REVIEW` changes; the queue is intentionally not windowed | Page through the queue and clear decisions in the CLI. Lifecycle approvals are not in this queue. |
 | Console refuses to start with a TLS error | Certificate expired/not-yet-valid, mismatched key, or world-readable key | Check `openssl x509 -enddate`, key permissions (`chmod 600`), and that both flags are supplied |
 | `429 Too Many Requests` | More than 10 failed bearer attempts from one client in 5 minutes | Wait one minute, or fix the token; the block is per client and temporary |
 

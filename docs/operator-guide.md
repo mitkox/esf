@@ -156,6 +156,40 @@ With `--change`, rework activations accumulate lineage and spend:
 ./bin/factory run --change <id> --parent-run <reviewed-run-id> ...   # rework
 ```
 
+#### Change lifecycle
+
+A change may exist before its first run. Intake, triage and spec review happen
+before implementation, so the durable change can be stored with no activations
+while its lifecycle is in a pre-activation state. An active or terminal state
+with no activation is still refused: that would claim work that never ran.
+
+The lifecycle record is authoritative for a change that has one. The legacy
+`status` field remains the value derived from the latest run manifest, and
+`DONE` keeps its original meaning — a human approved the patch. `DONE` is not a
+lifecycle completion state.
+
+| Class | States |
+| --- | --- |
+| Pre-activation | `INTAKE`, `TRIAGED`, `SPEC_REVIEW`, `READY` |
+| Active | `IMPLEMENTING`, `VERIFYING`, `REVIEW`, `MERGE_READY`, `MERGING`, `MERGED`, `DEPLOYING`, `POST_DEPLOY_VERIFY` |
+| Reconciling | `RECONCILING` |
+| Successful terminal | `DEPLOYED`, `MERGED_NO_DEPLOY`, `ROLLED_BACK` |
+| Recovery terminal | `ROLLBACK_FAILED`, `VERIFICATION_FAILED`, `NEEDS_HUMAN`, `BLOCKED`, `REJECTED`, `APPROVAL_EXPIRED`, `SUPERSEDED`, `ABANDONED`, `CANCELLED`, `FAILED` |
+
+Terminal states do not move through the normal transition table. Reopening a
+terminal change returns it to `READY`; superseding it records the replacement
+change and revision and invalidates any approval that is still pending. Both
+are audited operator actions: they require an actor and a reason, preserve the
+prior state and reason, and append to the change's transition history. A
+`SUPERSEDED` change is not reopenable; the superseding change is the live
+record.
+
+`factory get changes --json` and `factory describe change --json` include the
+lifecycle record when present. The text output and every consumer that predates
+the lifecycle keep reading the run-derived `status`. Lifecycle-disabled
+operation is unchanged: `factory run`, `apply`, review timeout and legacy
+`DONE` keep their existing semantics.
+
 ### Operator access to a live sandbox
 
 `factory attach` and `factory preview` are **default closed**. Enable them with

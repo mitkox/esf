@@ -109,7 +109,7 @@ func (s *Server) overviewKPIs(windowRuns, previousRuns []*runRecord, changes []*
 	var oldestWait time.Duration
 	now := s.now()
 	for _, record := range changes {
-		if record.Change.Status != factory.ChangeInReview {
+		if !changeAwaitsLegacyReview(record.Change) {
 			continue
 		}
 		pending++
@@ -118,7 +118,10 @@ func (s *Server) overviewKPIs(windowRuns, previousRuns []*runRecord, changes []*
 			oldestWait = wait
 		}
 	}
-	kpis.Reviews = ReviewsKPI{Value: pending, OldestWaitMS: millis(oldestWait), PausedLive: pausedLive, Note: "All retained changes · not filtered by the window"}
+	kpis.Reviews = ReviewsKPI{
+		Value: pending, OldestWaitMS: millis(oldestWait), PausedLive: pausedLive,
+		Note: "Legacy durable review records and paused live gates · not filtered by the window",
+	}
 	if live.UnknownRuns > 0 {
 		kpis.Reviews.Note += fmt.Sprintf("; %d live run state(s) unknown, additional gates may be waiting", live.UnknownRuns)
 	}
@@ -506,7 +509,7 @@ func (s *Server) buildHealth(info IndexInfo, live liveSnapshot, probes []Probe, 
 
 	pendingReviews := 0
 	for _, change := range changes {
-		if change.Change.Status == factory.ChangeInReview {
+		if changeAwaitsLegacyReview(change.Change) {
 			pendingReviews++
 		}
 	}
@@ -624,7 +627,7 @@ func (s *Server) buildAttention(windowRuns []*runRecord, changes []*changeRecord
 	}
 
 	for _, record := range changes {
-		if record.Change.Status != factory.ChangeInReview {
+		if !changeAwaitsLegacyReview(record.Change) {
 			continue
 		}
 		change := record.Change

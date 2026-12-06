@@ -231,6 +231,15 @@ func summarizeChange(change factory.Change) ChangeSummary {
 	for _, activation := range change.Activations {
 		activations = append(activations, summarizeActivation(activation))
 	}
+	status := string(change.EffectiveState())
+	legacyStatus := ""
+	var lifecycle *LifecycleSummary
+	if change.HasLifecycle() {
+		// The lifecycle is authoritative; the run-derived status is kept beside
+		// it so a reader can tell DONE-the-human-approval from a lifecycle state.
+		legacyStatus = string(change.Status)
+		lifecycle = summarizeLifecycle(change.Lifecycle)
+	}
 	return ChangeSummary{
 		ChangeID:          change.ChangeID,
 		Scope:             change.Scope,
@@ -238,7 +247,9 @@ func summarizeChange(change factory.Change) ChangeSummary {
 		RequestedRevision: change.RequestedRevision,
 		TaskPreview:       taskPreview,
 		TaskHash:          change.TaskHash,
-		Status:            string(change.Status),
+		Status:            status,
+		LegacyStatus:      legacyStatus,
+		Lifecycle:         lifecycle,
 		Attempts:          change.Attempts,
 		TotalCostUSD:      change.TotalCostUSD,
 		TotalTokens:       change.TotalTokens,
@@ -249,6 +260,46 @@ func summarizeChange(change factory.Change) ChangeSummary {
 		ReworkNote:        reworkNote,
 		Activations:       activations,
 	}
+}
+
+// summarizeLifecycle projects the authoritative record for the read-only
+// console. Unknown states are reported as unknown, never omitted.
+func summarizeLifecycle(lifecycle *factory.ChangeLifecycle) *LifecycleSummary {
+	if lifecycle == nil {
+		return nil
+	}
+	summary := &LifecycleSummary{
+		State:              string(lifecycle.State),
+		Stage:              string(lifecycle.State.Stage()),
+		Known:              lifecycle.State.Valid(),
+		Terminal:           lifecycle.State.Terminal(),
+		Reopenable:         lifecycle.State.Reopenable(),
+		WorkType:           lifecycle.WorkType,
+		RiskTier:           lifecycle.RiskTier,
+		Sponsor:            lifecycle.Sponsor,
+		SupersededBy:       lifecycle.SupersededBy,
+		SupersededRevision: lifecycle.SupersededRevision,
+	}
+	if lifecycle.Source != nil {
+		summary.SourceKind = lifecycle.Source.Kind
+		summary.SourceID = lifecycle.Source.ID
+	}
+	if !lifecycle.UpdatedAt.IsZero() {
+		updated := lifecycle.UpdatedAt.UTC()
+		summary.UpdatedAt = &updated
+	}
+	return summary
+}
+
+// changeAwaitsLegacyReview reports whether a change belongs in the durable
+// run-review queue. That queue is a pre-lifecycle concept: a lifecycle change
+// may have a run-derived IN_REVIEW status, but its lifecycle state is the
+// authority and the lifecycle queue is not this one.
+func changeAwaitsLegacyReview(change factory.Change) bool {
+	if change.HasLifecycle() {
+		return false
+	}
+	return change.Status == factory.ChangeInReview
 }
 
 // ── Actions (copyable CLI commands) ─────────────────────────────────────────
