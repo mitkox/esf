@@ -3,24 +3,24 @@
   "contract_version": "esf/pi/v1",
   "support_status": "candidate; build and unit tests passed in Cube; provider qualification pending",
   "pi_durable": {
-    "version": "1.6.1",
+    "version": "1.8.0",
     "license": "MIT",
-    "git_commit": "ef4a1cfcca62b77ad3558337ff3e1c7f6beeadfe",
+    "git_commit": "867444aa64f64a5dd69efe74a620530fa5fd37ea",
     "minimum_node": "22.19.0"
   },
   "runner": {
     "path": "/opt/esf/agents/pi-runner.mjs",
-    "sha256": "2e19e629f068b27ab46240e4ffe5f7de8fe026217fa1b5445f85f4bd290abefb"
+    "sha256": "4cdea4e5faef7af2081d502e5a0e4cd969c86520a10a3e6e06029c52dd6aa8e7"
   },
   "runtime": {
     "path": "/opt/esf/agents/node",
-    "version": "26.13.1",
+    "version": "26.14.0",
     "license": "MIT",
-    "image": "docker.io/library/node@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5",
-    "sha256": "d931c649850ffa7155b8ceffb400dc916ef325866e509cc52ae36e33e8fbb9a9"
+    "image": "docker.io/library/node@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a",
+    "sha256": "60d8c15fd5297c82b93afb606a1031a05abff9d2b7d00dc7db1a280198a774bb"
   },
-  "package_lock_sha256": "8bd9de49fae00173216f169c22c2e24c7d856542ae3e904f5a6718b8ab802fba",
-  "model_catalog_sha256": "a242d1cba9e54d0d3c69ae35f586452fc9c60959cb2b83e00fe7accda4020388",
-  "third_party_notices_sha256": "328883830f2103daddd1aae737ad4c0af6586a8066c2a7fe74c98726bf153480",
-  "qualification": "Pi 1.6.1 is a patch line over the 1.5 engine contract; the watch-based audit adapter, durable retry budget and usage accounting are unchanged and the 17-runner regression suite passes with --test-concurrency=1 in Cube. Host-side parallel runs are timing-sensitive for pi 1.5.0 and 1.6.1 alike."
+  "package_lock_sha256": "ead0eebd6d480d46fd6cd567d27b82a9f57f301138f76ae12625fd7d17e0d14a",
+  "model_catalog_sha256": "5ce8914ad65bfba2b0a86220be812af23309c9fda0f7237178fdb815703355cf",
+  "third_party_notices_sha256": "c705fedfc23c30674cb2e2da64196cfc65765f8ea6e13890988fee6d1b9be118",
+  "qualification": "Pi 1.8.0 keeps the 1.5 engine contract; the watch-based audit adapter, durable retry budget and usage accounting are unchanged and the 17-runner regression suite passes with --test-concurrency=1. The bundled ws dependency is pinned to 8.23.1 by a root override so the audit graph reports zero high findings."
 }

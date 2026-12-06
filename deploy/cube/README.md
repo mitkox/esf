@@ -3,9 +3,9 @@
 The opt-in Pi v1 candidate uses `Dockerfile.pi-v1` and a separate candidate
 inventory. See [Pi installation and qualification](../../docs/harness-pi.md).
 
-`Dockerfile` builds the Linux/amd64 ESF v1.0.0-rc.1 template from a pinned
+`Dockerfile` builds the Linux/amd64 ESF v1.0.0-rc.3 template from a pinned
 CubeSandbox base (`cubesandbox-base` 2026.16). It includes Git, CA certificates,
-Python, the command-output limiter tools, OpenCode 2.4.2, and Unreal 0.3.1.
+Python, the command-output limiter tools, OpenCode 2.4.5, and Unreal 0.3.1.
 The Docker build verifies the portable glibc x64-baseline OpenCode package and
 every executable digest against the release inventory. Provider credentials
 are absent from the image; CubeEgress injects them at runtime.
@@ -21,8 +21,14 @@ modify the rest of the vendor layer. Provenance:
 
 | Payload | Upstream source | Rebuilt with |
 | --- | --- | --- |
-| `envd` | `github.com/e2b-dev/infra` tag `2026.16`, commit `b8ca332f…` | Go 1.27.4, `CGO_ENABLED=0` |
+| `envd` | `github.com/e2b-dev/runtime` tag `2026.30`, commit `f32ee8a2…` | Go 1.27.4, `CGO_ENABLED=0` |
 | `unreal-agent-runner` | `github.com/unreallabsai/unreal-agent` tag `v0.3.1`, commit `55747f5f…` | Go 1.27.4, `CGO_ENABLED=0` |
+
+The `2026.30` source tree carries a `go.work` file, so the `envd` stage builds
+its module with `GOWORK=off`. `envd` is rebuilt with `golang.org/x/crypto
+v0.60.0` and the matching `x/mod`, `x/net`, `x/sync`, `x/sys`, `x/text` and
+`x/tools` pins; the older upstream `x/crypto v0.54.0` trails the patched SSH
+advisories.
 
 The upstream Unreal release archive/binary pins remain authoritative for the
 operator install path (`scripts/install-agents.sh`); the template payload uses

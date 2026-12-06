@@ -1,7 +1,7 @@
 # Extend an operator-selected, digest-pinned ESF template; historical templates
 # and release inventories retain their original contents.
 ARG ESF_TEMPLATE_BASE
-ARG NODE_BASE=docker.io/library/node@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5
+ARG NODE_BASE=docker.io/library/node@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a
 FROM ${NODE_BASE} AS node-runtime
 FROM ${ESF_TEMPLATE_BASE} AS pi-template-v1
 COPY --from=node-runtime /usr/local/bin/node /opt/esf/agents/node
@@ -10,7 +10,7 @@ COPY agents/pi/inventory.json /opt/esf/pi-inventory.json
 COPY agents/pi/dist/THIRD_PARTY_NOTICES.txt /opt/esf/pi-third-party-notices.txt
 RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 && rm -rf /var/lib/apt/lists/* && \
     chmod 0755 /opt/esf/agents/node && \
-    echo 'd931c649850ffa7155b8ceffb400dc916ef325866e509cc52ae36e33e8fbb9a9  /opt/esf/agents/node' | sha256sum -c - && \
-    echo '2e19e629f068b27ab46240e4ffe5f7de8fe026217fa1b5445f85f4bd290abefb  /opt/esf/agents/pi-runner.mjs' | sha256sum -c -
+    echo '60d8c15fd5297c82b93afb606a1031a05abff9d2b7d00dc7db1a280198a774bb  /opt/esf/agents/node' | sha256sum -c - && \
+    echo '4cdea4e5faef7af2081d502e5a0e4cd969c86520a10a3e6e06029c52dd6aa8e7  /opt/esf/agents/pi-runner.mjs' | sha256sum -c -
 LABEL org.opencontainers.image.title="ESF Pi template v1 candidate" \
-      io.esf.pi.contract="esf/pi/v1" io.esf.pi.durable.version="1.6.1"
+      io.esf.pi.contract="esf/pi/v1" io.esf.pi.durable.version="1.8.0"
