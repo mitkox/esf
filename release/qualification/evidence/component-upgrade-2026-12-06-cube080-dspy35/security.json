@@ -49,16 +49,17 @@
         "critical": 0
       },
       "runtime": {
-        "image_id": "sha256:9bd93f9154d9e50af5ce4b67e13e9a6fd085bfd3c633ceee46ea99c2d40f1b77",
+        "image_id": "sha256:43d932ccabd1d92e684debc3fed4f8ec95d24b4fc189f6a260485d02d28ab584",
         "high": 0,
         "critical": 0
       },
       "intake": {
-        "image_id": "sha256:c5fe0bbc84da9b2ee792b08a19913adb5a56e1ef36d2c12a2a464a73e757d681",
+        "image_id": "sha256:ea64ae716bc0fed902bc48a4d29f8d736fba28c7e17d1e5e4b34108c55ffd880",
         "high": 0,
         "critical": 0
       }
-    }
+    },
+    "image_build_commit": "e19a73cf5d8689cd9535f08f756235c9b0aab771"
   },
   "source_secret_scan": {
     "tool": "gitleaks 8.30.1",

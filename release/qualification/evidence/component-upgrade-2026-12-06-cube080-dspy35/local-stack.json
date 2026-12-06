@@ -74,6 +74,8 @@
       "conformance_run": "run-f5ec25b7651339036c2554d1",
       "model_run": "run-919718eec41447f7fefa2b51",
       "model": "opencode-go/deepseek-v4.1-flash"
-    }
+    },
+    "log": "runtime-validation.txt",
+    "image_build_commit": "e19a73cf5d8689cd9535f08f756235c9b0aab771"
   }
 }

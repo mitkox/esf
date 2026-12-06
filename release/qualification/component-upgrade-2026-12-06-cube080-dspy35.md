@@ -83,7 +83,8 @@ filesystem mounted. The same procedure is documented in
   secret scan and zero remaining owned sandboxes.
 - `factory doctor`, `factory agents verify` (six agents plus the Pi runtime
   self-check) and `make cube-smoke` (node v26.14.0, zero leaks) pass on
-  `tpl-fadb0b212ff64bfd8356c215`.
+  `tpl-fadb0b212ff64bfd8356c215`; the command output and zero-sandbox state
+  are retained in `runtime-validation.txt`.
 - Conformance acceptance: `PHASE 1 ACCEPTANCE TEST: PASSED`
   (`run-f5ec25b7651339036c2554d1`), verified patch, clean behavior scan,
   zero leaks.
@@ -104,6 +105,7 @@ filesystem mounted. The same procedure is documented in
 - AI-assisted source security is still incomplete (`/opt/esf/agents` absent);
   deterministic scanning does not replace it.
 - The runtime and intake images are local builds; per-image publication remains
-  a manual workflow.
+  a manual workflow. Both were rebuilt and rescanned at commit `e19a73cf`
+  (runtime `43d932cc…`, intake `ea64ae71…`) with zero HIGH/CRITICAL findings.
 - No release tag was created for this change. It lands through the candidate PR
   and does not move the distribution version.
