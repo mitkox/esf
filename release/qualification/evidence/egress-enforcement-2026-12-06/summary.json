@@ -1,32 +1,35 @@
 {
   "schema": "esf-egress-enforcement/v1",
-  "candidate_commit": "364b76fcc070f9ca164728dda43df079f3b5f3d8",
-  "git_tree_sha": "df73be731c2851cddeb52409b9a25555d956cb52",
+  "candidate_commit": "671d98f20f1ea069af8ffea0ad664978f48e45ce",
+  "git_tree_sha": "bf30383568ab1274b192b905bc12933dd77e3747",
   "fixes": [
     "snake_case allow_internet_access alias on every denied create",
     "policy-driven UpdateNetwork for every default-deny egress policy",
-    "fail closed when a deny policy cannot be applied and the probe is disabled",
+    "remote repository + closed create policy rejected before sandbox creation",
     "stable host wrapper path with an idempotent configure/check script",
-    "factory doctor egress preflight"
+    "factory doctor egress preflight using systemd LoadState and no false [ok]"
   ],
   "live": {
     "netprobe": {
       "verdict": "NETPROBE OK",
-      "denied_scenario_internet": false,
-      "denied_scenario_host": true
+      "denied_create_internet": false,
+      "runtime_update_internet": false,
+      "host_reachable": true
     },
     "closed_policy_run": {
       "factory_result": "SUCCEEDED",
       "egress": "closed (internet=denied)",
-      "cleanup_remaining": 0
+      "cleanup_remaining": 0,
+      "worker_log": "closed-policy-worker.txt"
     },
-    "host_check": "CubeEgress check PASSED",
-    "doctor": "Cube egress ok"
+    "host_check": "CubeEgress check PASSED; doctor warns legacy wrapper, no [ok]",
+    "apply_on_live_host": "not run (root-only); validated in a disposable test root"
   },
   "artifacts": {
-    "closed-policy-run.log": "07095d11579188dfe1eb5b9a80f0a0b08612369ac92379ddc11ba00cb3abf173",
-    "host-check.txt": "0ffc0b4ba81d7709627ecf6a996b5ecd52cf787f5dbd4ccb136a8f7f0644f02a",
-    "netprobe.log": "7219345e1ae11c6a8b41f4d86171b16ee196ece8b2d1892321f8b6bfeb4c4223",
-    "tests.txt": "1bdab94c8bf45b329fe94f2196a9fb17bcb9423f53d9e39b9c62a45d07b475f7"
+    "closed-policy-run.log": "967bc33c950faeb7a4a2c2a48df7e986ab3ae35348afc0ad372398e1f31ae9f5",
+    "closed-policy-worker.txt": "5b759c71eb6bc7fd6fff9ad9f4661bba17986b1a51d9094446c1ca8bd1d74653",
+    "host-check.txt": "8ca33a4e9129ec87c4c373f221f5e6033cfabfccb470e5907ca58a238867e8a1",
+    "netprobe.log": "4c73bfd957307aad0a47bb0c86b30dd80346328f3ef1061da9a9111d26bc91cf",
+    "tests.txt": "1ec2f73d382ec69f096912e840004edb3976cb23df13921e2db3afa18fcce4b1"
   }
 }

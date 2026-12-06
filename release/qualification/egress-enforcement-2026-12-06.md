@@ -6,8 +6,8 @@ factory applied runtime egress policy only to `cube_egress` harnesses. This
 record covers the two defects, the host-side upgrade regression that preceded
 them, and the evidence for the fix.
 
-- **Code candidate:** `364b76fcc070f9ca164728dda43df079f3b5f3d8`, tree
-  `df73be731c2851cddeb52409b9a25555d956cb52`.
+- **Code candidate:** `671d98f20f1ea069af8ffea0ad664978f48e45ce`, tree
+  `bf30383568ab1274b192b905bc12933dd77e3747`.
 - **Baseline:** `origin/master` at `090ab188` (PR #95).
 - **Scope:** egress enforcement and host egress operations only. No version
   bump, no schema change, no configuration migration.
