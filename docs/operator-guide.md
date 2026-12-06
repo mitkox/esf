@@ -37,8 +37,9 @@ cubemastercli tpl list
 ```
 
 `factory doctor` validates configuration, proves the Cube API answers, proves the
-configured template exists, confirms Temporal is reachable, and lists the
-registered harnesses. Run it before anything else.
+configured template exists, confirms Temporal is reachable, lists the registered
+harnesses, and reports whether a configured service identity is usable. Run it
+before anything else.
 
 ### Which template is used
 
@@ -415,6 +416,82 @@ redactor.
 To rotate a CubeEgress-managed key, update the worker's secret source and
 restart the worker. Existing sandboxes retain their per-run policy until they
 are destroyed; new runs receive the rotated value.
+
+## 8a. Service identity and audit attribution
+
+The lifecycle attributes every operator action to a verified actor and records
+it durably. `[identity]` configures the scoped service credentials the identity
+layer authenticates; the role boundaries are enforced centrally, and the
+lifecycle CLI actions that consume them ship with the lifecycle worker. The
+section is disabled by default. When it is disabled, no identity file is read
+and the direct-run `factory review` path keeps its current local OS-actor
+behavior.
+
+```toml
+[identity]
+enabled              = true
+operator_token_file  = "/run/credentials/factory-worker.service/operator.token"
+pipeline_token_file  = "/run/credentials/factory-worker.service/pipeline.token"
+read_only_token_file = "/run/credentials/factory-worker.service/read-only.token"
+automation_sponsor   = "platform-owner@example.org"
+```
+
+Generate each token and keep it in an owner-only regular file. The role comes
+from the configuration slot, never from the file contents or a request:
+
+```bash
+install -d -m 700 /etc/factory/identity
+openssl rand -hex 32 > /etc/factory/identity/operator.token
+chmod 600 /etc/factory/identity/operator.token
+```
+
+A token file must be an absolute path, a regular file without symlinks, mode
+`0600` (nothing readable by group or other), at least 32 characters from the
+ASCII bearer token alphabet, and distinct from every other role's token. The
+files are read through the same bounded, owner-only reader as the other
+secrets; duplicate paths or duplicate values are rejected at startup.
+
+| Role | May do | May not do |
+| --- | --- | --- |
+| `operator` | answer the direct-run review gate, submit, read, merge, deploy, roll back, cancel, reopen, supersede, reconcile | satisfy a human-required lifecycle approval |
+| `pipeline` | submit, read the work it submitted | answer any review or approval gate, act on another principal's change |
+| `read-only` | read lifecycle state and evidence | submit or mutate anything |
+
+A lifecycle approval is a provider-verified forge or Teams decision. No service
+token, including the operator token, can satisfy a human-required tier, and
+there is deliberately no lifecycle `approve` or `reject` CLI command.
+
+`automation_sponsor` is the owner recorded for scheduled and automation intake.
+It is a recorded owner, never an approval, and enabling identity requires it.
+
+Inspect the configuration without revealing a secret:
+
+```bash
+./bin/factory identity status
+# Identity:
+#   [ok]   operator   /etc/factory/identity/operator.token
+#   [ok]   pipeline   /etc/factory/identity/pipeline.token
+#   [ok]   read-only  /etc/factory/identity/read-only.token
+#   [ok]   automation sponsor: platform-owner@example.org
+```
+
+`factory identity status` exits non-zero when an enabled section is incomplete.
+`factory doctor` reports the same roles and fails closed when a configured file
+is missing, unreadable, group-readable, too short, not a bearer token, or a
+duplicate of another role.
+
+Audit entries written by the identity-aware sink record the stable `actor_id`,
+`actor_source` (`cli`, `forge`, `webhook`, `system`, `service`), the `verified`
+flag, the delivery `channel`, the artifact and policy digests, and a
+deterministic `action_id`. The legacy `actor` field keeps its best-effort
+OS-attribution meaning, and audit lines written before this existed still read
+back unchanged. Change-scoped entries for pre-activation work live beside the
+change document at `<storage.data_dir>/changes/<change-id>.audit.jsonl`; every
+write is redacted.
+
+These credentials are control-plane material. They are never part of task
+configuration, never added to `pass_env` or `provider_files`, and never staged
+into a sandbox. Rotate a token by replacing its file and restarting the worker.
 
 ## 9. Adding a new agent harness
 

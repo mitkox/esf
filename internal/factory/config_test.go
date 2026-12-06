@@ -1,13 +1,18 @@
 package factory
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mitkox/esf/internal/agentharness"
+	"github.com/mitkox/esf/internal/identity"
 	"github.com/mitkox/esf/internal/tomlx"
 
 	"github.com/mitkox/esf/internal/sandbox/cube"
@@ -486,4 +491,305 @@ func hardenedDefaults() Config {
 	cfg.Hardening.AcknowledgeOpenEgress = true
 	cfg.Hardening.EgressProbe = boolPtr(false)
 	return cfg
+}
+
+// ── Service identity configuration ─────────────────────────────────────────
+
+// identityTestFixture is a fully configured identity section whose token files
+// are private and distinct.
+type identityTestFixture struct {
+	config Config
+	dir    string
+	tokens map[identity.Role]string
+	paths  map[identity.Role]string
+}
+
+func writeIdentityTokenFixture(t *testing.T, dir, name, value string, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(value+"\n"), mode); err != nil {
+		t.Fatalf("write identity token fixture: %v", err)
+	}
+	return path
+}
+
+func newIdentityTestFixture(t *testing.T) identityTestFixture {
+	t.Helper()
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	dir := t.TempDir()
+	tokens := map[identity.Role]string{
+		identity.RoleOperator: "operator-test-token-" + strings.Repeat("a", 32),
+		identity.RolePipeline: "pipeline-test-token-" + strings.Repeat("b", 32),
+		identity.RoleReadOnly: "readonly-test-token-" + strings.Repeat("c", 32),
+	}
+	paths := map[identity.Role]string{
+		identity.RoleOperator: writeIdentityTokenFixture(t, dir, "operator.token", tokens[identity.RoleOperator], 0o600),
+		identity.RolePipeline: writeIdentityTokenFixture(t, dir, "pipeline.token", tokens[identity.RolePipeline], 0o600),
+		identity.RoleReadOnly: writeIdentityTokenFixture(t, dir, "read-only.token", tokens[identity.RoleReadOnly], 0o600),
+	}
+	cfg := hardenedDefaults()
+	cfg.Identity = IdentityConfig{
+		Enabled:           true,
+		OperatorTokenFile: paths[identity.RoleOperator],
+		PipelineTokenFile: paths[identity.RolePipeline],
+		ReadOnlyTokenFile: paths[identity.RoleReadOnly],
+		AutomationSponsor: "platform-owner@example.org",
+	}
+	return identityTestFixture{config: cfg, dir: dir, tokens: tokens, paths: paths}
+}
+
+func TestIdentityDisabledNeedsNoTokenFiles(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	cfg := hardenedDefaults()
+	if cfg.Identity.Enabled {
+		t.Fatal("identity must be disabled by default")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a disabled identity section must not require files: %v", err)
+	}
+	credentials, err := cfg.Identity.LoadCredentials()
+	if err != nil || credentials != nil {
+		t.Fatalf("disabled identity loaded credentials: %v, %v", credentials, err)
+	}
+	if statuses := cfg.Identity.CredentialStatus(); len(statuses) != 0 {
+		t.Fatalf("disabled identity reported %d configured roles", len(statuses))
+	}
+
+	// Stale paths on a disabled section are configuration debris, not a
+	// requirement: they must stay unread rather than failing the factory.
+	missing := filepath.Join(t.TempDir(), "missing.token")
+	cfg.Identity.OperatorTokenFile = missing
+	cfg.Identity.PipelineTokenFile = missing + ".pipeline"
+	cfg.Identity.ReadOnlyTokenFile = missing + ".read-only"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a disabled identity section read configured paths: %v", err)
+	}
+	if statuses := cfg.Identity.CredentialStatus(); len(statuses) != 0 {
+		t.Fatalf("disabled identity checked %d stale paths", len(statuses))
+	}
+}
+
+func TestIdentityEnabledRequiresRolesAndSponsor(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	cfg := hardenedDefaults()
+	cfg.Identity.Enabled = true
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("enabled identity without token files or a sponsor was accepted")
+	}
+	for _, want := range []string{"identity", "operator", "pipeline", "read-only", "token file path is required", "automation_sponsor"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not mention %q", err, want)
+		}
+	}
+}
+
+func TestIdentityEnabledLoadsScopedCredentials(t *testing.T) {
+	fixture := newIdentityTestFixture(t)
+	if err := fixture.config.Validate(); err != nil {
+		t.Fatalf("valid identity configuration rejected: %v", err)
+	}
+
+	statuses := fixture.config.Identity.CredentialStatus()
+	if len(statuses) != len(identity.Roles()) {
+		t.Fatalf("statuses = %d, want %d", len(statuses), len(identity.Roles()))
+	}
+	for _, status := range statuses {
+		if !status.Valid {
+			t.Fatalf("role %s invalid: %s", status.Role, status.Problem)
+		}
+		if status.Path != fixture.paths[status.Role] {
+			t.Fatalf("role %s path = %q, want %q", status.Role, status.Path, fixture.paths[status.Role])
+		}
+	}
+
+	credentials, err := fixture.config.Identity.LoadCredentials()
+	if err != nil {
+		t.Fatalf("LoadCredentials: %v", err)
+	}
+	principal, ok := credentials.Authenticate(fixture.tokens[identity.RolePipeline])
+	if !ok {
+		t.Fatal("pipeline token did not authenticate")
+	}
+	if principal.Role != identity.RolePipeline {
+		t.Fatalf("pipeline token resolved to role %q", principal.Role)
+	}
+	if !principal.Allows(identity.ActionSubmit) || principal.Allows(identity.ActionMerge) || principal.Allows(identity.ActionApprove) {
+		t.Fatalf("pipeline principal gained an unauthorized action: %+v", principal)
+	}
+}
+
+func TestIdentityValidationRejectsUnsafeConfigurations(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, cfg *IdentityConfig, fixture identityTestFixture)
+		want   string
+	}{
+		{
+			name: "relative path",
+			mutate: func(_ *testing.T, cfg *IdentityConfig, _ identityTestFixture) {
+				cfg.OperatorTokenFile = "operator.token"
+			},
+			want: "must be absolute",
+		},
+		{
+			name: "duplicate path",
+			mutate: func(_ *testing.T, cfg *IdentityConfig, _ identityTestFixture) {
+				cfg.PipelineTokenFile = cfg.OperatorTokenFile
+			},
+			want: "path duplicates the operator role",
+		},
+		{
+			name: "duplicate token value",
+			mutate: func(t *testing.T, cfg *IdentityConfig, fixture identityTestFixture) {
+				cfg.PipelineTokenFile = writeIdentityTokenFixture(t, fixture.dir, "pipeline-dup.token", fixture.tokens[identity.RoleOperator], 0o600)
+			},
+			want: "token value duplicates the operator role",
+		},
+		{
+			name: "group readable file",
+			mutate: func(t *testing.T, cfg *IdentityConfig, fixture identityTestFixture) {
+				cfg.ReadOnlyTokenFile = writeIdentityTokenFixture(t, fixture.dir, "read-only-readable.token", "readonly-"+strings.Repeat("d", 32), 0o644)
+			},
+			want: "readable outside its owner",
+		},
+		{
+			name: "short token",
+			mutate: func(t *testing.T, cfg *IdentityConfig, fixture identityTestFixture) {
+				cfg.ReadOnlyTokenFile = writeIdentityTokenFixture(t, fixture.dir, "read-only-short.token", "too-short", 0o600)
+			},
+			want: "at least 32 characters",
+		},
+		{
+			name: "missing file",
+			mutate: func(_ *testing.T, cfg *IdentityConfig, fixture identityTestFixture) {
+				cfg.ReadOnlyTokenFile = filepath.Join(fixture.dir, "missing.token")
+			},
+			want: "no such file",
+		},
+		{
+			name:   "missing sponsor",
+			mutate: func(_ *testing.T, cfg *IdentityConfig, _ identityTestFixture) { cfg.AutomationSponsor = "  " },
+			want:   "automation_sponsor",
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newIdentityTestFixture(t)
+			cfg := fixture.config
+			tc.mutate(t, &cfg.Identity, fixture)
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("%s accepted", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not mention %q", err, tc.want)
+			}
+			for _, token := range fixture.tokens {
+				if strings.Contains(err.Error(), token) {
+					t.Fatalf("identity error leaked token material: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadConfigIdentitySection(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	dir := t.TempDir()
+	operator := writeIdentityTokenFixture(t, dir, "operator.token", "operator-loaded-token-"+strings.Repeat("a", 32), 0o600)
+	pipeline := writeIdentityTokenFixture(t, dir, "pipeline.token", "pipeline-loaded-token-"+strings.Repeat("b", 32), 0o600)
+	readOnly := writeIdentityTokenFixture(t, dir, "read-only.token", "readonly-loaded-token-"+strings.Repeat("c", 32), 0o600)
+	path := filepath.Join(dir, "factory.toml")
+	body := fmt.Sprintf(`schema_version = 1
+
+[hardening]
+acknowledge_open_egress = true
+
+[identity]
+enabled              = true
+operator_token_file  = %q
+pipeline_token_file  = %q
+read_only_token_file = %q
+automation_sponsor   = "sre@example.org"
+`, operator, pipeline, readOnly)
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !cfg.Identity.Enabled || cfg.Identity.OperatorTokenFile != operator || cfg.Identity.PipelineTokenFile != pipeline ||
+		cfg.Identity.ReadOnlyTokenFile != readOnly || cfg.Identity.AutomationSponsor != "sre@example.org" {
+		t.Fatalf("identity section decoded incorrectly: %+v", cfg.Identity)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("loaded identity configuration is invalid: %v", err)
+	}
+}
+
+// TestIdentityConfigurationAddsNoSandboxCredentialSurface is the regression
+// test for the control-plane isolation rule: turning identity on must not add
+// anything to harness provisioning or secret collection, and no identity token
+// may appear in a sandbox spec.
+func TestIdentityConfigurationAddsNoSandboxCredentialSurface(t *testing.T) {
+	disabled := hardenedDefaults()
+	enabled := newIdentityTestFixture(t)
+
+	disabledRegistry, err := disabled.BuildHarnesses()
+	if err != nil {
+		t.Fatalf("BuildHarnesses (disabled): %v", err)
+	}
+	enabledRegistry, err := enabled.config.BuildHarnesses()
+	if err != nil {
+		t.Fatalf("BuildHarnesses (enabled): %v", err)
+	}
+	if disabledSecrets, enabledSecrets := collectSecrets(disabled, disabledRegistry), collectSecrets(enabled.config, enabledRegistry); !reflect.DeepEqual(disabledSecrets, enabledSecrets) {
+		t.Fatalf("identity configuration changed secret collection:\ndisabled: %v\nenabled:  %v", disabledSecrets, enabledSecrets)
+	}
+
+	for _, name := range disabledRegistry.Names() {
+		disabledHarness, err := disabledRegistry.Resolve(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enabledHarness, err := enabledRegistry.Resolve(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		disabledSpec, ok := disabledHarness.(*agentharness.GenericCommandHarness)
+		if !ok {
+			t.Fatalf("harness %q type = %T", name, disabledHarness)
+		}
+		enabledSpec, ok := enabledHarness.(*agentharness.GenericCommandHarness)
+		if !ok {
+			t.Fatalf("harness %q type = %T", name, enabledHarness)
+		}
+		disabledJSON, err := json.Marshal(disabledSpec.Spec())
+		if err != nil {
+			t.Fatal(err)
+		}
+		enabledJSON, err := json.Marshal(enabledSpec.Spec())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(disabledJSON, enabledJSON) {
+			t.Fatalf("identity configuration changed sandbox provisioning for %q:\ndisabled: %s\nenabled:  %s", name, disabledJSON, enabledJSON)
+		}
+		for role, token := range enabled.tokens {
+			if strings.Contains(string(enabledJSON), token) {
+				t.Fatalf("identity token for %s reached the sandbox spec: %s", role, enabledJSON)
+			}
+		}
+	}
 }

@@ -299,6 +299,7 @@ func runStructuredDoctor(ctx context.Context, configPath, profile, output string
 		checks = append(checks, c)
 	}
 	add("configuration", cfg.Validate())
+	checks = append(checks, identityDoctorCheck(cfg))
 	if profile == "production" {
 		add("storage_local", checkSQLiteFilesystem(cfg.Storage.DataDir))
 		if len(cfg.Sandbox.BasePackages) != 0 {

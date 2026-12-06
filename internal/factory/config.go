@@ -11,6 +11,7 @@ import (
 
 	"github.com/mitkox/esf/internal/agentharness"
 	artifacts "github.com/mitkox/esf/internal/factoryartifacts"
+	"github.com/mitkox/esf/internal/identity"
 	"github.com/mitkox/esf/internal/repository"
 	"github.com/mitkox/esf/internal/sandbox/cube"
 	"github.com/mitkox/esf/internal/tomlx"
@@ -68,6 +69,10 @@ type Config struct {
 	// Intake is an optional host-side advisory, never an execution policy.
 	Intake IntakeConfig `toml:"intake"`
 
+	// Identity configures the scoped service credentials and the automation
+	// sponsor. It is disabled by default, and a disabled section reads no file.
+	Identity IdentityConfig `toml:"identity"`
+
 	// Verification holds the deterministic gate profiles.
 	Verification map[string]verification.Profile `toml:"verification"`
 
@@ -75,6 +80,88 @@ type Config struct {
 	Repositories RepositoriesConfig `toml:"repositories"`
 
 	Observability ObservabilityConfig `toml:"observability"`
+}
+
+// IdentityConfig configures the factory's scoped service identities.
+//
+// A token's role is decided by the configuration slot it occupies; the file
+// supplies only the secret. Paths must be absolute, distinct, owner-only
+// regular files read through the shared private-file reader.
+type IdentityConfig struct {
+	// Enabled turns service-token attribution on. When false the factory reads
+	// no identity file and the direct-run review path keeps its current local
+	// OS-actor behavior.
+	Enabled bool `toml:"enabled"`
+	// OperatorTokenFile holds the operator-role token. A token file path is
+	// configuration; the token value is never part of configuration.
+	OperatorTokenFile string `toml:"operator_token_file"`
+	// PipelineTokenFile holds the pipeline-role token.
+	PipelineTokenFile string `toml:"pipeline_token_file"`
+	// ReadOnlyTokenFile holds the read-only-role token.
+	ReadOnlyTokenFile string `toml:"read_only_token_file"`
+	// AutomationSponsor is the operator-configured owner recorded as the
+	// sponsor for scheduled and automation intake. A sponsor is an owner
+	// recorded at intake, never an approval.
+	AutomationSponsor string `toml:"automation_sponsor"`
+}
+
+// CredentialFiles returns the configured role slots in canonical role order.
+// Empty paths are included so validation can name the missing slot.
+func (c IdentityConfig) CredentialFiles() []identity.CredentialFile {
+	return []identity.CredentialFile{
+		{Role: identity.RoleOperator, Path: c.OperatorTokenFile},
+		{Role: identity.RolePipeline, Path: c.PipelineTokenFile},
+		{Role: identity.RoleReadOnly, Path: c.ReadOnlyTokenFile},
+	}
+}
+
+// CredentialStatus reports each configured role token file's validity without
+// returning token material. A disabled identity section reports no roles
+// because it is not required to have any file.
+func (c IdentityConfig) CredentialStatus() []identity.CredentialStatus {
+	if !c.Enabled {
+		return nil
+	}
+	return identity.CheckCredentials(c.CredentialFiles())
+}
+
+// LoadCredentials validates the identity section and loads its role tokens.
+// It returns nil credentials for a disabled section.
+func (c IdentityConfig) LoadCredentials() (*identity.Credentials, error) {
+	if !c.Enabled {
+		return nil, nil
+	}
+	credentials, problems := c.load()
+	if len(problems) > 0 {
+		return nil, fmt.Errorf("identity: %s", strings.Join(problems, "; "))
+	}
+	return credentials, nil
+}
+
+// Validate checks the identity section. A disabled section requires nothing.
+func (c IdentityConfig) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	_, problems := c.load()
+	if len(problems) > 0 {
+		return fmt.Errorf("identity: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// load is the single validation path used by Validate and LoadCredentials, so
+// the two can never disagree about what a valid identity section is.
+func (c IdentityConfig) load() (*identity.Credentials, []string) {
+	var problems []string
+	credentials, err := identity.LoadCredentials(c.CredentialFiles())
+	if err != nil {
+		problems = append(problems, strings.TrimPrefix(err.Error(), "identity: "))
+	}
+	if strings.TrimSpace(c.AutomationSponsor) == "" {
+		problems = append(problems, "automation_sponsor is required when identity is enabled")
+	}
+	return credentials, problems
 }
 
 // SandboxConfig controls factory-owned sandbox preparation.
@@ -390,6 +477,9 @@ func (c Config) Validate() error {
 	}
 	if err := c.Intake.Validate(); err != nil {
 		problems = append(problems, "intake: "+err.Error())
+	}
+	if err := c.Identity.Validate(); err != nil {
+		problems = append(problems, err.Error())
 	}
 	if err := c.validateHardening(); err != nil {
 		problems = append(problems, err.Error())

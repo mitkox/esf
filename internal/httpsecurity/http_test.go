@@ -2,6 +2,7 @@ package httpsecurity
 
 import (
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -69,5 +70,35 @@ func TestBearerTokenGrammarMatchesAuthentication(t *testing.T) {
 		if ValidBearerToken(token) {
 			t.Fatalf("invalid token accepted: %q", token)
 		}
+	}
+}
+
+func TestServiceTokenGrammarMatchesRequestAuthentication(t *testing.T) {
+	token := strings.Repeat("Ab3-._~+/", 8)
+	if !ValidServiceToken(token) {
+		t.Fatalf("valid service token rejected: %q", token)
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	if !Authenticated(r, token) {
+		t.Fatal("an accepted service token is unusable for authentication")
+	}
+	for _, bad := range []string{"", strings.Repeat("a", ServiceTokenMinLength-1), strings.Repeat("a", ServiceTokenMinLength-1) + ",", strings.Repeat("a", ServiceTokenMinLength) + " "} {
+		if ValidServiceToken(bad) {
+			t.Fatalf("invalid service token accepted: %q", bad)
+		}
+	}
+}
+
+func TestMatchTokenRefusesMissingCredentials(t *testing.T) {
+	token := strings.Repeat("a", ServiceTokenMinLength)
+	if !MatchToken(token, token) {
+		t.Fatal("identical tokens did not match")
+	}
+	if MatchToken(token, token+"b") {
+		t.Fatal("different tokens matched")
+	}
+	if MatchToken("", "") || MatchToken(token, "") || MatchToken("", token) {
+		t.Fatal("an empty credential matched")
 	}
 }

@@ -7,6 +7,7 @@
 //	factory logs     show a run's evidence
 //	factory worker   run the Temporal worker
 //	factory doctor   verify Cube, Temporal and configuration before running
+//	factory identity status  report service roles and token file validity
 //	factory sandboxes list Cube sandboxes to find leaks
 //
 // The CLI is also the control plane's security boundary: it accepts only an
@@ -80,6 +81,7 @@ verification, one verified patch out.`,
 		newLogsCommand(&configPath),
 		newWorkerCommand(&configPath),
 		newDoctorCommand(&configPath),
+		newIdentityCommand(&configPath),
 		newSandboxesCommand(&configPath),
 		newInitCommand(),
 		newCancelCommand(&configPath),
@@ -677,6 +679,13 @@ func newDoctorCommand(configPath *string) *cobra.Command {
 				fmt.Printf("Configuration validation:\n  [FAIL] %v\n\n", err)
 				problems++
 			}
+
+			identityReport := identityReportFor(cfg)
+			printIdentityReport(os.Stdout, identityReport)
+			if identityReport.Enabled && !identityReport.valid() {
+				problems++
+			}
+			fmt.Println()
 
 			fmt.Println("Hardening:")
 			fmt.Printf("  egress probe:    %v\n", cfg.Hardening.EgressProbeEnabled())

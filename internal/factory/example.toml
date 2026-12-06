@@ -35,6 +35,31 @@ task_queue = "factory"
 [storage]
 data_dir = "/var/lib/esf/factory"
 
+# ── Identity, attribution, and audit ────────────────────────────────────────
+# Scoped service credentials for operator automation, the pipeline, and
+# read-only consumers. A token's role is decided by the slot below: the file
+# supplies only the secret, and nothing inside it can change the role. Each
+# path must be an absolute, owner-only regular file (chmod 600) holding at
+# least 32 characters from the ASCII bearer token alphabet, and every role must
+# use a distinct token value. `factory identity status` reports the configured
+# roles and file validity without printing any value; `factory doctor` fails
+# closed when a configured file is missing or invalid.
+#
+# Approvals are provider-verified forge or Teams decisions. No service token,
+# including the operator token, can satisfy a human-required lifecycle
+# approval. The automation sponsor is recorded at intake for scheduled and
+# automation work as an owner; it is never an approval.
+#
+# Disabled by default: no file is read and the direct-run `factory review` path
+# keeps its current local OS-actor behavior. Enable this together with the
+# lifecycle worker only after provisioning the files.
+# [identity]
+# enabled              = true
+# operator_token_file  = "/run/credentials/factory-worker.service/operator.token"
+# pipeline_token_file  = "/run/credentials/factory-worker.service/pipeline.token"
+# read_only_token_file = "/run/credentials/factory-worker.service/read-only.token"
+# automation_sponsor   = "platform-owner@example.org"
+
 [sandbox]
 # Use a versioned Cube template with pinned Git, CA certificates, sha256sum,
 # head, mkfifo, and the configured agent binaries. Empty avoids network package

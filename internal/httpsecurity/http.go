@@ -68,3 +68,22 @@ func ValidBearerToken(token string) bool {
 	}
 	return true
 }
+
+// ServiceTokenMinLength is the minimum length of a service credential. A
+// shorter value is not a credential even when its grammar is valid.
+const ServiceTokenMinLength = 32
+
+// ValidServiceToken reports whether token is usable as a service credential:
+// the shared bearer grammar and at least ServiceTokenMinLength characters.
+func ValidServiceToken(token string) bool {
+	return len(token) >= ServiceTokenMinLength && ValidBearerToken(token)
+}
+
+// MatchToken compares two accepted credentials in constant time. Empty values
+// never match, so a missing configuration cannot authenticate by accident.
+func MatchToken(presented, expected string) bool {
+	if presented == "" || expected == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(presented), []byte(expected)) == 1
+}

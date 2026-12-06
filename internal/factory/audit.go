@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/mitkox/esf/internal/factoryartifacts"
+	"github.com/mitkox/esf/internal/identity"
 )
 
 // Operator actions that touch a live sandbox are privileged, so they are
@@ -39,6 +42,20 @@ const (
 	AuditResume AuditAction = "resume"
 	// AuditReviewDecision records a human decision sent to a paused run.
 	AuditReviewDecision AuditAction = "review-decision"
+
+	// Lifecycle actions recorded on the change-scoped audit trail. AuditApprove
+	// is a provider-verified lifecycle approval and is deliberately distinct
+	// from the direct-run review gate above; no service token can produce one.
+	AuditSubmit    AuditAction = "submit"
+	AuditApprove   AuditAction = "approve"
+	AuditReject    AuditAction = "reject"
+	AuditMerge     AuditAction = "merge"
+	AuditDeploy    AuditAction = "deploy"
+	AuditRollback  AuditAction = "rollback"
+	AuditCancel    AuditAction = "cancel"
+	AuditReopen    AuditAction = "reopen"
+	AuditSupersede AuditAction = "supersede"
+	AuditReconcile AuditAction = "reconcile"
 )
 
 // AuditEntry is one privileged action.
@@ -55,6 +72,26 @@ type AuditEntry struct {
 	// best-effort attribution, not authentication: ESF assumes the CLI runs
 	// under an operator identity.
 	Actor string `json:"actor"`
+	// ActorID is the stable identifier of the verified actor. It is empty on
+	// legacy entries, and the legacy Actor field keeps its best-effort meaning
+	// so old audit lines still round-trip.
+	ActorID string `json:"actor_id,omitempty"`
+	// ActorSource is where the actor's identity was established.
+	ActorSource identity.Source `json:"actor_source,omitempty"`
+	// Verified reports whether an authentication path established ActorID. It
+	// must be set only by that path, never inferred from a payload or a name.
+	Verified bool `json:"verified,omitempty"`
+	// Channel is the surface that delivered the action, such as "cli" or
+	// "forge". It is finer-grained than ActorSource.
+	Channel string `json:"channel,omitempty"`
+	// ArtifactDigest binds the action to the exact artifact it judged. It is
+	// empty when the action does not judge an artifact.
+	ArtifactDigest string `json:"artifact_digest,omitempty"`
+	// PolicyDigest binds the action to the policy in force when it was taken.
+	PolicyDigest string `json:"policy_digest,omitempty"`
+	// ActionID is the deterministic operation id shared with the durable action
+	// record, so a SIGINT between record and effect cannot orphan the trail.
+	ActionID string `json:"action_id,omitempty"`
 	// Outcome is SUCCESS, FAILED or SKIPPED.
 	Outcome string `json:"outcome"`
 	// Detail carries action-specific, non-secret context (a port, an argv
@@ -72,10 +109,38 @@ const AuditPath = ArtifactAudit
 // The file is opened with O_APPEND so concurrent writers cannot truncate each
 // other, and it is created 0600 like every other artifact.
 func AppendAudit(store artifacts.Store, entry AuditEntry, redactors ...*Redactor) error {
-	var redactor *Redactor
-	if len(redactors) > 0 {
-		redactor = redactors[0]
+	return appendAuditFile(filepath.Join(store.Dir(), AuditPath), entry, firstRedactor(redactors))
+}
+
+// AppendChangeAudit appends an entry to a change's audit trail.
+//
+// A change can exist before its first run activation (intake, triage and spec
+// review), so it may have no run store yet while attribution must already be
+// durable. The trail sits beside the change document under
+// <root>/changes/<changeID>.audit.jsonl, so backup and restore move both as one
+// unit. The change ID is validated as a single path segment, and redaction
+// applies on every write exactly as it does for a run-scoped entry.
+func AppendChangeAudit(root, changeID string, entry AuditEntry, redactors ...*Redactor) error {
+	path, err := changeAuditPath(root, changeID)
+	if err != nil {
+		return err
 	}
+	// Change documents live in an owner-only directory; do not let the audit
+	// sink create a more permissive one by racing the change store.
+	if err := os.MkdirAll(filepath.Join(root, ChangeDirName), 0o700); err != nil {
+		return fmt.Errorf("audit: create change directory: %w", err)
+	}
+	return appendAuditFile(path, entry, firstRedactor(redactors))
+}
+
+func firstRedactor(redactors []*Redactor) *Redactor {
+	if len(redactors) > 0 {
+		return redactors[0]
+	}
+	return nil
+}
+
+func appendAuditFile(path string, entry AuditEntry, redactor *Redactor) error {
 	entry = redactAuditEntry(entry, redactor)
 	if entry.At.IsZero() {
 		entry.At = time.Now().UTC()
@@ -90,8 +155,6 @@ func AppendAudit(store artifacts.Store, entry AuditEntry, redactors ...*Redactor
 	if err != nil {
 		return fmt.Errorf("audit: encode entry: %w", err)
 	}
-	dir := store.Dir()
-	path := filepath.Join(dir, AuditPath)
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return fmt.Errorf("audit: create directory: %w", err)
 	}
@@ -110,6 +173,12 @@ func AppendAudit(store artifacts.Store, entry AuditEntry, redactors ...*Redactor
 // logs to every free-form audit value. Structured numeric fields remain typed.
 func redactAuditEntry(entry AuditEntry, redactor *Redactor) AuditEntry {
 	entry.Actor = redactor.Redact(entry.Actor)
+	entry.ActorID = redactor.Redact(entry.ActorID)
+	entry.ActorSource = identity.Source(redactor.Redact(string(entry.ActorSource)))
+	entry.Channel = redactor.Redact(entry.Channel)
+	entry.ArtifactDigest = redactor.Redact(entry.ArtifactDigest)
+	entry.PolicyDigest = redactor.Redact(entry.PolicyDigest)
+	entry.ActionID = redactor.Redact(entry.ActionID)
 	entry.Error = redactor.Redact(entry.Error)
 	entry.Detail = redactAuditMap(entry.Detail, redactor)
 	return entry
@@ -152,7 +221,34 @@ func redactAuditMap(values map[string]any, redactor *Redactor) map[string]any {
 // ReadAudit returns the audit trail, oldest first. A missing trail is not an
 // error: most runs are never touched by an operator.
 func ReadAudit(store artifacts.Store) ([]AuditEntry, error) {
-	data, err := os.ReadFile(filepath.Join(store.Dir(), AuditPath))
+	return readAuditFile(filepath.Join(store.Dir(), AuditPath))
+}
+
+// ReadChangeAudit returns a change's audit trail, oldest first. A missing
+// trail is not an error: a change may not have any lifecycle action yet.
+func ReadChangeAudit(root, changeID string) ([]AuditEntry, error) {
+	path, err := changeAuditPath(root, changeID)
+	if err != nil {
+		return nil, err
+	}
+	return readAuditFile(path)
+}
+
+func changeAuditPath(root, changeID string) (string, error) {
+	if strings.TrimSpace(root) == "" {
+		return "", errors.New("audit: artifact root is required")
+	}
+	if changeID == "" {
+		return "", errors.New("audit: change id is required")
+	}
+	if strings.ContainsAny(changeID, `/\`) || changeID == "." || changeID == ".." {
+		return "", fmt.Errorf("audit: invalid change id %q", changeID)
+	}
+	return filepath.Join(root, ChangeDirName, changeID+".audit.jsonl"), nil
+}
+
+func readAuditFile(path string) ([]AuditEntry, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
