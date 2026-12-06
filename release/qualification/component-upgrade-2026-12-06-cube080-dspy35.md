@@ -64,7 +64,7 @@ filesystem mounted. The same procedure is documented in
   3.5. The intake now constructs `dspy.LM("typesafe:<model>", api_key=…,
   base_url=…)`, passing the factory base URL explicitly when set and keeping
   the bounded memory cache.
-- Both tool pins moved to `dspy==3.5.0`; the lock dropped 72 packages
+- Both tool pins moved to `dspy==3.5.0`; the lock dropped 44 packages
   (litellm, openai, typesafe-sdk and their transitive closure) and keeps
   `diskcache` with its documented advisory.
 - The intake runtime was rebuilt at

@@ -37,7 +37,7 @@
       "candidate": "3.5.0",
       "changes": [
         "the experimental TypeSafe client and dspy[typesafe] extra were removed; the LM is now dspy.LM('typesafe:<model>', api_key=..., base_url=...)",
-        "the lock dropped 72 packages including litellm, openai, typesafe-sdk and their transitive dependencies",
+                "the lock dropped 44 packages including litellm, openai, typesafe-sdk and their transitive dependencies",
         "the intake runtime was rebuilt on CPython 3.15.2 with the new lock"
       ],
       "notes": "both tool pins moved together; the decision program keeps the same signature and serialized output shape"
