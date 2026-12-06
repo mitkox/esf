@@ -54,16 +54,53 @@ as `/opt/esf/claude/2.1.337/claude`. The Codex CLI Linux x64 binary is
 
 ## Security
 
-Deterministic scans ran against the ESF-built artifacts and reported no
-reachable high or critical findings. The full evidence — scanner versions,
-reports and any accepted residual risk — is retained in the
+Deterministic scans ran against the frozen candidate:
+
+- `govulncheck 1.10.0` on the module graph and the built binary: no
+  vulnerabilities.
+- `npm audit` on the console, OpenCode and Pi graphs: zero findings. Pi pins
+  `ws` 8.23.1 through a root override, which clears the high advisory that
+  failed the rc.2 master CI.
+- `pip-audit 2.10.1` over the frozen export: no known vulnerabilities beyond
+  the two documented ignores for the unfixed `diskcache 5.6.3` advisory, whose
+  vulnerable path the DSPy entry points disable.
+- trivy HIGH and CRITICAL on the Cube template, runtime and intake images:
+  zero findings. The refresh fixed two findings rather than accepting them:
+  the base-image `openssl`/`libssl3` pins moved to `3.0.2-0ubuntu1.31`, and the
+  intake image now runs on a glibc distroless base without pip, which removes
+  the vendored `setuptools` metadata that scanners reported as
+  CVE-2025-47273.
+- gitleaks 8.30.1 over the exported tracked tree: no findings.
+
+AI-assisted source security coverage is **incomplete**: the configured
+OpenCyber/OpenCode path needs the hosted agent payload under `/opt/esf/agents`,
+which is absent. The full evidence is in the
 [1.0.0-rc.3 qualification record](../release/qualification/component-upgrade-2026-12-06.md).
 
 ## Validation
 
-The deterministic validation matrix passed. The
+- The Cube suite ran on the refreshed template: 15 compiled Go test binaries
+  plus the release-inventory and qualification-boundary checks, every run exit
+  0 (692 passing test records), a clean secret scan and zero remaining owned
+  sandboxes.
+- Console unit tests 17/17 with a current production build; the Pi runner
+  regression suite 17/17; optional Python suites 8/8 and 7/7 with `uv pip
+  check` clean; the Temporal schema-safety scenarios 6/6; `make lint` and the
+  CycloneDX 1.6 SBOM passed.
+- Two independent release-asset builds were byte-identical.
+- `factory doctor` passed, `factory agents verify` matched all configured
+  agents on the new template, and `make cube-smoke` reported node v26.14.0
+  in the VM with zero leaks.
+- Acceptance: `PHASE 1 ACCEPTANCE TEST: PASSED` with `FACTORY_AGENT=conformance`
+  on an isolated queue and state directory (run `run-beab3c4729bdab2c85ed8f06`),
+  including a verified patch, a clean behaviour scan and zero remaining
+  sandboxes.
+
+Model-backed acceptance was not run: the model endpoint answered a liveness
+probe, but no provider-qualified agent run was executed in this environment.
+The
 [1.0.0-rc.3 qualification record](../release/qualification/component-upgrade-2026-12-06.md)
-retains the environments, evidence and any remaining gaps.
+retains the environments, evidence and remaining gaps.
 
 ## Upgrade notes
 
