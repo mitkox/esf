@@ -108,6 +108,8 @@ docker build --platform linux/amd64 \
 Publish the image, then create a new Cube template from its immutable digest
 using the existing template runbook. Keep the existing template available as
 the rollback target.
+The local rc.4 build and five-agent acceptance record is in
+[the Prime template qualification record](../release/qualification/prime-template-2026-12-06.md).
 
 ## Credentials and the model endpoint
 

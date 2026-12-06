@@ -109,3 +109,15 @@ and Kubernetes deployment qualification also remain outstanding.
 The release-qualification record for rc.4 is intentionally not claimed here.
 This candidate records local source, build, Cube smoke and conformance evidence;
 the release workflow rebuilds and attests the distribution assets separately.
+
+## Post-tag template addendum
+
+After the `v1.0.0-rc.4` tag, the local operator built
+`deploy/cube/Dockerfile.prime-v1` and created template
+`tpl-6e109be741a04d0bbd3db6af` with the complete Prime 0.10.5 payload and
+prewarmed Python kernel. Model-backed acceptance then passed for `prime-agent`,
+`pi-durable`, `opencode2`, `claude` and `codex` with zero remaining sandboxes.
+The evidence is in
+[the Prime template qualification record](../release/qualification/prime-template-2026-12-06.md).
+This is a post-tag local operator artifact; it does not change the published
+rc.4 assets or their provenance.

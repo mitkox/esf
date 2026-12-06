@@ -1,0 +1,61 @@
+{
+  "schema": "esf-agent-acceptance/v1",
+  "template_id": "tpl-6e109be741a04d0bbd3db6af",
+  "task": "Change the greeting from \"hello\" to \"hello factory\". Update the tests appropriately so they pass.",
+  "runs": [
+    {
+      "agent": "prime-agent",
+      "run_id": "run-e46cc69205970801a5854d8f",
+      "harness_version": "sha256:610d957b4d5e8ff198e3b73eab85f3865fd1fccaf3483b825e130f06b2464da3",
+      "model": "deepseek-v4.1-flash",
+      "factory_result": "SUCCEEDED",
+      "agent_result": "SUCCESS",
+      "verification": "SUCCESS",
+      "cleanup": "PASSED"
+    },
+    {
+      "agent": "pi-durable",
+      "run_id": "run-57d68127fd028d18dbc5ec7b",
+      "harness_version": "pi-durable:1.8.0;runner-sha256:4cdea4e5faef7af2081d502e5a0e4cd969c86520a10a3e6e06029c52dd6aa8e7;node-sha256:60d8c15fd5297c82b93afb606a1031a05abff9d2b7d00dc7db1a280198a774bb",
+      "model": "deepseek-v4.1-flash",
+      "factory_result": "SUCCEEDED",
+      "agent_result": "SUCCESS",
+      "verification": "SUCCESS",
+      "cleanup": "PASSED"
+    },
+    {
+      "agent": "opencode2",
+      "run_id": "run-5b7e9c1fe3fe74ea509137c2",
+      "harness_version": "opencode v2.4.5",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "factory_result": "SUCCEEDED",
+      "agent_result": "SUCCESS",
+      "verification": "SUCCESS",
+      "cleanup": "PASSED"
+    },
+    {
+      "agent": "claude",
+      "run_id": "run-79fbd243f7db6052166eb5b9",
+      "harness_version": "2.1.337 (Claude Code)",
+      "model": "deepseek-v4.1-flash",
+      "factory_result": "SUCCEEDED",
+      "agent_result": "SUCCESS",
+      "verification": "SUCCESS",
+      "cleanup": "PASSED"
+    },
+    {
+      "agent": "codex",
+      "run_id": "run-1bfa7cbf7bdb14a56e55a1a7",
+      "harness_version": "codex-cli 0.174.0",
+      "model": "deepseek-v4.1-flash",
+      "factory_result": "SUCCEEDED",
+      "agent_result": "SUCCESS",
+      "verification": "SUCCESS",
+      "cleanup": "PASSED"
+    }
+  ],
+  "leaks": {
+    "sandboxes_after_runs": 0,
+    "evidence": ["leaks.txt"]
+  }
+}
