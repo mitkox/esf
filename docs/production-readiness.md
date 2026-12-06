@@ -9,13 +9,17 @@ are development configuration.
 > pre-removal candidate and no longer apply. The factory validation below
 > remains the relevant record; see [the 0.6.2 release notes](release-v0.6.2.md).
 >
-> **Update 2026-11-05:** ESF 1.0.0-rc.1 is the current release candidate. This
-> historical review describes the validation it performed; it does not qualify
-> the release candidate, and production qualification is still outstanding.
-> The release candidate removes
-> the experimental Harness2 improvement PoC and lists the remaining GA gates in
+> **Update 2026-11-05:** ESF 1.0.0-rc.1 was the current release candidate at the
+> time of this update. This historical review describes the validation it
+> performed; it does not qualify the release candidate, and production
+> qualification is still outstanding. The release candidate removed
+> the experimental Harness2 improvement PoC and listed the remaining GA gates in
 > [the 1.0.0-rc.1 release notes](release-v1.0.0-rc.1.md). Toolchain versions
 > quoted below are historical.
+>
+> **Update 2026-12-06:** ESF 1.0.0-rc.3 is the current release candidate, a
+> component refresh of 1.0.0-rc.2 with no behavior change. See
+> [the 1.0.0-rc.3 release notes](release-v1.0.0-rc.3.md).
 
 ## Corrections made
 

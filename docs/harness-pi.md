@@ -1,8 +1,8 @@
 # Pi harness v1 candidate
 
 Select Pi explicitly with `factory run --agent pi`. OpenCode remains the
-automatic default. Pi 1.6.1 has an experimental API; this adapter pins its
-published packages, dependency graph, ESF bundle, and Node 26.13.1 runtime.
+automatic default. Pi 1.8.0 has an experimental API; this adapter pins its
+published packages, dependency graph, ESF bundle, and Node 26.14.0 runtime.
 The candidate is opt-in until the model-backed acceptance matrix passes.
 
 ## Template and installation
@@ -26,7 +26,7 @@ factory run. For offline template staging,
 installs the verified Node binary and committed bundle.
 
 Rebuild the bundle and catalog in a Cube development microVM, using Node
-26.13.1 and the committed lockfile:
+26.14.0 and the committed lockfile:
 
 ```sh
 cd agents/pi
@@ -70,7 +70,7 @@ timeout = "30m"
 ```
 
 `api` supports `openai-completions` (default for the local gateway) and
-`openai-responses`. A model in the embedded Pi 1.6.1 catalog can omit
+`openai-responses`. A model in the embedded Pi 1.8.0 catalog can omit
 `catalog_cache`; its provider, model ID, and API must match. Custom gateways
 must supply a strict offline JSON model definition with explicit context and
 output limits. Do not guess these limits from a model name.
