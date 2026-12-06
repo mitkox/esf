@@ -12,6 +12,11 @@ distribution tag is **v1.0.0-rc.3**. Runs produced by this build record
 `factory_version = 1.0.0`. Production qualification is still incomplete: the
 outstanding GA gates from 1.0.0-rc.1 remain open.
 
+The tag was published as a GitHub prerelease from merge commit
+`782f66db`; the release workflow rebuilt the assets, verified their
+attestations and published them with checksums, the release manifest, the
+dependency inventory and the SBOM.
+
 ## Refreshed pins
 
 | Component | 1.0.0-rc.2 | 1.0.0-rc.3 |
