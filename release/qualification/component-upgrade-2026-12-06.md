@@ -227,9 +227,22 @@ this record. Findings and dispositions are recorded in
 
 ## Publication
 
-Pending. This record is updated after the candidate merges and the annotated
-`v1.0.0-rc.3` tag triggers the release workflow; the update names the PR, the
-merge commit, both CI conclusions and the tag.
+The candidate PR
+[#93](https://github.com/mitkox/esf/pull/93) merged as
+`782f66db1691f6bb825bd379c950ada31e53803a`. The PR CI run `47677505177` and
+the master push CI run `47677757833` both passed all six jobs, including the
+aggregate `check`.
+
+An annotated `v1.0.0-rc.3` tag points at the merge commit. The Release workflow
+(run `47678074829`) rebuilt both asset sets identically, verified their
+attestations and published the prerelease **ESF v1.0.0-rc.3** with the four
+platform archives, `checksums.txt`, `release-manifest.json`,
+`dependency-inventory.json` and `sbom.cdx.json`.
+
+The published archive was installed locally with `install.sh` for
+`v1.0.0-rc.3`: the checksum matched and `gh attestation verify` succeeded
+against the release workflow and tag. The installed binary reports
+`ESF 1.0.0` at commit `782f66db`.
 
 ## Remaining qualification
 
