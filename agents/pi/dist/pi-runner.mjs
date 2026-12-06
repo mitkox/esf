@@ -886,7 +886,7 @@ var init_telemetry = __esm({
 var PI_AI_VERSION;
 var init_version = __esm({
   "node_modules/@earendil-works/pi-ai/dist/utils/version.js"() {
-    PI_AI_VERSION = "1.6.1";
+    PI_AI_VERSION = "1.8.0";
   }
 });
 
@@ -1356,8 +1356,10 @@ function calculateCost(model2, usage) {
   }
   const longWrite = usage.cacheWrite1h ?? 0;
   const shortWrite = usage.cacheWrite - longWrite;
+  const imageRate = model2.cost.imageOutput;
+  const imageTokens = imageRate === void 0 ? 0 : Math.min(usage.output, usage.imageOutput ?? usage.output);
   usage.cost.input = rates.input / 1e6 * usage.input;
-  usage.cost.output = rates.output / 1e6 * usage.output;
+  usage.cost.output = (rates.output * (usage.output - imageTokens) + (imageRate ?? 0) * imageTokens) / 1e6;
   usage.cost.cacheRead = rates.cacheRead / 1e6 * usage.cacheRead;
   usage.cost.cacheWrite = (rates.cacheWrite * shortWrite + rates.input * 2 * longWrite) / 1e6;
   usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
@@ -28181,7 +28183,7 @@ function applyOpenRouterNativeFinishReason(message, finishReason, nativeReason) 
   }
 }
 function flagOpenRouterEmptyStop(message, nativeReason) {
-  if (message.stopReason !== "stop" || CLEAN_STOP_NATIVE_REASONS.has(nativeReason.toLowerCase()))
+  if (message.stopReason !== "stop" || nativeReason.toLowerCase() !== "malformed_response")
     return;
   const hasVisibleOutput = message.content.some((block) => block.type === "toolCall" || block.type === "text" && block.text.trim().length > 0);
   if (hasVisibleOutput)
@@ -28189,20 +28191,8 @@ function flagOpenRouterEmptyStop(message, nativeReason) {
   message.stopReason = "error";
   message.errorMessage = `OpenRouter returned an empty response (native_finish_reason: ${nativeReason})`;
 }
-var CLEAN_STOP_NATIVE_REASONS;
 var init_openrouter_finish_reason = __esm({
   "node_modules/@earendil-works/pi-ai/dist/utils/openrouter-finish-reason.js"() {
-    CLEAN_STOP_NATIVE_REASONS = /* @__PURE__ */ new Set([
-      "stop",
-      "end_turn",
-      "stop_sequence",
-      "eos",
-      "complete",
-      "completed",
-      "pause_turn",
-      "compaction",
-      "end_of_stream"
-    ]);
   }
 });
 
@@ -29389,6 +29379,120 @@ var init_github_copilot_headers = __esm({
   }
 });
 
+// node_modules/@earendil-works/pi-ai/dist/api/openai-completions-reasoning.js
+function decodeThinkingSignature(signature) {
+  if (!signature)
+    return void 0;
+  if (isOpenAICompletionsReasoningField(signature))
+    return { kind: "field", field: signature };
+  switch (signature[0]) {
+    case "[":
+      return decodeDetailsSignature(signature);
+    case "{":
+      return decodeOpaqueSignature(signature);
+    default:
+      return void 0;
+  }
+}
+function encodeThinkingSignature(signature) {
+  switch (signature.kind) {
+    case "field":
+      return signature.field;
+    case "details":
+      return JSON.stringify(signature.details);
+    case "opaque":
+      return JSON.stringify({ field: signature.field, reasoning_opaque: signature.opaque });
+  }
+}
+function isOpenAICompletionsReasoningField(field) {
+  return OPENAI_COMPLETIONS_REASONING_FIELDS.includes(field);
+}
+function decodeDetailsSignature(signature) {
+  const parsed = parseJson(signature);
+  return Array.isArray(parsed) && parsed.length > 0 && parsed.every(isOpenAIReasoningDetail) ? { kind: "details", details: parsed } : void 0;
+}
+function decodeOpaqueSignature(signature) {
+  const parsed = parseJson(signature);
+  if (!isJsonObject(parsed))
+    return void 0;
+  const { field, reasoning_opaque: opaque } = parsed;
+  if (typeof opaque !== "string" || opaque.length === 0)
+    return void 0;
+  if (field === void 0)
+    return { kind: "opaque", opaque };
+  return typeof field === "string" && isOpenAICompletionsReasoningField(field) ? { kind: "opaque", field, opaque } : void 0;
+}
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return void 0;
+  }
+}
+function isJsonObject(value2) {
+  return typeof value2 === "object" && value2 !== null && !Array.isArray(value2);
+}
+function isOpenAIReasoningDetail(detail) {
+  if (!isJsonObject(detail) || !hasValidCommonReasoningDetailFields(detail)) {
+    return false;
+  }
+  switch (detail.type) {
+    case "reasoning.summary":
+      return typeof detail.summary === "string";
+    case "reasoning.encrypted":
+      return typeof detail.data === "string";
+    case "reasoning.text":
+      return typeof detail.text === "string" && (detail.signature === void 0 || detail.signature === null || typeof detail.signature === "string");
+    default:
+      return false;
+  }
+}
+function parseOpenAIReasoningDetail(detail) {
+  if (isOpenAIReasoningDetail(detail))
+    return detail;
+  if (isJsonObject(detail) && hasValidCommonReasoningDetailFields(detail) && detail.type === "reasoning.text" && (detail.text === void 0 || detail.text === null) && typeof detail.signature === "string" && detail.signature.length > 0) {
+    return { ...detail, text: "" };
+  }
+  return void 0;
+}
+function hasValidCommonReasoningDetailFields(candidate) {
+  return (candidate.id === void 0 || candidate.id === null || typeof candidate.id === "string") && (candidate.format === void 0 || typeof candidate.format === "string") && (candidate.index === void 0 || typeof candidate.index === "number");
+}
+function appendOpenAIReasoningDetail(details, detail) {
+  const lastDetail = details[details.length - 1];
+  const sameIndex = lastDetail !== void 0 && (detail.index === void 0 || lastDetail.index === void 0 || detail.index === lastDetail.index);
+  if (sameIndex && detail.type === "reasoning.text" && lastDetail.type === "reasoning.text") {
+    lastDetail.text += detail.text;
+    if (detail.signature)
+      lastDetail.signature ||= detail.signature;
+    fillMissingCommonReasoningDetailFields(lastDetail, detail);
+    return;
+  }
+  if (sameIndex && detail.type === "reasoning.summary" && lastDetail.type === "reasoning.summary") {
+    lastDetail.summary += detail.summary;
+    fillMissingCommonReasoningDetailFields(lastDetail, detail);
+    return;
+  }
+  details.push({ ...detail });
+}
+function fillMissingCommonReasoningDetailFields(target, source) {
+  target.id ??= source.id;
+  target.format ||= source.format;
+  target.index ??= source.index;
+}
+function decodeLegacyToolCallReasoningDetail(thoughtSignature) {
+  if (!thoughtSignature?.startsWith("{"))
+    return void 0;
+  const parsed = parseJson(thoughtSignature);
+  return isOpenAIReasoningDetail(parsed) && parsed.type === "reasoning.encrypted" && typeof parsed.id === "string" && parsed.id.length > 0 && parsed.data.length > 0 ? parsed : void 0;
+}
+var OPENAI_COMPLETIONS_REASONING_FIELDS;
+var init_openai_completions_reasoning = __esm({
+  "node_modules/@earendil-works/pi-ai/dist/api/openai-completions-reasoning.js"() {
+    OPENAI_COMPLETIONS_REASONING_FIELDS = ["reasoning_content", "reasoning", "reasoning_text"];
+  }
+});
+
 // node_modules/@earendil-works/pi-ai/dist/api/openai-prompt-cache.js
 function clampOpenAIPromptCacheKey(key) {
   if (key === void 0)
@@ -29782,70 +29886,6 @@ function isToolCallBlock(block) {
 function isImageContentBlock(block) {
   return block.type === "image";
 }
-function isReasoningDetailObject(detail) {
-  return typeof detail === "object" && detail !== null && !Array.isArray(detail);
-}
-function hasValidCommonReasoningDetailFields(candidate) {
-  return (candidate.id === void 0 || candidate.id === null || typeof candidate.id === "string") && (candidate.format === void 0 || typeof candidate.format === "string") && (candidate.index === void 0 || typeof candidate.index === "number");
-}
-function isOpenAIReasoningDetail(detail) {
-  if (!isReasoningDetailObject(detail) || !hasValidCommonReasoningDetailFields(detail)) {
-    return false;
-  }
-  switch (detail.type) {
-    case "reasoning.summary":
-      return typeof detail.summary === "string";
-    case "reasoning.encrypted":
-      return typeof detail.data === "string";
-    case "reasoning.text":
-      return typeof detail.text === "string" && (detail.signature === void 0 || detail.signature === null || typeof detail.signature === "string");
-    default:
-      return false;
-  }
-}
-function parseOpenAIReasoningDetails(signature) {
-  if (!signature)
-    return void 0;
-  try {
-    const parsed = JSON.parse(signature);
-    return Array.isArray(parsed) && parsed.length > 0 && parsed.every(isOpenAIReasoningDetail) ? parsed : void 0;
-  } catch {
-    return void 0;
-  }
-}
-function parseLegacyEncryptedReasoningDetail(signature) {
-  if (!signature)
-    return void 0;
-  try {
-    const parsed = JSON.parse(signature);
-    return isOpenAIReasoningDetail(parsed) && parsed.type === "reasoning.encrypted" && typeof parsed.id === "string" && parsed.id.length > 0 && parsed.data.length > 0 ? parsed : void 0;
-  } catch {
-    return void 0;
-  }
-}
-function fillMissingCommonReasoningDetailFields(target, source) {
-  target.id ??= source.id;
-  target.format ||= source.format;
-  target.index ??= source.index;
-}
-function appendOpenAIReasoningDetail(details, detail) {
-  const lastDetail = details[details.length - 1];
-  if (detail.type === "reasoning.text" && lastDetail?.type === "reasoning.text") {
-    lastDetail.text += detail.text;
-    lastDetail.signature ||= detail.signature;
-    fillMissingCommonReasoningDetailFields(lastDetail, detail);
-    return;
-  }
-  if (detail.type === "reasoning.summary" && lastDetail?.type === "reasoning.summary") {
-    lastDetail.summary += detail.summary;
-    fillMissingCommonReasoningDetailFields(lastDetail, detail);
-    return;
-  }
-  details.push({ ...detail });
-}
-function isOpenAICompletionsReasoningField(field) {
-  return OPENAI_COMPLETIONS_REASONING_FIELDS.includes(field);
-}
 function resolveCacheRetention(cacheRetention, env) {
   if (cacheRetention) {
     return cacheRetention;
@@ -29996,11 +30036,6 @@ function buildParams(model2, context, options, compat = getCompat(model2), cache
       };
     } else if (model2.thinkingLevelMap?.off !== null) {
       openRouterParams.reasoning = { effort: model2.thinkingLevelMap?.off ?? "none" };
-    }
-  } else if (compat.thinkingFormat === "ant-ling" && model2.reasoning && options?.reasoningEffort) {
-    const effort = model2.thinkingLevelMap?.[options.reasoningEffort];
-    if (typeof effort === "string") {
-      params.reasoning = { effort };
     }
   } else if (compat.thinkingFormat === "together" && model2.reasoning) {
     const togetherParams = params;
@@ -30248,9 +30283,7 @@ function convertMessages(model2, context, compat, options) {
       const assistantText = assistantTextParts.map((part) => part.text).join("");
       const thinkingBlocks = msg.content.filter(isThinkingContentBlock);
       const toolCalls = msg.content.filter(isToolCallBlock);
-      const signedReasoningDetails = thinkingBlocks.map((block) => parseOpenAIReasoningDetails(block.thinkingSignature)).find((details) => details !== void 0);
-      const legacyReasoningDetails = toolCalls.map((toolCall) => parseLegacyEncryptedReasoningDetail(toolCall.thoughtSignature)).filter((detail) => detail !== void 0);
-      const preservedReasoningDetails = signedReasoningDetails ?? (legacyReasoningDetails.length > 0 ? legacyReasoningDetails : void 0);
+      const reasoningReplay = resolveReasoningReplay(thinkingBlocks, toolCalls);
       const nonEmptyThinkingBlocks = thinkingBlocks.filter((block) => block.thinking.trim().length > 0);
       if (nonEmptyThinkingBlocks.length > 0) {
         if (compat.requiresThinkingAsText) {
@@ -30260,13 +30293,13 @@ function convertMessages(model2, context, compat, options) {
           if (assistantText.length > 0) {
             assistantMsg.content = assistantText;
           }
-          if (!preservedReasoningDetails) {
-            let signature = nonEmptyThinkingBlocks[0].thinkingSignature;
-            if (model2.provider === "opencode-go" && signature === "reasoning") {
-              signature = "reasoning_content";
+          if (reasoningReplay?.kind !== "details") {
+            let field = reasoningReplay?.field;
+            if (model2.provider === "opencode-go" && field === "reasoning") {
+              field = "reasoning_content";
             }
-            if (signature && isOpenAICompletionsReasoningField(signature)) {
-              assistantMsg[signature] = nonEmptyThinkingBlocks.map((block) => block.thinking).join("\n");
+            if (field) {
+              assistantMsg[field] = nonEmptyThinkingBlocks.map((block) => block.thinking).join("\n");
             }
           }
         }
@@ -30296,8 +30329,10 @@ function convertMessages(model2, context, compat, options) {
           };
         });
       }
-      if (preservedReasoningDetails) {
-        assistantMsg.reasoning_details = preservedReasoningDetails;
+      if (reasoningReplay?.kind === "details") {
+        assistantMsg.reasoning_details = reasoningReplay.details;
+      } else if (reasoningReplay?.kind === "opaque") {
+        assistantMsg.reasoning_opaque = reasoningReplay.opaque;
       }
       if (compat.requiresReasoningContentOnAssistantMessages && model2.reasoning && assistantMsg.reasoning_content === void 0) {
         assistantMsg.reasoning_content = "";
@@ -30366,6 +30401,20 @@ function convertMessages(model2, context, compat, options) {
     lastRole = msg.role;
   }
   return params;
+}
+function resolveReasoningReplay(thinkingBlocks, toolCalls) {
+  const signatures = thinkingBlocks.map((block) => decodeThinkingSignature(block.thinkingSignature));
+  const details = signatures.find((signature) => signature?.kind === "details");
+  if (details)
+    return details;
+  const legacyDetails = toolCalls.map((toolCall) => decodeLegacyToolCallReasoningDetail(toolCall.thoughtSignature)).filter((detail) => detail !== void 0);
+  if (legacyDetails.length > 0)
+    return { kind: "details", details: legacyDetails };
+  const opaque = signatures.findLast((signature) => signature?.kind === "opaque");
+  if (opaque)
+    return opaque;
+  const firstWithText = signatures[thinkingBlocks.findIndex((block) => block.thinking.trim().length > 0)];
+  return firstWithText?.kind === "field" ? firstWithText : void 0;
 }
 function convertTools(tools, compat) {
   return tools.map((tool) => {
@@ -30474,7 +30523,7 @@ function detectCompat(model2) {
     requiresToolsWithToolHistory: false,
     requiresThinkingAsText: false,
     requiresReasoningContentOnAssistantMessages: isDeepSeek,
-    thinkingFormat: isDeepSeek ? "deepseek" : isZai ? "zai" : isTogether ? "together" : isAntLing ? "ant-ling" : isOpenRouter2 ? "openrouter" : "openai",
+    thinkingFormat: isDeepSeek || isAntLing ? "deepseek" : isZai ? "zai" : isTogether ? "together" : isOpenRouter2 ? "openrouter" : "openai",
     openRouterRouting: {},
     vercelGatewayRouting: {},
     chatTemplateKwargs: {},
@@ -30510,7 +30559,7 @@ function getCompat(model2) {
     requiresToolsWithToolHistory: model2.compat.requiresToolsWithToolHistory ?? detected.requiresToolsWithToolHistory,
     requiresThinkingAsText: model2.compat.requiresThinkingAsText ?? detected.requiresThinkingAsText,
     requiresReasoningContentOnAssistantMessages: model2.compat.requiresReasoningContentOnAssistantMessages ?? detected.requiresReasoningContentOnAssistantMessages,
-    thinkingFormat: model2.compat.thinkingFormat ?? detected.thinkingFormat,
+    thinkingFormat: model2.compat.thinkingFormat === "ant-ling" ? "deepseek" : model2.compat.thinkingFormat ?? detected.thinkingFormat,
     openRouterRouting: model2.compat.openRouterRouting ?? {},
     vercelGatewayRouting: model2.compat.vercelGatewayRouting ?? detected.vercelGatewayRouting,
     chatTemplateKwargs: model2.compat.chatTemplateKwargs ?? detected.chatTemplateKwargs,
@@ -30530,7 +30579,7 @@ function getCompat(model2) {
     vllmPriority: model2.compat.vllmPriority
   };
 }
-var OPENAI_COMPLETIONS_REASONING_FIELDS, stream, streamSimple;
+var stream, streamSimple;
 var init_openai_completions = __esm({
   "node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js"() {
     init_openai();
@@ -30550,10 +30599,10 @@ var init_openai_completions = __esm({
     init_transcript();
     init_constrained_sampling();
     init_github_copilot_headers();
+    init_openai_completions_reasoning();
     init_openai_prompt_cache();
     init_simple_options();
     init_transform_messages();
-    OPENAI_COMPLETIONS_REASONING_FIELDS = ["reasoning", "reasoning_content", "reasoning_text"];
     stream = (model2, context, options) => {
       const stream3 = new AssistantMessageEventStream();
       const normalizedContext = resolveTranscript(context, getCompat(model2).supportsMidConvoSystemMessages);
@@ -30576,9 +30625,17 @@ var init_openai_completions = __esm({
           timestamp: Date.now()
         };
         let streamedReasoningDetails;
-        const applyStreamedReasoningDetails = (block) => {
+        let streamedReasoningField;
+        let streamedReasoningOpaque;
+        const applyStreamedReplayData = (block) => {
           if (streamedReasoningDetails !== void 0) {
-            block.thinkingSignature = JSON.stringify(streamedReasoningDetails);
+            block.thinkingSignature = encodeThinkingSignature({ kind: "details", details: streamedReasoningDetails });
+          } else if (streamedReasoningOpaque !== void 0) {
+            block.thinkingSignature = encodeThinkingSignature({
+              kind: "opaque",
+              field: streamedReasoningField,
+              opaque: streamedReasoningOpaque
+            });
           }
         };
         try {
@@ -30634,7 +30691,7 @@ var init_openai_completions = __esm({
                 partial: output
               });
             } else if (block.type === "thinking") {
-              applyStreamedReasoningDetails(block);
+              applyStreamedReplayData(block);
               stream3.push({
                 type: "thinking_end",
                 contentIndex,
@@ -30768,10 +30825,9 @@ var init_openai_completions = __esm({
               hasFinishReason = true;
             }
             if (choice.delta) {
-              const reasoningFields = ["reasoning_content", "reasoning", "reasoning_text"];
               const deltaFields = choice.delta;
               let foundReasoningField = null;
-              for (const field of reasoningFields) {
+              for (const field of OPENAI_COMPLETIONS_REASONING_FIELDS) {
                 const value2 = deltaFields[field];
                 if (typeof value2 === "string" && value2.length > 0) {
                   foundReasoningField = field;
@@ -30782,6 +30838,7 @@ var init_openai_completions = __esm({
                 const delta = deltaFields[foundReasoningField];
                 if (typeof delta === "string" && delta.length > 0) {
                   const thinkingSignature = model2.provider === "opencode-go" && foundReasoningField === "reasoning" ? "reasoning_content" : foundReasoningField;
+                  streamedReasoningField = thinkingSignature;
                   const block = ensureThinkingBlock(thinkingSignature);
                   block.thinking += delta;
                   stream3.push({
@@ -30792,10 +30849,16 @@ var init_openai_completions = __esm({
                   });
                 }
               }
+              const reasoningOpaque = deltaFields.reasoning_opaque;
+              if (typeof reasoningOpaque === "string" && reasoningOpaque.length > 0) {
+                ensureThinkingBlock("");
+                streamedReasoningOpaque = reasoningOpaque;
+              }
               const reasoningDetails = choice.delta.reasoning_details;
               if (Array.isArray(reasoningDetails)) {
-                for (const detail of reasoningDetails) {
-                  if (!isOpenAIReasoningDetail(detail))
+                for (const rawDetail of reasoningDetails) {
+                  const detail = parseOpenAIReasoningDetail(rawDetail);
+                  if (!detail)
                     continue;
                   ensureThinkingBlock("");
                   streamedReasoningDetails ??= [];
@@ -30868,7 +30931,7 @@ var init_openai_completions = __esm({
         } catch (error) {
           for (const block of output.content) {
             if (block.type === "thinking") {
-              applyStreamedReasoningDetails(block);
+              applyStreamedReplayData(block);
             }
           }
           output.stopReason = options?.signal?.aborted ? "aborted" : "error";
@@ -31999,8 +32062,11 @@ function awaitWithContext(promise, context) {
   const signal = context.abortSignal;
   if (signal === void 0)
     return promise;
-  if (signal.aborted)
+  if (signal.aborted) {
+    void promise.catch(() => {
+    });
     return Promise.reject(abortError(signal));
+  }
   return new Promise((resolve3, reject2) => {
     const onAbort = () => reject2(abortError(signal));
     signal.addEventListener("abort", onAbort, { once: true });
@@ -32155,6 +32221,19 @@ function idFromNumber(value2) {
 function seqFromNumber(value2) {
   return value2;
 }
+function identityProblem(what, value2) {
+  if (value2 === "" && (what === "Request ID" || what === "Document key"))
+    return `${what} must not be empty`;
+  if (!value2.isWellFormed() || value2.includes("\0")) {
+    return `${what} ${JSON.stringify(value2)} contains a lone surrogate or NUL`;
+  }
+  return void 0;
+}
+function checkIdentity(what, value2) {
+  const problem = identityProblem(what, value2);
+  if (problem !== void 0)
+    throw new TypeError(problem);
+}
 
 // node_modules/@earendil-works/pi-durable/dist/documents.js
 function defineDoc(definition) {
@@ -32166,6 +32245,7 @@ function defineDocFamily(definition) {
   return { definition };
 }
 function validateDefinition(definition) {
+  checkIdentity("Document kind", definition.kind);
   if (!Number.isSafeInteger(definition.version) || definition.version < 1) {
     throw new TypeError(`Document ${definition.kind} version must be a positive integer`);
   }
@@ -32184,7 +32264,9 @@ function resolveAddress(definition, args) {
       scope = { kind: "task", taskId: ownerId(args[index++], definition) };
       break;
   }
-  const key = definition.family === true ? args[index++] : void 0;
+  const key = definition.family === true ? args[index++].toWellFormed() : void 0;
+  if (key !== void 0)
+    checkIdentity("Document key", key);
   const address = key === void 0 ? { kind: definition.kind, scope } : { kind: definition.kind, scope, key };
   return { address, id: addressId(address), nextArgument: index };
 }
@@ -38636,6 +38718,8 @@ var Transaction = class {
   /** Create a raw submission record with a fresh ID; no admission rules apply. */
   createSubmission(create) {
     return this.#write(async () => {
+      if (create.requestId !== void 0)
+        checkIdentity("Request ID", create.requestId);
       await this.#requireConversation(create.conversationId);
       this.#assertOpen();
       const id = await this.#host.storage.mintId();
@@ -41071,7 +41155,10 @@ var GuardedStorage = class {
     return this.#call(context, () => this.#storage.task(id, context));
   }
   scanTasks(query, limit2, cursor, context) {
-    return this.#call(context, () => this.#storage.scanTasks(query, limit2, cursor, context));
+    return this.#call(context, () => {
+      checkReadIdentity("Task kind", query.kind);
+      return this.#storage.scanTasks(query, limit2, cursor, context);
+    });
   }
   submission(id, context) {
     return this.#call(context, () => this.#storage.submission(id, context));
@@ -41080,16 +41167,29 @@ var GuardedStorage = class {
     return this.#call(context, () => this.#storage.scanSubmissions(query, limit2, cursor, context));
   }
   submissionByRequest(conversationId, requestId, context) {
-    return this.#call(context, () => this.#storage.submissionByRequest(conversationId, requestId, context));
+    return this.#call(context, () => {
+      checkReadIdentity("Request ID", requestId);
+      return this.#storage.submissionByRequest(conversationId, requestId, context);
+    });
   }
   findDocument(address, at, context) {
-    return this.#call(context, () => this.#storage.findDocument(address, at, context));
+    return this.#call(context, () => {
+      checkReadIdentity("Document kind", address.kind);
+      if (address.key === void 0)
+        return this.#storage.findDocument(address, at, context);
+      const key = address.key.toWellFormed();
+      checkReadIdentity("Document key", key);
+      return this.#storage.findDocument(key === address.key ? address : { ...address, key }, at, context);
+    });
   }
   document(id, at, context) {
     return this.#call(context, () => this.#storage.document(id, at, context));
   }
   scanDocuments(query, limit2, cursor, context) {
-    return this.#call(context, () => this.#storage.scanDocuments(query, limit2, cursor, context));
+    return this.#call(context, () => {
+      checkReadIdentity("Document kind", query.kind);
+      return this.#storage.scanDocuments(query, limit2, cursor, context);
+    });
   }
   /**
    * Close the backend once every call underway has settled, so none outlives it or fails after `closed` settles. New
@@ -41132,6 +41232,13 @@ var GuardedStorage = class {
       throw new SessionFailed(failure.error);
   }
 };
+function checkReadIdentity(what, value2) {
+  if (value2 === void 0)
+    return;
+  const problem = identityProblem(what, value2);
+  if (problem !== void 0)
+    throw new StorageRequestError(problem);
+}
 
 // node_modules/@earendil-works/pi-durable/dist/harness/parks.js
 function isPark(returned) {
@@ -41497,6 +41604,8 @@ var RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
   "admission ceiling",
   "rate.?limit",
   "too many requests",
+  // formatBedrockError uses this prefix for ThrottlingException.
+  "^throttling error:",
   // OpenAI 429 `slow_down` (Codex) and Alibaba Qwen throttle wording (#12240, #2952).
   "rate increased too quickly",
   // Status codes must not be part of a longer word or number, e.g. a request id or byte count (#11057).
@@ -41528,6 +41637,8 @@ var RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
   "upstream_stream_read_error",
   "stream was interrupted",
   "http/?2 stream failed",
+  // e.g. "upstream_error: upstream SSE stream failed" (#12605).
+  "upstream.?sse.?stream.?failed",
   // Network, proxy, and fetch transport failures. This includes OpenAI Codex
   // raw-fetch failures such as "upstream connect", "connection refused", and
   // "reset before headers" (#733), plus OpenRouter connection drops (#3317).
@@ -41576,6 +41687,9 @@ var RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
   // Mistral's `finish_reason: "error"` for a transient server failure; see `mapChatStopReason`
   // in mistral-conversations.ts (#10487).
   "provider stopped with: error",
+  // Gemini's transient `MALFORMED_RESPONSE` stop on native google-generative-ai and google-vertex
+  // adapters (#12622).
+  "provider stopped with: malformed_response",
   // OpenRouter: "Provider returned an empty response", and its wrapper for a provider that
   // gave up, e.g. "Upstream error from Relace: The model stopped before completing the response."
   "returned an empty response",
@@ -41628,6 +41742,7 @@ function isRetryableAssistantError(message) {
 
 // node_modules/@earendil-works/pi-durable/dist/tasks.js
 function defineTask(definition) {
+  checkIdentity("Task kind", definition.name);
   return { definition };
 }
 
@@ -41867,6 +41982,8 @@ var OVERFLOW_PATTERNS = [
   // z.ai CN endpoint token overflow
   /(?<![a-z0-9_])request_too_large(?![a-z0-9_])/i,
   // Anthropic request byte-size error code, not a longer identifier
+  /decoded body exceeds \d+ bytes/i,
+  // OpenCode Go request byte-size limit, sent as HTTP 400
   /input is too long for requested model/i,
   // Amazon Bedrock
   /exceeds the context window/i,
@@ -46369,6 +46486,8 @@ function addUsage(total, usage) {
     total.cacheWrite1h = (total.cacheWrite1h ?? 0) + usage.cacheWrite1h;
   if (usage.reasoning !== void 0)
     total.reasoning = (total.reasoning ?? 0) + usage.reasoning;
+  if (usage.imageOutput !== void 0)
+    total.imageOutput = (total.imageOutput ?? 0) + usage.imageOutput;
   total.cost.input += usage.cost.input;
   total.cost.output += usage.cost.output;
   total.cost.cacheRead += usage.cost.cacheRead;
@@ -49105,17 +49224,13 @@ var TaskGraphView = class {
    * governs only the attachment.
    */
   async observe(observer, context) {
-    let value2;
-    const attached = await this.#attach((current, release) => {
-      value2 = current;
-      return guardObserver(observer, release, (error) => this.#session.report(error));
-    }, context);
+    const attached = await this.#attach((_value, release) => guardObserver(observer, release, (error) => this.#session.report(error)), context);
     const signal = context.abortSignal;
     if (signal?.aborted) {
       attached.detach();
       throw signal.reason;
     }
-    return observation(value2, attached.observer);
+    return observation(attached.value, attached.observer);
   }
   /** A serialized watch of the graph, an observer of its mount; aborting `context` ends it `aborted`. */
   async watch(context) {
@@ -49129,26 +49244,40 @@ var TaskGraphView = class {
       observer.observeAbort(signal);
     return observer;
   }
-  /** Register an observer created from the current revision, atomically on the Session line. */
+  /**
+   * Register an observer created from the current revision, atomically on the Session line. Resolves with the
+   * observer, its release as `detach`, and that revision.
+   */
   #attach(create, context) {
     return this.#session.readOnLine(async (storage) => {
       const mount = this.#mount ?? {
         ...await this.#build(storage, context),
         observers: /* @__PURE__ */ new Set()
       };
-      const detach = () => {
-        mount.observers.delete(observer);
-        if (mount.observers.size === 0 && this.#mount === mount)
-          this.#mount = void 0;
-      };
+      const slot = { observer: void 0 };
+      const detach = this.#release(mount, slot);
       const observer = create(mount.value, detach);
       if (this.#closed)
         throw closedError(this.#session);
       context.abortSignal?.throwIfAborted();
+      slot.observer = observer;
       this.#mount = mount;
       mount.observers.add(observer);
-      return { observer, detach };
+      return { observer, detach, value: mount.value };
     });
+  }
+  /**
+   * The release of the observer `slot` will hold: it drops that observer, and `mount` with its last one. Made here,
+   * not in `#attach`: a closure there would keep `#attach`'s scope for the observer's life, with the attachment's
+   * context and `create` (ERNDL-1289).
+   */
+  #release(mount, slot) {
+    return () => {
+      if (slot.observer !== void 0)
+        mount.observers.delete(slot.observer);
+      if (mount.observers.size === 0 && this.#mount === mount)
+        this.#mount = void 0;
+    };
   }
   /** On the Session line: derive every node's blocked reason again, and publish the ones that changed. */
   #refreshBlocked() {
@@ -49331,17 +49460,13 @@ var ConversationViews = class {
    * governs only the attachment.
    */
   async observe(id, observer, context, window2) {
-    let value2;
-    const attached = await this.attach(id, window2, (current, release) => {
-      value2 = current;
-      return guardObserver(observer, release, (error) => this.report(error));
-    }, context);
+    const attached = await this.attach(id, window2, (_value, release) => guardObserver(observer, release, (error) => this.report(error)), context);
     const signal = context.abortSignal;
     if (signal?.aborted) {
       attached.detach();
       throw signal.reason;
     }
-    return observation(value2, attached.observer);
+    return observation(attached.value, attached.observer);
   }
   /** A serialized watch of the view, an observer of its mount; aborting `context` ends it `aborted`. */
   async watch(id, context, window2) {
@@ -49357,40 +49482,51 @@ var ConversationViews = class {
   }
   /**
    * Register an observer created from its window's first revision, atomically on the Session line: it sees every later
-   * publication and nothing earlier. `release` drops it, and the mount with its last observer.
+   * publication and nothing earlier. `release` drops it, and the mount with its last observer. Resolves with the
+   * observer, its release as `detach`, and that first revision, which the mount stops keeping at the next one. The
+   * mount is looked up after the window's read: one its last observer let go of meanwhile missed the publications
+   * since, so it is hydrated again rather than put back stale. An absent conversation is rejected before the read.
    */
   async attach(id, window2, create, context) {
     const bounds = resolveWindow(window2);
     return this.#session.readOnLine(async (storage) => {
-      const mount = this.#mounts.get(id) ?? await this.#build(storage, id, context);
+      const conversation = this.#mounts.get(id)?.conversation ?? await storage.conversation(id, context);
+      if (conversation === void 0)
+        throw new Error(`Conversation ${id} does not exist`);
       const { entries: entries2, before } = await loadWindow(storage, id, bounds, context);
+      const mount = this.#mounts.get(id) ?? await this.#build(conversation, context);
       const value2 = view(mount.conversation, entries2, before, mount.docs);
-      let windowed;
-      const detach = () => {
-        if (windowed !== void 0)
-          mount.observers.delete(windowed);
-        if (mount.observers.size === 0 && this.#mounts.get(id) === mount)
-          this.#mounts.delete(id);
-      };
+      const slot = { windowed: void 0 };
+      const detach = this.#release(id, mount, slot);
       const observer = create(value2, detach);
       if (this.#closed)
         throw closedError(this.#session);
       context.abortSignal?.throwIfAborted();
-      windowed = { min: bounds.min, max: bounds.max, value: value2, observer };
+      slot.windowed = { min: bounds.min, max: bounds.max, value: value2, observer };
       this.#mounts.set(id, mount);
-      mount.observers.add(windowed);
-      return { observer, detach };
+      mount.observers.add(slot.windowed);
+      return { observer, detach, value: value2 };
     });
   }
-  /** Hydrate a mount on the line, through the line's `storage`. */
-  async #build(storage, id, context) {
-    const conversation = await storage.conversation(id, context);
-    if (conversation === void 0)
-      throw new Error(`Conversation ${id} does not exist`);
+  /**
+   * The release of the observer `slot` will hold: it drops that observer, and `mount` with its last one. Made here,
+   * not in `attach`: a closure there would keep `attach`'s scope for the observer's life, with the attachment's
+   * context and `create` (ERNDL-1289).
+   */
+  #release(id, mount, slot) {
+    return () => {
+      if (slot.windowed !== void 0)
+        mount.observers.delete(slot.windowed);
+      if (mount.observers.size === 0 && this.#mounts.get(id) === mount)
+        this.#mounts.delete(id);
+    };
+  }
+  /** Hydrate a mount of `conversation` on the line: its documents, read through the line. */
+  async #build(conversation, context) {
     const docs = {};
     const incarnations = /* @__PURE__ */ new Map();
     for (const token of MOUNTED) {
-      const loaded = await this.#session.conversationDocumentOnLine(token, id, context);
+      const loaded = await this.#session.conversationDocumentOnLine(token, conversation.id, context);
       if (loaded === void 0)
         continue;
       docs[token.definition.kind] = loaded.value;
@@ -50632,7 +50768,7 @@ var MemoryStorage = class {
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants, createWriteStream } from "node:fs";
-import { access, appendFile, lstat as lstat2, mkdir, mkdtemp, opendir, open as openFile, readdir as readdir2, readFile as readFile2, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, appendFile, lstat as lstat2, mkdir, mkdtemp, opendir, open as openFile, readdir as readdir2, readFile as readFile2, realpath, rename, rm, stat as stat2, writeFile } from "node:fs/promises";
 import { homedir, constants as osConstants, tmpdir } from "node:os";
 import { basename as basename2, isAbsolute, join, resolve as resolve2, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -51421,6 +51557,7 @@ async function findGitBashOfGitOnPath() {
   const bash = win32.join(gitShell.slice(0, -GIT_FOR_WINDOWS_SHELL_SUFFIX.length), "bin", "bash.exe");
   return await pathExists(bash) ? bash : null;
 }
+var SHELL_COMMAND_ENV_VAR = "PI_BASH_COMMAND";
 function isLegacyWslBashPath(path5) {
   const normalized = win32.normalize(path5).toLowerCase();
   const systemRoot = process.env.SystemRoot;
@@ -51431,8 +51568,19 @@ function isLegacyWslBashPath(path5) {
   }
   return /^[a-z]:\\windows\\(?:system32|sysnative)\\bash\.exe$/.test(normalized);
 }
+var WINDOWS_ENV_COMMAND_RUNNER = `: "\${${SHELL_COMMAND_ENV_VAR}?pi: the command was not passed in ${SHELL_COMMAND_ENV_VAR}}"; eval -- "unset ${SHELL_COMMAND_ENV_VAR}; $${SHELL_COMMAND_ENV_VAR}"`;
 function getBashShellConfig(shell) {
-  return isLegacyWslBashPath(shell) ? { shell, args: ["-s"], commandTransport: "stdin" } : { shell, args: ["-c"] };
+  if (isLegacyWslBashPath(shell))
+    return { shell, args: ["-s"], commandTransport: "stdin" };
+  if (process.platform === "win32" && isWindowsBashPath(shell)) {
+    return { shell, args: ["-c", WINDOWS_ENV_COMMAND_RUNNER], commandTransport: "env" };
+  }
+  return { shell, args: ["-c"] };
+}
+function isWindowsBashPath(path5) {
+  const segments = win32.normalize(path5).toLowerCase().split("\\");
+  const name = segments.pop();
+  return (name === "bash.exe" || name === "bash") && !segments.includes("windowsapps");
 }
 async function getShellConfig(customShellPath) {
   if (customShellPath) {
@@ -51854,14 +52002,16 @@ var NodeExecutionEnv = class {
     let program;
     let args;
     let stdinCommand;
+    let envCommand;
     if (typeof command === "string") {
       const shellConfig = await getShellConfig(this.shellPath);
       if (!shellConfig.ok)
         return shellConfig;
-      const commandFromStdin = shellConfig.value.commandTransport === "stdin";
+      const transport = shellConfig.value.commandTransport ?? "argv";
       program = shellConfig.value.shell;
-      args = commandFromStdin ? shellConfig.value.args : [...shellConfig.value.args, command];
-      stdinCommand = commandFromStdin ? command : void 0;
+      args = transport === "argv" ? [...shellConfig.value.args, command] : shellConfig.value.args;
+      stdinCommand = transport === "stdin" ? command : void 0;
+      envCommand = transport === "env" ? command : void 0;
     } else {
       const [first, ...rest] = command;
       if (first === void 0)
@@ -51991,7 +52141,7 @@ Cannot execute bash commands.`, cause));
         child = spawn(program, args, {
           cwd,
           detached: process.platform !== "win32",
-          env: getShellEnv(this.shellEnv, options?.env, options?.inheritEnv),
+          env: getShellEnv(this.shellEnv, envCommand === void 0 ? options?.env : { ...options?.env, [SHELL_COMMAND_ENV_VAR]: envCommand }, options?.inheritEnv),
           stdio: [stdinCommand === void 0 ? "ignore" : "pipe", "pipe", "pipe"],
           windowsHide: true
         });
@@ -52238,6 +52388,34 @@ Cannot execute bash commands.`, cause));
       return err(toFileError(error, resolved));
     } finally {
       await file?.close().catch(() => void 0);
+    }
+  }
+  async flushDir(path5, context) {
+    const resolved = resolvePath2(this.cwd, path5);
+    const signal = context.abortSignal;
+    const aborted = abortResult(signal, resolved);
+    if (aborted)
+      return aborted;
+    let directory;
+    try {
+      if (process.platform === "win32") {
+        if (!(await stat2(resolved)).isDirectory()) {
+          return err(new FileError("not_directory", "Not a directory", resolved));
+        }
+        directory = await openFile(resolved, "r+");
+        if (!(await directory.stat()).isDirectory()) {
+          return err(new FileError("not_directory", "Not a directory", resolved));
+        }
+      } else {
+        directory = await openFile(resolved, constants.O_RDONLY | constants.O_DIRECTORY);
+      }
+      await directory.sync();
+      const afterSyncAbort = abortResult(signal, resolved);
+      return afterSyncAbort ?? ok(void 0);
+    } catch (error) {
+      return err(toFileError(error, resolved));
+    } finally {
+      await directory?.close().catch(() => void 0);
     }
   }
   async renameFile(sourcePath, destinationPath, context) {
@@ -53851,7 +54029,7 @@ var sidecarKey = (file, seq, ordinal) => JSON.stringify([file, seq, ordinal]);
 var jsonLine = (value2) => `${JSON.stringify(value2)}
 `;
 var errorFromFile = (action, error) => new Error(`JSONL ${action} failed: ${error.message}`, { cause: error });
-var parseJson = (text, description) => {
+var parseJson2 = (text, description) => {
   try {
     return JSON.parse(text);
   } catch (error) {
@@ -53900,7 +54078,7 @@ var validateMainOperation = (value2, description) => {
 };
 var parseMainMarker = (text, line) => {
   const description = `${MAIN_FILE} line ${line}`;
-  const value2 = parseJson(text, description);
+  const value2 = parseJson2(text, description);
   if (!isObject2(value2) || value2.format !== FORMAT_VERSION || value2.type !== "commit" || !isSafeInteger(value2.seq) || value2.seq < 1 || !Array.isArray(value2.writes)) {
     throw new JsonlCorruptionError(`Invalid commit marker in ${description}`);
   }
@@ -53923,7 +54101,7 @@ var validateDocumentContent = (value2, description) => {
 };
 var parseSidecarRecord = (text, file, line) => {
   const description = `${file} line ${line}`;
-  const value2 = parseJson(text, description);
+  const value2 = parseJson2(text, description);
   if (!isObject2(value2) || value2.format !== FORMAT_VERSION || value2.type !== "record" || !isSafeInteger(value2.seq) || value2.seq < 1 || !isSafeInteger(value2.ordinal) || value2.ordinal < 0 || !isObject2(value2.payload) || typeof value2.payload.type !== "string") {
     throw new JsonlCorruptionError(`Invalid sidecar record in ${description}`);
   }
@@ -53950,6 +54128,12 @@ var JsonlStorage = class _JsonlStorage {
   memory = new MemoryStorage();
   currentOnlyDocuments = /* @__PURE__ */ new Set();
   liveTaskSidecars = /* @__PURE__ */ new Set();
+  /**
+   * The sidecar files whose names are on disk with `fsync`: listed at open, or created by a commit that flushed the
+   * directory. A file a reclamation renamed or removed leaves it, so the next commit that appends to it flushes the
+   * directory before its marker.
+   */
+  durableSidecars = /* @__PURE__ */ new Set();
   closed = false;
   /** Bytes of `main.jsonl` recovery read (`mainChanged()`). */
   mainSize = 0;
@@ -53972,9 +54156,15 @@ var JsonlStorage = class _JsonlStorage {
     if (!absolute.ok)
       throw errorFromFile("path resolution", absolute.error);
     if (options.readOnly !== true) {
+      const made = options.fsync === true ? await missingDirectories(fs3, absolute.value, context) : [];
       const created = await fs3.createDir(absolute.value, { recursive: true }, context);
       if (!created.ok)
         throw errorFromFile("directory creation", created.error);
+      for (const dir of made) {
+        const flushed = await fs3.flushDir(await parentOf2(fs3, dir, context), context);
+        if (!flushed.ok)
+          throw errorFromFile("flush of a new directory's parent", flushed.error);
+      }
     }
     const mainPathResult = await fs3.joinPath([absolute.value, MAIN_FILE], context);
     if (!mainPathResult.ok)
@@ -54065,6 +54255,13 @@ var JsonlStorage = class _JsonlStorage {
         const result = await this.fs.flushFile(sidecar.path, context);
         if (!result.ok)
           throw this.poison(errorFromFile(`flush of ${sidecar.file}`, result.error));
+      }
+      if (sidecars.some((sidecar) => !this.durableSidecars.has(sidecar.file))) {
+        const result = await this.fs.flushDir(this.directory, context);
+        if (!result.ok)
+          throw this.poison(errorFromFile("flush of the storage directory", result.error));
+        for (const sidecar of sidecars)
+          this.durableSidecars.add(sidecar.file);
       }
     }
     const markers = commits.length === 1 ? commits[0].marker : commits.map((commit) => commit.marker).join("");
@@ -54262,6 +54459,7 @@ var JsonlStorage = class _JsonlStorage {
     const path5 = await this.fs.joinPath([this.directory, file], context);
     if (!path5.ok)
       return;
+    this.durableSidecars.delete(file);
     if (content === "") {
       await this.fs.remove(path5.value, { force: true }, context);
       return;
@@ -54306,6 +54504,16 @@ var JsonlStorage = class _JsonlStorage {
       }
     }
     const sidecarFiles = listed.value.filter((info) => info.kind === "file" && isSidecarFileName(info.name)).map((info) => info.name).sort();
+    if (this.fsync && !this.readOnly) {
+      const made = await fs3.appendFile(this.mainPath, "", context);
+      if (!made.ok)
+        throw errorFromFile(`creation of ${MAIN_FILE}`, made.error);
+      const flushed = await fs3.flushDir(directory, context);
+      if (!flushed.ok)
+        throw errorFromFile("flush of the storage directory", flushed.error);
+      for (const file of sidecarFiles)
+        this.durableSidecars.add(file);
+    }
     const parsedFiles = /* @__PURE__ */ new Map();
     const recordByKey = /* @__PURE__ */ new Map();
     for (const file of sidecarFiles) {
@@ -54552,6 +54760,30 @@ var JsonlStorage = class _JsonlStorage {
       throw this.poisonError;
   }
 };
+async function missingDirectories(fs3, path5, context) {
+  const missing = [];
+  for (let dir = path5; ; ) {
+    const exists = await fs3.exists(dir, context);
+    if (!exists.ok)
+      throw errorFromFile("directory check", exists.error);
+    if (exists.value)
+      return missing;
+    missing.push(dir);
+    const parent = await parentOf2(fs3, dir, context);
+    if (parent === dir)
+      return missing;
+    dir = parent;
+  }
+}
+async function parentOf2(fs3, dir, context) {
+  const joined = await fs3.joinPath([dir, ".."], context);
+  if (!joined.ok)
+    throw errorFromFile("path join", joined.error);
+  const absolute = await fs3.absolutePath(joined.value, context);
+  if (!absolute.ok)
+    throw errorFromFile("path resolution", absolute.error);
+  return absolute.value;
+}
 
 // node_modules/@earendil-works/pi-durable/dist/storage/jsonl/node.js
 async function openNodeJsonlStorage(directory, context, options = {}) {
@@ -54569,8 +54801,8 @@ var sha256 = (value2) => createHash2("sha256").update(value2).digest("hex");
 async function readJSON(file, maxBytes = SUMMARY_LIMIT) {
   const handle = await fs.open(file, constants2.O_RDONLY | constants2.O_NOFOLLOW);
   try {
-    const stat2 = await handle.stat();
-    if (!stat2.isFile() || stat2.size > maxBytes) throw new Error("invalid or oversized Pi state receipt");
+    const stat3 = await handle.stat();
+    if (!stat3.isFile() || stat3.size > maxBytes) throw new Error("invalid or oversized Pi state receipt");
     return JSON.parse(await handle.readFile("utf8"));
   } finally {
     await handle.close();
@@ -54628,8 +54860,8 @@ async function prepareState(r) {
     }
     if (previous) {
       if (JSON.stringify(previous) !== JSON.stringify(expected)) throw new Error("Pi session fingerprint or configuration mismatch");
-      const stat2 = await fs.lstat(path2.join(r.state_dir, "journal", "main.jsonl"));
-      if (!stat2.isFile() || stat2.isSymbolicLink() || stat2.size === 0) throw new Error("Pi journal is missing or invalid");
+      const stat3 = await fs.lstat(path2.join(r.state_dir, "journal", "main.jsonl"));
+      if (!stat3.isFile() || stat3.isSymbolicLink() || stat3.size === 0) throw new Error("Pi journal is missing or invalid");
     } else {
       try {
         await fs.lstat(path2.join(r.state_dir, "journal"));
@@ -54653,8 +54885,8 @@ async function prepareState(r) {
 async function processInventory() {
   const found = /* @__PURE__ */ new Map();
   for (const pid of (await fs.readdir("/proc")).filter((name) => /^\d+$/.test(name))) {
-    const stat2 = await fs.readFile(`/proc/${pid}/stat`, "utf8");
-    const fields = stat2.slice(stat2.lastIndexOf(")") + 2).trim().split(/\s+/);
+    const stat3 = await fs.readFile(`/proc/${pid}/stat`, "utf8");
+    const fields = stat3.slice(stat3.lastIndexOf(")") + 2).trim().split(/\s+/);
     if (fields.length < 20) throw new Error("unreadable process inventory");
     found.set(Number(pid), fields[19]);
   }
@@ -54923,8 +55155,8 @@ async function supervise(request2, executable, options = {}) {
         break;
       }
       if (restarts > 0) {
-        const stat2 = await fs2.lstat(path4.join(r.state_dir, "journal", "main.jsonl"));
-        if (!stat2.isFile() || stat2.isSymbolicLink() || stat2.size === 0) throw new Error("cannot recover missing Pi journal");
+        const stat3 = await fs2.lstat(path4.join(r.state_dir, "journal", "main.jsonl"));
+        if (!stat3.isFile() || stat3.isSymbolicLink() || stat3.size === 0) throw new Error("cannot recover missing Pi journal");
       }
       for (const [file, expected] of [[process.execPath, r.runtime_sha256], [executable, r.runner_sha256]]) {
         const hash = createHash3("sha256");
@@ -55085,7 +55317,7 @@ async function main() {
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (major < 22 || major === 22 && minor < 19) throw new Error("Pi requires Node >=22.19");
   if (process.argv[2] === "--version") {
-    console.log(`esf-pi/1 pi-durable/1.6.1 node/${process.versions.node}`);
+    console.log(`esf-pi/1 pi-durable/1.8.0 node/${process.versions.node}`);
     return 0;
   }
   const request2 = await readRequest();
