@@ -140,6 +140,40 @@ func (r *Runtime) Activities() (*Activities, error) {
 	})
 }
 
+// LifecycleActivities builds the change lifecycle activity set for this runtime.
+//
+// The lifecycle activities are deliberately separate from the run activities:
+// they are registered on the lifecycle worker's queue only, so the factory
+// queue never executes a lifecycle transition and the lifecycle queue never
+// creates a sandbox.
+func (r *Runtime) LifecycleActivities() (*ChangeLifecycleActivities, error) {
+	changes, err := NewChangeStore(r.Config.Storage.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("build lifecycle change store: %w", err)
+	}
+	actions, err := NewLifecycleActionStore(r.Config.Storage.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("build lifecycle action store: %w", err)
+	}
+	return NewChangeLifecycleActivities(ChangeLifecycleActivitiesOptions{
+		Changes:   changes,
+		Actions:   actions,
+		Artifacts: r.Artifacts,
+		Redactor:  r.Redactor,
+	})
+}
+
+// lifecycleWorkerSettings reports the queue of the optional lifecycle worker.
+//
+// A disabled lifecycle section starts no worker at all: that is what keeps
+// lifecycle-disabled operation identical to the direct run path.
+func lifecycleWorkerSettings(cfg Config) (queue string, enabled bool) {
+	if !cfg.Lifecycle.Enabled {
+		return "", false
+	}
+	return cfg.Lifecycle.TaskQueue, true
+}
+
 // TemporalClient dials Temporal. The caller must Close the returned client.
 func (r *Runtime) TemporalClient() (client.Client, error) {
 	return NewTemporalClient(r.Config, r.Log)
@@ -223,10 +257,7 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 	w := worker.New(temporalClient, r.Config.Temporal.TaskQueue, worker.Options{
 		Identity: workerIdentity(r.Config.Temporal.IdentityPrefix),
 		OnFatalError: func(err error) {
-			select {
-			case fatalErrors <- err:
-			default:
-			}
+			notifyFatalError(fatalErrors, err)
 		},
 		WorkerStopTimeout:                      stopTimeout,
 		MaxConcurrentActivityExecutionSize:     concurrency,
@@ -237,6 +268,30 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 
 	// RegisterActivity panics on a bad method set, so it has no error return.
 	w.RegisterActivity(acts)
+
+	// The lifecycle worker is a second poller on its own queue. Only the
+	// lifecycle workflow and its activities are registered on it; the factory
+	// queue keeps the run workflow and run activities untouched. Both workers
+	// share one fatal-error channel so either failure stops the process.
+	lifecycleQueue, lifecycleEnabled := lifecycleWorkerSettings(r.Config)
+	var lifecycleWorker worker.Worker
+	if lifecycleEnabled {
+		lifecycleActs, err := r.LifecycleActivities()
+		if err != nil {
+			return err
+		}
+		lifecycleWorker = worker.New(temporalClient, lifecycleQueue, worker.Options{
+			Identity: workerIdentity(r.Config.Temporal.IdentityPrefix),
+			OnFatalError: func(err error) {
+				notifyFatalError(fatalErrors, fmt.Errorf("lifecycle worker: %w", err))
+			},
+			WorkerStopTimeout:                      stopTimeout,
+			MaxConcurrentActivityExecutionSize:     concurrency,
+			MaxConcurrentWorkflowTaskExecutionSize: concurrency,
+		})
+		lifecycleWorker.RegisterWorkflowWithOptions(ChangeLifecycleWorkflow, lifecycleWorkflowRegistrationOptions())
+		lifecycleWorker.RegisterActivity(lifecycleActs)
+	}
 
 	// Verify Cube is reachable before declaring the worker ready. A worker that
 	// accepts work it cannot execute is worse than one that fails loudly.
@@ -259,11 +314,30 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 		return fmt.Errorf("temporal worker stopped: %w", err)
 	}
 	defer w.Stop()
+	if lifecycleWorker != nil {
+		if err := lifecycleWorker.Start(); err != nil {
+			return fmt.Errorf("lifecycle temporal worker stopped: %w", err)
+		}
+		defer lifecycleWorker.Stop()
+		r.Log.Info("lifecycle worker starting",
+			slog.String("task_queue", lifecycleQueue),
+			slog.String("temporal.address", r.Config.Temporal.HostPort),
+			slog.String("temporal.namespace", r.Config.Temporal.Namespace),
+		)
+	}
 	select {
 	case <-ctx.Done():
 		return nil
 	case err := <-fatalErrors:
 		return fmt.Errorf("temporal worker fatal error: %w", err)
+	}
+}
+
+// notifyFatalError reports a worker failure without blocking a worker goroutine.
+func notifyFatalError(fatalErrors chan<- error, err error) {
+	select {
+	case fatalErrors <- err:
+	default:
 	}
 }
 

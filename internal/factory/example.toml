@@ -60,6 +60,30 @@ data_dir = "/var/lib/esf/factory"
 # read_only_token_file = "/run/credentials/factory-worker.service/read-only.token"
 # automation_sponsor   = "platform-owner@example.org"
 
+# ── Change lifecycle ────────────────────────────────────────────────────────
+# The change lifecycle runs work from intake through independent review on a
+# separate task queue and worker. It is disabled by default; while disabled no
+# lifecycle worker starts and the direct `factory run` path is unchanged.
+#
+# `task_queue` must differ from `temporal.task_queue`. The lifecycle worker
+# consumes only its own queue, and implementation activities stay on the
+# factory queue. An approval wait that exceeds `approval_timeout` ends in
+# NEEDS_HUMAN; silence is never treated as approval. This deployment currently
+# stops at MERGE_READY, because merge and deploy adapters are not configured.
+#
+# Events are applied only from durable, actor-attributed action records; a
+# direct Temporal signal without one is ignored. `max_rework_attempts` bounds
+# automated rework once that path exists, and `dry_run` is reserved for the
+# merge and deploy path, which this workflow does not dispatch.
+[lifecycle]
+enabled             = false
+task_queue          = "factory-lifecycle"
+approval_timeout    = "24h"
+ci_timeout          = "30m"
+deploy_timeout      = "30m"
+max_rework_attempts = 3
+dry_run             = false
+
 [sandbox]
 # Use a versioned Cube template with pinned Git, CA certificates, sha256sum,
 # head, mkfifo, and the configured agent binaries. Empty avoids network package

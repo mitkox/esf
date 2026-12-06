@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -73,6 +74,11 @@ type Config struct {
 	// sponsor. It is disabled by default, and a disabled section reads no file.
 	Identity IdentityConfig `toml:"identity"`
 
+	// Lifecycle configures the change lifecycle workflow and its separate
+	// worker. It is disabled by default; enabling it starts a second Temporal
+	// worker on its own task queue.
+	Lifecycle LifecycleConfig `toml:"lifecycle"`
+
 	// Verification holds the deterministic gate profiles.
 	Verification map[string]verification.Profile `toml:"verification"`
 
@@ -80,6 +86,84 @@ type Config struct {
 	Repositories RepositoriesConfig `toml:"repositories"`
 
 	Observability ObservabilityConfig `toml:"observability"`
+}
+
+// Defaults for the change lifecycle. They are named here so the worker, the
+// workflow and the operator documentation cannot drift.
+const (
+	// DefaultLifecycleTaskQueue is the lifecycle worker's queue. It must stay
+	// disjoint from temporal.task_queue: lifecycle decisions and implementation
+	// activities never share a poller.
+	DefaultLifecycleTaskQueue = "factory-lifecycle"
+	// DefaultLifecycleApprovalTimeout bounds the wait for a verified review
+	// action. Expiry is recorded as NEEDS_HUMAN, never as approval.
+	DefaultLifecycleApprovalTimeout = 24 * time.Hour
+	// DefaultLifecycleCITimeout bounds external CI ingestion once the shipping
+	// path uses it.
+	DefaultLifecycleCITimeout = 30 * time.Minute
+	// DefaultLifecycleDeployTimeout bounds a deploy once the shipping path uses
+	// it.
+	DefaultLifecycleDeployTimeout = 30 * time.Minute
+	// DefaultLifecycleMaxReworkAttempts bounds automated rework activations.
+	DefaultLifecycleMaxReworkAttempts = 3
+	// MaxLifecycleReworkAttempts is the largest operator-configurable bound.
+	// A larger value is a configuration error rather than an accepted retry
+	// loop.
+	MaxLifecycleReworkAttempts = 10
+)
+
+// LifecycleConfig configures the change lifecycle workflow and its separate
+// worker.
+//
+// The section is disabled by default. While it is disabled the factory starts
+// no lifecycle worker and validates no lifecycle setting, so the direct run
+// path is unchanged.
+type LifecycleConfig struct {
+	// Enabled starts the second worker and admits lifecycle workflows.
+	Enabled bool `toml:"enabled"`
+	// TaskQueue is the lifecycle worker's Temporal queue. It must differ from
+	// temporal.task_queue.
+	TaskQueue string `toml:"task_queue"`
+	// ApprovalTimeout bounds the wait for a verified approval, rejection or
+	// cancellation action. An expiry records NEEDS_HUMAN, never success.
+	ApprovalTimeout tomlx.Duration `toml:"approval_timeout"`
+	// CITimeout bounds external CI result ingestion.
+	CITimeout tomlx.Duration `toml:"ci_timeout"`
+	// DeployTimeout bounds a deploy.
+	DeployTimeout tomlx.Duration `toml:"deploy_timeout"`
+	// MaxReworkAttempts bounds automated rework activations.
+	MaxReworkAttempts int `toml:"max_rework_attempts"`
+	// DryRun is reserved for external actions once the shipping path exists.
+	DryRun bool `toml:"dry_run"`
+}
+
+// Validate checks a lifecycle section. A disabled section is always valid and
+// reads no setting, so an upgrade that keeps the lifecycle off cannot fail on
+// fields it does not use.
+func (c LifecycleConfig) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	var problems []string
+	if strings.TrimSpace(c.TaskQueue) == "" {
+		problems = append(problems, "task_queue is required")
+	}
+	if c.ApprovalTimeout <= 0 {
+		problems = append(problems, "approval_timeout must be positive")
+	}
+	if c.CITimeout <= 0 {
+		problems = append(problems, "ci_timeout must be positive")
+	}
+	if c.DeployTimeout <= 0 {
+		problems = append(problems, "deploy_timeout must be positive")
+	}
+	if c.MaxReworkAttempts < 1 || c.MaxReworkAttempts > MaxLifecycleReworkAttempts {
+		problems = append(problems, fmt.Sprintf("max_rework_attempts must be between 1 and %d", MaxLifecycleReworkAttempts))
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
 }
 
 // IdentityConfig configures the factory's scoped service identities.
@@ -399,6 +483,14 @@ func Default() Config {
 			Suspend: true,
 		},
 		Intake: IntakeConfig{Model: "jev-latest", Timeout: tomlx.FromStd(15 * time.Second)},
+		Lifecycle: LifecycleConfig{
+			Enabled:           false,
+			TaskQueue:         DefaultLifecycleTaskQueue,
+			ApprovalTimeout:   tomlx.FromStd(DefaultLifecycleApprovalTimeout),
+			CITimeout:         tomlx.FromStd(DefaultLifecycleCITimeout),
+			DeployTimeout:     tomlx.FromStd(DefaultLifecycleDeployTimeout),
+			MaxReworkAttempts: DefaultLifecycleMaxReworkAttempts,
+		},
 		Hardening: HardeningConfig{
 			// Deliberately fail-closed: a deployment whose egress policy does
 			// not deny public internet must acknowledge that explicitly. Nil
@@ -480,6 +572,12 @@ func (c Config) Validate() error {
 	}
 	if err := c.Identity.Validate(); err != nil {
 		problems = append(problems, err.Error())
+	}
+	if err := c.Lifecycle.Validate(); err != nil {
+		problems = append(problems, "lifecycle: "+err.Error())
+	}
+	if c.Lifecycle.Enabled && strings.TrimSpace(c.Lifecycle.TaskQueue) == strings.TrimSpace(c.Temporal.TaskQueue) {
+		problems = append(problems, "lifecycle: task_queue must differ from temporal.task_queue")
 	}
 	if err := c.validateHardening(); err != nil {
 		problems = append(problems, err.Error())

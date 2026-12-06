@@ -671,6 +671,11 @@ func newDoctorCommand(configPath *string) *cobra.Command {
 			fmt.Printf("  cube api key:    %s\n", redacted(cfg.Cube.APIKey))
 			fmt.Printf("  temporal:        %s (namespace %s)\n", cfg.Temporal.HostPort, cfg.Temporal.Namespace)
 			fmt.Printf("  task queue:      %s\n", cfg.Temporal.TaskQueue)
+			if cfg.Lifecycle.Enabled {
+				fmt.Printf("  lifecycle queue: %s\n", cfg.Lifecycle.TaskQueue)
+			} else {
+				fmt.Printf("  lifecycle queue: (disabled)\n")
+			}
 			fmt.Printf("  remote repos:    %v\n", cfg.Repositories.Allowed)
 			fmt.Println()
 

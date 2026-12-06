@@ -191,6 +191,66 @@ the lifecycle keep reading the run-derived `status`. Lifecycle-disabled
 operation is unchanged: `factory run`, `apply`, review timeout and legacy
 `DONE` keep their existing semantics.
 
+#### Change lifecycle workflow
+
+The lifecycle workflow drives a change through its states and invokes the
+existing verified run as a child. It is **disabled by default** and runs on its
+own Temporal task queue and its own worker:
+
+```toml
+[lifecycle]
+enabled             = false
+task_queue          = "factory-lifecycle"   # must differ from temporal.task_queue
+approval_timeout    = "24h"
+ci_timeout          = "30m"
+deploy_timeout      = "30m"
+max_rework_attempts = 3
+dry_run             = false
+```
+
+While `enabled = false`, no lifecycle worker starts and the direct
+`factory run` path is unchanged. When it is enabled, `factory worker` starts a
+second poller on `lifecycle.task_queue`. The lifecycle workflow and its
+activities are registered only on that queue; the run workflow and run
+activities stay on `temporal.task_queue`, and neither worker executes the
+other's work. `task_queue` equal to `temporal.task_queue` is a configuration
+error.
+
+A lifecycle workflow starts from a change in `READY`. It records the
+implementation activation on the change, moves it to `IMPLEMENTING`, and runs
+`SoftwareChangeWorkflow` as a child on the factory queue with the factory-wide
+review gate disabled — the lifecycle's own verified decision is the acceptance
+gate. A child whose mandatory gates fail ends `VERIFICATION_FAILED`; an
+unavailable or inconsistent child record ends `NEEDS_HUMAN`. A passing child
+moves through `VERIFYING` to `REVIEW`.
+
+At `REVIEW` the workflow waits for a durable action, not for a raw signal. An
+approval, rejection or cancellation must be recorded by the lifecycle action
+core before its signal is sent; the action record names the verified actor,
+source, role, channel, artifact and policy digests, expected stage and
+revision, and timestamp. The workflow applies an action only through an
+activity that re-checks the record against the change, then consumes it. A
+record authorizes exactly one transition, and a direct Temporal signal without
+a record changes nothing. An approval for a human-required tier needs a
+provider-verified human actor; no service token, including the operator token,
+can satisfy it.
+
+An approval stops the change at `MERGE_READY`. Merge, deploy and rollback are
+not performed by this workflow, so an approved change is never reported as
+merged or deployed. An approval wait that exceeds `approval_timeout` is
+recorded as `NEEDS_HUMAN`, never as approval. Cancelling the workflow records
+`CANCELLED` with what was observed: the child run's sandbox cleanup path runs
+under the child workflow, and the child's durable manifest remains the
+authoritative record of the run. `dry_run` is reserved for the merge and deploy
+path; this workflow dispatches no external mutation.
+
+Action records live beside the change evidence:
+
+```
+.factory/changes/actions/<change-id>/<action-id>.json       durable action record
+.factory/changes/actions/<change-id>/<action-id>.consumed   single-use marker
+```
+
 ### Operator access to a live sandbox
 
 `factory attach` and `factory preview` are **default closed**. Enable them with

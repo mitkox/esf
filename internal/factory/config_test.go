@@ -793,3 +793,158 @@ func TestIdentityConfigurationAddsNoSandboxCredentialSurface(t *testing.T) {
 		}
 	}
 }
+
+// ── Change lifecycle configuration ─────────────────────────────────────────
+
+func TestLifecycleConfigurationIsDisabledByDefault(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	cfg := Default()
+	if cfg.Lifecycle.Enabled {
+		t.Fatal("the lifecycle must be disabled by default")
+	}
+	if cfg.Lifecycle.TaskQueue != DefaultLifecycleTaskQueue {
+		t.Fatalf("default lifecycle queue = %q", cfg.Lifecycle.TaskQueue)
+	}
+	if cfg.Lifecycle.ApprovalTimeout.Std() != DefaultLifecycleApprovalTimeout {
+		t.Fatalf("default approval timeout = %s", cfg.Lifecycle.ApprovalTimeout)
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "acknowledge_open_egress") {
+		t.Fatalf("disabled lifecycle changed the default configuration contract: %v", err)
+	}
+	cfg.Hardening.AcknowledgeOpenEgress = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a disabled lifecycle section must not require lifecycle settings: %v", err)
+	}
+}
+
+func TestLifecycleConfigValidation(t *testing.T) {
+	t.Parallel()
+
+	base := func() Config {
+		return Config{
+			Cube:     cube.Config{APIURL: "http://127.0.0.1:4000", TemplateID: "tpl", IdleTimeout: tomlx.FromStd(time.Minute), RequestTimeout: tomlx.FromStd(time.Minute)},
+			Temporal: TemporalConfig{HostPort: "127.0.0.1:7233", TaskQueue: "factory"},
+			Storage:  StorageConfig{DataDir: ".factory"},
+			Harnesses: map[string]HarnessConfig{
+				"a": {Type: "generic", Executable: "a", Timeout: tomlx.FromStd(time.Minute)},
+			},
+			Verification: defaultVerificationProfiles(),
+			Limits:       LimitsConfig{AgentTimeout: tomlx.FromStd(time.Minute), TotalTimeout: tomlx.FromStd(time.Hour)},
+			Hardening:    HardeningConfig{AcknowledgeOpenEgress: true},
+			Lifecycle: LifecycleConfig{
+				Enabled:           true,
+				TaskQueue:         DefaultLifecycleTaskQueue,
+				ApprovalTimeout:   tomlx.FromStd(DefaultLifecycleApprovalTimeout),
+				CITimeout:         tomlx.FromStd(DefaultLifecycleCITimeout),
+				DeployTimeout:     tomlx.FromStd(DefaultLifecycleDeployTimeout),
+				MaxReworkAttempts: DefaultLifecycleMaxReworkAttempts,
+			},
+		}
+	}
+	cases := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{"valid", func(*Config) {}, ""},
+		{"empty queue", func(c *Config) { c.Lifecycle.TaskQueue = " " }, "task_queue"},
+		{"same queue as factory", func(c *Config) { c.Lifecycle.TaskQueue = c.Temporal.TaskQueue }, "task_queue"},
+		{"zero approval timeout", func(c *Config) { c.Lifecycle.ApprovalTimeout = 0 }, "approval_timeout"},
+		{"negative ci timeout", func(c *Config) { c.Lifecycle.CITimeout = tomlx.Duration(-time.Second) }, "ci_timeout"},
+		{"zero deploy timeout", func(c *Config) { c.Lifecycle.DeployTimeout = 0 }, "deploy_timeout"},
+		{"zero rework attempts", func(c *Config) { c.Lifecycle.MaxReworkAttempts = 0 }, "max_rework_attempts"},
+		{"unbounded rework attempts", func(c *Config) { c.Lifecycle.MaxReworkAttempts = MaxLifecycleReworkAttempts + 1 }, "max_rework_attempts"},
+		{"invalid settings are ignored while disabled", func(c *Config) {
+			c.Lifecycle = LifecycleConfig{}
+		}, ""},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := base()
+			tc.mutate(&cfg)
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("configuration rejected: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("%s accepted", tc.name)
+			}
+			if !strings.Contains(err.Error(), "lifecycle:") {
+				t.Fatalf("error %q does not carry the lifecycle prefix", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not mention %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadConfigLifecycleSection(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	path := filepath.Join(t.TempDir(), "factory.toml")
+	body := `schema_version = 1
+
+[hardening]
+acknowledge_open_egress = true
+
+[lifecycle]
+enabled             = true
+task_queue          = "factory-lifecycle-custom"
+approval_timeout    = "12h"
+ci_timeout          = "20m"
+deploy_timeout      = "45m"
+max_rework_attempts = 2
+dry_run             = true
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !cfg.Lifecycle.Enabled ||
+		cfg.Lifecycle.TaskQueue != "factory-lifecycle-custom" ||
+		cfg.Lifecycle.ApprovalTimeout.Std() != 12*time.Hour ||
+		cfg.Lifecycle.CITimeout.Std() != 20*time.Minute ||
+		cfg.Lifecycle.DeployTimeout.Std() != 45*time.Minute ||
+		cfg.Lifecycle.MaxReworkAttempts != 2 ||
+		!cfg.Lifecycle.DryRun {
+		t.Fatalf("lifecycle section decoded incorrectly: %+v", cfg.Lifecycle)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("loaded lifecycle configuration is invalid: %v", err)
+	}
+}
+
+func TestExampleConfigLifecycleSectionIsDisabled(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	path := filepath.Join(t.TempDir(), "factory.toml")
+	if err := os.WriteFile(path, []byte(ExampleConfig()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Lifecycle.Enabled {
+		t.Fatal("the production example must ship the lifecycle disabled")
+	}
+	if cfg.Lifecycle.TaskQueue != DefaultLifecycleTaskQueue {
+		t.Fatalf("example lifecycle queue = %q", cfg.Lifecycle.TaskQueue)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("example configuration is invalid: %v", err)
+	}
+}
