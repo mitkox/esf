@@ -25,7 +25,7 @@ func TestHaltFilterMatches(t *testing.T) {
 	}{
 		{"empty matches everything", HaltFilter{}, true},
 		{"harness case-insensitive", HaltFilter{Harness: "OpenCode2"}, true},
-		{"harness mismatch", HaltFilter{Harness: "unreal"}, false},
+		{"harness mismatch", HaltFilter{Harness: "prime"}, false},
 		{"scope mismatch", HaltFilter{Scope: "other"}, false},
 		{"repository substring", HaltFilter{Repository: "payments"}, true},
 		{"repository miss", HaltFilter{Repository: "ledger"}, false},
@@ -217,7 +217,7 @@ func openRunInfo(t *testing.T, runID string, memo RunMemo) *workflowpb.WorkflowE
 // it stopped them" is the failure this prevents.
 func TestListOpenRunsPagesThroughEveryResult(t *testing.T) {
 	first := openRunInfo(t, "run-1", RunMemo{Harness: "opencode2"})
-	second := openRunInfo(t, "run-2", RunMemo{Harness: "unreal"})
+	second := openRunInfo(t, "run-2", RunMemo{Harness: "prime"})
 	third := openRunInfo(t, "run-3", RunMemo{Harness: "opencode2"})
 	c := &listClient{pages: [][]*workflowpb.WorkflowExecutionInfo{{first, second}, {third}}}
 
@@ -242,7 +242,7 @@ func TestListOpenRunsPagesThroughEveryResult(t *testing.T) {
 	}
 
 	// The filter applies across pages, not only the first one.
-	filtered, err := ListOpenRuns(context.Background(), c, HaltFilter{Harness: "unreal"})
+	filtered, err := ListOpenRuns(context.Background(), c, HaltFilter{Harness: "prime"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,16 +251,16 @@ func TestListOpenRunsPagesThroughEveryResult(t *testing.T) {
 	}
 	// Visibility memos use the same codec as workflow inputs in production.
 	dc := converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), testCodec(t, "new"))
-	payload, err := dc.ToPayload(RunMemo{Harness: "unreal"})
+	payload, err := dc.ToPayload(RunMemo{Harness: "prime"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	second.Memo.Fields[RunMemoKey] = payload
-	filtered, err = ListOpenRuns(context.Background(), c, HaltFilter{Harness: "unreal"}, dc)
+	filtered, err = ListOpenRuns(context.Background(), c, HaltFilter{Harness: "prime"}, dc)
 	if err != nil || len(filtered) != 1 || filtered[0].RunID != "run-2" {
 		t.Fatalf("encrypted filtered memo = %+v, %v", filtered, err)
 	}
-	if _, err := ListOpenRuns(context.Background(), c, HaltFilter{Harness: "unreal"}); err == nil {
+	if _, err := ListOpenRuns(context.Background(), c, HaltFilter{Harness: "prime"}); err == nil {
 		t.Fatal("undecodable memo silently excluded a running workflow")
 	}
 }

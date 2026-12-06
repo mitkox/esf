@@ -5,9 +5,8 @@ Everything an operator needs to run, inspect, and extend the factory.
 Before deployment, review [production readiness](production-readiness.md) for
 validated behavior, deployment boundaries, and live acceptance checks.
 
-The current candidate is ESF 1.0.0-rc.3, a component refresh with no behavior
-change and the same outstanding GA gates; see
-the [1.0.0-rc.3 release notes](release-v1.0.0-rc.3.md) for release status and
+The current candidate is ESF 1.0.0-rc.4; see
+the [1.0.0-rc.4 release notes](release-v1.0.0-rc.4.md) for release status and
 refreshed pins. The Harness2 improvement PoC removal and its operator migration
 steps remain recorded in the [1.0.0-rc.1 release notes](release-v1.0.0-rc.1.md).
 
@@ -247,8 +246,8 @@ Tailscale serve/funnel) works too. See the [console guide](console.md).
 
 ```bash
 ./bin/factory cancel <run-id>          # stop one run
-./bin/factory halt --harness unreal    # dry run: list what would stop
-./bin/factory halt --harness unreal --yes
+./bin/factory halt --harness opencode2 # dry run: list what would stop
+./bin/factory halt --harness opencode2 --yes
 ./bin/factory halt --scope payments --yes
 ```
 
@@ -364,16 +363,16 @@ For an agent provider credential, the factory supports two mechanisms:
 | --- | --- | --- |
 | Environment allowlist | `pass_env = ["MY_TOKEN"]` | The variable is forwarded to the agent process only if its name is listed |
 | Provisioned provider file | `provider_files = { "<sandbox path>" = "<host path>" }` | Opt-in. The file is copied into the sandbox so the agent can authenticate. |
-| CubeEgress vault (Unreal) | `credential_mode = "cube_egress"`, `api_key_file = "..."` | Recommended. HTTPS header injection keeps the real key outside the microVM and applies runtime default-deny egress. |
+| CubeEgress vault | `credential_mode = "cube_egress"`, `api_key_file = "..."` | Recommended. HTTPS header injection keeps the real key outside the microVM and applies runtime default-deny egress. |
 
 Both are operator configuration. Neither is reachable from a request. When a
 provider file is configured, its contents are also registered with the redactor,
 so they cannot be persisted into evidence.
 
 > **Trade-off, stated plainly:** environment values and provisioned provider
-> files are readable by the agent. The Unreal harness's `cube_egress` mode avoids
-> that exposure. It requires CubeEgress and its CA in the selected template;
-> keep `runtime_allow_out` minimal and monitor CubeEgress's metadata audit log.
+> files are readable by the agent. The `cube_egress` mode avoids that exposure.
+> It requires CubeEgress and its CA in the selected template; keep
+> `runtime_allow_out` minimal and monitor CubeEgress's metadata audit log.
 
 To rotate a provisioned provider file, replace the host file and restart the
 worker; the new contents are staged on the next run and re-registered with the
@@ -402,7 +401,7 @@ pass_env    = ["OPENAI_API_KEY"]
 
 | Field | Meaning |
 | --- | --- |
-| `type` | `opencode`, `unreal` (built-in safe adapters), or `generic` |
+| `type` | `opencode`, `pi`, `prime`, `claude`, `codex` (built-in safe adapters), or `generic` |
 | `executable` | Operator-owned program name — never caller-supplied |
 | `args` | Fixed argument vector. `{{model_args}}` expands to the model flag + model, or disappears |
 | `model_flag` | The agent's model-selection flag |
@@ -427,9 +426,8 @@ Notes:
 
 Verify with `./bin/factory doctor`, which lists registered harnesses.
 
-For the async `unreal-agent` runner (standalone binary, no Go dependency, full
-operator contract + evidence mapping), see [harness-unreal](harness-unreal.md)
-and `scripts/unreal-demo.sh`.
+For the Prime harness (standalone Rust runtime, full operator contract and
+evidence mapping), see [harness-prime](harness-prime.md).
 
 ## 10. Adding a verification profile
 

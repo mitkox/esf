@@ -27,22 +27,13 @@
       "linux_amd64_package": "@opencode/cli-linux-x64-baseline",
       "linux_amd64_npm_integrity": "sha512-sJn71wR2ue+dbYnmykn8yQ8CCJCp+zRGQA9T0lI5dIiNKDoD41CQCwxwXEpYx8TnjLoZ4yuyeMFNXxRdbe9Z2A=="
     },
-    "unreal": {
-      "release": "0.3.1",
-      "linux_amd64_archive_sha256": "fd6e15236cc6f126ea3ddf2fc85c4be05bc5e8e4967977a89720bf95e22b304b",
-      "sha256sums_sha256": "9ad58d715a35e901b9cabc67c686a4b3cf9ef606bb56ee4514715f16256095f5",
-      "binary_sha256": "d289aa2046bb79d2b063679c6e0e6b714c759f8a5ed6f969d3b3ea1eeeec03ee",
+    "prime_agent": {
+      "release": "0.10.5",
+      "linux_amd64_archive": "prime-agent-0.10.5-linux-x64.tar.gz",
+      "linux_amd64_archive_sha256": "b9f653f4c32e83a2270f0b52edea6a72c7bdbd1f7b5c3e64c55e75157094f3b3",
+      "linux_amd64_binary_sha256": "610d957b4d5e8ff198e3b73eab85f3865fd1fccaf3483b825e130f06b2464da3",
       "license": "MIT",
-      "qualification": "release checksums and local-model factory acceptance passed; hosted-provider qualification pending",
-      "template_payload": {
-        "source_repo": "https://github.com/unreallabsai/unreal-agent",
-        "tag": "v0.3.1",
-        "commit": "55747f5f449c07cf76b3a0747370b5817aa52d5b",
-        "source_archive_sha256": "5d734ef8129979a5238959320ba649840b49c69a1b4ebcb14b24863017f3ba93",
-        "binary_sha256": "8ca5bac4cafb48720ed2d251ac315192c7b4becf04c550c2bda10619874971c1",
-        "go": "1.27.4",
-        "integration": "rebuilt from pinned upstream source for the Cube template payload; upstream release pins remain authoritative for install-agents.sh"
-      }
+      "qualification": "release archive and binary digests verified; Cube and provider acceptance pending"
     },
     "grpc": "1.85.0",
     "otel": "1.48.0",
@@ -84,14 +75,14 @@
     "postgresql": null
   },
   "templates": {
-    "recipe_sha256": "3e93a69ea048630926489c8a6cfe6ae220916765cfd7ac1c3ad1240b6819fcdc",
+    "recipe_sha256": "126e06dc223297b211ffaac907dcd3ea54a8af4db95653889e31445a09bf2c0e",
     "architecture": "linux/amd64",
     "git_package": null,
     "ca_certificates_package": null,
     "python3_package": null,
     "cube_template_id": null,
     "template_sha256": null,
-    "qualification": "candidate; rebuilt envd and Unreal payloads validated by local template smoke and factory doctor; full image and template deployment qualification pending"
+    "qualification": "candidate; rebuilt envd and pinned OpenCode 2.4.5 payloads validated by local template smoke and factory doctor; full image and template deployment qualification pending"
   },
   "transitive_licenses": "pending SBOM and notice review",
   "qualification": {

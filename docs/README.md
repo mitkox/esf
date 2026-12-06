@@ -17,8 +17,8 @@ Start with the [factory overview](FACTORY.md), then use the
 ## Harnesses and execution
 
 - [Claude Code and Codex CLI harnesses](harness-claude-codex.md)
-- [Pi harness candidate](harness-pi.md)
-- [unreal-agent harness](harness-unreal.md)
+- [Pi Durable harness candidate](harness-pi.md)
+- [Prime Agent harness](harness-prime.md)
 - [OpenCode Go](opencode-go.md)
 - [sf turn executor](sf-turn-executor.md)
 
@@ -34,8 +34,9 @@ Start with the [factory overview](FACTORY.md), then use the
 
 ## Releases
 
-- [ESF 1.0.0-rc.3 release notes](release-v1.0.0-rc.3.md) (current release candidate)
-- Historical: [1.0.0-rc.2](release-v1.0.0-rc.2.md),
+- [ESF 1.0.0-rc.4 release notes](release-v1.0.0-rc.4.md) (current release candidate)
+- Historical: [1.0.0-rc.3](release-v1.0.0-rc.3.md),
+  [1.0.0-rc.2](release-v1.0.0-rc.2.md),
   [1.0.0-rc.1](release-v1.0.0-rc.1.md), [0.7.3](release-v0.7.3.md),
   [0.7.2](release-v0.7.2.md),
   [0.7.1](release-v0.7.1.md), [0.7.0](release-v0.7.0.md),

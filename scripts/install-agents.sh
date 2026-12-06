@@ -8,37 +8,59 @@ fi
 command -v npm >/dev/null || { echo 'npm is required' >&2; exit 2; }
 command -v curl >/dev/null || { echo 'curl is required' >&2; exit 2; }
 python3 scripts/verify-release-inventory.py
-mapfile -t agent_versions < <(python3 -c 'import json; x=json.load(open("release/inventory.json"))["dependencies"]; print(x["opencode"]["version"]); print(x["unreal"]["release"])')
+mapfile -t agent_versions < <(python3 -c '
+import json
+dependencies = json.load(open("release/inventory.json"))["dependencies"]
+prime = dependencies["prime_agent"]
+print(dependencies["opencode"]["version"])
+print(prime["release"])
+print(prime["linux_amd64_archive"])
+print(prime["linux_amd64_archive_sha256"])
+print(prime["linux_amd64_binary_sha256"])
+')
 opencode_version=${agent_versions[0]}
-unreal_version=${agent_versions[1]}
-[[ $opencode_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $unreal_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'invalid agent inventory versions' >&2; exit 2; }
-unreal_archive="unreal-agent_${unreal_version}_linux_amd64.tar.gz"
+prime_version=${agent_versions[1]}
+prime_archive=${agent_versions[2]}
+prime_archive_sha256=${agent_versions[3]}
+prime_binary_sha256=${agent_versions[4]}
+[[ $opencode_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $prime_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'invalid agent inventory versions' >&2; exit 2; }
+[[ $prime_archive_sha256 =~ ^[0-9a-f]{64}$ && $prime_binary_sha256 =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid prime-agent inventory digests' >&2; exit 2; }
 
 install_dir=${1:-/opt/esf/agents}
+prime_stage="$install_dir/.prime-agent.new.$$"
+prime_backup="$install_dir/.prime-agent.old.$$"
 work_dir=$(mktemp -d)
-trap 'rm -rf "$work_dir"' EXIT
+trap 'rm -rf "$work_dir" "$prime_stage"; if [ -d "$prime_backup" ] && [ ! -d "$install_dir/prime-agent" ]; then mv "$prime_backup" "$install_dir/prime-agent"; fi' EXIT
+mkdir -p "$install_dir"
 
 # npm ci verifies the tarball integrity recorded in agents/opencode/package-lock.json.
 npm ci --prefix agents/opencode
 opencode=agents/opencode/node_modules/@opencode/cli/bin/opencode.exe
 python3 scripts/verify-agent-file.py opencode "$opencode"
 
-unreal_release="https://github.com/unreallabsai/unreal-agent/releases/download/v${unreal_version}"
-for asset in SHA256SUMS "$unreal_archive"; do
-  curl --fail --location --retry 3 --output "$work_dir/$asset" "$unreal_release/$asset"
-done
-python3 scripts/verify-agent-file.py unreal-sums "$work_dir/SHA256SUMS"
-python3 scripts/verify-agent-file.py unreal-archive "$work_dir/$unreal_archive"
-(
-  cd "$work_dir"
-  sha256sum -c SHA256SUMS --ignore-missing
-  tar -xzf "$unreal_archive" unreal-agent-runner
-)
-python3 scripts/verify-agent-file.py unreal "$work_dir/unreal-agent-runner"
+# The prime-agent release archive is a Rust build whose payload extracts flat.
+# It contains the runner, prime-agent-runtime/, the bundled model catalog, and
+# skills. Verify the archive before extracting, then verify the extracted
+# runner binary against the same inventory.
+prime_base="https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/releases/v${prime_version}/"
+curl --fail --location --retry 3 --output "$work_dir/$prime_archive" "${prime_base}${prime_archive}"
+echo "$prime_archive_sha256  $work_dir/$prime_archive" | sha256sum -c -
 
-mkdir -p "$install_dir"
+rm -rf "$prime_stage"
+mkdir -p "$prime_stage"
+tar -xzf "$work_dir/$prime_archive" -C "$prime_stage"
+(
+  cd "$prime_stage"
+  echo "$prime_binary_sha256  prime-agent" | sha256sum -c -
+)
+chmod 0755 "$prime_stage/prime-agent"
+rm -rf "$prime_backup"
+if [ -d "$install_dir/prime-agent" ]; then
+  mv "$install_dir/prime-agent" "$prime_backup"
+fi
+mv "$prime_stage" "$install_dir/prime-agent"
+rm -rf "$prime_backup"
+
 install -m 0755 "$opencode" "$install_dir/.opencode2.new"
-install -m 0755 "$work_dir/unreal-agent-runner" "$install_dir/.unreal-agent-runner.new"
 mv -f "$install_dir/.opencode2.new" "$install_dir/opencode2"
-mv -f "$install_dir/.unreal-agent-runner.new" "$install_dir/unreal-agent-runner"
-printf 'installed verified OpenCode %s and Unreal %s in %s\n' "$opencode_version" "$unreal_version" "$install_dir"
+printf 'installed verified OpenCode %s and Prime %s in %s\n' "$opencode_version" "$prime_version" "$install_dir"

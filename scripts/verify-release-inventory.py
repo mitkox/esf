@@ -108,10 +108,15 @@ def main() -> int:
     envd = dependencies["envd"]
     for field in ("commit", "source_archive_sha256", "binary_sha256"):
         require(envd[field] in template, f"Cube template envd {field} differs from inventory")
-    unreal_payload = dependencies["unreal"]["template_payload"]
-    for field in ("commit", "source_archive_sha256", "binary_sha256"):
-        require(unreal_payload[field] in template, f"Cube template unreal payload {field} differs from inventory")
     require(hashlib.sha256(template.encode()).hexdigest() == inventory["templates"]["recipe_sha256"], "Cube template recipe differs from inventory")
+    prime = dependencies.get("prime_agent", {})
+    for field in ("release", "linux_amd64_archive", "linux_amd64_archive_sha256", "linux_amd64_binary_sha256", "license", "qualification"):
+        require(bool(prime.get(field)), f"prime_agent {field} is missing from inventory")
+    for field in ("linux_amd64_archive_sha256", "linux_amd64_binary_sha256"):
+        require(re.fullmatch(r"[0-9a-f]{64}", str(prime.get(field, ""))) is not None,
+                f"prime_agent {field} is not a 64-character hex digest")
+    require(prime.get("linux_amd64_archive") == f"prime-agent-{prime.get('release')}-linux-x64.tar.gz",
+            "prime_agent archive name differs from its release pin")
     dspy = next((package.get("version") for package in python["package"] if package["name"] == "dspy"), None)
     require(dspy == dependencies["dspy"], "DSPy lock differs from inventory")
     if args.require_preview:
@@ -128,7 +133,6 @@ def main() -> int:
             require(isinstance(value, str) and value.startswith("sha256:"), f"image {name} has no digest")
         require(inventory["templates"]["template_sha256"] is not None, "template identity is missing")
         require(inventory["templates"]["cube_template_id"] is not None and inventory["templates"]["qualification"] == "passed", "Cube template is not qualified")
-        require(dependencies["unreal"]["binary_sha256"] is not None, "Unreal checksum is missing")
         require(inventory["transitive_licenses"] == "reviewed", "transitive licenses are not reviewed")
     if args.qualification_manifest is not None and not args.require_qualified:
         issues.extend(verify_qualification(ROOT, inventory, args.qualification_manifest, args.artifact_dir))

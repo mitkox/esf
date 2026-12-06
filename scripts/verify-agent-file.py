@@ -6,16 +6,13 @@ import json
 from pathlib import Path
 import sys
 
-if len(sys.argv) != 3 or sys.argv[1] not in {"opencode", "unreal", "unreal-archive", "unreal-sums", "pi", "pi-node"}:
-    raise SystemExit("usage: verify-agent-file.py {opencode|unreal|unreal-archive|unreal-sums|pi|pi-node} FILE")
+if len(sys.argv) != 3 or sys.argv[1] not in {"opencode", "pi", "pi-node"}:
+    raise SystemExit("usage: verify-agent-file.py {opencode|pi|pi-node} FILE")
 
 root = Path(__file__).resolve().parents[1]
 dependencies = json.loads((root / "release/inventory.json").read_text())["dependencies"]
 key = {
     "opencode": ("opencode", "linux_amd64_binary_sha256"),
-    "unreal": ("unreal", "binary_sha256"),
-    "unreal-archive": ("unreal", "linux_amd64_archive_sha256"),
-    "unreal-sums": ("unreal", "sha256sums_sha256"),
 }.get(sys.argv[1])
 if key:
     expected = dependencies[key[0]][key[1]]
