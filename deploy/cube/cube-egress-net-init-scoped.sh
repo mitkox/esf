@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Operator wrapper for Cube's reserved table/marks; leaves VPN/sysctl state alone.
 set -euo pipefail
-base=/usr/local/services/cubetoolbox/scripts/cube-egress/cube-proxy-iptables-init.sh
+script_dir=/usr/local/services/cubetoolbox/scripts/cube-egress
+# CubeSandbox 0.8.0 renamed the shipped init script; keep the 0.7.x name as a
+# fallback so the wrapper survives a staged upgrade.
+base=${script_dir}/cube-egress-iptables-init.sh
+[[ -x $base ]] || base=${script_dir}/cube-proxy-iptables-init.sh
+[[ -x $base ]] || { echo "cube egress init script not found in ${script_dir}" >&2; exit 1; }
 iface=${CUBE_INGRESS_IFACE:-cube-dev}
 CUBE_L7_MARK_HTTP=0xCE010000
 CUBE_L7_MARK_HTTPS=0xCE020000

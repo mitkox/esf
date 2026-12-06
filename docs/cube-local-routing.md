@@ -1,6 +1,6 @@
 # Local Cube callback routing
 
-The ESF development stack uses CubeSandbox 0.7.3. Route-aware egress lets
+The ESF development stack uses CubeSandbox 0.8.0. Route-aware egress lets
 CubeVS use the host routing table for local destinations. Set
 `cube_router_enable = true` in Cubelet's network plugin configuration after
 preserving a backup and confirming there are no active sandboxes. Restart
@@ -25,10 +25,9 @@ callback fixture is no longer required. The recorded validation used a
 temporary rule; persistence remained pending approval at delivery time.
 
 Load the local `.env` values before running smoke or network probes. The probe
-also needs `CUBE_PROBE_HOST_IP=192.168.0.16` and
-`FACTORY_CUBE_VERSION=0.7.3` (or `-cube-version 0.7.3`) so its create request
-uses the deployed API's denial field. Factory runs read `sandbox.version`
-from `factory.toml` for the same compatibility decision.
+also needs `CUBE_PROBE_HOST_IP=192.168.0.16`. The 0.8.0 create API reads the
+camelCase `allowInternetAccess` field directly, so no version compatibility
+flag is needed.
 
 Require all three probe scenarios to pass: host access blocked without an
 allowlist, allowed with an explicit host entry, and still allowed with public
@@ -40,7 +39,7 @@ for exact local artifacts, test results and qualification boundaries.
 
 ## CubeEgress marks on a host with Calico or Tailscale
 
-Cube 0.7.3 selects HTTP and HTTPS interception using packet marks. Its default
+Cube 0.8.0 selects HTTP and HTTPS interception using packet marks. Its default
 marks `0xCE010000` and `0xCE020000`, masked by `0xFFFF0000`, overlap the
 `0x000F0000` bits that Calico clears in its raw PREROUTING chain. Both defaults
 become `0xCE000000`, so the TPROXY rules no longer match. A running proxy and
@@ -64,6 +63,20 @@ egress network and proxy units. Check matching `ip rule` selectors, distinct
 HTTP/HTTPS TPROXY counters, an allowed provider request, and denied paths.
 Keep the previous configuration until those checks pass. Change only Cube's
 configuration; retain the existing Calico and Tailscale rules.
+
+## Reinstalling the scoped wrapper after a Cube upgrade
+
+The one-click installer rewrites `/etc/cubeegress/l7-marks.conf` from the
+merged `.one-click.env` and does not preserve an operator wrapper under
+`scripts/cube-egress/`. After every CubeSandbox install or upgrade, reinstall
+[the wrapper](../deploy/cube/cube-egress-net-init-scoped.sh) as
+`/usr/local/services/cubetoolbox/scripts/cube-egress/esf-net-init.sh`
+(mode 0755), and keep `CUBE_EGRESS_NET_INIT` and the three `CUBE_L7_MARK_*`
+keys in `/usr/local/services/cubetoolbox/.one-click.env` so the next upgrade
+merges them instead of the defaults. Restart Cubelet, then the egress network
+and proxy units, and confirm the `iif cube-dev` rules before running a
+sandbox. CubeSandbox 0.8.0 renamed the shipped init script to
+`cube-egress-iptables-init.sh`; the wrapper accepts either name.
 
 ## Scope policy routing to Cube's ingress interface
 
