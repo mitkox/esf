@@ -149,6 +149,17 @@ func (r *Runtime) Activities() (*Activities, error) {
 // queue never executes a lifecycle transition and the lifecycle queue never
 // creates a sandbox.
 func (r *Runtime) LifecycleActivities(signaler LifecycleSignaler) (*ChangeLifecycleActivities, error) {
+	delivery, err := lifecycleDeliveryFromConfig(r.Config, r.Artifacts.Root())
+	if err != nil {
+		return nil, err
+	}
+	return r.lifecycleActivitiesWithDelivery(signaler, delivery)
+}
+
+// lifecycleActivitiesWithDelivery builds the activity set around an already
+// built delivery surface. The worker builds one delivery so the scheduled
+// outbox drain and the activities share exactly one queue and one adapter set.
+func (r *Runtime) lifecycleActivitiesWithDelivery(signaler LifecycleSignaler, delivery LifecycleDeliveryOptions) (*ChangeLifecycleActivities, error) {
 	changes, err := NewChangeStore(r.Config.Storage.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("build lifecycle change store: %w", err)
@@ -156,10 +167,6 @@ func (r *Runtime) LifecycleActivities(signaler LifecycleSignaler) (*ChangeLifecy
 	actions, err := NewLifecycleActionStore(r.Config.Storage.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("build lifecycle action store: %w", err)
-	}
-	delivery, err := lifecycleDeliveryFromConfig(r.Config, r.Artifacts.Root())
-	if err != nil {
-		return nil, err
 	}
 	return NewChangeLifecycleActivities(ChangeLifecycleActivitiesOptions{
 		Changes:   changes,
@@ -188,6 +195,22 @@ func lifecycleDeliveryFromConfig(cfg Config, artifactRoot string) (LifecycleDeli
 		delivery.Forge = github
 		delivery.StatusContext = github.StatusContext()
 		delivery.RequiredPermission = github.RepositoryPermission()
+		// Publication builds the review commit on the host: the sandbox head
+		// exists only inside the disposable clone. The forge-write credential is
+		// read from its owner-only file per publication.
+		committer, err := NewGitPublicationCommitter(PublicationCommitConfig{
+			TokenFile: cfg.ForgeConnector.GitHub.TokenFile,
+		})
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle publication committer: %w", err)
+		}
+		delivery.CommitPublisher = committer
+		resolver, err := forge.NewGitHubRepositoryResolver(
+			cfg.ForgeConnector.GitHub.APIBaseURL, cfg.ForgeConnector.RepositorySlug)
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle repository resolver: %w", err)
+		}
+		delivery.Repositories = resolver
 	}
 	if cfg.ForgeConnector.CI.Enabled {
 		ciConfig := cfg.ForgeConnector.CI.CIConfig
@@ -331,7 +354,11 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 	lifecycleQueue, lifecycleEnabled := lifecycleWorkerSettings(r.Config)
 	var lifecycleWorker worker.Worker
 	if lifecycleEnabled {
-		lifecycleActs, err := r.LifecycleActivities(temporalClient)
+		delivery, err := lifecycleDeliveryFromConfig(r.Config, r.Artifacts.Root())
+		if err != nil {
+			return err
+		}
+		lifecycleActs, err := r.lifecycleActivitiesWithDelivery(temporalClient, delivery)
 		if err != nil {
 			return err
 		}
@@ -346,6 +373,17 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 		})
 		lifecycleWorker.RegisterWorkflowWithOptions(ChangeLifecycleWorkflow, lifecycleWorkflowRegistrationOptions())
 		lifecycleWorker.RegisterActivity(lifecycleActs)
+		// A failed status writeback must not wait for the next publication. The
+		// bounded drain retries the durable outbox on its own schedule; it is
+		// tied to the worker context and does nothing while the lifecycle or the
+		// outbox is disabled.
+		if delivery.Outbox != nil && delivery.Forge != nil {
+			interval := r.Config.ForgeConnector.Outbox.drainInterval()
+			if startLifecycleOutboxDrain(ctx, r.Log, delivery.Outbox, delivery.Forge, interval) {
+				r.Log.Info("lifecycle status-drain loop starting",
+					slog.Duration("interval", interval))
+			}
+		}
 	}
 
 	// Verify Cube is reachable before declaring the worker ready. A worker that
@@ -394,6 +432,67 @@ func notifyFatalError(fatalErrors chan<- error, err error) {
 	case fatalErrors <- err:
 	default:
 	}
+}
+
+// lifecycleOutboxDrainTimeout bounds one scheduled drain.
+const lifecycleOutboxDrainTimeout = 30 * time.Second
+
+// runLifecycleOutboxDrain retries pending status writebacks on a bounded
+// schedule. It is a no-op when there is no queue or publisher, and returns as
+// soon as the worker context is cancelled.
+func runLifecycleOutboxDrain(ctx context.Context, log *slog.Logger, outbox *forge.Outbox, publisher forge.StatusPublisher, interval time.Duration) {
+	if outbox == nil || publisher == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = DefaultForgeOutboxDrainInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			delivered, err := drainLifecycleOutbox(ctx, outbox, publisher)
+			switch {
+			case err != nil:
+				// DeliverDue reports only already-redacted, bounded diagnostics.
+				// Keep the log line content-free.
+				log.Warn("lifecycle status-writeback drain did not complete",
+					slog.Int("delivered", delivered))
+			case delivered > 0:
+				log.Info("lifecycle status-writeback drain delivered pending writes",
+					slog.Int("delivered", delivered))
+			}
+		}
+	}
+}
+
+// startLifecycleOutboxDrain starts the scheduled drain when both a durable
+// queue and a publisher are configured, and reports whether it started. The
+// loop is tied to ctx.
+func startLifecycleOutboxDrain(ctx context.Context, log *slog.Logger, outbox *forge.Outbox, publisher forge.StatusPublisher, interval time.Duration) bool {
+	if outbox == nil || publisher == nil {
+		return false
+	}
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	go runLifecycleOutboxDrain(ctx, log, outbox, publisher, interval)
+	return true
+}
+
+// drainLifecycleOutbox performs one bounded retry pass over the durable status
+// outbox. It is the scheduled counterpart of the in-line drain a publication
+// performs.
+func drainLifecycleOutbox(ctx context.Context, outbox *forge.Outbox, publisher forge.StatusPublisher) (int, error) {
+	if outbox == nil || publisher == nil {
+		return 0, nil
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, lifecycleOutboxDrainTimeout)
+	defer cancel()
+	return outbox.DeliverDue(drainCtx, publisher)
 }
 
 // collectSecrets gathers the values that must never appear in evidence.

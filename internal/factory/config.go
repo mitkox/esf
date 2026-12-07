@@ -115,6 +115,12 @@ type Config struct {
 // adapters are explicit sub-tables.
 type ForgeConnectorConfig struct {
 	forge.Config
+	// RepositorySlug optionally supplies the provider owner/name the mapped
+	// clone URL should resolve to. It exists for a preparation path that is not
+	// itself a provider URL; when the mapped repository is a provider URL the
+	// slug must agree with it, and either way its host must be the configured
+	// forge host.
+	RepositorySlug string `toml:"repository_slug"`
 	// GitHub is the reference forge adapter that publishes and reads provider
 	// facts.
 	GitHub forge.GitHubConfig `toml:"github"`
@@ -142,6 +148,27 @@ type ForgeOutboxConfig struct {
 	MaxAttempts int            `toml:"max_attempts"`
 	BaseBackoff tomlx.Duration `toml:"base_backoff"`
 	MaxBackoff  tomlx.Duration `toml:"max_backoff"`
+	// DrainInterval bounds how often the lifecycle worker retries pending
+	// status writebacks on its own, so a failed write is not stranded until the
+	// next publication. Zero selects DefaultForgeOutboxDrainInterval.
+	DrainInterval tomlx.Duration `toml:"drain_interval"`
+}
+
+// DefaultForgeOutboxDrainInterval is the conservative scheduled drain
+// interval. It is slower than the first retry backoff so a transient provider
+// failure is normally retried by the in-line delivery first.
+const DefaultForgeOutboxDrainInterval = 30 * time.Second
+
+// MaxForgeOutboxDrainInterval is the largest operator-configurable drain
+// interval.
+const MaxForgeOutboxDrainInterval = time.Hour
+
+// drainInterval returns the configured scheduled-drain interval.
+func (c ForgeOutboxConfig) drainInterval() time.Duration {
+	if interval := c.DrainInterval.Std(); interval > 0 {
+		return interval
+	}
+	return DefaultForgeOutboxDrainInterval
 }
 
 // retryPolicy returns the configured bounds with operator defaults.
@@ -644,10 +671,11 @@ func defaultForgeConnectorConfig(connector forge.Config) ForgeConnectorConfig {
 			CIConfig: forge.DefaultCIConfig(),
 		},
 		Outbox: ForgeOutboxConfig{
-			Enabled:     false,
-			MaxAttempts: forge.DefaultRetryPolicy().MaxAttempts,
-			BaseBackoff: tomlx.FromStd(forge.DefaultRetryPolicy().BaseBackoff),
-			MaxBackoff:  tomlx.FromStd(forge.DefaultRetryPolicy().MaxBackoff),
+			Enabled:       false,
+			MaxAttempts:   forge.DefaultRetryPolicy().MaxAttempts,
+			BaseBackoff:   tomlx.FromStd(forge.DefaultRetryPolicy().BaseBackoff),
+			MaxBackoff:    tomlx.FromStd(forge.DefaultRetryPolicy().MaxBackoff),
+			DrainInterval: tomlx.FromStd(DefaultForgeOutboxDrainInterval),
 		},
 	}
 }
@@ -1082,6 +1110,17 @@ func (c Config) validateForgeDelivery() []string {
 		if err := c.ForgeConnector.GitHub.Validate(); err != nil {
 			problems = append(problems, err.Error())
 		}
+		// The mapped repository must resolve to the provider host the adapter
+		// talks to. Publication keeps the clone URL for preparation and sends
+		// only the owner/name slug to forge calls.
+		providerHost, hostErr := forge.ProviderRepositoryHost(c.ForgeConnector.GitHub.APIBaseURL)
+		if hostErr != nil {
+			problems = append(problems, hostErr.Error())
+		} else if repository := strings.TrimSpace(c.Forge.Mapping.Repository); repository != "" {
+			if _, resolveErr := forge.ResolveRepositoryIdentity(repository, c.ForgeConnector.RepositorySlug, providerHost); resolveErr != nil {
+				problems = append(problems, "forge.mapping.repository: "+resolveErr.Error())
+			}
+		}
 		// The required merge-gate status must never be delivered directly: it is
 		// enqueued durably before it is sent.
 		if !outboxEnabled {
@@ -1108,6 +1147,10 @@ func (c Config) validateForgeDelivery() []string {
 		policy := c.ForgeConnector.Outbox.retryPolicy()
 		if err := policy.Validate(); err != nil {
 			problems = append(problems, err.Error())
+		}
+		interval := c.ForgeConnector.Outbox.drainInterval()
+		if interval < time.Second || interval > MaxForgeOutboxDrainInterval {
+			problems = append(problems, fmt.Sprintf("forge.outbox.drain_interval must be between 1s and %s", MaxForgeOutboxDrainInterval))
 		}
 		if err := c.ForgeConnector.Outbox.forgeConfig(forge.ProviderGitHub, artifactRoot).Validate(); err != nil {
 			problems = append(problems, err.Error())

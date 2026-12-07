@@ -1164,6 +1164,7 @@ allowed = ["https://github.com/acme"]
 
 [forge]
 enabled = true
+repository_slug = "acme/service"
 
 [forge.webhook]
 source = "github"
@@ -1194,7 +1195,8 @@ kind = "github"
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	if !cfg.Forge.Enabled || cfg.Forge.Mapping.Repository != "https://github.com/acme/service" ||
-		cfg.Forge.Webhook.MaxBodyBytes != 65536 || cfg.Forge.Sources["github"].Kind != "github" {
+		cfg.Forge.Webhook.MaxBodyBytes != 65536 || cfg.Forge.Sources["github"].Kind != "github" ||
+		cfg.ForgeConnector.RepositorySlug != "acme/service" {
 		t.Fatalf("forge section decoded incorrectly: %+v", cfg.Forge)
 	}
 	if err := cfg.Validate(); err != nil {
@@ -1593,5 +1595,139 @@ func TestTeamsDeliveryRequiresTheForgeAdapter(t *testing.T) {
 	err := cfg.Validate()
 	if err == nil || !strings.Contains(err.Error(), "chat.teams requires forge.github") {
 		t.Fatalf("Teams without the forge adapter was accepted: %v", err)
+	}
+}
+
+// ── U6c remediation: repository identity, drain and credential separation ───
+
+func TestForgeDeliveryEnabledAdaptersResolveTheMappedRepository(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+	cfg.ForgeConnector.GitHub.Enabled = true
+	cfg.ForgeConnector.GitHub.TokenFile = writeDeliveryTestFile(t, "github.token", strings.Repeat("t", 40))
+	cfg.ForgeConnector.Outbox.Enabled = true
+
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a valid enabled delivery configuration was rejected: %v", err)
+	}
+	resolver, err := forge.NewGitHubRepositoryResolver(cfg.ForgeConnector.GitHub.APIBaseURL, cfg.ForgeConnector.RepositorySlug)
+	if err != nil {
+		t.Fatalf("NewGitHubRepositoryResolver: %v", err)
+	}
+	identity, err := resolver.ResolveRepository(cfg.Forge.Mapping.Repository)
+	if err != nil {
+		t.Fatalf("ResolveRepository: %v", err)
+	}
+	if identity.Repository != "acme/service" || identity.Host != "github.com" {
+		t.Fatalf("resolved repository identity = %+v", identity)
+	}
+
+	// The built lifecycle delivery carries the real adapters, the host-side
+	// commit publisher and the repository resolver.
+	delivery, err := lifecycleDeliveryFromConfig(cfg, t.TempDir())
+	if err != nil {
+		t.Fatalf("lifecycleDeliveryFromConfig: %v", err)
+	}
+	if delivery.Forge == nil || delivery.CommitPublisher == nil || delivery.Repositories == nil || delivery.Outbox == nil {
+		t.Fatalf("enabled delivery adapters were not built: %+v", delivery)
+	}
+}
+
+func TestForgeDeliveryConfigRefusesARepositoryFromAnotherProviderHost(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+	cfg.ForgeConnector.GitHub.Enabled = true
+	cfg.ForgeConnector.GitHub.TokenFile = writeDeliveryTestFile(t, "github.token", strings.Repeat("t", 40))
+	cfg.ForgeConnector.Outbox.Enabled = true
+	cfg.Repositories.Allowed = []string{"https://gitlab.com/acme"}
+	cfg.Forge.Mapping.Repository = "https://gitlab.com/acme/service"
+
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("a mapping for another provider host was accepted")
+	}
+	if !strings.Contains(err.Error(), "configured provider host") {
+		t.Fatalf("error %q does not name the host cross-check", err)
+	}
+}
+
+func TestForgeDeliveryConfigCrossChecksTheExplicitRepositorySlug(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+	cfg.ForgeConnector.GitHub.Enabled = true
+	cfg.ForgeConnector.GitHub.TokenFile = writeDeliveryTestFile(t, "github.token", strings.Repeat("t", 40))
+	cfg.ForgeConnector.Outbox.Enabled = true
+
+	cfg.ForgeConnector.RepositorySlug = "acme/service"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a repository_slug that agrees with the mapping was rejected: %v", err)
+	}
+	cfg.ForgeConnector.RepositorySlug = "acme/other"
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "repository_slug") {
+		t.Fatalf("a contradicting repository_slug was accepted: %v", err)
+	}
+}
+
+func TestForgeOutboxDrainIntervalDefaultsAndValidation(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+	if interval := cfg.ForgeConnector.Outbox.drainInterval(); interval != DefaultForgeOutboxDrainInterval {
+		t.Fatalf("default drain interval = %s, want %s", interval, DefaultForgeOutboxDrainInterval)
+	}
+	cfg.ForgeConnector.GitHub.Enabled = true
+	cfg.ForgeConnector.GitHub.TokenFile = writeDeliveryTestFile(t, "github.token", strings.Repeat("t", 40))
+	cfg.ForgeConnector.Outbox.Enabled = true
+	cfg.ForgeConnector.Outbox.DrainInterval = tomlx.FromStd(5 * time.Second)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a valid custom drain interval was rejected: %v", err)
+	}
+	if interval := cfg.ForgeConnector.Outbox.drainInterval(); interval != 5*time.Second {
+		t.Fatalf("custom drain interval = %s", interval)
+	}
+	cfg.ForgeConnector.Outbox.DrainInterval = tomlx.FromStd(2 * time.Hour)
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "drain_interval") {
+		t.Fatalf("an out-of-range drain interval was accepted: %v", err)
+	}
+}
+
+func TestForgeDeliveryCredentialsMustStaySeparated(t *testing.T) {
+	shared := writeDeliveryTestFile(t, "shared.credential", strings.Repeat("s", 40))
+
+	// The forge-write token must not double as the CI signing key.
+	cfg := forgeTestConfig(t)
+	cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+	cfg.ForgeConnector.GitHub.Enabled = true
+	cfg.ForgeConnector.Outbox.Enabled = true
+	cfg.ForgeConnector.CI.Enabled = true
+	cfg.ForgeConnector.CI.Provider = "github-actions"
+	cfg.ForgeConnector.CI.CheckContext = "esf/verified"
+	cfg.ForgeConnector.GitHub.TokenFile = shared
+	cfg.ForgeConnector.CI.SigningKeyFile = shared
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("one file was accepted as both the forge-write and CI credential")
+	}
+	if !strings.Contains(err.Error(), "must not reuse") {
+		t.Fatalf("credential reuse error = %v", err)
+	}
+	if strings.Contains(err.Error(), "ssssssss") {
+		t.Fatalf("credential separation error leaked the credential: %v", err)
+	}
+
+	// The forge-write token must not double as the read-only clone credential.
+	cfg = forgeTestConfig(t)
+	cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+	cfg.ForgeConnector.GitHub.Enabled = true
+	cfg.ForgeConnector.GitHub.TokenFile = shared
+	cfg.ForgeConnector.Outbox.Enabled = true
+	cfg.Forge.Webhook.ReadOnlyCloneCredentialFile = shared
+	err = cfg.Validate()
+	if err == nil {
+		t.Fatal("one file was accepted as both the forge-write and read-only clone credential")
+	}
+	if !strings.Contains(err.Error(), "must not reuse") {
+		t.Fatalf("credential reuse error = %v", err)
 	}
 }

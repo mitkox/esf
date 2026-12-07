@@ -165,6 +165,12 @@ ceiling = "low"
 # Intake requires the lifecycle workflow, so enable `[lifecycle]` first.
 [forge]
 enabled = false
+# Optional provider repository slug (owner/name) for delivery. When the mapped
+# preparation repository is a provider URL the slug is derived from it and must
+# agree with this value; set it only for a preparation path that is not a
+# provider URL (for example a local mirror). The host must match the configured
+# forge API host.
+# repository_slug = "acme/service"
 # [forge.webhook]
 # source                          = "github"
 # bind                            = "127.0.0.1:8090"
@@ -205,7 +211,8 @@ enabled = false
 # The GitHub token file is the forge-write authority. It must be absolute,
 # owner-only and distinct from every intake, CI, Teams and scoped-identity
 # credential. The required status context is published as `pending` and is
-# never cleared by this unit: the merge gate that clears it ships with U7.
+# cleared to success only when every merge-gate condition holds, so branch
+# protection can require it.
 # [forge.github]
 # enabled               = false
 # api_base_url          = "https://api.github.com"
@@ -231,12 +238,15 @@ enabled = false
 #
 # Status writeback is a durable outbox: every write is enqueued before it is
 # sent, delivered in order per repository, commit and context, and retried
-# within these bounds. A failed writeback never changes factory truth.
+# within these bounds. A failed writeback never changes factory truth. The
+# lifecycle worker drains due entries on the configured interval, so a failed
+# write is retried even when no further publication occurs.
 # [forge.outbox]
 # enabled      = false
 # max_attempts = 5
 # base_backoff = "1s"
 # max_backoff  = "1m"
+# drain_interval = "30s"
 #
 # Microsoft Teams approval cards. The tenant and the linked GitHub login are
 # verified by the Teams adapter; repository permission is always resolved

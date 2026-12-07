@@ -49,6 +49,17 @@ const (
 	// lifecycleDefaultCITimeout bounds a CI wait when the input carries no
 	// configured bound.
 	lifecycleDefaultCITimeout = 30 * time.Minute
+
+	// lifecycleForgeDeliveryVersionID is the workflow change id for the U6c
+	// publication, CI-wait and promotion commands inserted after the review
+	// gate. A lifecycle execution started before this version replays the
+	// pre-U6c path (no publication, no provider wait, no promotion) instead of
+	// failing on a history that never contained those commands. The lifecycle
+	// must be drained or disabled across the upgrade; see the operator guide.
+	lifecycleForgeDeliveryVersionID = "change-lifecycle-forge-delivery"
+	// lifecycleForgeDeliveryVersion is the version that enables forge
+	// publication.
+	lifecycleForgeDeliveryVersion = 2
 )
 
 // LifecycleWorkflowIDForChange derives the lifecycle workflow id for a change.
@@ -172,6 +183,11 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 	// A zero-valued receiver identifies activity methods. It is never invoked
 	// from workflow code; only its method names are used for dispatch.
 	acts := &ChangeLifecycleActivities{}
+	// Version-gate the commands inserted by U6c so an execution whose history
+	// predates them replays its original path. A new execution records the
+	// current version and publishes.
+	deliveryVersion := workflow.GetVersion(ctx, lifecycleForgeDeliveryVersionID, workflow.DefaultVersion, lifecycleForgeDeliveryVersion)
+	forgeDelivery := deliveryVersion >= lifecycleForgeDeliveryVersion
 
 	// 1. Start at READY: record the activation, then enter IMPLEMENTING.
 	var started LifecycleStateOutput
@@ -249,23 +265,26 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 	// configured forge reports Configured=false and keeps the durable
 	// approval-only path unchanged.
 	var published LifecyclePublicationOutput
-	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.PublishReviewSurface, LifecyclePublicationInput{
-		ChangeID:   in.ChangeID,
-		RunID:      in.RunID,
-		BaseBranch: in.BaseBranch,
-	}).Get(ctx, &published); err != nil {
-		if lifecycleCancelled(ctx) {
-			return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while publishing the review surface")
+	if forgeDelivery {
+		if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.PublishReviewSurface, LifecyclePublicationInput{
+			ChangeID:   in.ChangeID,
+			RunID:      in.RunID,
+			Revision:   in.Request.Revision,
+			BaseBranch: in.BaseBranch,
+		}).Get(ctx, &published); err != nil {
+			if lifecycleCancelled(ctx) {
+				return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while publishing the review surface")
+			}
+			return recordLifecycleTerminal(ctx, acts, in, result, LifecycleNeedsHuman,
+				"publishing the review surface failed; operator review is required")
 		}
-		return recordLifecycleTerminal(ctx, acts, in, result, LifecycleNeedsHuman,
-			"publishing the review surface failed; operator review is required")
 	}
 
 	// 6. When CI is configured, wait for an authenticated result on the exact
 	// head before a decision is considered. A failure records
 	// VERIFICATION_FAILED; a pending or unavailable surface that reaches the
 	// bound records NEEDS_HUMAN. Neither is ever read as success.
-	if published.Configured {
+	if forgeDelivery && published.Configured {
 		ciState, ciDetail, err := waitForLifecycleCI(ctx, acts, in)
 		if err != nil {
 			if lifecycleCancelled(ctx) {
@@ -294,7 +313,7 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 		if auto.Applied {
 			result.State = auto.State
 			result.Detail = auto.Reason
-			if published.Configured && result.State == LifecycleMergeReady {
+			if forgeDelivery && published.Configured && result.State == LifecycleMergeReady {
 				promoted, err := promoteLifecycleReview(ctx, acts, in, result)
 				if err != nil {
 					return promoted, err
@@ -310,8 +329,8 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 	// 8. Wait at REVIEW for a durable decision. When a provider surface was
 	// published, the workflow also polls it on a deterministic timer through an
 	// activity; the durable approval store remains the only authority.
-	result, err := awaitLifecycleDecision(ctx, acts, in, result, published.Configured)
-	if err != nil || result.State != LifecycleMergeReady || !published.Configured {
+	result, err := awaitLifecycleDecision(ctx, acts, in, result, forgeDelivery && published.Configured)
+	if err != nil || result.State != LifecycleMergeReady || !forgeDelivery || !published.Configured {
 		return result, err
 	}
 	promoted, err := promoteLifecycleReview(ctx, acts, in, result)
@@ -634,6 +653,11 @@ func awaitLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivitie
 	if pollProvider {
 		pollTimer = workflow.NewTimer(ctx, pollInterval)
 	}
+	// resolvedActions remembers every durable action id this wait has already
+	// handed to the decision activity. The provider poll returns each current
+	// approval on every pass, and re-applying a refused approval would append a
+	// duplicate REFUSED audit entry on every poll.
+	resolvedActions := map[string]bool{}
 	for {
 		// Receive into a generic value: a payload that does not match
 		// LifecycleActionSignal must be ignored as an unknown action, never
@@ -670,7 +694,7 @@ func awaitLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivitie
 					"payload_type", fmt.Sprintf("%T", rawSignal))
 				continue
 			}
-			applied, finished, err := resolveLifecycleDecision(ctx, acts, in, result, actionID)
+			applied, finished, err := resolveLifecycleAction(ctx, acts, in, result, actionID, resolvedActions)
 			if err != nil || finished {
 				return applied, err
 			}
@@ -697,7 +721,7 @@ func awaitLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivitie
 				pollTimer = nil
 			}
 			for _, actionID := range polled.ApprovalIDs {
-				applied, finished, err := resolveLifecycleDecision(ctx, acts, in, result, actionID)
+				applied, finished, err := resolveLifecycleAction(ctx, acts, in, result, actionID, resolvedActions)
 				if err != nil || finished {
 					return applied, err
 				}
@@ -724,6 +748,18 @@ func awaitLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivitie
 				timeoutDetail)
 		}
 	}
+}
+
+// resolveLifecycleAction applies one durable action id at most once per review
+// wait. A duplicate signal or a repeated provider poll converges on the
+// already-recorded outcome instead of re-applying (and re-auditing) the same
+// decision.
+func resolveLifecycleAction(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, actionID string, resolved map[string]bool) (LifecycleResult, bool, error) {
+	if resolved[actionID] {
+		return result, false, nil
+	}
+	resolved[actionID] = true
+	return resolveLifecycleDecision(ctx, acts, in, result, actionID)
 }
 
 // resolveLifecycleDecision applies one durable decision id and classifies the

@@ -186,6 +186,68 @@ signs a result and calls `IngestCIResult`, and the lifecycle reads it back with
 is refused and stored nowhere. A CI wait that reaches its bound ends
 `NEEDS_HUMAN`; it is never read as success.
 
+### 8. Repository identity is normalized once, for delivery
+
+`[forge.mapping] repository` is a clone URL, because that is what repository
+preparation needs. Every forge contract call addresses the provider's
+`owner/name` identifier instead. Publication is the one conversion point: it
+parses the mapped clone URL, cross-checks its host against the configured
+`[forge.github] api_base_url` endpoint, and stores the resolved provider slug
+(with the provider host and the original clone URL as evidence) on the durable
+publication and triage records. The clone URL is never passed to a forge
+adapter. `[forge] repository_slug` is an optional explicit `owner/name` for a
+preparation path that is not itself a provider URL; when the mapped repository
+does parse as a provider URL the override must agree with it, and either way
+its host must be the configured provider host. A value that cannot be resolved
+fails publication closed instead of guessing.
+
+### 9. Publication publishes a real commit
+
+The run's `ResultingSHA` names a commit inside the disposable sandbox clone,
+and the agent may not have committed at all, so it is evidence rather than a
+review target. Publication builds the review commit on the host: it fetches the
+run manifest's captured baseline from the mapped remote, applies the captured
+`changes.patch` in a temporary workspace, regenerates the diff with the same
+command the sandbox capture used, and requires its digest to equal the captured
+artifact digest. Only then does it create a factory-authored commit with a
+fixed identity and a timestamp and message derived from the change, run and
+artifact digest, push the deterministic review branch, and return the published
+head. The published head is persisted on the triage record (the sandbox head is
+kept as `captured_head` evidence) before any provider fact is recorded, so
+provider review, CI, approval and merge all bind to a commit the provider can
+see. A tree/digest mismatch, an unappliable patch, a moved review target or a
+provider push refusal fails closed and ends the change in a human state.
+
+The forge-write credential is read per publication from its absolute
+owner-only file. It reaches the git child process only through an askpass
+helper in the child environment: never as an argv element, a clone-URL
+component, a workflow payload, an activity result, evidence or a log line, and
+publication errors are scrubbed of it before they can be persisted. A local
+temporary workspace is created 0700 and removed after publication.
+
+### 10. Status writeback is drained on a schedule
+
+A failed status writeback is retained in the durable outbox, but waiting for
+the next publication to retry it would strand a required status indefinitely.
+When the lifecycle worker and the outbox are both enabled it runs a bounded
+drain on `[forge.outbox] drain_interval` (default 30s), calling the same
+`DeliverDue` bounded retry policy the in-line publication drain uses. The loop
+is tied to the worker context and is not started when the lifecycle, the forge
+adapter or the outbox is disabled.
+
+### 11. Upgrade gate: drain the lifecycle
+
+The publication, CI-wait and promotion commands were inserted into the
+lifecycle workflow after the review wait. They are gated with
+`workflow.GetVersion("change-lifecycle-forge-delivery", DefaultVersion, 2)`:
+an execution whose history predates this change replays the pre-U6c path and
+publishes nothing, while a new execution records version 2. Operators must
+still disable the lifecycle or let in-flight lifecycle workflows drain before
+upgrading a running deployment: a mixed-version worker pool can hand a new
+workflow task to an old binary that has no such command, which Temporal treats
+as a nondeterminism failure. Do not enable forge delivery for a change that
+started before the upgrade.
+
 ## Consequences
 
 - The connector contract is testable without a provider: the webhook, schedule,
@@ -233,3 +295,12 @@ the forge resolves the linked login's permission, binding mismatches refused,
 CI current/stale/unsigned/pending-timeout behavior, a failed writeback leaving
 factory truth unchanged, the disabled-by-default configuration and credential
 separation, and the absence of any merge or deploy dispatch.
+
+It also covers the U6c remediation: clone-URL-to-slug normalization through a
+real intake URL value, the host-side apply/commit/push flow against a local
+bare repository with byte-identical diff verification and a credential that never
+enters argv or an error, published-head binding for review, status, approval and
+CI, revision-keyed publication records, the scheduled outbox drain, the
+configured Teams card expiry, Teams decision re-signaling, idempotent refusal
+evidence, durable provider-review refusal records, and the `GetVersion` gate
+for pre-U6c histories.

@@ -51,6 +51,14 @@ type LifecycleDeliveryOptions struct {
 	// Forge publishes the branch, draft pull request, status, comment and
 	// evidence writeback, and reads provider review and permission facts.
 	Forge forge.Forge
+	// CommitPublisher publishes the run's captured change as a commit the
+	// provider can see. It is required with a forge adapter: the sandbox head
+	// exists only inside the disposable clone.
+	CommitPublisher LifecycleCommitPublisher
+	// Repositories resolves the mapped clone URL to the provider repository
+	// slug every forge contract call uses. The clone URL stays the
+	// repository-preparation input.
+	Repositories forge.RepositoryResolver
 	// Chat publishes approval cards into the configured chat surface.
 	Chat chat.ChatApproval
 	// CI is the authenticated CI result ingester (the ingestion seam).
@@ -119,6 +127,10 @@ var ErrLifecyclePublicationNotFound = errors.New("lifecycle publication: record 
 type LifecyclePublicationInput struct {
 	ChangeID string `json:"change_id"`
 	RunID    string `json:"run_id"`
+	// Revision is the operator-mapped revision the review is published for.
+	// Together with the change id it keys the durable publication record, so a
+	// later revision can publish without moving an existing review target.
+	Revision string `json:"revision,omitempty"`
 	// BaseBranch is the operator-mapped base branch. It is required when a
 	// forge adapter is configured.
 	BaseBranch string `json:"base_branch,omitempty"`
@@ -128,11 +140,20 @@ type LifecyclePublicationInput struct {
 // LifecyclePublicationOutput reports what the published review surface looks
 // like after the activity. A retried activity returns the same pull request.
 type LifecyclePublicationOutput struct {
-	Configured bool   `json:"configured"`
-	Provider   string `json:"provider,omitempty"`
-	Repository string `json:"repository,omitempty"`
-	Branch     string `json:"branch,omitempty"`
-	HeadSHA    string `json:"head_sha,omitempty"`
+	Configured     bool   `json:"configured"`
+	Provider       string `json:"provider,omitempty"`
+	Repository     string `json:"repository,omitempty"`
+	RepositoryHost string `json:"repository_host,omitempty"`
+	CloneURL       string `json:"clone_url,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	// HeadSHA is the host-side commit that was pushed to the provider. Every
+	// later stage binds to it.
+	HeadSHA string `json:"head_sha,omitempty"`
+	// CapturedHead is the sandbox head the run manifest recorded, kept as
+	// evidence. It is never a review target on its own.
+	CapturedHead string `json:"captured_head,omitempty"`
+	// Revision is the operator-mapped revision this publication is keyed by.
+	Revision string `json:"revision,omitempty"`
 
 	PullRequestNumber int    `json:"pull_request_number,omitempty"`
 	PullRequestURL    string `json:"pull_request_url,omitempty"`
@@ -153,13 +174,21 @@ type LifecyclePublicationOutput struct {
 // LifecyclePublicationRecord is the durable review-surface binding of one
 // change. It is metadata only: approval authority stays in the approval store.
 type LifecyclePublicationRecord struct {
-	ChangeID   string `json:"change_id"`
-	Provider   string `json:"provider"`
-	Repository string `json:"repository"`
+	ChangeID string `json:"change_id"`
+	// Revision keys the record together with the change id. A new operator
+	// revision is a new review target rather than a moved one.
+	Revision       string `json:"revision,omitempty"`
+	Provider       string `json:"provider"`
+	Repository     string `json:"repository"`
+	RepositoryHost string `json:"repository_host,omitempty"`
+	// CloneURL is the intake clone URL kept for repository preparation. It is
+	// never sent to a forge contract call.
+	CloneURL   string `json:"clone_url,omitempty"`
 	BaseBranch string `json:"base_branch,omitempty"`
 	Branch     string `json:"branch,omitempty"`
 
 	HeadSHA           string `json:"head_sha"`
+	CapturedHead      string `json:"captured_head,omitempty"`
 	ArtifactDigest    string `json:"artifact_digest"`
 	RunEvidenceDigest string `json:"run_evidence_digest"`
 
@@ -201,7 +230,16 @@ func lifecyclePublicationDir(artifactRoot string) (string, error) {
 	return filepath.Join(abs, ChangeDirName, forge.ForgeDirName, "reviews"), nil
 }
 
-func lifecyclePublicationPath(artifactRoot, changeID string) (string, error) {
+// lifecyclePublicationRevisionKey derives the store filename component for one
+// operator revision. The revision itself can be a branch name or commit sha, so
+// it is hashed rather than used as a path segment.
+func lifecyclePublicationRevisionKey(revision string) string {
+	sum := sha256.Sum256([]byte("esf-lifecycle-publication\x00" + strings.TrimSpace(revision)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// lifecyclePublicationPathForRevision resolves one change+revision record.
+func lifecyclePublicationPathForRevision(artifactRoot, changeID, revision string) (string, error) {
 	if err := validateLifecyclePathSegment("change id", changeID); err != nil {
 		return "", err
 	}
@@ -209,13 +247,14 @@ func lifecyclePublicationPath(artifactRoot, changeID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, changeID+".json"), nil
+	return filepath.Join(dir, changeID+"-"+lifecyclePublicationRevisionKey(revision)+".json"), nil
 }
 
-// readLifecyclePublication reads one durable review-surface record. A missing
-// record reports ErrLifecyclePublicationNotFound.
-func readLifecyclePublication(artifactRoot, changeID string) (LifecyclePublicationRecord, error) {
-	path, err := lifecyclePublicationPath(artifactRoot, changeID)
+// readLifecyclePublicationRevision reads one durable review-surface record for
+// an exact change and revision. A missing record reports
+// ErrLifecyclePublicationNotFound.
+func readLifecyclePublicationRevision(artifactRoot, changeID, revision string) (LifecyclePublicationRecord, error) {
+	path, err := lifecyclePublicationPathForRevision(artifactRoot, changeID, revision)
 	if err != nil {
 		return LifecyclePublicationRecord{}, err
 	}
@@ -233,8 +272,85 @@ func readLifecyclePublication(artifactRoot, changeID string) (LifecyclePublicati
 	return record, nil
 }
 
+// readLifecyclePublication reads the change's most recently updated
+// review-surface record. It keeps change-level reads (polling, promotion and
+// the merge gate) working while a later revision publishes a new record.
+func readLifecyclePublication(artifactRoot, changeID string) (LifecyclePublicationRecord, error) {
+	if err := validateLifecyclePathSegment("change id", changeID); err != nil {
+		return LifecyclePublicationRecord{}, err
+	}
+	dir, err := lifecyclePublicationDir(artifactRoot)
+	if err != nil {
+		return LifecyclePublicationRecord{}, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return LifecyclePublicationRecord{}, ErrLifecyclePublicationNotFound
+		}
+		return LifecyclePublicationRecord{}, fmt.Errorf("lifecycle publication: list %s: %w", changeID, err)
+	}
+	var latest LifecyclePublicationRecord
+	found := false
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), changeID+"-") || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, readErr := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if readErr != nil {
+			return LifecyclePublicationRecord{}, fmt.Errorf("lifecycle publication: read %s: %w", changeID, readErr)
+		}
+		var record LifecyclePublicationRecord
+		if decodeErr := json.Unmarshal(data, &record); decodeErr != nil {
+			return LifecyclePublicationRecord{}, fmt.Errorf("lifecycle publication: decode %s: %w", changeID, decodeErr)
+		}
+		if record.ChangeID != changeID {
+			continue
+		}
+		if !found || lifecyclePublicationNewer(record, latest) {
+			latest, found = record, true
+		}
+	}
+	if !found {
+		// A record written before records were keyed by revision lives at
+		// <change-id>.json. Reading it keeps change-level operations working
+		// across the upgrade; the next publication writes the keyed form.
+		legacy, legacyErr := os.ReadFile(filepath.Join(dir, changeID+".json"))
+		if legacyErr != nil {
+			if errors.Is(legacyErr, os.ErrNotExist) {
+				return LifecyclePublicationRecord{}, ErrLifecyclePublicationNotFound
+			}
+			return LifecyclePublicationRecord{}, fmt.Errorf("lifecycle publication: read %s: %w", changeID, legacyErr)
+		}
+		var record LifecyclePublicationRecord
+		if decodeErr := json.Unmarshal(legacy, &record); decodeErr != nil {
+			return LifecyclePublicationRecord{}, fmt.Errorf("lifecycle publication: decode %s: %w", changeID, decodeErr)
+		}
+		if record.ChangeID != changeID {
+			return LifecyclePublicationRecord{}, ErrLifecyclePublicationNotFound
+		}
+		return record, nil
+	}
+	return latest, nil
+}
+
+// lifecyclePublicationNewer orders two records deterministically: the most
+// recently created review target wins, then the most recently updated record,
+// then the revision string. Creation time is preferred over update time so a
+// retry of an older revision can never make it the change-level record again.
+func lifecyclePublicationNewer(candidate, current LifecyclePublicationRecord) bool {
+	switch {
+	case !candidate.CreatedAt.Equal(current.CreatedAt):
+		return candidate.CreatedAt.After(current.CreatedAt)
+	case !candidate.UpdatedAt.Equal(current.UpdatedAt):
+		return candidate.UpdatedAt.After(current.UpdatedAt)
+	default:
+		return candidate.Revision > current.Revision
+	}
+}
+
 func writeLifecyclePublication(artifactRoot string, record LifecyclePublicationRecord) error {
-	path, err := lifecyclePublicationPath(artifactRoot, record.ChangeID)
+	path, err := lifecyclePublicationPathForRevision(artifactRoot, record.ChangeID, record.Revision)
 	if err != nil {
 		return err
 	}
@@ -374,6 +490,12 @@ func (a *ChangeLifecycleActivities) PublishReviewSurface(ctx context.Context, in
 	if a.delivery.Outbox == nil {
 		return output, errors.New("lifecycle publication: the durable status-writeback outbox is required")
 	}
+	if a.delivery.CommitPublisher == nil {
+		return output, errors.New("lifecycle publication: the host-side commit publisher is required; a sandbox head does not exist on the provider")
+	}
+	if a.delivery.Repositories == nil {
+		return output, errors.New("lifecycle publication: a repository identity resolver is required")
+	}
 	change, err := a.loadChange(in.ChangeID)
 	if err != nil {
 		return output, err
@@ -389,53 +511,115 @@ func (a *ChangeLifecycleActivities) PublishReviewSurface(ctx context.Context, in
 	if triage.Enforced == nil {
 		return output, errors.New("lifecycle publication: the enforceable risk tier has not been computed")
 	}
-	head := strings.TrimSpace(triage.Head)
-	if head == "" {
+	manifest, err := ReadManifest(a.artifacts, in.RunID)
+	if err != nil {
+		return output, fmt.Errorf("lifecycle publication: read run manifest: %w", err)
+	}
+	// The sandbox head is evidence only: it names a commit inside the
+	// disposable clone. The published head is the host-side commit created
+	// below, and every provider call and later decision binds to it.
+	capturedHead := firstNonEmptyTrimmed(manifest.ResultingSHA, triage.CapturedHead, triage.Head)
+	if capturedHead == "" {
 		return output, errors.New("lifecycle publication: the captured run does not record the approved head")
 	}
 	artifactDigest := strings.TrimSpace(triage.ArtifactDigest)
 	if artifactDigest == "" {
 		return output, errors.New("lifecycle publication: the captured artifact digest is missing")
 	}
-	repository := strings.TrimSpace(change.Repository)
-	if repository == "" {
-		return output, errors.New("lifecycle publication: the change has no repository")
-	}
 	baseBranch := strings.TrimSpace(in.BaseBranch)
 	if baseBranch == "" {
 		return output, errors.New("lifecycle publication: base branch is required")
+	}
+	// The publication record is keyed by change and operator revision, so a
+	// later revision publishes a new review target instead of being refused as
+	// a moved head.
+	revision := firstNonEmptyTrimmed(in.Revision, change.RequestedRevision, capturedHead)
+	identity, err := a.delivery.Repositories.ResolveRepository(change.Repository)
+	if err != nil {
+		return output, fmt.Errorf("lifecycle publication: %s", a.redactReason(err.Error()))
+	}
+	patchArtifact := firstNonEmptyTrimmed(manifest.Patch, ArtifactPatch)
+	patch, err := ReadArtifact(a.artifacts, in.RunID, patchArtifact)
+	if err != nil {
+		return output, fmt.Errorf("lifecycle publication: read the captured patch artifact: %w", err)
 	}
 	runEvidenceDigest, err := lifecycleRunEvidenceDigest(a.artifacts, in.RunID)
 	if err != nil {
 		return output, err
 	}
 
-	record, recordErr := readLifecyclePublication(a.artifacts.Root(), in.ChangeID)
+	record, recordErr := readLifecyclePublicationRevision(a.artifacts.Root(), in.ChangeID, revision)
 	switch {
 	case recordErr == nil:
-		if strings.TrimSpace(record.HeadSHA) != "" && record.HeadSHA != head {
-			return output, fmt.Errorf("lifecycle publication: the review target moved from %s to %s; a new revision needs a new review", record.HeadSHA, head)
-		}
 		if record.ArtifactDigest != "" && record.ArtifactDigest != artifactDigest {
 			return output, errors.New("lifecycle publication: the captured artifact digest changed; refusing to reuse the published review target")
+		}
+		if record.CapturedHead != "" && record.CapturedHead != capturedHead {
+			return output, fmt.Errorf("lifecycle publication: the captured head moved from %s to %s; a new revision needs a new review", record.CapturedHead, capturedHead)
 		}
 		if record.Provider != "" && record.Provider != a.delivery.Forge.Name() {
 			return output, fmt.Errorf("lifecycle publication: change is published through %q, not %q", record.Provider, a.delivery.Forge.Name())
 		}
 	case errors.Is(recordErr, ErrLifecyclePublicationNotFound):
 		record = LifecyclePublicationRecord{
-			ChangeID:   in.ChangeID,
-			Provider:   a.delivery.Forge.Name(),
-			Repository: repository,
-			BaseBranch: baseBranch,
-			CreatedAt:  time.Now().UTC(),
+			ChangeID:       in.ChangeID,
+			Revision:       revision,
+			Provider:       a.delivery.Forge.Name(),
+			Repository:     identity.Repository,
+			RepositoryHost: identity.Host,
+			CloneURL:       identity.CloneURL,
+			BaseBranch:     baseBranch,
+			CapturedHead:   capturedHead,
+			ArtifactDigest: artifactDigest,
+			CreatedAt:      time.Now().UTC(),
 		}
 	default:
 		return output, recordErr
 	}
 
+	// Publish the captured change as a commit the provider can see before any
+	// provider surface names it. The publisher applies the captured patch to
+	// the captured baseline and verifies the regenerated diff matches the
+	// artifact; a mismatch fails closed.
+	commit, err := a.delivery.CommitPublisher.PublishChangeCommit(ctx, PublicationCommitRequest{
+		ChangeID:       in.ChangeID,
+		RunID:          in.RunID,
+		CloneURL:       identity.CloneURL,
+		BaseRevision:   firstNonEmptyTrimmed(manifest.BaselineSHA, manifest.RequestedRevision, revision),
+		Revision:       revision,
+		BaseBranch:     baseBranch,
+		CapturedHead:   capturedHead,
+		ArtifactDigest: artifactDigest,
+		PatchArtifact:  patchArtifact,
+		Patch:          patch,
+	})
+	if err != nil {
+		return output, fmt.Errorf("lifecycle publication: %s", a.redactReason(err.Error()))
+	}
+	if err := commit.Validate(); err != nil {
+		return output, fmt.Errorf("lifecycle publication: %w", err)
+	}
+	publishedHead := commit.HeadSHA
+	expectedBranch, err := forge.ReviewBranchName(in.ChangeID, publishedHead)
+	if err != nil {
+		return output, fmt.Errorf("lifecycle publication: derive review branch: %w", err)
+	}
+	if commit.Branch != expectedBranch {
+		return output, fmt.Errorf("lifecycle publication: the publisher created branch %q, not the deterministic %q", commit.Branch, expectedBranch)
+	}
+	if record.HeadSHA != "" && record.HeadSHA != publishedHead {
+		return output, fmt.Errorf("lifecycle publication: the review target moved from %s to %s; a new revision needs a new review", record.HeadSHA, publishedHead)
+	}
+	// Persist the published head before any provider fact is recorded so an
+	// approval, CI result or merge can never bind to the sandbox-only commit.
+	triage, err = triageStore.RecordPublishedHead(in.ChangeID, revision, capturedHead, publishedHead, artifactDigest, time.Now().UTC())
+	if err != nil {
+		return output, fmt.Errorf("lifecycle publication: persist the published head: %w", err)
+	}
+	head := publishedHead
+
 	branch, err := a.delivery.Forge.PublishBranch(ctx, forge.BranchPublication{
-		Repository: repository,
+		Repository: identity.Repository,
 		ChangeID:   in.ChangeID,
 		// The exact review head is the revision identity: a retry converges on
 		// the same branch, and a moved head can never overwrite it.
@@ -446,10 +630,16 @@ func (a *ChangeLifecycleActivities) PublishReviewSurface(ctx context.Context, in
 	if err != nil {
 		return output, fmt.Errorf("lifecycle publication: publish review branch: %s", a.redactReason(err.Error()))
 	}
+	if branch.Name != expectedBranch {
+		return output, fmt.Errorf("lifecycle publication: provider created branch %q, not the deterministic %q", branch.Name, expectedBranch)
+	}
+	if branch.HeadSHA != "" && branch.HeadSHA != head {
+		return output, fmt.Errorf("lifecycle publication: provider branch head %s is not the published head %s", branch.HeadSHA, head)
+	}
 
 	evidence := lifecycleEvidenceSummary(triage, head, artifactDigest, runEvidenceDigest)
 	pull, err := a.delivery.Forge.PublishPullRequest(ctx, forge.PullRequestPublication{
-		Repository:        repository,
+		Repository:        identity.Repository,
 		ChangeID:          in.ChangeID,
 		Revision:          head,
 		BaseBranch:        baseBranch,
@@ -472,6 +662,10 @@ func (a *ChangeLifecycleActivities) PublishReviewSurface(ctx context.Context, in
 
 	record.Branch = branch.Name
 	record.HeadSHA = head
+	record.CapturedHead = capturedHead
+	record.Repository = identity.Repository
+	record.RepositoryHost = identity.Host
+	record.CloneURL = identity.CloneURL
 	record.ArtifactDigest = artifactDigest
 	record.RunEvidenceDigest = runEvidenceDigest
 	record.PullRequestNumber = pull.Number
@@ -484,7 +678,7 @@ func (a *ChangeLifecycleActivities) PublishReviewSurface(ctx context.Context, in
 	// delivery is retried by the outbox without changing factory truth.
 	statusContext := a.statusContext()
 	entry, _, err := a.delivery.Outbox.Enqueue(forge.StatusPublication{
-		Repository:  repository,
+		Repository:  identity.Repository,
 		CommitSHA:   head,
 		Context:     statusContext,
 		State:       forge.StatusPending,
@@ -509,7 +703,7 @@ func (a *ChangeLifecycleActivities) PublishReviewSurface(ctx context.Context, in
 	}
 
 	comment, err := a.delivery.Forge.PublishComment(ctx, forge.CommentPublication{
-		Repository:        repository,
+		Repository:        identity.Repository,
 		PullRequestNumber: pull.Number,
 		Body:              evidence,
 		OperationID:       "publish-" + in.ChangeID,
@@ -541,9 +735,13 @@ func (a *ChangeLifecycleActivities) PublishReviewSurface(ctx context.Context, in
 
 	output.Configured = true
 	output.Provider = record.Provider
-	output.Repository = repository
+	output.Repository = identity.Repository
+	output.RepositoryHost = identity.Host
+	output.CloneURL = identity.CloneURL
 	output.Branch = record.Branch
 	output.HeadSHA = head
+	output.CapturedHead = capturedHead
+	output.Revision = revision
 	output.PullRequestNumber = record.PullRequestNumber
 	output.PullRequestURL = record.PullRequestURL
 	output.Draft = record.Draft
@@ -569,9 +767,9 @@ func (a *ChangeLifecycleActivities) sendTeamsApproval(ctx context.Context, triag
 		nonce = hex.EncodeToString(sum[:16])
 	}
 	expiresAt := record.TeamsExpiresAt
-	if expiresAt.IsZero() {
-		expiresAt = time.Now().UTC().Add(time.Hour)
-	}
+	// A zero expiry asks the adapter to apply its configured card_expiry.
+	// Hard-coding one hour here would silently exceed a shorter configured
+	// lifetime and the adapter would refuse to send the card at all.
 	return a.delivery.Chat.SendApprovalRequest(ctx, chat.ApprovalRequest{
 		Binding: chat.Binding{
 			ChangeID:         triage.ChangeID,
@@ -763,10 +961,6 @@ func (a *ChangeLifecycleActivities) IngestCIResult(ctx context.Context, in Lifec
 	if a.delivery.CI == nil {
 		return output, nil
 	}
-	change, err := a.loadChange(in.ChangeID)
-	if err != nil {
-		return output, err
-	}
 	triageStore, err := NewRiskTriageStore(a.artifacts.Root())
 	if err != nil {
 		return output, err
@@ -779,9 +973,21 @@ func (a *ChangeLifecycleActivities) IngestCIResult(ctx context.Context, in Lifec
 	if head == "" {
 		return output, errors.New("lifecycle ci: the captured run does not record a head")
 	}
+	publication, err := readLifecyclePublication(a.artifacts.Root(), in.ChangeID)
+	if err != nil {
+		if errors.Is(err, ErrLifecyclePublicationNotFound) {
+			return output, errors.New("lifecycle ci: the change has no published review surface to bind the result to")
+		}
+		return output, err
+	}
+	if strings.TrimSpace(publication.HeadSHA) != "" && publication.HeadSHA != head {
+		return output, errors.New("lifecycle ci: the published review head is not the current head; the CI result cannot be attributed")
+	}
 	output.Configured = true
 	record, err := a.delivery.CI.Ingest(ctx, forge.CIExpectation{
-		Repository:   strings.TrimSpace(change.Repository),
+		// The provider repository slug, not the intake clone URL, is the
+		// identity a CI result is keyed by.
+		Repository:   publication.Repository,
 		Commit:       head,
 		CheckContext: a.ciCheckContext(),
 	}, in.Result)
@@ -894,11 +1100,31 @@ func (a *ChangeLifecycleActivities) PollReviewDecisions(ctx context.Context, in 
 		refusal, permissionFact := a.forgeReviewRefusal(ctx, review, triage, publication, requiredPermission, now)
 		if refusal != "" {
 			output.Refusals = append(output.Refusals, refusal)
+			// A refusal is durable evidence of why a provider fact did not
+			// become authority; an activity result alone would be gone after
+			// the poll returned.
+			if err := a.recordProviderReviewRefusal(triage, publication, review, refusal); err != nil {
+				return output, err
+			}
 			continue
 		}
 		record := lifecycleForgeApproval(review, triage, permissionFact.Permission, now)
-		if _, err := approvals.Load(record.ChangeID, record.ApprovalID); err == nil {
-			output.ApprovalIDs = append(output.ApprovalIDs, record.ApprovalID)
+		if existing, err := approvals.Load(record.ChangeID, record.ApprovalID); err == nil {
+			// A decision the workflow already applied, or one the store has
+			// invalidated, must not be re-emitted on every poll: re-applying a
+			// refused approval would append a duplicate REFUSED audit entry on
+			// each pass.
+			if containsAcceptedApproval(triage.AcceptedApprovals, existing.ApprovalID) {
+				continue
+			}
+			state, _, stateErr := approvals.State(existing.ChangeID, existing.ApprovalID, now)
+			if stateErr != nil {
+				return output, stateErr
+			}
+			if state != ApprovalStateCurrent {
+				continue
+			}
+			output.ApprovalIDs = append(output.ApprovalIDs, existing.ApprovalID)
 			continue
 		} else if !errors.Is(err, ErrApprovalNotFound) {
 			return output, err
@@ -1007,6 +1233,51 @@ func lifecycleForgeApproval(review forge.Review, triage RiskTriageRecord, permis
 	}
 }
 
+// recordProviderReviewRefusal writes one provider-review refusal into the
+// change's durable audit trail. The write is idempotent per review and reason,
+// so a poll that keeps seeing the same refused review does not duplicate the
+// evidence.
+func (a *ChangeLifecycleActivities) recordProviderReviewRefusal(triage RiskTriageRecord, publication LifecyclePublicationRecord, review forge.Review, reason string) error {
+	actionID := "forge-review:" + firstNonEmptyTrimmed(review.ReviewID, review.Actor+"-"+string(review.Decision))
+	reason = a.redactReason(reason)
+	if strings.TrimSpace(actionID) == "forge-review:" {
+		actionID = "forge-review:unidentified"
+	}
+	entries, err := ReadChangeAudit(a.artifacts.Root(), triage.ChangeID)
+	if err != nil {
+		return fmt.Errorf("lifecycle decisions: read change audit: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.ActionID == actionID && entry.Outcome == AuditOutcomeRefused && entry.Error == reason {
+			return nil
+		}
+	}
+	entry := AuditEntry{
+		Action:         AuditApprove,
+		ActorID:        review.Actor,
+		ActorSource:    identity.SourceForge,
+		Verified:       review.Verified,
+		Channel:        LifecycleApprovalChannelForge,
+		ArtifactDigest: triage.ArtifactDigest,
+		PolicyDigest:   triage.PolicyDigest,
+		ActionID:       actionID,
+		Outcome:        AuditOutcomeRefused,
+		Error:          reason,
+		Detail: map[string]any{
+			"provider_review_refusal": true,
+			"review_id":               review.ReviewID,
+			"review_decision":         string(review.Decision),
+			"repository":              publication.Repository,
+			"pull_request":            publication.PullRequestNumber,
+			"published_head":          publication.HeadSHA,
+		},
+	}
+	if err := AppendChangeAudit(a.artifacts.Root(), triage.ChangeID, entry, a.redactor); err != nil {
+		return fmt.Errorf("lifecycle decisions: record provider review refusal: %w", err)
+	}
+	return nil
+}
+
 // identityActorForProvider marks the provider-verified actor. The permission
 // fact, not this marker, is what the approval core re-checks.
 func identityActorForProvider(actor string) identity.Actor {
@@ -1076,11 +1347,32 @@ func (a *ChangeLifecycleActivities) RecordChatDecision(ctx context.Context, in L
 	}
 	approvalID := lifecycleApprovalID(LifecycleApprovalChannelTeams, in.ChangeID, decision.Actor.ID, decision.Nonce, string(decision.Decision))
 	// A retried ingress call after the record was written and even after it was
-	// applied converges on the existing authorization. The state check below
-	// runs only for a decision that has never been recorded.
+	// applied converges on the existing authorization. The decision is still
+	// re-signaled: the durable record is written before the transport signal,
+	// so a first attempt whose signal failed must not leave the workflow
+	// waiting for a decision the store already holds.
 	if _, err := approvals.Load(in.ChangeID, approvalID); err == nil {
 		output.Recorded = true
 		output.ApprovalID = approvalID
+		// A decision the workflow already consumed has left REVIEW. Re-signaling
+		// a closed execution is not needed and its transport error must not turn
+		// a successful decision into a failure.
+		change, err := a.loadChange(in.ChangeID)
+		if err != nil {
+			return output, err
+		}
+		if change.Lifecycle.State != LifecycleReview {
+			return output, nil
+		}
+		if err := a.signaler.SignalWorkflow(
+			ctx,
+			LifecycleWorkflowIDForChange(in.ChangeID),
+			"",
+			LifecycleSignalName,
+			LifecycleActionSignal{ActionID: approvalID},
+		); err != nil {
+			return output, fmt.Errorf("lifecycle approval %q is recorded but was not delivered: %w", approvalID, err)
+		}
 		return output, nil
 	} else if !errors.Is(err, ErrApprovalNotFound) {
 		return output, err
@@ -1109,9 +1401,21 @@ func (a *ChangeLifecycleActivities) RecordChatDecision(ctx context.Context, in L
 	if a.delivery.Forge == nil {
 		return refuse("no forge adapter is configured to resolve the linked login's repository permission")
 	}
+	publication, err := readLifecyclePublication(a.artifacts.Root(), in.ChangeID)
+	if err != nil {
+		if errors.Is(err, ErrLifecyclePublicationNotFound) {
+			return refuse("the change has no published review target to resolve the linked login's permission against")
+		}
+		return refuse("the published review target could not be read: " + a.redactReason(err.Error()))
+	}
+	if strings.TrimSpace(publication.HeadSHA) != strings.TrimSpace(triage.Head) {
+		return refuse("the published review head is not the current review target")
+	}
 	requiredPermission := a.requiredPermission()
 	fact, err := a.delivery.Forge.ReadPermission(ctx, forge.PermissionQuery{
-		Repository:        change.Repository,
+		// The provider repository slug, not the intake clone URL, is the
+		// identity a permission read is keyed by.
+		Repository:        publication.Repository,
 		Actor:             decision.Actor.ID,
 		MinimumPermission: requiredPermission,
 	})

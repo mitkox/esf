@@ -563,10 +563,11 @@ signing_key_file = "/etc/factory/forge/ci-result.key"    # absolute, owner-only
 max_clock_skew   = "5m"
 
 [forge.outbox]
-enabled      = false
-max_attempts = 5
-base_backoff = "1s"
-max_backoff  = "1m"
+enabled        = false
+max_attempts   = 5
+base_backoff   = "1s"
+max_backoff    = "1m"
+drain_interval = "30s"       # scheduled retry of a failed status write
 
 [chat.teams]
 enabled                 = false
@@ -591,12 +592,50 @@ adapter. Credential files are absolute, owner-only, and must be distinct from
 each other and from every scoped identity token; startup refuses a configuration
 that reuses one.
 
-Publication is idempotent per change and revision. The draft pull request body
-and the evidence comment name the exact artifact digest and the run-evidence
-digest available at publication; the final signed-bundle digest is written back
-through the U9 seam when the bundle exists. A failed status writeback stays in
-the outbox and never changes factory truth. A lifecycle with no forge adapter
-publishes nothing and keeps the durable-approval path.
+`[forge.mapping] repository` is the clone URL repository preparation uses. The
+forge adapter only ever sees the provider `owner/name` slug derived from it,
+and startup cross-checks the URL's host against the `[forge.github]
+api_base_url` endpoint. When the preparation path is not itself a provider URL
+(a local mirror, for example), set `[forge] repository_slug = "owner/name"`;
+when the mapped repository does parse as a provider URL the override must agree
+with it:
+
+```toml
+[forge]
+enabled = true
+# Optional: explicit owner/name for a preparation path that is not a
+# provider URL. Never a substitute for the clone URL.
+repository_slug = "acme/service"
+```
+
+Publication builds the review commit on the host. The sandbox commit recorded
+in the run manifest exists only inside the disposable clone, so the factory
+fetches the captured baseline from the mapped remote, applies the captured
+`changes.patch` in a temporary workspace, proves the regenerated diff digest
+equals the captured artifact digest, creates a deterministic factory-authored
+commit, pushes the deterministic review branch with `forge.github.token_file`
+as the forge-write credential, and records the published head. The sandbox head
+is kept as `captured_head` evidence. Approval, provider CI, status and merge
+bind to the published head; a tree/digest mismatch, an unappliable patch, a
+moved review target or a refused push fails closed into `NEEDS_HUMAN`.
+Publication is idempotent per change and revision: the same change and operator
+revision converge on the same deterministic branch and commit, while a later
+revision publishes a new review target and record. The worker host must have
+`git` on `PATH`; publication runs git on the host, never in a sandbox.
+
+The draft pull request body and the evidence comment name the exact artifact
+digest and the run-evidence digest available at publication; the final
+signed-bundle digest is written back through the U9 seam when the bundle
+exists. A failed status writeback stays in the outbox and never changes factory
+truth, and the lifecycle worker retries it on `[forge.outbox]
+drain_interval` (default 30s) instead of waiting for the next publication. A
+lifecycle with no forge adapter publishes nothing and keeps the
+durable-approval path.
+
+The Teams card lifetime is the adapter's configured `card_expiry`; the
+lifecycle passes no expiry of its own. A recorded Teams decision that could not
+be signaled is re-signaled when the ingress retries, so a transport failure
+does not lose an accepted decision.
 
 Provider reviews become authority only when the provider verifies a human
 account and the forge adapter resolves the required repository permission; a
@@ -610,11 +649,27 @@ lifecycle's `RecordChatDecision` activity; that activity re-checks the card
 binding against the durable triage record and writes no approval until the
 forge adapter resolves the linked login's permission.
 
+Provider-review refusals (bot, read-only, unverified, wrong head, superseded,
+comment) are recorded in the change audit trail as `REFUSED` evidence,
+idempotently per review and reason. A refused approval record is not re-applied
+on every decision poll, so the audit trail does not accumulate duplicate
+`REFUSED` entries.
+
 CI results enter through the lifecycle's authenticated ingestion activity, not
 through a new command: the operator/CI surface signs a result and calls
 `IngestCIResult`; the lifecycle reads it back with `ReadCIResult` for the exact
 head. An unsigned, unattributable or stale result is refused and stored nowhere.
 The lifecycle stops at `MERGE_READY`; it dispatches no merge or deploy call.
+
+**Upgrade note.** The publication, CI-wait and promotion commands use the
+Temporal workflow version gate `change-lifecycle-forge-delivery` (current
+version 2). A lifecycle execution started before this change replays the
+pre-U6c path and publishes nothing; a new execution publishes. When upgrading a
+running deployment, disable the lifecycle or let in-flight lifecycle workflows
+drain before rolling the new binary — a mixed-version worker pool can replay a
+new workflow task on a binary that does not have these commands and fail the
+execution with a nondeterminism error. Do not enable forge delivery for a
+change that started before the upgrade.
 
 ### Operator access to a live sandbox
 

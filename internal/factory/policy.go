@@ -1341,9 +1341,19 @@ type RiskTriageRecord struct {
 	SpecVersion int    `json:"spec_version,omitempty"`
 	SpecDigest  string `json:"spec_digest,omitempty"`
 
-	ArtifactDigest string   `json:"artifact_digest,omitempty"`
-	Head           string   `json:"head,omitempty"`
-	ChangedPaths   []string `json:"changed_paths,omitempty"`
+	ArtifactDigest string `json:"artifact_digest,omitempty"`
+	Head           string `json:"head,omitempty"`
+	// CapturedHead is the sandbox head the run manifest recorded, preserved as
+	// evidence once Host marks the review target. Head becomes the host-side
+	// commit that was actually pushed to the provider, so approval, CI and
+	// merge bind to a commit the provider can see rather than a sandbox-only
+	// commit.
+	CapturedHead string `json:"captured_head,omitempty"`
+	// PublishedRevision is the operator revision whose publication set Head.
+	// A new revision publishes a new review target and legitimately moves the
+	// captured head; the same revision may only ever converge.
+	PublishedRevision string   `json:"published_revision,omitempty"`
+	ChangedPaths      []string `json:"changed_paths,omitempty"`
 
 	AcceptedApprovals []AcceptedApproval `json:"accepted_approvals,omitempty"`
 	AutoApproved      bool               `json:"auto_approved,omitempty"`
@@ -1447,6 +1457,64 @@ func (s *RiskTriageStore) Load(changeID string) (RiskTriageRecord, error) {
 	var record RiskTriageRecord
 	if err := json.Unmarshal(data, &record); err != nil {
 		return RiskTriageRecord{}, fmt.Errorf("risk triage store: decode change %s: %w", changeID, err)
+	}
+	return record, nil
+}
+
+// RecordPublishedHead binds the triage record to the host-side commit that was
+// pushed to the provider. The captured sandbox head is preserved as evidence
+// and the record's Head becomes the review target every later stage (approval,
+// CI, status, merge) binds to.
+//
+// It is idempotent for the same pair and fails closed on a moved review target
+// or a different artifact: a publication can never silently rebind an existing
+// approval.
+func (s *RiskTriageStore) RecordPublishedHead(changeID, revision, capturedHead, publishedHead, artifactDigest string, now time.Time) (RiskTriageRecord, error) {
+	record, err := s.Load(changeID)
+	if err != nil {
+		return RiskTriageRecord{}, err
+	}
+	revision = strings.TrimSpace(revision)
+	capturedHead = strings.TrimSpace(capturedHead)
+	publishedHead = strings.TrimSpace(publishedHead)
+	artifactDigest = strings.TrimSpace(artifactDigest)
+	if revision == "" || capturedHead == "" || publishedHead == "" {
+		return RiskTriageRecord{}, errors.New("risk triage store: revision, captured head and published head are required")
+	}
+	if !lifecycleDigestPattern.MatchString(artifactDigest) {
+		return RiskTriageRecord{}, errors.New("risk triage store: a sha256 artifact digest is required")
+	}
+	sameRevision := record.PublishedRevision == "" || record.PublishedRevision == revision
+	if sameRevision {
+		// One revision is one review target: it may converge on the same
+		// published head, but it may never silently move to another artifact or
+		// captured head.
+		originalCaptured := firstNonEmptyTrimmed(record.CapturedHead, record.Head)
+		if originalCaptured == "" || originalCaptured != capturedHead {
+			return RiskTriageRecord{}, fmt.Errorf("risk triage store: the captured head %q is not the recorded %q", capturedHead, originalCaptured)
+		}
+		if record.ArtifactDigest != "" && record.ArtifactDigest != artifactDigest {
+			return RiskTriageRecord{}, errors.New("risk triage store: the captured artifact digest changed")
+		}
+		if record.Head != "" && record.Head != capturedHead && record.Head != publishedHead {
+			return RiskTriageRecord{}, errors.New("risk triage store: the review target already moved")
+		}
+		record.CapturedHead = originalCaptured
+	} else {
+		// A new operator revision is a new review target: it carries its own
+		// captured head and artifact, and any approval bound to the old one is
+		// revalidated (and dropped as stale) before it can authorize anything.
+		record.CapturedHead = capturedHead
+	}
+	record.Head = publishedHead
+	record.PublishedRevision = revision
+	record.ArtifactDigest = artifactDigest
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	record.UpdatedAt = now.UTC()
+	if err := s.Save(record); err != nil {
+		return RiskTriageRecord{}, err
 	}
 	return record, nil
 }
@@ -1682,6 +1750,8 @@ func PrepareRiskTriage(cfg Config, in LifecycleIntakeRequest, now time.Time) (Ri
 		record.Enforced = existing.Enforced
 		record.ArtifactDigest = existing.ArtifactDigest
 		record.Head = existing.Head
+		record.CapturedHead = existing.CapturedHead
+		record.PublishedRevision = existing.PublishedRevision
 		record.ChangedPaths = existing.ChangedPaths
 		record.AcceptedApprovals = existing.AcceptedApprovals
 		record.AutoApproved = existing.AutoApproved
