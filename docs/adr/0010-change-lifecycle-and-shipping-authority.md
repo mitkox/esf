@@ -3,6 +3,10 @@
 - **Status:** Accepted
 - **Date:** 2026-12-07
 - **Deciders:** Factory engineering
+- **Implementation:** Landed in `internal/factory/lifecycle.go`,
+  `internal/factory/lifecycle_workflow.go`, the lifecycle activity set and
+  `cmd/factory/lifecycle.go`. The lifecycle stays disabled until the operator
+  configuration enables it (ADR 0011, `docs/operator-guide.md`).
 
 ## Context
 
@@ -87,8 +91,8 @@ performed by the configured adapters, and each external mutation carries a
 receipt that the factory reconciles. A provider's optimistic response is never
 treated as proof: deploy completion requires an observed revision and
 generation, an ambiguous response enters `RECONCILING`, and a deploy is refused
-before dispatch when no current prior deployment receipt records a rollback
-target.
+before dispatch when neither a current prior deployment receipt nor the
+operator-recorded baseline names a rollback target.
 
 This supersedes the "ESF never merges" boundary. It does not move the acceptance
 surface: developers still accept and approve work in the forge or chat surface,
@@ -131,7 +135,7 @@ rollback are one traceable history.
 - A lifecycle record written by a newer binary can contain a state this binary
   cannot transition; it is read-only until a binary that knows it takes over.
 - Reopening a change does not erase the incident or the rollback evidence; it
-  starts a new activation with the prior state preserved.
+  returns the change to `READY` with the prior state preserved.
 - Shipping authority raises the operational bar: merge and deploy credentials,
   rollback targets and policy configuration become prerequisites, and the
   lifecycle stays disabled until an operator enables it.
@@ -140,5 +144,8 @@ rollback are one traceable history.
 
 - ADR 0001: AX-inspired resources, lifecycle and change identity.
 - ADR 0005: factory artifact model.
+- ADR 0011: forge connector, delivery adapters, merge, deploy and rollback.
+- ADR 0012: risk-tiered autonomy and approval binding.
+- ADR 0013: signed change evidence and offline verification.
 - `docs/operator-guide.md`: change lifecycle states and compatibility.
 - `docs/console.md`: how the read-only console displays lifecycle state.

@@ -209,6 +209,55 @@ and gives activities 30 seconds to finish before stopping. Temporal resumes
 outstanding work when a worker returns. Agent execution is not automatically
 retried because an acknowledgement can be lost after the agent finishes.
 
+## Change lifecycle worker and credentials
+
+The forge-native change lifecycle adds a second Temporal poller, on
+`[lifecycle].task_queue` (default `factory-lifecycle`), to the `factory worker`
+process. It is **disabled by default**: while `[lifecycle].enabled = false` no
+lifecycle poller starts, no forge/CI/Teams/deploy credential is read, and the
+direct `factory run` path is unchanged. The poller is separate from the factory
+queue: the lifecycle workflow and its activities are registered only on the
+lifecycle queue, and run work stays on `temporal.task_queue`.
+
+The existing `factory-worker.service` runs the lifecycle poller once the
+configuration enables it. Keep the same hardening as the installed worker unit
+(dedicated user, restricted filesystem, private temporary directory, SIGTERM
+shutdown, no home-directory reads) and the same configuration and data
+directory. A separate lifecycle-only unit is packaging work, not a different
+binary.
+
+The enablement order and the exact sections are in the
+[operator guide](operator-guide.md#enabling-the-lifecycle-end-to-end-disabled-by-default-rollout);
+the deployment prerequisites are:
+
+- The forge write token, CI HMAC key, Teams bot/inbound/signing credentials and
+  links file, deploy token, and evidence signing key are absolute, owner-only
+  regular files, readable by the service identity, and distinct from each other
+  and from the scoped identity tokens. Use systemd `LoadCredential` where the
+  service manager supplies them.
+- The staging repository's branch protection requires the configured
+  `[forge.github].status_context` and allows the factory's merge for
+  policy-permitted tiers.
+- Every deploy target with a deploy step records its current
+  `prior_revision`/`prior_generation` before enablement and declares its
+  completion class, rollback class and adapter capabilities.
+- The evidence private key is generated once, backed up offline (encrypted or
+  in the operator secret manager), and its public half plus every retained old
+  public key is installed in the verification ring. Rotation keeps the old
+  public key until every bundle it signed is past retention; revocation is a
+  verifier-side ring decision recorded in operator policy. The bundle is not a
+  key backup.
+- Configuration changes are picked up only by a worker restart. Drain
+  in-flight lifecycle executions (or disable the lifecycle) before replacing
+  the binary; a mixed-version worker pool across a lifecycle workflow command
+  change is a Temporal nondeterminism failure.
+
+Install and enable one low-risk scope first, run a scheduled or docs change
+end to end in staging, then enable high-risk changes. Record the enablement
+evidence separately. Production deploy enablement and promotion are follow-up
+work, and local conformance, the fake-adapter lifecycle acceptance or a
+staging run do not qualify a production deployment.
+
 Drain active runs before upgrading from earlier workflow code. Validate replay
 against retained histories before attempting a rolling upgrade across versions.
 
@@ -216,7 +265,10 @@ against retained histories before attempting a rolling upgrade across versions.
 
 - Alert on failed runs, unverified cleanup, disk exhaustion, missing worker
   pollers, and Temporal queue latency. Export the existing OTLP metrics to the
-  deployment's collector and retain service logs.
+  deployment's collector and retain service logs. When the lifecycle is
+  enabled, also alert on the console/CLI dead-man signal for a stuck approval,
+  merge, deploy or rollback, and on a failed signed-bundle write; a change
+  never completes without its authoritative records and its signed bundle.
 - Sandbox ownership includes the Temporal execution ID. Creation recovers an
   existing matching sandbox after a lost response; retries do not create another
   VM when the first create is unresolved. Cleanup searches ownership metadata
@@ -229,9 +281,13 @@ against retained histories before attempting a rolling upgrade across versions.
   storage and use the retained Temporal history to investigate; do not blindly
   resubmit the same task to obtain missing evidence.
 - Back up Temporal's database using its operator-supported backup method, the
-  complete artifact filesystem, configuration, and the payload keyring. Stop
-  submissions and drain runs before a coordinated backup if your storage cannot
-  take consistent snapshots. Keep encrypted key backups separately protected.
+  complete artifact filesystem, configuration, and the payload keyring. For a
+  lifecycle deployment, the artifact backup must include the change records,
+  audit trails, triage/spec and approval records, merge/deploy/rollback
+  receipts and signed evidence bundles, and the separate backup must include
+  the evidence signing key and the public-key ring. Stop submissions and drain
+  runs before a coordinated backup if your storage cannot take consistent
+  snapshots. Keep encrypted key backups separately protected.
 - Test restoration into an isolated namespace/cluster and a separate artifact
   directory, using the matching keyring. Retrieve a finished manifest and patch,
   then resume a deliberately interrupted disposable run. Never test restoration
@@ -256,6 +312,12 @@ list is acceptable, pass its `plan_digest` to `factory retention apply
 never selects completed manifests, patches, logs, change records, or other evidence.
 There is no automatic deletion. Plan a separate reviewed policy before
 deleting historical evidence.
+Signed change bundles use the separate
+`factory retention preview --kind change-evidence` /
+`factory retention apply --kind change-evidence --plan-digest <digest>` plan
+described in the [operator guide](operator-guide.md#signed-change-evidence-verification-retention-and-export);
+apply deletes only the previewed bundle files, never the change record or the
+per-run evidence.
 Set `limits.artifact_bytes` to cap each durable artifact write (32 MiB by
 default). Oversized writes fail explicitly; use `limits.command_output_bytes`
 for the separate bound applied before Cube command output reaches the SDK.
@@ -325,6 +387,30 @@ behind TLS, or let a reverse proxy terminate TLS; see the
 `factory describe`, `status --watch`, `logs` and `get changes`. See
 [the 0.6.2 release notes](release-v0.6.2.md) and
 [ADR 0008](adr/0008-remove-machinist.md).
+
+## Production enablement boundary
+
+Deploying the worker is not production qualification. The 1.0.0-rc.4 release
+notes list the live, security, backup, restore, migration, load and soak gates
+that remain open, and production use requires the attested companion
+qualification manifest for the exact source and built assets.
+
+The forge-native change lifecycle adds its own boundary:
+
+- It ships **disabled by default**. Enabling it in staging is an operator
+  decision after policy, credential, branch-protection and rollback-baseline
+  prerequisites are in place.
+- It adds no production deploy enablement and no promotion flow. A deploy
+  target's environment is an operator decision, and production targets have
+  their own approval and baseline work in a later phase.
+- The first live staging change has **not** been run in this tree's validation:
+  no live forge, CI, Teams or deploy credential is configured for acceptance.
+  The phase is incomplete until one low-risk change is `DEPLOYED` with an
+  offline-verified bundle; local conformance and the fake-adapter lifecycle
+  acceptance are not live proof.
+- Local conformance is not production qualification, and a signed evidence
+  bundle records what this factory observed, not an independent security
+  attestation.
 
 ### Local repository registration
 

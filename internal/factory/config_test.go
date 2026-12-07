@@ -990,6 +990,84 @@ func TestExampleConfigLifecycleSectionIsDisabled(t *testing.T) {
 	}
 }
 
+// TestExampleConfigShippingSectionsAreDisabled pins the default-off contract
+// for every surface that can mutate a forge, CI system, chat tenant or deploy
+// target. The checked-in example is also the release-inventory input, so a
+// section that accidentally ships enabled would change the product boundary.
+func TestExampleConfigShippingSectionsAreDisabled(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	path := filepath.Join(t.TempDir(), "factory.toml")
+	if err := os.WriteFile(path, []byte(ExampleConfig()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Lifecycle.Enabled {
+		t.Fatal("the production example must ship the lifecycle disabled")
+	}
+	if cfg.Forge.Enabled {
+		t.Fatal("the production example must ship forge intake disabled")
+	}
+	adapters := map[string]bool{
+		"forge.github":         cfg.ForgeConnector.GitHub.Enabled,
+		"forge.ci":             cfg.ForgeConnector.CI.Enabled,
+		"forge.outbox":         cfg.ForgeConnector.Outbox.Enabled,
+		"forge.merge_executor": cfg.ForgeConnector.MergeExecutor.Enabled,
+		"chat.teams":           cfg.Chat.Teams.Enabled,
+		"evidence":             cfg.Evidence.Enabled,
+	}
+	for name, enabled := range adapters {
+		if enabled {
+			t.Fatalf("the production example ships %s enabled", name)
+		}
+	}
+	if len(cfg.Policies) == 0 {
+		t.Fatal("the production example must document a usable risk policy")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("example configuration is invalid: %v", err)
+	}
+}
+
+// TestLoadConfigRejectsUnknownShippingFields covers the strict decoder for the
+// lifecycle and shipping configuration the operator is most likely to edit.
+// An unknown key must fail loudly instead of silently disabling a setting.
+func TestLoadConfigRejectsUnknownShippingFields(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	sections := map[string]string{
+		"lifecycle":    "[lifecycle]\nenabled = false\nunexpected_setting = true\n",
+		"forge":        "[forge]\nenabled = false\nunexpected_setting = true\n",
+		"forge.github": "[forge.github]\nenabled = false\nunexpected_setting = true\n",
+		"deploy":       "[deploy.staging]\nenabled = false\nunexpected_setting = true\n",
+		"evidence":     "[evidence]\nenabled = false\nunexpected_setting = true\n",
+		"policies":     "[policies.standard]\nceiling = \"low\"\nunexpected_setting = true\n",
+		"chat.teams":   "[chat.teams]\nenabled = false\nunexpected_setting = true\n",
+	}
+	for name, section := range sections {
+		name, section := name, section
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "factory.toml")
+			body := "schema_version = 1\n\n[hardening]\nacknowledge_open_egress = true\n\n" + section
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadConfig(path)
+			if err == nil {
+				t.Fatalf("an unknown %s field was accepted", name)
+			}
+			if !strings.Contains(err.Error(), "strict mode") {
+				t.Fatalf("error %q does not report the strict decode failure", err)
+			}
+		})
+	}
+}
+
 // ── Forge intake configuration ───────────────────────────────────────────────
 
 func TestForgeConfigurationIsDisabledByDefault(t *testing.T) {

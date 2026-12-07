@@ -4,6 +4,11 @@
 # repository, and an exact revision. It can never choose an executable, a host
 # path, or a credential.
 #
+# Run `factory config validate` after editing. A configuration written before
+# schema_version was introduced is upgraded by `factory config migrate --apply`,
+# which adds schema_version = 1, removes the legacy factory_version line, and
+# keeps comments and values; it backs up the original file first.
+#
 
 schema_version = 1
 
@@ -72,17 +77,21 @@ data_dir = "/var/lib/esf/factory"
 # factory queue. An approval wait that exceeds `approval_timeout` ends in
 # NEEDS_HUMAN; silence is never treated as approval. After an approval the
 # workflow evaluates the merge gate and, when every condition holds, dispatches
-# one verify-gated merge and stops at MERGED. Deploy is not configured.
+# one verify-gated merge. With a deploy target configured it then deploys the
+# verified merge commit and observes the result; with no deploy target the
+# change stops at MERGED. A terminal success writes the signed evidence bundle
+# when [evidence] is enabled.
 #
 # Events are applied only from durable, actor-attributed action records; a
-# direct Temporal signal without one is ignored. `max_rework_attempts` bounds
-# automated rework once that path exists.
+# direct Temporal signal without one is ignored. `max_rework_attempts` is
+# validated and recorded; automated rework is not implemented in this phase, so
+# a failed gate ends at VERIFICATION_FAILED and the operator decides recovery.
 #
-# `dry_run = true` records the merge operation the lifecycle intended to
-# dispatch — gate decision, operation receipt and audit entry — and makes no
-# external mutation: no provider merge call, no required-status success and no
-# merge alert. Merging therefore requires both `enabled = true` and
-# `dry_run = false`. The same switch applies to future deploy activations.
+# `dry_run = true` records the merge or deploy operation the lifecycle
+# intended to dispatch — gate decision, operation receipt and audit entry — and
+# makes no external mutation: no provider merge call, no required-status
+# success, no merge alert and no deploy HTTP call. Merging and deploying
+# therefore require both `enabled = true` and `dry_run = false`.
 [lifecycle]
 enabled             = false
 task_queue          = "factory-lifecycle"
@@ -95,7 +104,7 @@ max_rework_attempts = 3
 # performs no external mutation.
 dry_run             = false
 
-# ── Signed change evidence (U9) ─────────────────────────────────────────────
+# ── Signed change evidence ──────────────────────────────────────────────────
 # Every completed change can publish one signed, portable evidence bundle under
 # <storage.data_dir>/changes/evidence/<change-id>.json. The bundle links the
 # work item, task and spec hashes, baseline and result commits, deterministic
@@ -141,8 +150,10 @@ retention_days        = 365
 # A change selects one policy by name from its operator mapping
 # ([forge.mapping].risk_policy). `ceiling` is the highest tier that may follow
 # an unattended path, and a per-scope ceiling may only narrow it. `auto_merge`
-# and `auto_deploy` list the tiers permitted to act without a human; listing a
-# tier above the ceiling is a configuration error. `approvals` is how many
+# lists the tiers permitted to merge without a human; listing a tier above the
+# ceiling is a configuration error. `auto_deploy` is declared and validated
+# the same way, but the current deploy phase follows the merge decision and
+# does not yet consult a separate deploy tier. `approvals` is how many
 # provider-verified human approvals each tier needs.
 #
 # An always-human path class wins over every allowlist: a docs file named
@@ -195,15 +206,20 @@ ceiling = "low"
 # rather than an email address or display name, so the self-approval comparison
 # is meaningful.
 #
-# The listener verifies `<timestamp>.<raw body>` with HMAC-SHA256, a replay
-# window, a body cap and a request rate, and refuses a non-loopback bind
-# without TLS. The HMAC key, the source API key and the read-only clone
-# credential are read through the shared owner-only reader and are never
-# printed. The clone credential is for private repository preparation only and
-# is separate from the merge and deploy credentials.
+# The listener verifies HMAC-SHA256 over
+# `<timestamp>.<delivery id>.<raw body>`, with a replay window, a body cap and
+# a request rate, and refuses a non-loopback bind without TLS. The HMAC key,
+# the source API key and the read-only clone credential are read through the
+# shared owner-only reader and are never printed. The clone credential is for
+# private repository preparation only and is separate from the merge and deploy
+# credentials.
 #
 # Disabled by default: no secret file is read and no listener is opened.
 # Intake requires the lifecycle workflow, so enable `[lifecycle]` first.
+# The CLI and schedule channels use the operator source. The signed webhook
+# additionally needs a provider intake source adapter registered for the
+# configured kind; this binary registers none, so `factory intake webhook`
+# refuses a provider kind until such an adapter is deployed.
 [forge]
 enabled = false
 # Optional provider repository slug (owner/name) for delivery. When the mapped
@@ -241,7 +257,7 @@ enabled = false
 # kind         = "github"
 # api_key_file = "/run/credentials/factory-worker.service/forge-api.token"
 #
-# ── Forge delivery adapters (U6c) ───────────────────────────────────────────
+# ── Forge delivery adapters ─────────────────────────────────────────────────
 # The forge-native lifecycle publishes a draft branch, a draft pull request,
 # the required pending status and an evidence comment before it waits for a
 # decision, and reads provider review and permission facts back. All adapters
@@ -267,10 +283,10 @@ enabled = false
 # retry_max_backoff     = "30s"
 # max_response_bytes    = 1048576
 #
-# CI results are authenticated with the operator's HMAC key and keyed by
-# provider, run, commit and check context. A result for another commit is
-# stale and is never read as green. The check context must be configured when
-# CI ingestion is enabled.
+# CI results are authenticated with the operator's HMAC key, submitted with
+# `factory ci ingest`, and keyed by provider, run, commit and check context. A
+# result for another commit is stale and is never read as green. The check
+# context must be configured when CI ingestion is enabled.
 # [forge.ci]
 # enabled          = false
 # provider         = "github-actions"
@@ -310,7 +326,9 @@ enabled = false
 # verified by the Teams adapter; repository permission is always resolved
 # again through the forge adapter, so a Teams identity alone can never approve.
 # A bare chat message is not an approval, and a replayed or expired card fails
-# closed. `conversation_id` is the operator-configured destination.
+# closed. The trusted ingress (or `factory teams decision` when no separate
+# ingress service is deployed) delivers one verified card action.
+# `conversation_id` is the operator-configured destination.
 # [chat.teams]
 # enabled                   = false
 # tenant_id                 = "00000000-0000-0000-0000-000000000000"
@@ -324,7 +342,7 @@ enabled = false
 # card_expiry               = "1h"
 # conversation_id           = "19:00000000000000000000000000000000@thread.tacv2"
 
-# ── Deploy and rollback (U8) ────────────────────────────────────────────────
+# ── Deploy and rollback ─────────────────────────────────────────────────────
 # Deploy is disabled by default: with no enabled target a verified merge ends at
 # MERGED, no deploy adapter is built and no deploy credential file is read. This
 # example enables no target and never enables production.

@@ -173,18 +173,23 @@ The inbound Teams surface verifies the card with `chat.Teams.VerifyAction` and
 then calls the lifecycle's `RecordChatDecision` activity. That activity
 re-checks the card binding against the durable triage record and writes no
 approval record until the forge adapter resolves the linked login's permission.
+An operator or trusted ingress that does not run a separate service can deliver
+one verified card action with `factory teams decision --request <file>`; the
+command performs the same verification before it calls that activity.
 
 Status writeback is a durable outbox: a write is enqueued before it is sent,
 delivered in order per repository, commit and context, and bounded by retry
 policy. A failed writeback never changes factory truth. The required status
-stays `pending` while the gate does not hold. The merge gate (U7) sets it to
+stays `pending` while the gate does not hold. The merge gate sets it to
 success through the same outbox only when every gate condition holds, and it
 does so before the merge dispatch, so a branch protection rule that requires
 the context can permit the verified merge instead of blocking it forever. A
 definitive merge refusal returns the context to failure with the recorded
 reason; a merge observed without a lifecycle operation publishes a failing
-alert. Deploy dispatch remains U8. The final signed-bundle digest is written
-back through an activity seam that U9 calls.
+alert. The deploy phase (section 12) dispatches the verified merge commit. The
+final signed-bundle digest is written back to the published evidence block by
+ADR 0013's finalize activity, and a configured writeback failure fails
+completion.
 
 The merge effect itself is pluggable. A first-party adapter merges directly;
 otherwise `[forge.merge_executor]` selects the generic signed HTTP executor.
@@ -198,11 +203,14 @@ deterministic operation id. Reconcile validates the full receipt binding
 a merge. `[lifecycle] dry_run = true` records the operation, receipt and audit
 entry the lifecycle would have dispatched and makes no external mutation.
 
-CI ingestion is an activity seam, not a new command: the operator/CI surface
-signs a result and calls `IngestCIResult`, and the lifecycle reads it back with
-`ReadCIResult` for the exact head. An unsigned, unattributable or stale result
-is refused and stored nowhere. A CI wait that reaches its bound ends
-`NEEDS_HUMAN`; it is never read as success.
+CI ingestion is an operator/CI surface, not an automatic provider pull: the
+operator or CI system signs a result with the configured HMAC key and submits
+it with `factory ci ingest` (a signed result document or the explicit result
+flags). The ingester refuses an unsigned, unattributable, stale, wrong-provider,
+wrong-repository, wrong-check or conflicting result and stores it nowhere, and
+the lifecycle reads the stored record back with `ReadCIResult` for the exact
+head. A CI wait that reaches its bound ends `NEEDS_HUMAN`; it is never read as
+success.
 
 ### 8. Repository identity is normalized once, for delivery
 
@@ -268,7 +276,7 @@ a host command.
 
 A failed status writeback is retained in the durable outbox, but waiting for
 the next publication to retry it would strand a required status indefinitely.
-When the lifecycle worker and the outbox are both enabled it runs a bounded
+When the lifecycle poller and the outbox are both enabled it runs a bounded
 drain on `[forge.outbox] drain_interval` (default 30s), calling the same
 `DeliverDue` bounded retry policy the in-line publication drain uses. The loop
 is tied to the worker context and is not started when the lifecycle, the forge
@@ -279,7 +287,7 @@ adapter or the outbox is disabled.
 The publication, CI-wait and promotion commands were inserted into the
 lifecycle workflow after the review wait. They are gated with
 `workflow.GetVersion("change-lifecycle-forge-delivery", DefaultVersion, 2)`:
-an execution whose history predates this change replays the pre-U6c path and
+an execution whose history predates this change replays its earlier path and
 publishes nothing, while a new execution records version 2. Operators must
 still disable the lifecycle or let in-flight lifecycle workflows drain before
 upgrading a running deployment: a mixed-version worker pool can hand a new
@@ -288,9 +296,9 @@ as a nondeterminism failure. Do not enable forge delivery for a change that
 started before the upgrade.
 
 The merge phase has no separate version marker: its gate, dispatch and
-reconcile commands existed in the reviewed U7 history, and the remediation only
-changes activity behavior and activity inputs on the normal path. New commands
-are emitted only for dry-run executions (selected by
+reconcile commands existed in the reviewed merge-gate history, and the
+remediation only changes activity behavior and activity inputs on the normal
+path. New commands are emitted only for dry-run executions (selected by
 `LifecycleWorkflowInput.dry_run`, absent from older histories) and for a merge
 phase cancelled after this change. Drain in-flight lifecycle workflows before a
 mixed-version rollout for the same reason.
@@ -337,7 +345,8 @@ is never enabled by the binary.
   recorded; only then does it become `ROLLED_BACK`.
 - A target with no deploy step completes `MERGED_NO_DEPLOY` explicitly and is
   never dispatched to. With no deploy surface configured at all, a verified
-  merge keeps the pre-U8 `MERGED` behavior; deploy is off by default.
+  merge keeps the earlier merge-only `MERGED` behavior; deploy is off by
+  default.
 - Deploys are single-flight per target through an owner-only advisory file lock
   that serializes separate worker processes. A worker restart resumes from the
   receipt and reconciles by operation id instead of dispatching a second effect.
@@ -347,30 +356,40 @@ is never enabled by the binary.
 
 The deploy phase is inserted after a verified merge and gated with
 `workflow.GetVersion("change-lifecycle-deploy", DefaultVersion, 3)`: an
-execution whose history predates U8 replays the merge-only path. Drain or
-disable in-flight lifecycle workflows before a mixed-version rollout.
+execution whose history predates the deploy phase replays the merge-only path.
+Drain or disable in-flight lifecycle workflows before a mixed-version rollout.
 
 ## Consequences
 
 - The connector contract is testable without a provider: the webhook, schedule,
   CLI, dedupe store, audit trail and sweep are exercised against fake sources.
-- A provider adapter (the GitHub reference adapter) is follow-up work. Until it
-  registers its kind, `factory intake webhook` refuses to start: the ingress
-  boundary exists, but no binary in this change can resolve a provider actor.
+- The GitHub reference adapter is implemented for delivery: publication, review
+  and permission reads, the required status, the merge transport and the
+  signed-bundle writeback. The intake `Source` adapter that resolves a provider
+  actor and lists work items is **not** implemented by this binary. No provider
+  intake source kind is registered, so `factory intake webhook` refuses to start
+  for one until an adapter registers it; the CLI and schedule channels
+  construct the operator source directly. This is a named gap in the first
+  implementation, not a reason to bypass the connector contract.
 - Link- and identity-bearing fields (risk tier, policy digest, approvals) are
-  not accepted from intake at all; later units compute or record them.
+  not accepted from intake at all: triage computes the tier and the provider
+  decision path records the approval.
 - Intake does not claim production qualification. It proves the contract,
   normalization, transport and dedupe behavior in unit and command tests. Live
   provider evidence remains a separate acceptance artifact.
 - The lifecycle's delivery adapters are exercised against `httptest` provider
   fakes and fake provider-boundary adapters. A live GitHub/Teams/CI deployment
   is operator acceptance evidence, not claimed by unit tests.
-- While the lifecycle is disabled no adapter is built and no lifecycle worker
+- While the lifecycle is disabled no adapter is built and no lifecycle poller
   starts; the direct `factory run` contract is unchanged.
 - While deploy is disabled no deploy adapter is built, no credential file is
   read, and a verified merge ends at `MERGED`. When deploy is configured, a
   change mapped to a target with no deploy step completes `MERGED_NO_DEPLOY`;
   no target is enabled by this change.
+- No live forge, CI, Teams, deploy or evidence-key acceptance is claimed here.
+  The first live staging change is a separate operator acceptance artifact, and
+  the phase is incomplete until one low-risk change reaches `DEPLOYED` with an
+  offline-verified bundle.
 
 ## Verification
 
@@ -391,7 +410,7 @@ start-failure and closed-prior-run recording, and credential separation.
 signature-secret validity, clone-credential validity, mapping and lifecycle
 state without printing a secret.
 
-`go test ./internal/factory/...` additionally covers the U6c delivery wiring:
+`go test ./internal/factory/...` additionally covers the delivery wiring:
 idempotent publication with the exact artifact and run-evidence digests in the
 pull-request body and evidence comment, the pending required status, promotion
 of a draft pull request before a merge, provider reviews mapped to durable
@@ -400,9 +419,9 @@ stale-head/superseded/comment refusals, Teams decisions refused until the forge
 resolves the linked login's permission, binding mismatches refused, CI
 current/stale/unsigned/pending-timeout behavior, a failed writeback leaving
 factory truth unchanged, the disabled-by-default configuration and credential
-separation, and the absence of any deploy dispatch.
+separation.
 
-U7 merge coverage includes the full gate (policy, current approvals, artifact,
+Merge coverage includes the full gate (policy, current approvals, artifact,
 published head, base branch and base revision, mergeability), success-before-
 dispatch status maintenance, a branch protection rule that requires the
 context, the durable operation receipt written before the provider call,
@@ -411,7 +430,7 @@ deploy block/revert evidence, dry-run recording with no provider call, and
 cancellation reconciliation for a merge phase cancelled before dispatch, with a
 lost answer, or after a verified merge.
 
-U8 deploy coverage includes the disabled-by-default configuration and the
+Deploy coverage includes the disabled-by-default configuration and the
 absence of any enabled target, the owner-only credential and endpoint/path
 validation, the forge-mapping target/environment cross-check, the receipt
 written before dispatch, a duplicate event converging on one receipt, a lost
@@ -426,8 +445,8 @@ linked revert or deploy block, a forward-only migration ending `NEEDS_HUMAN`
 with no automatic restore, and a failed rollback ending `ROLLBACK_FAILED` with
 an alert and no completion.
 
-It also covers the U6c remediation: clone-URL-to-slug normalization through a
-real intake URL value, the host-side apply/commit/push flow against a local
+It also covers the publication remediation: clone-URL-to-slug normalization
+through a real intake URL value, the host-side apply/commit/push flow against a local
 bare repository with capture-tree object-id verification and a credential that
 never enters argv or an error, refusal of a redacted or unprovable capture with
 the redacted reason recorded on the review target, a tree-identical
@@ -438,4 +457,4 @@ reads, drain-loop cancellation and disabled-start, published-head binding for
 review, status, approval and CI, revision-keyed publication records, the
 scheduled outbox drain, the configured Teams card expiry, Teams decision
 re-signaling, idempotent refusal evidence, durable provider-review refusal
-records, and the `GetVersion` gate for pre-U6c histories.
+records, and the `GetVersion` gate for earlier histories.

@@ -10,6 +10,12 @@ the [1.0.0-rc.4 release notes](release-v1.0.0-rc.4.md) for release status and
 refreshed pins. The Harness2 improvement PoC removal and its operator migration
 steps remain recorded in the [1.0.0-rc.1 release notes](release-v1.0.0-rc.1.md).
 
+The forge-native change lifecycle in this tree is a branch candidate, not part
+of the published rc.4 assets. It is disabled by default, and its live staging
+acceptance remains outstanding; the
+[release note](release-v1.0.0-rc.4.md#forge-native-change-factory-unreleased-branch-candidate)
+records the local evidence and the blocker.
+
 ---
 
 ## 1. What the factory discovers and configures
@@ -38,8 +44,10 @@ cubemastercli tpl list
 
 `factory doctor` validates configuration, proves the Cube API answers, proves the
 configured template exists, confirms Temporal is reachable, lists the registered
-harnesses, and reports whether a configured service identity is usable. Run it
-before anything else.
+harnesses, reports whether a configured service identity is usable, and prints
+the forge-intake block (bind, TLS, HMAC secret, clone credential, source-adapter
+state) and the lifecycle queue without revealing a secret. Run it before
+anything else.
 
 ### Which template is used
 
@@ -77,6 +85,10 @@ make temporal-hello    # proves gRPC + namespace + a workflow actually executing
 | --- | --- | --- |
 | Workflow state | Temporal (Docker volume `factory-temporal-postgresql-data`) | Survives `make temporal-down` |
 | **Artifacts / evidence** | `.factory/runs/<run-id>/` (configurable via `storage.data_dir`) | Survives sandbox destruction |
+| **Change records** | `.factory/changes/<change-id>.json` and `.factory/changes/<change-id>.audit.jsonl` | Lifecycle state, lineage and the append-only change audit trail |
+| Triage, approvals and receipts | `.factory/changes/triage/`, `specs/`, `approvals/`, `merge/`, `deploy/` | Risk decision, spec, approval and external-operation records |
+| **Signed change evidence** | `.factory/changes/evidence/<change-id>.json` | Ed25519 bundle; verifies offline with the public key |
+| Forge ingress audit | `.factory/forge/audit.jsonl` (rotated to `audit.jsonl.1` at 4 MiB) | Accepted and refused intake deliveries |
 | Configuration | `factory.toml` (or `$FACTORY_CONFIG`) | Gitignored locally; `factory init` writes a template |
 | Worker log | stdout, or `.factory/worker.log` when started by the demo script | |
 
@@ -195,7 +207,7 @@ operation is unchanged: `factory run`, `apply`, review timeout and legacy
 
 The lifecycle workflow drives a change through its states and invokes the
 existing verified run as a child. It is **disabled by default** and runs on its
-own Temporal task queue and its own worker:
+own Temporal task queue and its own worker poller:
 
 ```toml
 [lifecycle]
@@ -209,7 +221,11 @@ max_rework_attempts = 3
 dry_run             = false
 ```
 
-While `enabled = false`, no lifecycle worker starts and the direct
+`max_rework_attempts` is validated and recorded, but automated rework is not
+implemented in this phase: a failed deterministic gate ends the change at
+`VERIFICATION_FAILED` and an operator decides the recovery action.
+
+While `enabled = false`, no lifecycle poller starts and the direct
 `factory run` path is unchanged. When it is enabled, `factory worker` starts a
 second poller on `lifecycle.task_queue`. The lifecycle workflow and its
 activities are registered only on that queue; the run workflow and run
@@ -233,7 +249,10 @@ When the forge adapter is configured, the pull request body carries the same
 digests. The merge gate sets the required status to success only when every
 gate condition holds, and it does so before the merge dispatch so branch
 protection can require it. A lifecycle with no forge adapter keeps the
-durable-approval/CLI path and publishes nothing.
+durable approval records and publishes nothing; because no provider-verified
+decision surface is configured, a human-required tier cannot be approved and
+ends `NEEDS_HUMAN` at the approval timer. Only a policy-permitted unattended
+tier can continue without the forge surface.
 
 When CI ingestion is configured, the workflow then waits for an authenticated
 CI result on the exact head. A result for another commit is stale, a result
@@ -264,7 +283,7 @@ the sponsor is an operator-configured provider account identifier (a forge or
 chat login), because a free-form owner label could not be compared with the
 provider-verified actor. A configured sponsor that is not a provider account
 identifier fails closed when an approval is evaluated.
-a CLI actor, a service token, a bot account or an unverified actor cannot
+A CLI actor, a service token, a bot account or an unverified actor cannot
 satisfy a human-required tier. A later commit, spec or policy change, an
 expiry, a withdrawal or a permission loss invalidates the record. A direct
 Temporal signal without a record changes nothing. A cancellation still uses
@@ -278,8 +297,7 @@ approvals, the captured artifact digest, the published pull request and its
 exact head, the pull request's base branch and base revision, and the
 provider's mergeability answer. A gate that does not hold stops the change in
 the state its outcome names (`MERGE_READY`, `BLOCKED`, `NEEDS_HUMAN` or
-`REVIEW` for rework) and never dispatches a merge. Deploy and rollback remain
-later units, so a verified merge stops at `MERGED`, not `DEPLOYED`.
+`REVIEW` for rework) and never dispatches a merge.
 
 When every gate condition holds, the required status is set to success through
 the durable outbox and one merge operation is dispatched with a deterministic
@@ -291,6 +309,13 @@ provider-verified merge records the merge commit and moves the change to
 revert is required, a failing status and audit entry are written, and the
 change stops at `BLOCKED`. A definitive refusal returns the required status to
 failure with the recorded reason rather than leaving the gate green.
+
+With a deploy surface configured, the verified merge continues into the deploy
+and rollback phase described below: the deploy dispatches the verified merge
+commit, the factory observes the deployed revision and generation itself, and
+only that observation completes `DEPLOYED`. With no deploy target configured,
+the change stops at `MERGED` (an active, not terminal, state) and no signed
+bundle is written.
 
 An approval wait that exceeds `approval_timeout` is recorded as `NEEDS_HUMAN`,
 never as approval. Cancelling the workflow records `CANCELLED` with what was
@@ -306,8 +331,9 @@ the run.
 — the gate decision, the operation receipt and the audit entry — and makes no
 external mutation: no provider merge call, no required-status success and no
 merge alert. The change stays at `MERGE_READY` with a dry-run receipt. Merging
-therefore requires both `enabled = true` and `dry_run = false`. The setting
-applies to future deploy activations as well.
+therefore requires both `enabled = true` and `dry_run = false`. The same switch
+applies to the deploy and rollback phase: a dry-run deployment records the
+intended operation and dispatches nothing.
 
 The signed merge executor is optional and disabled by default. When
 `[forge.merge_executor] enabled = true` is configured, the first-party forge
@@ -351,7 +377,7 @@ enabled.
 ceiling             = "low"                 # highest tier that may act unattended
 approvals           = { low = 0, human-approval = 1, high = 2 }
 auto_merge          = ["low"]               # tiers permitted to act without a human
-auto_deploy         = []                    # no deploy adapter exists yet
+auto_deploy         = []                    # tiers permitted to deploy unattended
 docs_allowlist      = ["docs/", "*.md", "README.md"]
 test_allowlist      = ["*_test.go", "tests/", "testdata/"]
 always_human_paths  = ["handbook/"]         # added to the built-in always-human classes
@@ -368,6 +394,11 @@ requires_spec = true
 [policies.standard.scopes.default]
 ceiling = "low"
 ```
+
+`auto_deploy` is declared and validated — a listed tier above the ceiling is a
+configuration error — but the current deploy phase runs after the merge
+decision and does not consult a separate deploy approval tier. Keep it empty
+until a later phase defines that gate.
 
 The change selects a policy by name from its operator mapping
 (`[forge.mapping].risk_policy`). Tiers are ordered `low`, `human-approval`,
@@ -607,17 +638,20 @@ gate flag):
 ```
 
 Serve the signed webhook with `factory intake webhook`. This binary does not yet
-register a provider adapter kind, so the listener refuses to start with an
-explicit "not implemented by this binary" error until the forge adapter unit
-registers its source kind; the ingress, deduplication, actor-permission and
-sweep contracts are already enforced by the connector. The reconciliation sweep
-(`internal/forge.Sweeper`) lists work items modified since a durable cursor
-minus a lookback. A transient failure keeps the window open for the next sweep;
-a permanent refusal (invalid payload, selector attempt, read-only or unverified
-actor, missing sponsor) is recorded in the sweep result and audit entry but does
-not hold the cursor, so one refused work item cannot stall reconciliation
-forever. The sweep is invoked by the provider adapter/scheduler surface, not by
-a separate command.
+register a provider **intake** source adapter kind — the GitHub adapter in this
+tree is the delivery adapter (publication, reviews, status, merge, evidence
+writeback), not a `forge.Source` — so the listener refuses to start with an
+explicit "not implemented by this binary" error until an adapter registers the
+configured kind. The CLI and schedule channels use the operator source and work
+without one. The ingress, deduplication, actor-permission and sweep contracts
+are already enforced by the connector, and `factory intake status` reports the
+source-adapter state. The reconciliation sweep (`internal/forge.Sweeper`) lists
+work items modified since a durable cursor minus a lookback. A transient
+failure keeps the window open for the next sweep; a permanent refusal (invalid
+payload, selector attempt, read-only or unverified actor, missing sponsor) is
+recorded in the sweep result and audit entry but does not hold the cursor, so
+one refused work item cannot stall reconciliation forever. The sweep is invoked
+by a provider adapter/scheduler surface, not by a separate command.
 
 Intake never reports a workflow it did not start. A duplicate delivery to a
 running lifecycle workflow stays idempotent; if the deterministic lifecycle
@@ -625,7 +659,7 @@ workflow id already belongs to a closed execution while the change is `READY`,
 intake records `FAILED` on the change and reports the failure instead of a
 successful start.
 
-### Forge and Teams delivery surfaces (U6c)
+### Forge and Teams delivery surfaces
 
 The delivery adapters publish the lifecycle's review surface and read provider
 facts back. All of them are **disabled by default**; a disabled section reads
@@ -731,12 +765,13 @@ credential helper cannot redirect the push or run a host command.
 
 The draft pull request body and the evidence comment name the exact artifact
 digest and the run-evidence digest available at publication; the final
-signed-bundle digest is written back through the U9 seam when the bundle
-exists. A failed status writeback stays in the outbox and never changes factory
-truth, and the lifecycle worker retries it on `[forge.outbox]
-drain_interval` (default 30s) instead of waiting for the next publication. A
-lifecycle with no forge adapter publishes nothing and keeps the
-durable-approval path.
+signed-bundle digest is written back to the evidence block after signing
+(ADR 0013), and a configured writeback failure fails completion. A failed
+status writeback stays in the outbox and never changes factory truth, and the
+lifecycle worker retries it on `[forge.outbox] drain_interval` (default 30s)
+instead of waiting for the next publication. A lifecycle with no forge adapter
+publishes nothing; a human-required tier then ends `NEEDS_HUMAN` at the
+approval timer unless the policy permits the unattended path.
 
 The Teams card lifetime is the adapter's configured `card_expiry`; the
 lifecycle passes no expiry of its own. A recorded Teams decision that could not
@@ -753,7 +788,17 @@ never trusted. Forge comments, labels and reactions are evidence only.
 The inbound Teams surface calls `chat.Teams.VerifyAction` and then the
 lifecycle's `RecordChatDecision` activity; that activity re-checks the card
 binding against the durable triage record and writes no approval until the
-forge adapter resolves the linked login's permission.
+forge adapter resolves the linked login's permission. When no separate Teams
+ingress service is deployed, the operator can deliver one verified card action
+with the CLI:
+
+```bash
+./bin/factory teams decision --change <change-id> --request ./teams-action.json
+```
+
+The request file carries the inbound credential, so keep it owner-only and
+delete it after use. `--signal=false` records the durable decision only and
+leaves the workflow's decision poll to apply it.
 
 Provider-review refusals (bot, read-only, unverified, wrong head, superseded,
 comment) are recorded in the change audit trail as `REFUSED` evidence,
@@ -761,18 +806,32 @@ idempotently per review and reason. A refused approval record is not re-applied
 on every decision poll, so the audit trail does not accumulate duplicate
 `REFUSED` entries.
 
-CI results enter through the lifecycle's authenticated ingestion activity, not
-through a new command: the operator/CI surface signs a result and calls
-`IngestCIResult`; the lifecycle reads it back with `ReadCIResult` for the exact
-head. An unsigned, unattributable or stale result is refused and stored nowhere.
-The lifecycle dispatches one verify-gated merge when the gate holds. With no
-deploy target configured it stops at `MERGED`; when a deploy target is enabled
-it continues into the deploy phase described below.
+CI results enter through the operator/CI surface, never an automatic provider
+pull: the operator or CI job signs the result with `[forge.ci].signing_key_file`
+and submits it with `factory ci ingest`; the lifecycle reads the stored record
+back with `ReadCIResult` for the exact head. An unsigned, unattributable,
+stale, wrong-provider, wrong-repository, wrong-check or conflicting result is
+refused and stored nowhere.
+
+```bash
+./bin/factory ci ingest --change <change-id> --result-file ./ci-result.json
+# or the explicit flags:
+./bin/factory ci ingest --change <change-id> --provider github-actions \
+  --run-id 12345 --commit <published-head> --conclusion success \
+  --actor octocat --observed-at 2026-12-07T12:00:00Z --signature <hmac-hex>
+```
+
+The signature is HMAC-SHA256 over the canonical JSON result (provider,
+repository, run id, commit, check context, conclusion, actor, actor kind and
+observed time, in that order); `forge.SignCIResult` is the reference signer. The
+lifecycle dispatches one verify-gated merge when the gate holds. With no deploy
+target configured it stops at `MERGED`; when a deploy target is enabled it
+continues into the deploy phase described below.
 
 **Upgrade note.** The publication, CI-wait and promotion commands use the
 Temporal workflow version gate `change-lifecycle-forge-delivery` (current
-version 2). A lifecycle execution started before this change replays the
-pre-U6c path and publishes nothing; a new execution publishes. When upgrading a
+version 2). A lifecycle execution started before this change replays its
+earlier path and publishes nothing; a new execution publishes. When upgrading a
 running deployment, disable the lifecycle or let in-flight lifecycle workflows
 drain before rolling the new binary — a mixed-version worker pool can replay a
 new workflow task on a binary that does not have these commands and fail the
@@ -786,7 +845,7 @@ rollout for the same reason. The dry-run path is selected by
 `LifecycleWorkflowInput.dry_run`, which older executions do not carry, so it
 adds no command to their replay.
 
-### Deploy, rollback, and deployment receipts (U8)
+### Deploy, rollback, and deployment receipts
 
 Deploy is **off by default**. Every target lives under `[deploy.<name>]` with
 `enabled = false` in the shipped example, and this change enables no target.
@@ -871,8 +930,8 @@ Failure handling:
 - A failed deploy with a `safe` class restores the recorded prior revision.
   The rollback is verified independently and the change stays in rework
   (`RECONCILING`) until a durable linked revert commit or deploy block is
-  recorded; only then does it become `ROLLED_BACK`. The U10 recovery command
-  records that link; the activity is `RecordDeploymentRevert`.
+  recorded; only then does it become `ROLLED_BACK`. The `factory lifecycle
+  rollback` command records that link; the activity is `RecordDeploymentRevert`.
 - A `forward-only` or `unsafe` migration is never auto-rolled back. It ends
   `NEEDS_HUMAN` (or `ROLLBACK_FAILED` when the rollback itself failed) with the
   migration outcome recorded. A failed rollback is an incident: it writes an
@@ -897,7 +956,7 @@ An execution that started before this change replays its merge-only path and
 stops at `MERGED`. Disable the lifecycle or let in-flight lifecycle workflows
 drain before rolling a mixed-version worker pool.
 
-### Signed change evidence, verification, retention, and export (U9)
+### Signed change evidence, verification, retention, and export
 
 Every lifecycle completion can publish one signed, portable evidence bundle.
 Evidence is **off by default** and requires the lifecycle:
@@ -957,19 +1016,20 @@ final digest is written back to the published pull request's evidence block.
 Verify a bundle offline, with no factory, Temporal, Cube or provider access:
 
 ```bash
-./bin/factory evidence verify /var/lib/esf/changes/evidence/chg-123.json \
+./bin/factory evidence verify /var/lib/esf/factory/changes/evidence/chg-123.json \
   --public-key /etc/esf/evidence-public-keys.pem
 # optionally recompute every attachment digest under the artifact root:
-./bin/factory evidence verify /var/lib/esf/changes/evidence/chg-123.json \
-  --public-key /etc/esf/evidence-public-keys.pem --attachments /var/lib/esf
+./bin/factory evidence verify /var/lib/esf/factory/changes/evidence/chg-123.json \
+  --public-key /etc/esf/evidence-public-keys.pem --attachments /var/lib/esf/factory
 ```
 
 `--public-key -` reads the ring from stdin. Verification fails closed on a
 tampered field, a tampered attachment, an unknown signature version or an
 unknown key. `verification_key_file` / `public_key_files` are the configured
-keys the read-only console uses; the `factory evidence verify` command
-currently still requires an explicit `--public-key` (a configured-key fallback
-is a later CLI change).
+keys the read-only console and `factory lifecycle verify-evidence <change>` use.
+The standalone `factory evidence verify` command still requires an explicit
+`--public-key`, deliberately: an auditor can verify on a host that has neither
+the factory nor its configuration.
 
 **Key backup, rotation, revocation.**
 
@@ -1022,18 +1082,88 @@ bundle is shown as unverified, never as valid.
   deployment section is the adapter's recorded observation, not a live health
   check.
 - The v1 bundle requires the deployment receipt's revision to equal the
-  provider's verified merge commit. U8 currently dispatches the reviewed head,
-  so a provider that creates a new merge commit (for example a squash merge)
-  fails the bundle write closed. Enablement must deploy the merged revision or
-  reconcile the records; a fast-forward merge is unaffected.
+  provider's verified merge commit. The deploy phase dispatches that verified
+  merge commit, so a provider that creates a new merge commit (a squash or
+  rebase merge) is covered; a receipt that contradicts the merge record still
+  fails the projection closed.
 - A lifecycle with no deploy target stops at `MERGED`, which is not a terminal
   completion state and produces no bundle. A terminal success bundle requires a
-  configured deploy target.
+  configured deploy target. A target with no deploy step completes
+  `MERGED_NO_DEPLOY`, which is terminal and is bundled.
+- The first live staging change has not been run: no live forge, CI, Teams or
+  deploy credential is configured in this tree's acceptance evidence. The
+  phase is incomplete until one low-risk change is `DEPLOYED` with an
+  offline-verified bundle; fake-adapter acceptance is not live proof.
 - Evidence applies only to changes started after it is enabled; the
   replayable `evidence_enabled` workflow input carries the decision, so an
-  execution started while it was disabled replays its pre-U9 commands. Drain
-  in-flight lifecycles before a mixed-version worker rollout, as with the other
-  lifecycle version insertions.
+  execution started while it was disabled replays its earlier completion
+  commands. Drain in-flight lifecycles before a mixed-version worker rollout,
+  as with the other lifecycle version insertions.
+
+### Enabling the lifecycle end to end (disabled-by-default rollout)
+
+Everything above is off until an operator turns it on. The order matters
+because each surface validates the one below it: the delivery adapters require
+the lifecycle and forge intake, CI requires the forge adapter, Teams requires
+the forge permission path, and evidence requires a terminal lifecycle.
+
+1. **Write the policy before anything runs.** Add `[policies.<name>]` and the
+   work types, then run `factory config validate`. A missing or invalid policy
+   fails closed to a human decision; it never opens the unattended path.
+2. **Provision the identity files.** Enable `[identity]` with absolute,
+   owner-only operator, pipeline and read-only token files and a provider
+   account identifier as `automation_sponsor`. Verify with
+   `factory identity status`.
+3. **Enable `[lifecycle]` with `dry_run = true`** and restart the worker. The
+   lifecycle poller starts on its own task queue (`factory-lifecycle`), which
+   must differ from `temporal.task_queue`. Run one CLI or schedule intake
+   through triage, gates, approval and the dry-run merge before enabling a real
+   merge.
+4. **Configure forge intake and the mapping.** `[forge.webhook]`,
+   `[forge.mapping]` and `[forge.sources]` supply the repository, revision,
+   harness, verification profile, scope, deploy target, environment and risk
+   policy. The CLI and schedule channels work with the operator source; the
+   signed webhook additionally needs a provider *intake* source adapter, which
+   this binary does not yet register.
+5. **Configure forge delivery and the outbox.** `[forge.github]` requires
+   `[forge.outbox]`. Configure the staging repository's branch protection to
+   require the `[forge.github] status_context` and to allow the factory's merge
+   for policy-permitted tiers before enabling a real merge. Run
+   `factory intake status` and `factory doctor` and resolve every failure.
+6. **Configure CI if the pipeline reports separately.** `[forge.ci]` requires
+   `forge.github` and a `check_context`; sign each result with the configured
+   key and submit it with `factory ci ingest`. A missing result at
+   `[lifecycle] ci_timeout` ends `NEEDS_HUMAN`, never success.
+7. **Configure Teams only after the forge permission path works.** Register the
+   Teams app, record the tenant and app ids, write the owner-only links file
+   that maps each Teams user to a GitHub login, and set the destination
+   `conversation_id`. A Teams identity alone never approves: repository
+   permission is resolved through the forge adapter.
+8. **Record the deploy baseline before the first deploy.** For every target
+   with a deploy step, set `prior_revision` and `prior_generation` to the
+   current deployment, declare the completion and rollback classes and the
+   adapter capabilities, and keep `enabled = false` until the merge path is
+   proven. A deploy with no recorded rollback baseline is refused before
+   dispatch.
+9. **Provision the evidence key.** Generate the Ed25519 key, keep the private
+   half owner-only, retain the public ring (including old keys), and enable
+   `[evidence]`. A missing or unusable key fails the change at preflight while
+   it is still `READY`.
+10. **Prove the path in staging.** Run one low-risk change with the real
+    provider writes and `dry_run = false` only after the dry-run change is
+    recorded as intended. Verify the merge receipt, the deployment receipt,
+    and `factory evidence verify <bundle> --public-key <path>`; then verify a
+    high-risk change cannot merge without a provider-verified approval.
+11. **Keep production separate.** Production deploy enablement and promotion
+    are follow-up work with their own approval and baseline. Local conformance,
+    the fake-adapter lifecycle acceptance and a staging run do not qualify a
+    production deployment.
+
+Restart the lifecycle worker after any configuration change; a mixed-version
+worker pool across a workflow-command change is a nondeterminism failure, so
+disable the lifecycle or drain in-flight executions before upgrading. The
+lifecycle-disabled path (`factory run`, `apply`, review timeout and legacy
+`DONE`) stays unchanged while any of these sections is off.
 
 ### Operator access to a live sandbox
 

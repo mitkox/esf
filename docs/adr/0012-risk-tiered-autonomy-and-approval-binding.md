@@ -3,6 +3,9 @@
 - **Status:** Accepted
 - **Date:** 2026-12-07
 - **Deciders:** Factory engineering
+- **Implementation:** Landed in `internal/factory/policy.go`,
+  `internal/factory/approval.go` and the lifecycle workflow. The lifecycle
+  stays disabled until operator configuration enables it (ADR 0011).
 
 ## Context
 
@@ -23,8 +26,8 @@ Two facts make the decision non-transferable:
 
 This ADR records how the factory computes risk from operator policy, how it
 turns that tier into an approval requirement, and how an approval is bound to
-the exact artifact it judged. It does not record a merge or deploy design:
-those paths are not reachable in this change, and the lifecycle is disabled by
+the exact artifact it judged. It does not record the merge or deploy transport
+design; ADR 0011 records those boundaries. The lifecycle stays disabled by
 default.
 
 ## Decision
@@ -55,7 +58,7 @@ labels and its author can never select, widen or lower the policy.
 | --- | --- |
 | `ceiling` | Highest tier that may follow an unattended path. Default `low`. |
 | `approvals` | Provider-verified human approvals required per tier. Defaults: `low = 0`, `human-approval = 1`, `high = 2`. |
-| `auto_merge`, `auto_deploy` | Tiers the policy permits to act without a human. A listed tier above the ceiling is a configuration error. |
+| `auto_merge`, `auto_deploy` | Tiers the policy permits to act without a human. A listed tier above the ceiling is a configuration error. `auto_deploy` is declared and validated but the current deploy phase follows the merge decision; it does not yet consult a separate deploy tier. |
 | `docs_allowlist`, `test_allowlist` | The only path classes that may take the unattended path. An empty list makes every path human. |
 | `always_human_paths` | Extra always-human path classes. Operator entries can only add to the built-in classes. |
 | `sensitive_environments` | Environments that always need a human. `production` and `prod` are always included. |
@@ -202,9 +205,13 @@ cancel, approvals decide.
 - When policy requires more than one approval, only distinct verified humans
   count; each accepted record is single-use.
 
-Approval still stops the change at `MERGE_READY`. This workflow performs no
-merge and no deploy, so an approved change is never reported as merged or
-deployed.
+Approval ends at `MERGE_READY`, not at completion. The workflow then evaluates
+the merge gate from durable truth and a fresh provider read; a gate that does
+not hold never dispatches a merge, and a verified merge continues into the
+deploy and rollback phase when a deploy surface is configured. `DEPLOYED`,
+`MERGED_NO_DEPLOY` and `ROLLED_BACK` are recorded only from authoritative
+merge, deploy and rollback receipts (ADR 0010, ADR 0011), never from an
+approval.
 
 ### 6. The read surface is read-only
 
@@ -228,10 +235,10 @@ CLI.
 - The lifecycle stays disabled by default. Enabling it requires a policy and a
   human approval path; a missing policy blocks the unattended path instead of
   failing open.
-- The first provider implementation (forge and Teams adapters) is a later unit.
-  Until that adapter exists, an operator cannot create a production approval
-  through the CLI, which is the intended boundary rather than a gap to route
-  around.
+- Provider-verified approvals come from the forge review surface and the
+  Microsoft Teams card surface (ADR 0011). There is deliberately no CLI approve
+  or reject command: a bare CLI or service-token decision can never satisfy a
+  human-required tier.
 - Local conformance and workflow tests prove the policy, binding and tenant of
   this decision. They do not prove a production forge, a production chat
   approval or a production deployment, and this ADR makes no

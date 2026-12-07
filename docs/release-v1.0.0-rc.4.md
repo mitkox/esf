@@ -121,3 +121,59 @@ The evidence is in
 [the Prime template qualification record](../release/qualification/prime-template-2026-12-06.md).
 This is a post-tag local operator artifact; it does not change the published
 rc.4 assets or their provenance.
+
+## Forge-native change factory (unreleased branch candidate)
+
+The `feat/forge-native-change-factory` branch adds the product phase after
+rc.4: a change travels from a forge or tracker work item through deterministic
+verification, operator risk policy, provider-verified approval, a verified
+merge, a receipted deploy/rollback path and one signed evidence bundle that
+verifies offline. It adds:
+
+- a durable change lifecycle with a separate `factory-lifecycle` task queue and
+  poller, with the existing verified run as its implementation activation;
+- one intake normalization contract for the CLI, the schedule and the signed
+  webhook (the webhook additionally needs a provider intake source adapter;
+  this binary registers only the operator source);
+- the GitHub reference delivery adapter, authenticated CI ingestion, a durable
+  status-writeback outbox and a signed merge executor;
+- a Microsoft Teams signed-card approval path;
+- a generic receipted deploy/rollback adapter;
+- signed Ed25519 change evidence, retention preview/apply, and a read-only
+  lifecycle/deploy/evidence console plus CLI operator actions.
+
+Every new surface is **disabled by default** and the direct `factory run`
+contract is unchanged. The operator configuration schema stays at version 1;
+the new sections are additive, and `factory config migrate` upgrades an older
+file while preserving comments and values. The
+[operator guide](operator-guide.md#enabling-the-lifecycle-end-to-end-disabled-by-default-rollout)
+is the enablement path; the design is recorded in ADRs
+[0010](adr/0010-change-lifecycle-and-shipping-authority.md)–[0013](adr/0013-signed-change-evidence.md).
+
+### Validation recorded for this branch
+
+This section claims local evidence only:
+
+- `go build ./...` passed.
+- `go test ./internal/factory/... ./cmd/factory/...` passed.
+- `go vet ./internal/factory/... ./cmd/factory/...` and `gofmt` are clean.
+- `factory config validate` accepts the updated `factory.example.toml` and
+  rejects an unknown lifecycle/forge/deploy/policy/evidence field.
+- `factory config migrate` upgrades a pre-schema configuration without
+  dropping comments or values.
+- `python3 scripts/verify-release-inventory.py` parses the updated example and
+  passes.
+- The lifecycle behaviour itself is covered by unit/workflow tests against fake
+  forge, CI, Teams and deploy adapters. That is local plumbing evidence.
+
+### Remaining blocker
+
+The **live first-deployment acceptance has not been run**: this tree has no
+live forge, CI, Teams or deploy credential, so no change has been deployed
+through a real staging GitHub repository, Actions workflow and deploy target.
+The phase is not complete until one low-risk change reaches `DEPLOYED` with an
+offline-verified bundle. The fake-adapter lifecycle acceptance and local
+conformance are not live proof, and this branch makes no production
+qualification claim. The published `v1.0.0-rc.4` assets and tag are unchanged;
+a separate release decision and qualification artifact are required for this
+branch.

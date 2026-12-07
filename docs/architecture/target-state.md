@@ -1,28 +1,29 @@
 # Target State
 
-The architecture the factory implements, and the seams that make Phase 2
-speculative execution an addition rather than a redesign.
+The architecture the factory implements as of the forge-native change factory,
+and the seams that keep speculative execution a later addition rather than a
+redesign. Phase 2 is the forge-native change factory; speculative execution
+remains a later quality and cost capability.
 
 ---
 
 ## 1. Shape
 
 ```
-                    CLI / API
+         Work item / CLI / signed webhook
                   cmd/factory
                        │
                        ▼
-              Factory Control Plane
-         internal/factory (config, policy, states)
+              Forge connector
+          internal/forge (normalize)
                        │
                        ▼
-                 Temporal Client
+        ChangeLifecycleWorkflow      ← factory-lifecycle queue
+   internal/factory (states, policy, approvals)
+                       │
+                       ▼
+        SoftwareChangeWorkflow        ← the existing verified run
               go.temporal.io/sdk/client
-                       │
-                       ▼
-              SoftwareChangeWorkflow          ← durable, deterministic
-                       │
-                 activity queue "factory"
                        │
                        ▼
                 Factory Worker
@@ -52,18 +53,28 @@ internal/repository  internal/agentharness  internal/verification
              │  coding agent            │
              │  build + test tools      │
              └──────────────────────────┘
+                       │
+                       ▼
+     Merge / deploy / rollback adapters
+   internal/forge, internal/deploy (receipts)
+                       │
+                       ▼
+   Signed change evidence bundle
+   internal/evidence (canonical JSON + Ed25519)
 ```
 
 Durable data, split by owner:
 
 | Store | Holds | Survives |
 | --- | --- | --- |
-| Temporal | Workflow state, retries, timers, history | Worker restart, host reboot |
-| Factory artifact store (`internal/factoryartifacts`) | Patches, logs, verification evidence, manifests | Sandbox destruction, process restart |
+| Temporal | Lifecycle and run workflow state, retries, timers, history | Worker restart, host reboot |
+| Factory artifact store (`internal/factoryartifacts`) | Patches, logs, verification evidence, manifests, change records, triage/spec, approvals, merge/deploy/rollback receipts, signed bundles | Sandbox destruction, process restart |
 | CubeSandbox | Nothing durable the factory depends on | — |
 
 **The Cube microVM remains ephemeral.** No artifact the factory needs is stored
-only inside a sandbox.
+only inside a sandbox. The factory's own records are authoritative for merge,
+deploy and rollback; a provider response is reconciled against a receipt, not
+trusted as the record.
 
 ## 2. Package boundaries
 
@@ -75,10 +86,16 @@ only inside a sandbox.
 | `internal/repository` | Repository policy, acquisition into a sandbox, diff extraction | Execute on the host |
 | `internal/verification` | Structured-argv gates, pass/fail from exit codes only | Accept a shell string |
 | `internal/factoryartifacts` | Durable byte storage with path validation | Know about runs, states or manifests |
-| `internal/factory` | Policy, run identity, states, workflow, activities, CLI wiring | Contain vendor SDK types |
+| `internal/console` | Read-only HTTP/JSON views and the embedded SPA | Mutate a run, change, approval or configuration |
+| `internal/forge` | Work-item connector, GitHub reference adapter, CI ingester, status outbox, merge executor | Perform a deploy or decide approval authority |
+| `internal/chat` | Microsoft Teams signed-card approval adapter | Resolve repository permission itself |
+| `internal/deploy` | Deploy contract and generic HTTP adapter; observed revision/generation | Treat a 2xx as deployment success |
+| `internal/evidence` | Canonical signed bundle and offline verification | Import policy or factory state |
+| `internal/factory` | Policy, run identity, lifecycle state machine, workflows, activities, CLI wiring | Contain vendor SDK types |
 
 The dependency graph is acyclic and points inward:
-`factory → {sandbox, agentharness, repository, verification, factoryartifacts, cube}`.
+`factory → {forge, chat, deploy, evidence, sandbox, agentharness, repository,
+verification, factoryartifacts, cube}`.
 No lower layer imports `factory`.
 
 ## 3. The workflow
@@ -121,6 +138,30 @@ Properties the implementation guarantees:
 5. **The model never decides the result.** `SUCCEEDED` requires every mandatory
    gate to exit zero.
 
+### The change lifecycle workflow
+
+`ChangeLifecycleWorkflow` runs on its own Temporal task queue
+(`factory-lifecycle`) and treats the sequence above as one implementation
+activation. Its stages are:
+
+```
+Intake → Triage (provisional risk tier, spec) → Implementation run
+       → deterministic gates → enforceable risk tier
+       → REVIEW (provider-verified approval or policy auto-approval)
+       → MERGE_READY → MERGING (verified merge) → MERGED
+       → DEPLOYING → POST_DEPLOY_VERIFY → DEPLOYED
+       → signed change evidence bundle
+```
+
+The lifecycle workflow performs no I/O. Every external read (provider review,
+CI result, deployment status), every external write (publication, status,
+merge, deploy, rollback, evidence) and every durable record is an activity.
+The merge gate and the deploy/rollback path use deterministic operation ids and
+durable receipts so a lost response is reconciled instead of retried blindly.
+Exits other than the successful terminals are recorded as recovery terminals
+such as `NEEDS_HUMAN`, `BLOCKED`, `ROLLBACK_FAILED`, `APPROVAL_EXPIRED`,
+`REJECTED` or `CANCELLED`.
+
 ## 4. Result model
 
 States (`internal/factory/model.go`):
@@ -152,6 +193,25 @@ The canonical example the design exists to express:
   "factory_result": "VERIFICATION_FAILED" }
 ```
 
+### Change lifecycle states
+
+Runs and changes have separate state machines. A change that carries a
+lifecycle record is governed by:
+
+| Class | States |
+| --- | --- |
+| Pre-activation | `INTAKE`, `TRIAGED`, `SPEC_REVIEW`, `READY` |
+| Active | `IMPLEMENTING`, `VERIFYING`, `REVIEW`, `MERGE_READY`, `MERGING`, `MERGED`, `DEPLOYING`, `POST_DEPLOY_VERIFY` |
+| Reconciling | `RECONCILING` |
+| Successful terminal | `DEPLOYED`, `MERGED_NO_DEPLOY`, `ROLLED_BACK` |
+| Recovery terminal | `ROLLBACK_FAILED`, `VERIFICATION_FAILED`, `NEEDS_HUMAN`, `BLOCKED`, `REJECTED`, `APPROVAL_EXPIRED`, `SUPERSEDED`, `ABANDONED`, `CANCELLED`, `FAILED` |
+
+The run-derived legacy `Status` (`OPEN`, `IN_REVIEW`, `DONE`, `ABANDONED`) stays
+on the record for compatibility, and `DONE` keeps its "human approved the
+patch" meaning. The lifecycle record is authoritative when present. See
+[ADR 0010](../adr/0010-change-lifecycle-and-shipping-authority.md) and the
+[operator guide](../operator-guide.md#change-lifecycle).
+
 ## 5. Security boundaries
 
 | Boundary | Enforcement |
@@ -164,6 +224,10 @@ The canonical example the design exists to express:
 | Sandbox environment | Only variables named in `pass_env` are forwarded. Everything else on the host is dropped. |
 | Cube management credentials | Never placed in a sandbox. The factory never requests an internal-CIDR allowlist entry. |
 | Artifact paths | Validated against traversal; run IDs must be plain path segments. |
+| Work-item payload | Untrusted context only. It can never select a repository, revision, harness, executable, verification profile, risk tier, deploy target or host path; the operator mapping wins or the delivery is refused. |
+| Forge, CI, Teams, deploy and evidence credentials | Absolute owner-only files read through the shared private-file reader; never staged into a sandbox, a workflow payload, evidence or a log line, and distinct per authority. |
+| Approval authority | Only a provider-verified human account with the policy's repository permission can create a human approval; CLI, service tokens, bots, labels and comments cannot. |
+| Evidence signing key | Factory-held, owner-only Ed25519 private key; the public key ring is retained for offline verification and old-key rotation. |
 | Evidence | Redacted on write: registered secret values plus credential-shaped patterns (bearer tokens, `sk-`, `ghp_`, `AKIA`, URL userinfo, `*_PASSWORD=`). |
 | Temporal | Bound to `127.0.0.1` only. It is never publicly exposed. |
 
@@ -189,11 +253,29 @@ verification/*.stderr
 ```
 
 `run.json` records identity, input, environment, timing, the three separate
-outcomes, and artifact pointers. It also carries Phase 2 extension fields
+outcomes, and artifact pointers. It also carries later-track extension fields
 (`model`, `model_provider`, `tokens_in`, `tokens_out`, `inference_cost`,
 `snapshot_id`, `clone_parent`, `candidate_id`, `strategy`, `evaluator_score`,
 `review_findings`, `human_result`) so adding speculative execution does not
 require rewriting the manifest.
+
+Change-level evidence is separate and additive:
+
+```
+changes/<change-id>.json             authoritative lifecycle record
+changes/<change-id>.audit.jsonl      append-only change audit trail
+changes/triage/<change-id>.json      provisional/enforced tier, policy and spec digests
+changes/approvals/<change-id>/       durable single-use approval records
+changes/merge/, changes/deploy/      merge, deploy and rollback receipts
+changes/evidence/<change-id>.json    canonical Ed25519-signed change bundle
+```
+
+The bundle is canonical JSON plus post-redaction attachment digests. A verifier
+holding only the bundle, the factory public key and this repository can check
+the whole approval-to-merge-to-deploy chain offline with
+`factory evidence verify <bundle> --public-key <path>`. Redaction runs on every
+write. The per-run evidence above is unchanged and remains the activation
+record; the bundle links it and does not replace it.
 
 ## 7. Observability
 
@@ -225,11 +307,13 @@ Metrics: `factory_runs_total`, `factory_runs_success_total`,
 `sandbox_create_duration_seconds`, `agent_duration_seconds`,
 `verification_duration_seconds`, `sandbox_leaks_total`.
 
-## 8. Phase 2 seams
+## 8. Later-track seams (speculative execution)
 
-Present now, unimplemented:
+The current Phase 2 is the forge-native change factory. The seams below are
+present and unimplemented; they support a later speculative-execution and
+quality track, not this phase's delivery:
 
-| Seam | Where | Phase 2 use |
+| Seam | Where | Later use |
 | --- | --- | --- |
 | `sandbox.Capabilities{Snapshot,Clone,Rollback,CloneMultiple}` | `internal/sandbox/types.go` | Detect support rather than assume it |
 | `sandbox.Snapshotter` | `internal/sandbox/types.go` | Snapshot S0, clone N ways |
@@ -239,15 +323,20 @@ Present now, unimplemented:
 | `Network{AllowOut,DenyOut,AllowInternet}` | `sandbox.Spec` | Egress allowlist policy |
 | Activities are already independent | `internal/factory/activities.go` | Fan-out in the workflow, not inside an agent |
 
-The critical Phase 2 rule is already respected: **the factory owns parallelism
-and infrastructure**. Agents operate only inside the Cube assigned to them and
+The critical rule is already respected: **the factory owns parallelism and
+infrastructure**. Agents operate only inside the Cube assigned to them and
 never manage Cube infrastructure themselves.
 
-## 9. Explicit non-goals for Phase 1
+## 9. Explicit non-goals for this phase
 
-Not built, and not needed to satisfy the vertical slice:
+Not built, and not needed to satisfy the forge-native change factory:
 
 React UI · Backstage · Coder · Kubernetes · OIDC · RBAC · Vault · OPA · Jira ·
-GitLab / Azure DevOps integration · automatic PR creation · automatic merging ·
+GitLab / Azure DevOps integration · production deploy enablement and promotion ·
 RAG · long-term memory · billing · model router · dashboards · snapshot fan-out ·
-candidate ranking · reviewer agents · repair loops.
+candidate ranking · reviewer agents · repair loops · a developer cockpit or
+public general control API · SaaS billing and multi-tenancy.
+
+Draft pull-request publication and the verified merge are **in** scope for the
+configured forge adapter; production deploy enablement and promotion are not.
+Local conformance and fake-adapter acceptance are not production qualification.

@@ -3,6 +3,10 @@
 - **Status:** Accepted
 - **Date:** 2026-12-07
 - **Deciders:** Factory engineering
+- **Implementation:** Landed in `internal/evidence`, the lifecycle evidence
+  activities, `cmd/factory/evidence.go`, `cmd/factory/lifecycle.go` and the
+  read-only console evidence view. Evidence is disabled until operator
+  configuration enables it.
 
 ## Context
 
@@ -234,8 +238,8 @@ bundle := evidence.Bundle{ /* ... */ }
 unsigned, err := evidence.Marshal(bundle)
 
 // Sign with the factory-held, owner-only key and publish atomically (0600).
-// The [evidence] configuration block and the redactor projection are added by
-// the lifecycle integration; this is the intended call shape.
+// The [evidence] configuration block and the redactor projection are supplied
+// by the lifecycle integration; this is the call shape it uses.
 signature, err := evidence.SignAndWrite(bundlePath, bundle, evidence.SignOptions{
     PrivateKeyPath: operatorConfig.Evidence.PrivateKeyFile,
     KeyRef:         operatorConfig.Evidence.KeyRef,
@@ -312,7 +316,7 @@ records the linked revert or deploy block and advances the change to
 workflow's finalize step converges on the already-recorded bundle if it runs
 afterwards.
 
-The integration surface the operator console/CLI unit builds on:
+The integration surface the operator console and CLI read:
 
 ```go
 // Lifecycle evidence surface, built by the worker from [evidence].
@@ -331,10 +335,10 @@ FinalizeChangeEvidence(ctx, LifecycleEvidenceInput{ChangeID: id}) (LifecycleEvid
 // BundlePath, KeyID, KeyRef, SignedAt, Writeback.
 ```
 
-`PreflightChangeEvidence` is idempotent and reads the key only. A future
-operator action that moves a change to a terminal state outside the workflow
-must call `FinalizeChangeEvidence` after the durable transition (the rollback
-completion path already does). The console/CLI reads the bundle path from
+`PreflightChangeEvidence` is idempotent and reads the key only. Any operator
+action that moves a change to a terminal state outside the workflow must call
+`FinalizeChangeEvidence` after the durable transition; the rollback completion
+path already does. The console/CLI reads the bundle path from
 `Change.lifecycle.evidence`; library helpers `ChangeEvidencePath`,
 `ChangeEvidenceDir`, `ScanExpiredChangeEvidence`,
 `ApplyExpiredChangeEvidence` and `ChangeEvidenceUsage` are the only supported
@@ -342,7 +346,7 @@ ways to locate, retain or account for the files.
 
 `LifecycleWorkflowInput.EvidenceEnabled` is resolved from operator
 configuration at intake and carried in the workflow input; a change started
-while evidence was disabled keeps the pre-U9 completion behavior. Because the
+while evidence was disabled keeps the earlier completion behavior. Because the
 field is part of the fixed, replayable workflow input, an execution started
 before evidence was enabled replays without the preflight and finalize
 commands, and a change started with evidence enabled records them in its own
@@ -369,29 +373,32 @@ Retention is operator-controlled:
   its `attachments` list names to the customer-owned store. The factory never
   exports on its own and never deletes evidence without an explicit apply.
 
-### 10. Known integration boundaries
+### 10. Known integration boundaries and non-claims
 
 - The v1 bundle requires the deployment receipt's revision to equal the
-  provider's verified merge commit. U8's deploy path currently dispatches the
-  reviewed head; a provider that creates a new merge commit (for example a
-  squash merge) therefore fails the bundle projection closed instead of signing
-  a bundle that contradicts the merge record. Enablement must either deploy the
-  merged revision or reconcile the two records in a later unit. A fast-forward
-  or provider where the merged commit is the reviewed head is unaffected.
+  provider's verified merge commit. The deploy phase now deploys the verified
+  merge commit rather than the reviewed head, so a provider that creates a new
+  merge commit (for example a squash or rebase merge) is covered. The
+  projection still fails closed if a recorded receipt contradicts the merge
+  record.
 - A lifecycle with no deploy target configured stops at `MERGED`, which is not
-  a terminal completion state, so no bundle is written. A terminal success
-  bundle requires a configured deploy target (with or without a deploy step).
+  a terminal completion state, so no bundle is written. A configured target
+  with no deploy step completes `MERGED_NO_DEPLOY` and is bundled; a terminal
+  success bundle therefore requires a configured deploy target.
 - A change rejected or abandoned before its implementation activation has no
   run manifest and therefore no baseline/result commit; the bundle projection
   fails closed rather than inventing revisions. Intake-level terminal changes
-  are outside this unit's evidence path.
-- The configured verification key is wired into the read-only console and the
-  evidence retention/export path. The `factory evidence verify` command still
-  requires `--public-key`; using the configured key as its fallback belongs to
-  the lifecycle console/CLI unit that owns `cmd/factory/evidence.go`.
+  are outside the bundle evidence path.
+- The configured verification key is wired into the read-only console, the
+  `factory lifecycle verify-evidence <change>` command and the evidence
+  retention/export path. `factory evidence verify <bundle>` still requires an
+  explicit `--public-key`; it deliberately does not fall back to configuration,
+  so an auditor can verify on a host that has neither the factory nor its
+  config.
 - Local conformance is not production qualification. The bundle records what
   this factory observed; it is not an independent security attestation or a
-  live health check.
+  live health check. A bundle written from fake-adapter acceptance is local
+  evidence, not live provider acceptance.
 
 ## Consequences
 

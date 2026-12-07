@@ -9,6 +9,10 @@ It is deliberately **not** a second control plane:
 - No endpoint mutates a run, change, sandbox, review decision or configuration.
 - Review and cancellation actions remain in the authenticated `factory` CLI.
   The console shows the exact command to copy for each action.
+- Lifecycle actions — merge, deploy, retry, roll back, reconcile, reopen,
+  supersede, abandon and cancel — are CLI-only (`factory lifecycle ...`). The
+  console never creates an approval, never approves or rejects a change, and
+  never dispatches an external operation.
 - It never opens a sandbox and never talks to the Cube data plane except for a
   bounded, read-only sandbox inventory (which can be disabled with `--live=false`).
 
@@ -189,6 +193,33 @@ The change detail page (`/changes/{id}`) carries the same projection in
 commands without a second request. Every command is shell-quoted with a single
 argument quoter; the rendered command is exactly what the CLI accepts.
 
+### What the console leaves to the CLI
+
+The console is a reader. Its lifecycle surface lists the operator actions valid
+for the current state, but the routes are GET-only and the binary holds no merge
+or deploy credential. The actions themselves live in the authenticated CLI:
+
+```bash
+factory lifecycle reopen|supersede|abandon|cancel <change-id> --confirm ...
+factory lifecycle merge|deploy|retry-deploy <change-id> --confirm
+factory lifecycle rollback|force-rollback <change-id> --confirm ...
+factory lifecycle reconcile <change-id> --kind <merge|deploy> --operation <id> --confirm
+factory lifecycle verify-evidence <change-id>       # uses the configured key ring
+factory evidence verify <bundle> --public-key <path|->  # offline, no config
+```
+
+Approvals are different: there is no lifecycle approve/reject command at all.
+A human decision comes from the provider-verified forge review or Microsoft
+Teams card, and the console only displays the durable approval records.
+
+Evidence retention and export are also operator CLI actions, not console
+routes: `factory retention preview --kind change-evidence` lists bundles past
+the configured age, `factory retention apply --kind change-evidence
+--plan-digest <digest>` deletes exactly the previewed files, and export is a
+manual copy of the signed bundle and the files in its `attachments` list. An
+unverified bundle is shown as unverified with its error; the console never
+reports it as valid.
+
 The lifecycle is disabled by default. While `[lifecycle] enabled = false` the
 console still shows durable records (it must be able to explain what happened),
 but it states in the response and on the page that the lifecycle admits no new
@@ -365,7 +396,10 @@ WantedBy=default.target
 The console is host-side operator tooling. Its Go package builds and is vetted
 on the host; the SPA is built with Vite. API behaviour is exercised against the
 local artifact store and browser-checked with Playwright. Running the console is
-not a factory execution: it creates no sandbox and changes no run evidence.
+not a factory execution: it creates no sandbox and changes no run evidence. The
+lifecycle, deploy and evidence views are exercised against local durable
+records; that is not live forge, CI, Teams or deploy acceptance, and the
+branch's live staging acceptance remains outstanding.
 
 ## Production checklist
 

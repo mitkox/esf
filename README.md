@@ -3,12 +3,15 @@
 [![CI](https://github.com/mitkox/esf/actions/workflows/ci.yml/badge.svg)](https://github.com/mitkox/esf/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A self-hosted software factory that runs coding agents in isolated CubeSandbox
-microVMs, verifies their changes, and preserves the patch and execution evidence.
-Temporal coordinates the workflow and sandbox cleanup.
+A self-hosted, forge-native software factory. A work item becomes a durable
+change; the factory runs the coding agent in an isolated CubeSandbox microVM,
+verifies the change with deterministic gates, applies operator risk policy and
+provider-verified approval, merges, deploys and records the whole path in one
+signed evidence bundle. Temporal coordinates the workflows and sandbox cleanup.
 
 ```text
-Task → Temporal → CubeSandbox → coding agent → verification → patch + evidence
+Work item → change lifecycle → CubeSandbox → coding agent → verification
+          → approval → merge → deploy → signed evidence bundle
 ```
 
 ESF began as an independent fork of
@@ -28,9 +31,19 @@ factory is now the only product surface. See [upstream history](docs/upstream.md
 - Isolated execution in an existing CubeSandbox deployment.
 - Deterministic verification gates; agent success alone is not factory success.
 - Durable patches, logs, manifests, and verified cleanup outcomes.
+- Forge-native change lifecycle: CLI and schedule intake plus a signed-webhook
+  ingress boundary (the webhook needs a provider intake adapter; the CLI and
+  schedule channels use the operator source), operator risk policy,
+  provider-verified forge or Microsoft Teams approvals, a verified merge, a
+  receipted deploy and rollback path, and one portable, offline-verifiable
+  Ed25519-signed evidence bundle per terminal change.
+- Configurable, disabled-by-default delivery adapters: GitHub pull requests,
+  checks and merges, authenticated CI ingestion, durable status writeback, and
+  a generic HTTP deploy target.
 - Read-only enterprise console (`factory console`): overview dashboard, dispatch
   command composer, run evidence and patches, changes, review queue, security,
-  operations and redacted settings, with optional native TLS.
+  operations, lifecycle/deploy/evidence views and redacted settings, with
+  optional native TLS. All operator actions stay in the authenticated CLI.
 - Temporal TLS/mTLS, API-key authentication, and optional encrypted payloads.
 - Bounded execution, cancellation, and recovery after a lost create response.
 - Defense in depth at execution time: a measured egress boundary, a behavior
@@ -39,7 +52,11 @@ factory is now the only product surface. See [upstream history](docs/upstream.md
 
 This is actively developed software. Review the [validated behavior and
 operational requirements](docs/production-readiness.md) before deployment.
-ESF produces changes for review; it does not decide what ships.
+ESF decides whether its merge gate is satisfied and records why; the forge, CI
+system and deploy platform still execute. Merge, deploy, rollback and signed
+evidence are disabled by default and enabled deliberately by operator
+configuration. Production deploy enablement and promotion are follow-up work,
+and local conformance evidence is not production qualification.
 ESF 1.0.0-rc.4 is the current release candidate of 1.0.0: a production-oriented
 candidate, not a production qualification. It removes the Unreal harness, adds
 headless Prime Agent, exposes the Pi harness as `pi-durable`, and carries the
@@ -161,13 +178,14 @@ reverse-proxy examples, throttling and operator workflows.
 | [Factory overview](docs/FACTORY.md) | Workflow and components |
 | [Factory console](docs/console.md) | Read-only operator dashboard: screens, tokens, TLS and deployment |
 | [Operator guide](docs/operator-guide.md) | Harnesses, verification and troubleshooting |
+| [Lifecycle enablement](docs/operator-guide.md#change-lifecycle) | Change lifecycle, forge/CI/Teams/deploy/evidence configuration and operator actions |
 | [DSPy/Jev intake](docs/production-deployment.md#optional-dspyjev-intake-advisory) | Optional typed task advice and secure TypeSafe credential setup |
 | [DSPy brief lab](tools/brief_lab/README.md) | Offline, evidence-scored implementation brief experiments |
 | [Production deployment](docs/production-deployment.md) | Service setup, TLS, encryption and recovery |
 | [Readiness review](docs/production-readiness.md) | Validation and operational requirements |
-| [1.0.0-rc.4 release notes](docs/release-v1.0.0-rc.4.md) | Agent lineup, post-rc.3 fixes, validation, upgrade notes |
+| [1.0.0-rc.4 release notes](docs/release-v1.0.0-rc.4.md) | Agent lineup, post-rc.3 fixes, forge-native local evidence, validation and upgrade notes |
 | [Documentation index](docs/README.md) | All guides, harnesses and design records |
-| [Architecture decisions](docs/adr/) | Design rationale |
+| [Architecture decisions](docs/adr/) | Design rationale, including lifecycle (0010), forge connector (0011), risk/approval (0012) and signed evidence (0013) |
 
 ## Development
 
