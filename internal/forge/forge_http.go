@@ -235,17 +235,28 @@ func newBoundedClient(policy httpPolicy, secrets ...string) (*boundedClient, err
 // retry after a transport error, for requests that are idempotent by
 // construction (read, deterministic create, digest writeback, guarded merge).
 func (c *boundedClient) doJSON(ctx context.Context, method, endpoint string, header http.Header, in, out any, retryNetwork bool) error {
+	_, err := c.doJSONResponse(ctx, method, endpoint, header, in, out, retryNetwork, true)
+	return err
+}
+
+// doJSONResponse performs one JSON exchange and returns the response headers.
+//
+// retryServerErrors controls whether a 5xx response is retried. A request whose
+// external effect may already have happened (posting a comment) passes false:
+// the caller reconciles the effect by its deterministic marker before retrying.
+// A 429 is always retried because the provider did not accept the request.
+func (c *boundedClient) doJSONResponse(ctx context.Context, method, endpoint string, header http.Header, in, out any, retryNetwork, retryServerErrors bool) (http.Header, error) {
 	var payload []byte
 	if in != nil {
 		encoded, err := json.Marshal(in)
 		if err != nil {
-			return fmt.Errorf("forge: encode %s request: %w", method, err)
+			return nil, fmt.Errorf("forge: encode %s request: %w", method, err)
 		}
 		payload = encoded
 	}
 	parsed, err := url.Parse(endpoint)
 	if err != nil {
-		return fmt.Errorf("forge: invalid provider endpoint: %w", err)
+		return nil, fmt.Errorf("forge: invalid provider endpoint: %w", err)
 	}
 	path := parsed.Path
 	if path == "" {
@@ -257,7 +268,7 @@ func (c *boundedClient) doJSON(ctx context.Context, method, endpoint string, hea
 	for attempt := 1; attempt <= attempts; attempt++ {
 		request, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(payload))
 		if err != nil {
-			return fmt.Errorf("forge: build %s request: %w", method, err)
+			return nil, fmt.Errorf("forge: build %s request: %w", method, err)
 		}
 		request.Header.Set("Accept", "application/json")
 		if in != nil {
@@ -272,45 +283,47 @@ func (c *boundedClient) doJSON(ctx context.Context, method, endpoint string, hea
 		response, err := c.client.Do(request)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return fmt.Errorf("forge: %s %s: %w", method, path, ctxErr)
+				return nil, fmt.Errorf("forge: %s %s: %w", method, path, ctxErr)
 			}
 			lastErr = fmt.Errorf("forge: %s %s: transport error: %s", method, path, c.redactor.Redact(err.Error()))
 			if !retryNetwork || attempt == attempts {
-				return lastErr
+				return nil, lastErr
 			}
 			if err := sleepContext(ctx, c.backoff(attempt, 0)); err != nil {
-				return err
+				return nil, err
 			}
 			continue
 		}
+		responseHeader := response.Header.Clone()
 
 		body, readErr := readBoundedResponse(response, c.policy.maxResponseBytes)
 		if readErr != nil {
-			return fmt.Errorf("forge: %s %s: %w", method, path, readErr)
+			return responseHeader, fmt.Errorf("forge: %s %s: %w", method, path, readErr)
 		}
 
 		switch {
 		case response.StatusCode >= 200 && response.StatusCode < 300:
 			if out == nil || len(body) == 0 {
-				return nil
+				return responseHeader, nil
 			}
 			if err := json.Unmarshal(body, out); err != nil {
-				return fmt.Errorf("forge: %s %s: decode response: %w", method, path, err)
+				return responseHeader, fmt.Errorf("forge: %s %s: decode response: %w", method, path, err)
 			}
-			return nil
+			return responseHeader, nil
 		case response.StatusCode >= 300 && response.StatusCode < 400:
-			return fmt.Errorf("forge: %s %s: provider redirect refused (status %d)", method, path, response.StatusCode)
-		case retryableStatus(response.StatusCode) && attempt < attempts:
+			return responseHeader, fmt.Errorf("forge: %s %s: provider redirect refused (status %d)", method, path, response.StatusCode)
+		case retryableStatus(response.StatusCode) && attempt < attempts &&
+			(retryServerErrors || response.StatusCode == http.StatusTooManyRequests):
 			lastErr = &HTTPStatusError{
 				Method: method, Path: path, StatusCode: response.StatusCode,
 				Body: c.redactor.Redact(truncateText(string(body), maxErrorBodyBytes)),
 			}
 			if err := sleepContext(ctx, c.backoff(attempt, retryAfter(response.Header))); err != nil {
-				return err
+				return responseHeader, err
 			}
 			continue
 		default:
-			return &HTTPStatusError{
+			return responseHeader, &HTTPStatusError{
 				Method: method, Path: path, StatusCode: response.StatusCode,
 				Body: c.redactor.Redact(truncateText(string(body), maxErrorBodyBytes)),
 			}
@@ -319,7 +332,36 @@ func (c *boundedClient) doJSON(ctx context.Context, method, endpoint string, hea
 	if lastErr == nil {
 		lastErr = fmt.Errorf("forge: %s %s: request failed", method, path)
 	}
-	return lastErr
+	return nil, lastErr
+}
+
+// parseNextLink returns the URL of the rel="next" entry of an RFC 8288 Link
+// header, or "" when there is no next page. A malformed header is ignored: the
+// caller then treats the current page as the last one rather than following an
+// attacker-controlled or truncated link.
+func parseNextLink(header string) string {
+	for _, part := range strings.Split(header, ",") {
+		sections := strings.Split(part, ";")
+		if len(sections) < 2 {
+			continue
+		}
+		reference := strings.TrimSpace(sections[0])
+		if !strings.HasPrefix(reference, "<") || !strings.HasSuffix(reference, ">") {
+			continue
+		}
+		for _, attribute := range sections[1:] {
+			keyValue := strings.SplitN(attribute, "=", 2)
+			if len(keyValue) != 2 || !strings.EqualFold(strings.TrimSpace(keyValue[0]), "rel") {
+				continue
+			}
+			for _, rel := range strings.Fields(strings.Trim(strings.TrimSpace(keyValue[1]), `"`)) {
+				if rel == "next" {
+					return strings.TrimSuffix(strings.TrimPrefix(reference, "<"), ">")
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func retryableStatus(status int) bool {

@@ -44,6 +44,7 @@ type testPull struct {
 	BaseBranch  string
 	HeadSHA     string
 	Merged      bool
+	MergedBy    string
 	MergeCommit string
 	MergedAt    time.Time
 }
@@ -92,23 +93,34 @@ type fakeGitHub struct {
 	permissions map[string]testPermission
 	counts      map[string]int
 	failModes   map[string][]int
-	failBody    string
-	redirects   map[string]string
-	mergeCommit string
+	// failAfterStore replies with a failure after recording the write, which
+	// models a provider that created the resource but lost the response.
+	failAfterStore map[string][]int
+	failBody       string
+	redirects      map[string]string
+	mergeCommit    string
+	// reviewPageSize and commentPageSize force pagination in tests regardless
+	// of the requested per_page.
+	reviewPageSize  int
+	commentPageSize int
+	// nextLinkOverride forges the Link header so a test can prove a
+	// cross-origin continuation is refused.
+	nextLinkOverride string
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
 	t.Helper()
 	f := &fakeGitHub{
-		t:           t,
-		token:       testGitHubToken,
-		refs:        map[string]string{},
-		reviews:     map[int][]testReview{},
-		permissions: map[string]testPermission{},
-		counts:      map[string]int{},
-		failModes:   map[string][]int{},
-		redirects:   map[string]string{},
-		mergeCommit: testMerge,
+		t:              t,
+		token:          testGitHubToken,
+		refs:           map[string]string{},
+		reviews:        map[int][]testReview{},
+		permissions:    map[string]testPermission{},
+		counts:         map[string]int{},
+		failModes:      map[string][]int{},
+		failAfterStore: map[string][]int{},
+		redirects:      map[string]string{},
+		mergeCommit:    testMerge,
 	}
 	f.server = httptest.NewServer(f)
 	t.Cleanup(f.server.Close)
@@ -146,6 +158,10 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(codes[0])
 		_, _ = io.WriteString(w, body)
+		return
+	}
+	if r.URL.Path == "/graphql" {
+		f.handleGraphQL(w, r)
 		return
 	}
 
@@ -240,8 +256,10 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(path, "/reviews") && r.Method == http.MethodGet:
 			number, _ := strconv.Atoi(strings.TrimSuffix(path, "/reviews"))
+			reviews := f.reviews[number]
+			start, end, size := f.pageWindow(len(reviews), f.reviewPageSize, r)
 			out := []map[string]any{}
-			for _, review := range f.reviews[number] {
+			for _, review := range reviews[start:end] {
 				out = append(out, map[string]any{
 					"id": review.ID,
 					"user": map[string]any{
@@ -252,6 +270,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"submitted_at": review.SubmittedAt.UTC().Format(time.RFC3339),
 				})
 			}
+			f.writeNextLink(w, r, end, len(reviews), size)
 			writeTestJSON(w, http.StatusOK, out)
 		case strings.HasSuffix(path, "/merge") && r.Method == http.MethodPut:
 			number, _ := strconv.Atoi(strings.TrimSuffix(path, "/merge"))
@@ -273,6 +292,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			pull.Merged = true
+			pull.MergedBy = "esf-ci"
 			pull.MergeCommit = f.mergeCommit
 			pull.State = "closed"
 			pull.MergedAt = time.Now().UTC()
@@ -341,20 +361,44 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"user":       map[string]any{"login": permission.Login, "type": permission.AccountType},
 		})
 
-	case strings.HasPrefix(tail, "issues/") && strings.HasSuffix(tail, "/comments") && r.Method == http.MethodPost:
+	case strings.HasPrefix(tail, "issues/") && strings.HasSuffix(tail, "/comments"):
 		number, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(tail, "issues/"), "/comments"))
-		var body struct {
-			Body string `json:"body"`
+		switch r.Method {
+		case http.MethodGet:
+			start, end, size := f.pageWindow(len(f.commentsFor(number)), f.commentPageSize, r)
+			matching := f.commentsFor(number)
+			out := []map[string]any{}
+			for index, comment := range matching[start:end] {
+				out = append(out, map[string]any{
+					"id": start + index + 1, "body": comment.Body,
+					"html_url": fmt.Sprintf("%s/%s/pull/%d#issuecomment-%d", f.server.URL, repository, number, start+index+1),
+				})
+			}
+			f.writeNextLink(w, r, end, len(matching), size)
+			writeTestJSON(w, http.StatusOK, out)
+		case http.MethodPost:
+			var body struct {
+				Body string `json:"body"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeTestJSON(w, http.StatusBadRequest, map[string]any{"message": "bad request"})
+				return
+			}
+			f.comments = append(f.comments, testComment{Number: number, Body: body.Body})
+			if codes := f.failAfterStore[key]; len(codes) > 0 {
+				f.failAfterStore[key] = codes[1:]
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(codes[0])
+				_, _ = io.WriteString(w, `{"message":"server error after write"}`)
+				return
+			}
+			writeTestJSON(w, http.StatusCreated, map[string]any{
+				"id": len(f.comments), "body": body.Body,
+				"html_url": fmt.Sprintf("%s/%s/pull/%d#issuecomment-%d", f.server.URL, repository, number, len(f.comments)),
+			})
+		default:
+			writeTestJSON(w, http.StatusMethodNotAllowed, map[string]any{"message": "Method Not Allowed"})
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeTestJSON(w, http.StatusBadRequest, map[string]any{"message": "bad request"})
-			return
-		}
-		f.comments = append(f.comments, testComment{Number: number, Body: body.Body})
-		writeTestJSON(w, http.StatusCreated, map[string]any{
-			"id": len(f.comments), "body": body.Body,
-			"html_url": fmt.Sprintf("%s/%s/pull/%d#issuecomment-%d", f.server.URL, repository, number, len(f.comments)),
-		})
 
 	default:
 		writeTestJSON(w, http.StatusNotFound, map[string]any{"message": "Not Found"})
@@ -364,6 +408,7 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (f *fakeGitHub) pullJSON(pull *testPull) map[string]any {
 	out := map[string]any{
 		"number":   pull.Number,
+		"node_id":  testPullNodeID(pull.Number),
 		"title":    pull.Title,
 		"body":     pull.Body,
 		"state":    pull.State,
@@ -379,7 +424,107 @@ func (f *fakeGitHub) pullJSON(pull *testPull) map[string]any {
 	if !pull.MergedAt.IsZero() {
 		out["merged_at"] = pull.MergedAt.UTC().Format(time.RFC3339)
 	}
+	if pull.MergedBy != "" {
+		out["merged_by"] = map[string]any{"login": pull.MergedBy}
+	}
 	return out
+}
+
+// testPullNodeID is the provider node id the fake reports for one pull request.
+func testPullNodeID(number int) string { return "PR_node_" + strconv.Itoa(number) }
+
+// commentsFor returns the comments recorded for one pull request.
+func (f *fakeGitHub) commentsFor(number int) []testComment {
+	out := make([]testComment, 0, len(f.comments))
+	for _, comment := range f.comments {
+		if comment.Number == number {
+			out = append(out, comment)
+		}
+	}
+	return out
+}
+
+// pageWindow resolves one list page. A forced page size overrides per_page so a
+// test can prove pagination without 100+ records.
+func (f *fakeGitHub) pageWindow(total, forced int, r *http.Request) (int, int, int) {
+	size := forced
+	if size <= 0 {
+		size = 100
+		if raw := r.URL.Query().Get("per_page"); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+				size = parsed
+			}
+		}
+	}
+	page := 1
+	if raw := r.URL.Query().Get("page"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			page = parsed
+		}
+	}
+	start := (page - 1) * size
+	if start > total {
+		start = total
+	}
+	end := start + size
+	if end > total {
+		end = total
+	}
+	return start, end, size
+}
+
+// writeNextLink advertises the next page when one exists.
+func (f *fakeGitHub) writeNextLink(w http.ResponseWriter, r *http.Request, end, total, size int) {
+	if f.nextLinkOverride != "" {
+		w.Header().Set("Link", "<"+f.nextLinkOverride+`>; rel="next"`)
+		return
+	}
+	if end >= total {
+		return
+	}
+	page := 1
+	if raw := r.URL.Query().Get("page"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			page = parsed
+		}
+	}
+	next := fmt.Sprintf("%s%s?page=%d&per_page=%d", f.server.URL, r.URL.Path, page+1, size)
+	w.Header().Set("Link", "<"+next+`>; rel="next"`)
+}
+
+// handleGraphQL serves the draft-promotion mutation the adapter uses.
+func (f *fakeGitHub) handleGraphQL(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeTestJSON(w, http.StatusMethodNotAllowed, map[string]any{"message": "Method Not Allowed"})
+		return
+	}
+	var body struct {
+		Query     string            `json:"query"`
+		Variables map[string]string `json:"variables"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeTestJSON(w, http.StatusBadRequest, map[string]any{"message": "bad request"})
+		return
+	}
+	nodeID := body.Variables["id"]
+	for _, pull := range f.pulls {
+		if testPullNodeID(pull.Number) != nodeID {
+			continue
+		}
+		pull.Draft = false
+		writeTestJSON(w, http.StatusOK, map[string]any{
+			"data": map[string]any{
+				"markPullRequestReadyForReview": map[string]any{
+					"pullRequest": map[string]any{"id": nodeID, "isDraft": false},
+				},
+			},
+		})
+		return
+	}
+	writeTestJSON(w, http.StatusOK, map[string]any{
+		"data":   nil,
+		"errors": []map[string]string{{"message": "Could not resolve to a node"}},
+	})
 }
 
 func (f *fakeGitHub) pullByNumber(number int) *testPull {
@@ -395,6 +540,23 @@ func (f *fakeGitHub) setFail(method, path string, codes ...int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failModes[method+" "+path] = codes
+}
+
+// setFailAfterStore makes a write record its effect and still reply with a
+// failure, representing a lost or ambiguous provider response.
+func (f *fakeGitHub) setFailAfterStore(method, path string, codes ...int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failAfterStore[method+" "+path] = codes
+}
+
+// mutatePull edits one recorded pull request under the fake's lock.
+func (f *fakeGitHub) mutatePull(number int, mutate func(*testPull)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if pull := f.pullByNumber(number); pull != nil {
+		mutate(pull)
+	}
 }
 
 func (f *fakeGitHub) setFailBody(body string) {
@@ -437,6 +599,7 @@ func newTestGitHubAdapter(t *testing.T, f *fakeGitHub) *GitHub {
 	cfg := DefaultGitHubConfig()
 	cfg.Enabled = true
 	cfg.APIBaseURL = f.server.URL
+	cfg.GraphQLURL = f.server.URL + "/graphql"
 	cfg.TokenFile = tokenPath
 	cfg.RequestTimeout = tomlx.FromStd(2 * time.Second)
 	cfg.RetryBaseBackoff = tomlx.FromStd(time.Millisecond)
@@ -488,6 +651,24 @@ func TestGitHubConfigValidation(t *testing.T) {
 			c.APIBaseURL = "http://127.0.0.1:9999"
 			c.TokenFile = tokenPath
 		}},
+		{name: "explicit graphql loopback allowed", mutate: func(c *GitHubConfig) {
+			c.Enabled = true
+			c.APIBaseURL = "https://api.github.com"
+			c.GraphQLURL = "http://127.0.0.1:9999/graphql"
+			c.TokenFile = tokenPath
+		}},
+		{name: "remote plaintext graphql refused", mutate: func(c *GitHubConfig) {
+			c.Enabled = true
+			c.APIBaseURL = "https://api.github.com"
+			c.GraphQLURL = "http://ghe.example.com/graphql"
+			c.TokenFile = tokenPath
+		}, wantErr: true},
+		{name: "relative graphql refused", mutate: func(c *GitHubConfig) {
+			c.Enabled = true
+			c.APIBaseURL = "https://api.github.com"
+			c.GraphQLURL = "graphql"
+			c.TokenFile = tokenPath
+		}, wantErr: true},
 		{name: "remote plaintext refused", mutate: func(c *GitHubConfig) {
 			c.Enabled = true
 			c.APIBaseURL = "http://api.example.com"
@@ -618,6 +799,7 @@ func TestGitHubWritebackAddsFinalBundleDigest(t *testing.T) {
 	f := newFakeGitHub(t)
 	adapter := newTestGitHubAdapter(t, f)
 	pub := testPullRequestPublication()
+	pub.Draft = false
 	pull, err := adapter.PublishPullRequest(context.Background(), pub)
 	if err != nil {
 		t.Fatalf("PublishPullRequest: %v", err)
@@ -927,6 +1109,7 @@ func TestGitHubMergeReturnsVerifiedReceipt(t *testing.T) {
 	f := newFakeGitHub(t)
 	adapter := newTestGitHubAdapter(t, f)
 	pub := testPullRequestPublication()
+	pub.Draft = false
 	pull, err := adapter.PublishPullRequest(context.Background(), pub)
 	if err != nil {
 		t.Fatalf("PublishPullRequest: %v", err)
@@ -974,6 +1157,7 @@ func TestGitHubMergeRejectsMovedHead(t *testing.T) {
 	f := newFakeGitHub(t)
 	adapter := newTestGitHubAdapter(t, f)
 	pub := testPullRequestPublication()
+	pub.Draft = false
 	pull, err := adapter.PublishPullRequest(context.Background(), pub)
 	if err != nil {
 		t.Fatalf("PublishPullRequest: %v", err)
@@ -1062,6 +1246,7 @@ func TestMergeRequestSignatureAndReceiptValidation(t *testing.T) {
 		{"missing merge commit", func(r *MergeReceipt) { r.MergeCommit = "" }, ErrMergeReceiptMismatch},
 		{"missing timestamp", func(r *MergeReceipt) { r.MergedAt = time.Time{} }, ErrMergeReceiptMismatch},
 		{"artifact digest", func(r *MergeReceipt) { r.ArtifactDigest = testDigest3 }, ErrMergeReceiptMismatch},
+		{"nested pull request provider", func(r *MergeReceipt) { r.PullRequest.Provider = "gitlab" }, ErrMergeReceiptMismatch},
 		{"unverified", func(r *MergeReceipt) { r.Verified = false }, ErrMergeReceiptUnverified},
 		{"missing verification", func(r *MergeReceipt) { r.Verification = "" }, ErrMergeReceiptUnverified},
 	}
@@ -1074,6 +1259,29 @@ func TestMergeRequestSignatureAndReceiptValidation(t *testing.T) {
 				t.Fatalf("ValidateMergeReceipt error = %v, want %v", err, tc.want)
 			}
 		})
+	}
+
+	// L6: the dispatch timestamp must be fresh relative to the observed merge,
+	// not merely present.
+	stale := request
+	stale.IssuedAt = receipt.MergedAt.Add(-2 * maxMergeRequestAge)
+	if err := ValidateMergeReceipt(stale, receipt); !errors.Is(err, ErrMergeReceiptMismatch) {
+		t.Fatalf("ValidateMergeReceipt(stale request) error = %v, want ErrMergeReceiptMismatch", err)
+	}
+	future := request
+	future.IssuedAt = receipt.MergedAt.Add(2 * maxMergeRequestSkew)
+	if err := ValidateMergeReceipt(future, receipt); !errors.Is(err, ErrMergeReceiptMismatch) {
+		t.Fatalf("ValidateMergeReceipt(future request) error = %v, want ErrMergeReceiptMismatch", err)
+	}
+	missingNested := receipt
+	missingNested.PullRequest.Provider = ""
+	if err := ValidateMergeReceipt(request, missingNested); !errors.Is(err, ErrMergeReceiptMismatch) {
+		t.Fatalf("ValidateMergeReceipt(missing nested provider) error = %v, want ErrMergeReceiptMismatch", err)
+	}
+	missingRequestProvider := request
+	missingRequestProvider.PullRequest.Provider = ""
+	if err := ValidateMergeReceipt(missingRequestProvider, receipt); !errors.Is(err, ErrMergeReceiptMismatch) {
+		t.Fatalf("ValidateMergeReceipt(missing request provider) error = %v, want ErrMergeReceiptMismatch", err)
 	}
 }
 
@@ -1172,5 +1380,397 @@ func TestGitHubBranchPublicationNeverMovesAPublishedBranch(t *testing.T) {
 	_, _, refs, _ := f.snapshot()
 	if got := refs["refs/heads/"+branch.Name]; got != testHeadA {
 		t.Fatalf("published branch moved to %q, want %q", got, testHeadA)
+	}
+}
+
+// testMergeRequestFor builds the merge dispatch U7 would send for one published
+// pull request.
+func testMergeRequestFor(operationID string, pull PullRequest) MergeRequest {
+	return MergeRequest{
+		ChangeID:       "change-1",
+		ArtifactDigest: testDigest1,
+		ApprovedHead:   pull.HeadSHA,
+		PolicyDigest:   testDigest2,
+		OperationID:    operationID,
+		PullRequest: PullRequestIdentity{
+			Provider: ProviderGitHub, Repository: pull.Repository, Number: pull.Number,
+			Branch: pull.Branch, BaseBranch: pull.BaseBranch, HeadSHA: pull.HeadSHA,
+		},
+		MergeMethod: "merge",
+		IssuedAt:    time.Now().UTC(),
+	}
+}
+
+// H1: a draft publication can be promoted by a retried non-draft publication,
+// and the promoted pull request can be merged. This is the create-draft ->
+// ready -> merge path a lifecycle needs.
+func TestGitHubPublicationPromotesDraftThenMerges(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	if !adapter.Capabilities().ReadyForReview {
+		t.Fatal("Capabilities().ReadyForReview = false, want the GitHub adapter to support promotion")
+	}
+	draft := testPullRequestPublication()
+	published, err := adapter.PublishPullRequest(context.Background(), draft)
+	if err != nil {
+		t.Fatalf("PublishPullRequest(draft): %v", err)
+	}
+	if !published.Draft {
+		t.Fatalf("published.Draft = false, want the requested draft")
+	}
+
+	ready := draft
+	ready.Draft = false
+	promoted, err := adapter.PublishPullRequest(context.Background(), ready)
+	if err != nil {
+		t.Fatalf("PublishPullRequest(non-draft retry): %v", err)
+	}
+	if promoted.Draft {
+		t.Fatalf("promoted.Draft = true, a retried non-draft publication left a draft")
+	}
+	if promoted.Number != published.Number || !promoted.Existing {
+		t.Fatalf("promoted = %+v, want the same existing pull request", promoted)
+	}
+	if got := f.count(http.MethodPost, "/graphql"); got != 1 {
+		t.Fatalf("GraphQL promotion calls = %d, want 1", got)
+	}
+
+	again, err := adapter.ReadyForReview(context.Background(), ReadyForReviewRequest{
+		Repository: "acme/app", PullRequestNumber: promoted.Number,
+	})
+	if err != nil {
+		t.Fatalf("ReadyForReview(already ready): %v", err)
+	}
+	if got := f.count(http.MethodPost, "/graphql"); again.Draft || got != 1 {
+		t.Fatalf("repeated ReadyForReview drafted=%t calls=%d, want idempotent", again.Draft, f.count(http.MethodPost, "/graphql"))
+	}
+
+	request := testMergeRequestFor("merge-op-h1", promoted)
+	receipt, err := adapter.Merge(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Merge after promotion: %v", err)
+	}
+	if !receipt.Verified || receipt.MergedBy != "esf-ci" {
+		t.Fatalf("receipt = %+v, want a verified lifecycle merge", receipt)
+	}
+	if receipt.PreExisting {
+		t.Fatalf("receipt.PreExisting = true, want this dispatch to be the merge")
+	}
+}
+
+// H1: a draft pull request cannot be merged until it is promoted.
+func TestGitHubMergeRefusesDraftPullRequest(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	published, err := adapter.PublishPullRequest(context.Background(), testPullRequestPublication())
+	if err != nil {
+		t.Fatalf("PublishPullRequest: %v", err)
+	}
+	request := testMergeRequestFor("merge-op-draft", published)
+	if _, err := adapter.Merge(context.Background(), request); !errors.Is(err, ErrPullRequestDraft) {
+		t.Fatalf("Merge(draft) error = %v, want ErrPullRequestDraft", err)
+	}
+	if got := f.count(http.MethodPut, fmt.Sprintf("/repos/acme/app/pulls/%d/merge", published.Number)); got != 0 {
+		t.Fatalf("PUT merge count = %d, want 0 for a draft", got)
+	}
+}
+
+// H2: reviews are read across Link pages and an approval superseded by a newer
+// changes-requested review is no longer Verified, even when the newer review is
+// on a later page.
+func TestGitHubReadReviewsPaginatesAndCollapsesSupersededApproval(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	f.mu.Lock()
+	f.reviewPageSize = 1
+	f.reviews[12] = []testReview{
+		{ID: 1, Login: "alice", AccountType: "User", State: "APPROVED", CommitID: testHeadA, SubmittedAt: base},
+		{ID: 2, Login: "alice", AccountType: "User", State: "CHANGES_REQUESTED", CommitID: testHeadA, SubmittedAt: base.Add(time.Minute)},
+	}
+	f.permissions["alice"] = testPermission{Login: "alice", AccountType: "User", Permission: "write"}
+	f.mu.Unlock()
+
+	reviews, err := adapter.ReadReviews(context.Background(), ReviewQuery{
+		Repository: "acme/app", PullRequestNumber: 12, ExpectedHead: testHeadA,
+	})
+	if err != nil {
+		t.Fatalf("ReadReviews: %v", err)
+	}
+	if len(reviews) != 2 {
+		t.Fatalf("len(reviews) = %d, want both pages", len(reviews))
+	}
+	byID := map[string]Review{}
+	for _, review := range reviews {
+		byID[review.ReviewID] = review
+	}
+	approval := byID["1"]
+	if approval.Verified || !approval.Superseded || !strings.Contains(approval.UnverifiedReason, "superseded") {
+		t.Fatalf("superseded approval = %+v, want unverified and marked superseded", approval)
+	}
+	rejection := byID["2"]
+	if !rejection.Verified || rejection.Superseded || rejection.Decision != ReviewReject {
+		t.Fatalf("newer rejection = %+v, want the verified latest decision", rejection)
+	}
+	if got := f.count(http.MethodGet, "/repos/acme/app/pulls/12/reviews"); got != 2 {
+		t.Fatalf("review page reads = %d, want 2", got)
+	}
+}
+
+// H2: a same-page approve-then-request-changes pair also supersedes the earlier
+// approval.
+func TestGitHubReadReviewsCollapsesSamePageSupersededApproval(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	f.mu.Lock()
+	f.reviews[13] = []testReview{
+		{ID: 10, Login: "bob", AccountType: "User", State: "APPROVED", CommitID: testHeadA, SubmittedAt: base},
+		{ID: 11, Login: "bob", AccountType: "User", State: "CHANGES_REQUESTED", CommitID: testHeadA, SubmittedAt: base.Add(time.Minute)},
+	}
+	f.permissions["bob"] = testPermission{Login: "bob", AccountType: "User", Permission: "admin"}
+	f.mu.Unlock()
+
+	reviews, err := adapter.ReadReviews(context.Background(), ReviewQuery{
+		Repository: "acme/app", PullRequestNumber: 13, ExpectedHead: testHeadA,
+	})
+	if err != nil {
+		t.Fatalf("ReadReviews: %v", err)
+	}
+	if len(reviews) != 2 {
+		t.Fatalf("len(reviews) = %d, want 2", len(reviews))
+	}
+	for _, review := range reviews {
+		switch review.ReviewID {
+		case "10":
+			if review.Verified || !review.Superseded {
+				t.Fatalf("approval = %+v, want superseded and unverified", review)
+			}
+		case "11":
+			if !review.Verified || review.Superseded {
+				t.Fatalf("changes-requested = %+v, want the verified latest decision", review)
+			}
+		default:
+			t.Fatalf("unexpected review id %q", review.ReviewID)
+		}
+	}
+}
+
+// H2: a review list that is still paginated at the bounded cap is refused
+// rather than silently truncated.
+func TestGitHubReadReviewsRefusesUnboundedPagination(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	adapter.pageCap = 2
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	f.mu.Lock()
+	f.reviewPageSize = 1
+	f.reviews[14] = []testReview{
+		{ID: 20, Login: "alice", AccountType: "User", State: "APPROVED", CommitID: testHeadA, SubmittedAt: base},
+		{ID: 21, Login: "alice", AccountType: "User", State: "COMMENTED", CommitID: testHeadA, SubmittedAt: base.Add(time.Minute)},
+		{ID: 22, Login: "alice", AccountType: "User", State: "COMMENTED", CommitID: testHeadA, SubmittedAt: base.Add(2 * time.Minute)},
+	}
+	f.permissions["alice"] = testPermission{Login: "alice", AccountType: "User", Permission: "write"}
+	f.mu.Unlock()
+
+	_, err := adapter.ReadReviews(context.Background(), ReviewQuery{
+		Repository: "acme/app", PullRequestNumber: 14, ExpectedHead: testHeadA,
+	})
+	if !errors.Is(err, ErrPaginationLimit) {
+		t.Fatalf("ReadReviews error = %v, want ErrPaginationLimit", err)
+	}
+}
+
+// H2: a continuation link must not replay the provider credential to another
+// host.
+func TestGitHubReadReviewsRefusesCrossOriginPagination(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	f.mu.Lock()
+	f.nextLinkOverride = "https://evil.example/reviews?page=2"
+	f.reviews[15] = []testReview{
+		{ID: 30, Login: "alice", AccountType: "User", State: "APPROVED", CommitID: testHeadA, SubmittedAt: base},
+	}
+	f.permissions["alice"] = testPermission{Login: "alice", AccountType: "User", Permission: "write"}
+	f.mu.Unlock()
+
+	_, err := adapter.ReadReviews(context.Background(), ReviewQuery{
+		Repository: "acme/app", PullRequestNumber: 15, ExpectedHead: testHeadA,
+	})
+	if !errors.Is(err, ErrPaginationUnsafe) {
+		t.Fatalf("ReadReviews error = %v, want ErrPaginationUnsafe", err)
+	}
+}
+
+// M1: a repeated identical comment publication reconciles the marked comment
+// instead of posting a duplicate.
+func TestGitHubCommentPublicationIsIdempotent(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	publication := CommentPublication{Repository: "acme/app", PullRequestNumber: 7, Body: "ESF evidence published."}
+
+	first, err := adapter.PublishComment(context.Background(), publication)
+	if err != nil {
+		t.Fatalf("first PublishComment: %v", err)
+	}
+	if first.Existing {
+		t.Fatalf("first comment Existing = true, want a new comment")
+	}
+	second, err := adapter.PublishComment(context.Background(), publication)
+	if err != nil {
+		t.Fatalf("retried PublishComment: %v", err)
+	}
+	if !second.Existing || second.ID != first.ID || second.Body != "ESF evidence published." {
+		t.Fatalf("retried comment = %+v, want the first comment converged", second)
+	}
+	_, comments, _, _ := f.snapshot()
+	if len(comments) != 1 {
+		t.Fatalf("provider comments = %d, want 1 (no duplicate)", len(comments))
+	}
+	if got := f.count(http.MethodPost, "/repos/acme/app/issues/7/comments"); got != 1 {
+		t.Fatalf("comment POST count = %d, want 1", got)
+	}
+}
+
+// M1: reconciliation follows comment pagination, so a marker on a later page is
+// found instead of posting a duplicate.
+func TestGitHubCommentReconciliationFollowsPagination(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	f.mu.Lock()
+	f.commentPageSize = 1
+	f.comments = append(f.comments, testComment{Number: 7, Body: "unrelated earlier comment"})
+	f.mu.Unlock()
+	publication := CommentPublication{Repository: "acme/app", PullRequestNumber: 7, Body: "ESF evidence published."}
+	if _, err := adapter.PublishComment(context.Background(), publication); err != nil {
+		t.Fatalf("first PublishComment: %v", err)
+	}
+	second, err := adapter.PublishComment(context.Background(), publication)
+	if err != nil {
+		t.Fatalf("retried PublishComment: %v", err)
+	}
+	if !second.Existing {
+		t.Fatalf("retried comment = %+v, want the paged comment reconciled", second)
+	}
+	if got := f.count(http.MethodPost, "/repos/acme/app/issues/7/comments"); got != 1 {
+		t.Fatalf("comment POST count = %d, want 1", got)
+	}
+}
+
+// M1: an ambiguous 5xx that created the comment is reconciled, not blindly
+// retried into a duplicate.
+func TestGitHubCommentReconcilesAmbiguousProviderResponse(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	path := "/repos/acme/app/issues/7/comments"
+	f.setFailAfterStore(http.MethodPost, path, http.StatusInternalServerError)
+	comment, err := adapter.PublishComment(context.Background(), CommentPublication{
+		Repository: "acme/app", PullRequestNumber: 7, Body: "ESF evidence published.",
+	})
+	if err != nil {
+		t.Fatalf("PublishComment after ambiguous 5xx: %v", err)
+	}
+	if !comment.Existing {
+		t.Fatalf("comment = %+v, want the created comment reconciled", comment)
+	}
+	_, comments, _, _ := f.snapshot()
+	if len(comments) != 1 {
+		t.Fatalf("provider comments = %d, want 1 (no blind retry duplicate)", len(comments))
+	}
+	if got := f.count(http.MethodPost, path); got != 1 {
+		t.Fatalf("comment POST attempts = %d, want 1 (5xx not blindly retried)", got)
+	}
+}
+
+// M4: a direct external merge is reported as pre-existing with the provider's
+// merging account, so U7 can distinguish it from its own dispatch.
+func TestGitHubMergeReportsPreExistingExternalMerge(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	pub := testPullRequestPublication()
+	pub.Draft = false
+	published, err := adapter.PublishPullRequest(context.Background(), pub)
+	if err != nil {
+		t.Fatalf("PublishPullRequest: %v", err)
+	}
+	f.mutatePull(published.Number, func(pull *testPull) {
+		pull.Merged = true
+		pull.State = "closed"
+		pull.MergeCommit = testMerge
+		pull.MergedBy = "external-human"
+		pull.MergedAt = time.Now().UTC().Add(-time.Minute)
+	})
+	request := testMergeRequestFor("merge-op-m4", published)
+	receipt, err := adapter.Merge(context.Background(), request)
+	if err != nil {
+		t.Fatalf("Merge(pre-existing): %v", err)
+	}
+	if !receipt.PreExisting || receipt.MergedBy != "external-human" {
+		t.Fatalf("receipt = %+v, want PreExisting with the external merger", receipt)
+	}
+	if !receipt.Verified {
+		t.Fatalf("receipt.Verified = false, want provider-observed evidence")
+	}
+	if got := f.count(http.MethodPut, fmt.Sprintf("/repos/acme/app/pulls/%d/merge", published.Number)); got != 0 {
+		t.Fatalf("PUT merge count = %d, want 0 for a pre-existing merge", got)
+	}
+}
+
+// L1: a writeback whose change does not match the pull request's evidence block
+// is refused.
+func TestGitHubWritebackRefusesAnotherChange(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	published, err := adapter.PublishPullRequest(context.Background(), testPullRequestPublication())
+	if err != nil {
+		t.Fatalf("PublishPullRequest: %v", err)
+	}
+	_, err = adapter.WritebackEvidence(context.Background(), EvidenceWriteback{
+		Repository: "acme/app", PullRequestNumber: published.Number,
+		ChangeID: "change-2", BundleDigest: testDigest3,
+	})
+	if !errors.Is(err, ErrEvidenceChangeMismatch) {
+		t.Fatalf("WritebackEvidence(other change) error = %v, want ErrEvidenceChangeMismatch", err)
+	}
+	if got := f.count(http.MethodPatch, fmt.Sprintf("/repos/acme/app/pulls/%d", published.Number)); got != 0 {
+		t.Fatalf("PATCH count = %d, want 0 for a refused writeback", got)
+	}
+}
+
+// L7: an existing closed or merged pull request is a publication failure, not a
+// converged success.
+func TestGitHubPublicationRefusesClosedOrMergedPullRequest(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*testPull)
+	}{
+		{"closed", func(pull *testPull) { pull.State = "closed" }},
+		{"merged", func(pull *testPull) {
+			pull.State = "closed"
+			pull.Merged = true
+			pull.MergeCommit = testMerge
+			pull.MergedAt = time.Now().UTC()
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeGitHub(t)
+			adapter := newTestGitHubAdapter(t, f)
+			pub := testPullRequestPublication()
+			published, err := adapter.PublishPullRequest(context.Background(), pub)
+			if err != nil {
+				t.Fatalf("PublishPullRequest: %v", err)
+			}
+			f.mutatePull(published.Number, tc.mutate)
+			ready := pub
+			ready.Draft = false
+			if _, err := adapter.PublishPullRequest(context.Background(), ready); !errors.Is(err, ErrPullRequestNotOpen) {
+				t.Fatalf("retried publication error = %v, want ErrPullRequestNotOpen", err)
+			}
+			if got := f.count(http.MethodPost, "/graphql"); got != 0 {
+				t.Fatalf("GraphQL calls = %d, want 0 for a dead pull request", got)
+			}
+		})
 	}
 }

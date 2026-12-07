@@ -17,9 +17,13 @@
 // forge-native lifecycle: capability-declaring Forge, CI and MergeExecutor
 // adapters, the GitHub reference forge adapter, authenticated CI result
 // ingestion, the signed merge-executor transport and a durable status-writeback
-// outbox. A delivery adapter publishes and reads provider facts only; approval
-// authority, merge gating and factory truth stay in internal/factory, which
-// imports this package.
+// outbox. The Forge capability set covers branch, pull-request, ready-for-review,
+// status, comment, review-read, permission-read, evidence-writeback and merge
+// operations. Review reads expose every provider fact and collapse a
+// superseded decision per actor, so an approval a later review replaced is
+// never reported Verified. A delivery adapter publishes and reads provider
+// facts only; approval authority, merge gating and factory truth stay in
+// internal/factory, which imports this package.
 package forge
 
 import (

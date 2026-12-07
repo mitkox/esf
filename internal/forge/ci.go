@@ -7,7 +7,9 @@ package forge
 // the reporting actor. A result is keyed by provider, run, commit and check
 // context: a replay of the same key converges, a different result for the same
 // key is refused rather than overwriting evidence, and a result for any revision
-// other than the expected pull-request head is stale.
+// other than the expected pull-request head is stale. The record path is claimed
+// with an atomic exclusive create, so concurrent conflicting deliveries cannot
+// both pass a read-then-write check and overwrite each other.
 
 import (
 	"context"
@@ -407,24 +409,72 @@ func (c *CIIngester) Ingest(ctx context.Context, expected CIExpectation, signed 
 	record := CIResultRecord{Result: result, IngestedAt: c.now(), ResultDigest: digest}
 	path := filepath.Join(c.dir, key.recordName())
 
-	if existing, readErr := c.readRecord(path); readErr == nil {
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		return CIResultRecord{}, fmt.Errorf("forge: ci: encode record: %w", err)
+	}
+	created, err := storeCIRecordExclusively(path, encoded)
+	if err != nil {
+		return CIResultRecord{}, fmt.Errorf("forge: ci: store result: %w", err)
+	}
+	if !created {
+		existing, readErr := c.readRecord(path)
+		if readErr != nil {
+			return CIResultRecord{}, readErr
+		}
 		if existing.ResultDigest == digest {
 			existing.Duplicate = true
 			return existing, nil
 		}
 		return CIResultRecord{}, fmt.Errorf("%w: a different result is already stored for run %q on %s (%q)", ErrCIConflict, result.RunID, result.Commit, result.CheckContext)
-	} else if !errors.Is(readErr, ErrCIResultNotFound) {
-		return CIResultRecord{}, readErr
-	}
-
-	encoded, err := json.Marshal(record)
-	if err != nil {
-		return CIResultRecord{}, fmt.Errorf("forge: ci: encode record: %w", err)
-	}
-	if err := writeAtomic(path, encoded); err != nil {
-		return CIResultRecord{}, fmt.Errorf("forge: ci: store result: %w", err)
 	}
 	return record, nil
+}
+
+// storeCIRecordExclusively claims one record path atomically.
+//
+// It writes a complete, synced temporary file and hard-links it into place:
+// link() fails with os.ErrExist when another delivery claimed the key, so
+// exactly one conflicting result wins and no reader can observe a partial
+// record. On a filesystem that refuses hard links the fallback is an exclusive
+// create of the final path, which keeps the claim atomic at the cost of the
+// rename's crash safety.
+func storeCIRecordExclusively(path string, encoded []byte) (bool, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".ci-result-*")
+	if err != nil {
+		return false, err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Link(tmpName, path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		created, writeErr := writeExclusive(path, encoded)
+		if writeErr != nil {
+			if errors.Is(writeErr, os.ErrExist) {
+				return false, nil
+			}
+			return false, writeErr
+		}
+		return created, nil
+	}
+	return true, nil
 }
 
 // readRecord reads one stored record. A missing record reports
@@ -461,7 +511,9 @@ func (c *CIIngester) Lookup(key CIResultKey) (CIResultRecord, error) {
 }
 
 // ListRecords returns every stored result, ordered by provider, run, commit and
-// check context. It is the inspection surface for an operator.
+// check context. It returns only the configured provider's records: one artifact
+// root may host several CI ingesters and an operator must not see another
+// provider's evidence as this provider's. It is the inspection surface.
 func (c *CIIngester) ListRecords() ([]CIResultRecord, error) {
 	if c == nil || c.key == nil {
 		return nil, fmt.Errorf("%w: ci ingester is not configured", ErrCapabilityUnavailable)
@@ -481,6 +533,9 @@ func (c *CIIngester) ListRecords() ([]CIResultRecord, error) {
 		record, err := c.readRecord(filepath.Join(c.dir, entry.Name()))
 		if err != nil {
 			return nil, err
+		}
+		if record.Result.Provider != c.provider {
+			continue
 		}
 		records = append(records, record)
 	}

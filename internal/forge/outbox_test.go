@@ -455,3 +455,182 @@ func TestOutboxIsolatesConfiguredProviders(t *testing.T) {
 		t.Fatalf("pending entries carry the wrong provider: %+v %+v", githubPending, gitlabPending)
 	}
 }
+
+// M2: a later status for the same chain must not be delivered while an earlier
+// status is failed or backing off, or the provider status would flip backwards.
+func TestOutboxRefusesToOvertakeEarlierStatus(t *testing.T) {
+	testOutboxNow = time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	outbox, _ := newTestOutbox(t)
+	publisher := &fakeStatusPublisher{name: "github", errs: []error{errors.New("provider unavailable")}}
+	pending := testStatusPublication()
+	success := pending
+	success.State = StatusSuccess
+	success.Description = "Approved"
+	pendingEntry, _, err := outbox.Enqueue(pending)
+	if err != nil {
+		t.Fatalf("Enqueue(pending): %v", err)
+	}
+	successEntry, _, err := outbox.Enqueue(success)
+	if err != nil {
+		t.Fatalf("Enqueue(success): %v", err)
+	}
+
+	delivered, err := outbox.DeliverDue(context.Background(), publisher)
+	if delivered != 0 || err == nil {
+		t.Fatalf("DeliverDue after a failed pending write = %d, %v; want 0 and a failure", delivered, err)
+	}
+	if states := publisher.states(); len(states) != 1 || states[0] != StatusPending {
+		t.Fatalf("delivery order = %v, want only the earlier pending write", states)
+	}
+	// Even an explicit delivery of the later entry is refused, not just the
+	// sweep.
+	if _, err := outbox.Deliver(context.Background(), publisher, successEntry.ID); !errors.Is(err, ErrOutboxOutOfOrder) {
+		t.Fatalf("Deliver(later) error = %v, want ErrOutboxOutOfOrder", err)
+	}
+	if publisher.callCount() != 1 {
+		t.Fatalf("publisher calls = %d, want 1 (the later status was not sent)", publisher.callCount())
+	}
+
+	// Once the backoff passes, both are delivered in enqueue order.
+	testOutboxNow = testOutboxNow.Add(time.Second)
+	delivered, err = outbox.DeliverDue(context.Background(), publisher)
+	if err != nil || delivered != 2 {
+		t.Fatalf("DeliverDue after backoff = %d, %v; want 2, nil", delivered, err)
+	}
+	states := publisher.states()
+	if len(states) != 3 || states[0] != StatusPending || states[1] != StatusPending || states[2] != StatusSuccess {
+		t.Fatalf("delivery order = %v, want pending, pending, success", states)
+	}
+	stored, err := outbox.Get(pendingEntry.ID)
+	if err != nil || !stored.Delivered {
+		t.Fatalf("pending entry after retry = %+v, %v", stored, err)
+	}
+	stored, err = outbox.Get(successEntry.ID)
+	if err != nil || !stored.Delivered {
+		t.Fatalf("success entry after retry = %+v, %v", stored, err)
+	}
+}
+
+// blockingStatusPublisher blocks inside PublishStatus until released so a test
+// can observe the queue while an entry is in flight.
+type blockingStatusPublisher struct {
+	name    string
+	started chan struct{}
+	release chan struct{}
+
+	mu    sync.Mutex
+	calls []StatusPublication
+	once  sync.Once
+}
+
+func (p *blockingStatusPublisher) Name() string { return p.name }
+
+func (p *blockingStatusPublisher) PublishStatus(_ context.Context, publication StatusPublication) (StatusReceipt, error) {
+	p.mu.Lock()
+	p.calls = append(p.calls, publication)
+	p.mu.Unlock()
+	p.once.Do(func() { close(p.started) })
+	<-p.release
+	return StatusReceipt{
+		Provider: p.name, Repository: publication.Repository, CommitSHA: publication.CommitSHA,
+		Context: publication.Context, State: publication.State, ID: "status-inflight", ObservedAt: testOutboxNow,
+	}, nil
+}
+
+func (p *blockingStatusPublisher) callsCopy() []StatusPublication {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]StatusPublication(nil), p.calls...)
+}
+
+// L4: an in-flight entry is not refreshed, so the stored receipt describes the
+// frame that was actually sent.
+func TestOutboxDoesNotRefreshInFlightEntry(t *testing.T) {
+	testOutboxNow = time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	outbox, _ := newTestOutbox(t)
+	publisher := &blockingStatusPublisher{
+		name: "github", started: make(chan struct{}), release: make(chan struct{}),
+	}
+	original := testStatusPublication()
+	entry, _, err := outbox.Enqueue(original)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, deliverErr := outbox.Deliver(context.Background(), publisher, entry.ID)
+		done <- deliverErr
+	}()
+	<-publisher.started
+
+	refreshed := original
+	refreshed.Description = "Changed while in flight"
+	got, created, err := outbox.Enqueue(refreshed)
+	if err != nil {
+		t.Fatalf("Enqueue during delivery: %v", err)
+	}
+	if created {
+		t.Fatal("Enqueue during delivery created a second entry")
+	}
+	if got.Publication.Description != original.Description {
+		t.Fatalf("in-flight entry was refreshed to %q, want %q", got.Publication.Description, original.Description)
+	}
+	close(publisher.release)
+	if err := <-done; err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+
+	stored, err := outbox.Get(entry.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if stored.Publication.Description != original.Description {
+		t.Fatalf("stored entry = %q, want the sent frame %q", stored.Publication.Description, original.Description)
+	}
+	if stored.Receipt == nil || stored.Receipt.ObservedAt.IsZero() {
+		t.Fatalf("stored receipt = %+v, want the delivered receipt", stored.Receipt)
+	}
+	calls := publisher.callsCopy()
+	if len(calls) != 1 || calls[0].Description != original.Description {
+		t.Fatalf("sent frames = %+v, want the original description", calls)
+	}
+}
+
+// L3: Context and TargetURL are redacted before the outbox persists or sends
+// them.
+func TestOutboxRedactsContextAndTargetURL(t *testing.T) {
+	const targetSecret = "supersecrettargetvalue"
+	const contextSecret = "supersecretcontextvalue"
+	outbox, _ := newTestOutbox(t)
+	publication := testStatusPublication()
+	publication.TargetURL = "https://ci.example/run/1?access_token=" + targetSecret
+	publication.Context = "esf/change-lifecycle?token=" + contextSecret
+	entry, _, err := outbox.Enqueue(publication)
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	stored, err := outbox.Get(entry.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	for name, value := range map[string]string{
+		"stored context":    stored.Publication.Context,
+		"stored target url": stored.Publication.TargetURL,
+	} {
+		if strings.Contains(value, targetSecret) || strings.Contains(value, contextSecret) {
+			t.Fatalf("%s leaked a credential: %q", name, value)
+		}
+		if !strings.Contains(value, RedactionMask) {
+			t.Fatalf("%s = %q, want a redaction marker", name, value)
+		}
+	}
+
+	publisher := &fakeStatusPublisher{name: "github"}
+	if _, err := outbox.Deliver(context.Background(), publisher, entry.ID); err != nil {
+		t.Fatalf("Deliver: %v", err)
+	}
+	published := publisher.calls[0]
+	if strings.Contains(published.TargetURL, targetSecret) || strings.Contains(published.Context, contextSecret) {
+		t.Fatalf("sent publication leaked a credential: %+v", published)
+	}
+}

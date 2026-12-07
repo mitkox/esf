@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -331,5 +332,125 @@ func TestCIIngestStoresOwnerOnlyEvidence(t *testing.T) {
 	}
 	if !strings.Contains(string(body), testHeadA) || !strings.Contains(string(body), "run-1001") {
 		t.Fatalf("record does not carry the provider binding: %s", body)
+	}
+}
+
+// M3: concurrent conflicting deliveries for one key cannot both pass a
+// read-then-write check. Exactly one claims the record; every other conflicting
+// delivery is refused instead of overwriting it.
+func TestCIConcurrentConflictingDeliveriesAreAtomic(t *testing.T) {
+	ingester, _ := newTestCIIngester(t)
+	expected := CIExpectation{Repository: "acme/app", Commit: testHeadA, CheckContext: "ci/build-and-test"}
+	success := signedTestCIResult(t, testCIResult(testHeadA))
+	failing := testCIResult(testHeadA)
+	failing.Conclusion = CIConclusionFailure
+	failure := signedTestCIResult(t, failing)
+
+	const workers = 16
+	start := make(chan struct{})
+	results := make([]error, workers)
+	duplicates := make([]bool, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			<-start
+			signed := success
+			if index%2 == 1 {
+				signed = failure
+			}
+			record, err := ingester.Ingest(context.Background(), expected, signed)
+			results[index] = err
+			duplicates[index] = record.Duplicate
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	created, converged, conflicts := 0, 0, 0
+	for index, err := range results {
+		switch {
+		case err == nil:
+			if duplicates[index] {
+				converged++
+			} else {
+				created++
+			}
+		case errors.Is(err, ErrCIConflict):
+			conflicts++
+		default:
+			t.Fatalf("worker %d error = %v, want nil or ErrCIConflict", index, err)
+		}
+	}
+	if created != 1 {
+		t.Fatalf("created records = %d, want exactly 1 (atomic claim)", created)
+	}
+	if converged+conflicts != workers-1 {
+		t.Fatalf("converged=%d conflicts=%d, want %d non-creating outcomes", converged, conflicts, workers-1)
+	}
+
+	stored, err := ingester.Lookup(CIResultKey{
+		Provider: "github-actions", RunID: "run-1001", Commit: testHeadA, CheckContext: "ci/build-and-test",
+	})
+	if err != nil {
+		t.Fatalf("Lookup after concurrent deliveries: %v", err)
+	}
+	if stored.Result.Conclusion != CIConclusionSuccess && stored.Result.Conclusion != CIConclusionFailure {
+		t.Fatalf("stored conclusion = %q, want one of the delivered facts", stored.Result.Conclusion)
+	}
+	records, err := ingester.ListRecords()
+	if err != nil {
+		t.Fatalf("ListRecords: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("stored records = %d, want 1", len(records))
+	}
+}
+
+// L5: one artifact root may host several CI ingesters; ListRecords returns only
+// the configured provider's records.
+func TestCIListRecordsFiltersByProvider(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "artifacts")
+	keyPath := writeSecretFile(t, dir, "ci.key", testCIKey)
+	newIngester := func(provider string) *CIIngester {
+		cfg := DefaultCIConfig()
+		cfg.Provider = provider
+		cfg.ArtifactRoot = root
+		cfg.SigningKeyFile = keyPath
+		ingester, err := NewCIIngester(cfg)
+		if err != nil {
+			t.Fatalf("NewCIIngester(%s): %v", provider, err)
+		}
+		ingester.Now = func() time.Time { return testCINow }
+		return ingester
+	}
+	githubActions := newIngester("github-actions")
+	otherCI := newIngester("other-ci")
+	expected := CIExpectation{Repository: "acme/app", Commit: testHeadA, CheckContext: "ci/build-and-test"}
+	if _, err := githubActions.Ingest(context.Background(), expected, signedTestCIResult(t, testCIResult(testHeadA))); err != nil {
+		t.Fatalf("github-actions Ingest: %v", err)
+	}
+	otherResult := testCIResult(testHeadA)
+	otherResult.Provider = "other-ci"
+	otherResult.RunID = "run-2002"
+	if _, err := otherCI.Ingest(context.Background(), expected, signedTestCIResult(t, otherResult)); err != nil {
+		t.Fatalf("other-ci Ingest: %v", err)
+	}
+
+	githubRecords, err := githubActions.ListRecords()
+	if err != nil {
+		t.Fatalf("github-actions ListRecords: %v", err)
+	}
+	if len(githubRecords) != 1 || githubRecords[0].Result.Provider != "github-actions" {
+		t.Fatalf("github-actions records = %+v, want only its own provider", githubRecords)
+	}
+	otherRecords, err := otherCI.ListRecords()
+	if err != nil {
+		t.Fatalf("other-ci ListRecords: %v", err)
+	}
+	if len(otherRecords) != 1 || otherRecords[0].Result.Provider != "other-ci" {
+		t.Fatalf("other-ci records = %+v, want only its own provider", otherRecords)
 	}
 }

@@ -8,6 +8,12 @@ package forge
 // provider. A failed writeback leaves the change exactly as it was and remains
 // inspectable as a pending entry until it is delivered or exhausts its retry
 // budget.
+//
+// Delivery is strictly ordered per repository, commit and status context:
+// Deliver and DeliverDue never send a later status while an earlier one is
+// pending, failed or backing off, because provider commit status is
+// last-write-wins and an overtaking success would flip the provider back to a
+// stale state. Independent chains do not block one another.
 
 import (
 	"context"
@@ -208,13 +214,16 @@ func outboxEntryID(provider string, publication StatusPublication) string {
 }
 
 // Enqueue records one status write before it is sent. The same write converges
-// on the existing entry; a pending entry's display text is refreshed, while a
-// delivered or exhausted entry is returned unchanged so a replay cannot cause a
-// second external write.
+// on the existing entry; a pending entry's display text is refreshed before it
+// is sent, while a delivered, exhausted or in-flight entry is returned unchanged
+// so a replay cannot cause a second external write and the stored entry keeps
+// matching what was sent. Context and TargetURL are redacted before they are
+// persisted or sent.
 func (o *Outbox) Enqueue(publication StatusPublication) (OutboxEntry, bool, error) {
 	if o == nil {
 		return OutboxEntry{}, false, errors.New("forge: outbox: queue is required")
 	}
+	publication = sanitizeStatusPublication(publication)
 	if err := o.validatePublication(publication); err != nil {
 		return OutboxEntry{}, false, err
 	}
@@ -227,6 +236,12 @@ func (o *Outbox) Enqueue(publication StatusPublication) (OutboxEntry, bool, erro
 	switch {
 	case err == nil:
 		if existing.Delivered || existing.Failed {
+			return existing, false, nil
+		}
+		if o.inflight[id] {
+			// The entry is being delivered right now: the stored publication is
+			// the one frame in flight. Refreshing it would make the stored
+			// receipt describe a different body than the provider received.
 			return existing, false, nil
 		}
 		changed := existing.Publication.Description != publication.Description ||
@@ -255,6 +270,16 @@ func (o *Outbox) Enqueue(publication StatusPublication) (OutboxEntry, bool, erro
 	return entry, true, nil
 }
 
+// sanitizeStatusPublication redacts provider-shaped credentials from the fields
+// the outbox persists and sends. Description is refused outright when it
+// carries a secret; the URL and context are scrubbed because they are operator
+// diagnostics whose exact value is not authority.
+func sanitizeStatusPublication(publication StatusPublication) StatusPublication {
+	publication.Context = redactText(publication.Context)
+	publication.TargetURL = redactText(publication.TargetURL)
+	return publication
+}
+
 // validatePublication rejects a writeback the outbox cannot bind or store.
 func (o *Outbox) validatePublication(publication StatusPublication) error {
 	if strings.TrimSpace(publication.Context) == "" {
@@ -272,6 +297,11 @@ func (o *Outbox) validatePublication(publication StatusPublication) error {
 // Deliver sends one enqueued status write. A delivered entry is a no-op, an
 // exhausted entry reports ErrOutboxExhausted, and an entry inside its backoff
 // window reports ErrOutboxNotDue without contacting the provider.
+//
+// Delivery is strictly ordered per repository, commit and status context: an
+// entry whose earlier same-chain write has not been delivered is refused with
+// ErrOutboxOutOfOrder, so a later terminal state can never reach the provider
+// before an earlier pending state and flip provider status backwards.
 func (o *Outbox) Deliver(ctx context.Context, publisher StatusPublisher, id string) (OutboxEntry, error) {
 	if o == nil {
 		return OutboxEntry{}, errors.New("forge: outbox: queue is required")
@@ -305,6 +335,10 @@ func (o *Outbox) Deliver(ctx context.Context, publisher StatusPublisher, id stri
 		o.mu.Unlock()
 		return entry, ErrOutboxNotDue
 	}
+	if err := o.requireInOrderLocked(entry); err != nil {
+		o.mu.Unlock()
+		return entry, err
+	}
 	o.inflight[id] = true
 	o.mu.Unlock()
 	defer func() {
@@ -324,6 +358,9 @@ func (o *Outbox) Deliver(ctx context.Context, publisher StatusPublisher, id stri
 		return OutboxEntry{}, err
 	}
 	now := o.now()
+	// The stored entry must describe exactly the frame that was sent, even if a
+	// concurrent caller tried to refresh it while the provider call was running.
+	current.Publication = entry.Publication
 	if sendErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// The caller went away; this is not a provider failure and must not
@@ -358,9 +395,40 @@ func (o *Outbox) Deliver(ctx context.Context, publisher StatusPublisher, id stri
 	return current, nil
 }
 
+// requireInOrderLocked refuses a delivery that would overtake an earlier
+// same-chain entry. The chain is one repository, commit and status context; two
+// different chains are independent.
+func (o *Outbox) requireInOrderLocked(entry OutboxEntry) error {
+	entries, err := o.readAllLocked()
+	if err != nil {
+		return err
+	}
+	chain := outboxChainKey(entry.Publication)
+	for _, earlier := range entries {
+		if earlier.Seq >= entry.Seq {
+			continue
+		}
+		if outboxChainKey(earlier.Publication) != chain {
+			continue
+		}
+		if !earlier.Delivered {
+			return fmt.Errorf("%w: earlier entry %s has not been delivered", ErrOutboxOutOfOrder, earlier.ID)
+		}
+	}
+	return nil
+}
+
+// outboxChainKey is the provider-status chain a write belongs to. The outbox is
+// already bound to one provider; ordering only matters per commit and context.
+func outboxChainKey(publication StatusPublication) string {
+	return strings.Join([]string{publication.Repository, publication.CommitSHA, publication.Context}, "\x00")
+}
+
 // DeliverDue sends every pending entry whose backoff window has passed, in
-// enqueue order, and returns how many were delivered. A failed entry is
-// recorded and the remaining due entries are still attempted.
+// enqueue order, and returns how many were delivered. Ordering is strict per
+// chain: after an entry is not due, fails or is exhausted, later entries for the
+// same repository, commit and context are skipped until it is delivered. Entries
+// for another chain are independent, so one stuck chain does not stall another.
 func (o *Outbox) DeliverDue(ctx context.Context, publisher StatusPublisher) (int, error) {
 	if o == nil {
 		return 0, errors.New("forge: outbox: queue is required")
@@ -381,7 +449,13 @@ func (o *Outbox) DeliverDue(ctx context.Context, publisher StatusPublisher) (int
 		case deliverErr == nil:
 			delivered++
 		case errors.Is(deliverErr, ErrOutboxNotDue):
-			// Still inside its backoff window; leave it queued.
+			// Still inside its backoff window; the same chain's later entries
+			// are refused as out of order below and stay queued.
+		case errors.Is(deliverErr, ErrOutboxOutOfOrder):
+			// An earlier same-chain entry is still pending; this entry must wait
+			// rather than overtake it.
+		case errors.Is(deliverErr, ErrOutboxInFlight):
+			// Another caller is delivering this entry; do not overtake it.
 		default:
 			errs = append(errs, deliverErr)
 		}
@@ -529,4 +603,5 @@ var (
 	ErrOutboxDeliverFailed     = errors.New("forge: outbox delivery failed")
 	ErrOutboxPublisherMismatch = errors.New("forge: outbox publisher does not match the configured provider")
 	ErrOutboxInFlight          = errors.New("forge: outbox entry is already being delivered")
+	ErrOutboxOutOfOrder        = errors.New("forge: outbox entry is behind an earlier undelivered entry")
 )

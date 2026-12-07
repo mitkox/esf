@@ -34,12 +34,16 @@ const ProviderGitHub = "github"
 type ForgeCapabilities struct {
 	PublishBranch      bool `json:"publish_branch"`
 	PublishPullRequest bool `json:"publish_pull_request"`
-	PublishStatus      bool `json:"publish_status"`
-	PublishComment     bool `json:"publish_comment"`
-	ReadReviews        bool `json:"read_reviews"`
-	ReadPermission     bool `json:"read_permission"`
-	WritebackEvidence  bool `json:"writeback_evidence"`
-	Merge              bool `json:"merge"`
+	// ReadyForReview reports that the adapter can promote a draft pull request
+	// to ready-for-review. Publication needs it to converge a retried
+	// non-draft publication onto a draft pull request.
+	ReadyForReview    bool `json:"ready_for_review"`
+	PublishStatus     bool `json:"publish_status"`
+	PublishComment    bool `json:"publish_comment"`
+	ReadReviews       bool `json:"read_reviews"`
+	ReadPermission    bool `json:"read_permission"`
+	WritebackEvidence bool `json:"writeback_evidence"`
+	Merge             bool `json:"merge"`
 }
 
 // CICapabilities declares which CI operations an adapter implements.
@@ -74,6 +78,9 @@ type Forge interface {
 	// PublishPullRequest publishes a draft pull request for the exact review
 	// head, idempotently per change and revision.
 	PublishPullRequest(ctx context.Context, publication PullRequestPublication) (PullRequest, error)
+	// ReadyForReview promotes a draft pull request to ready-for-review. It is
+	// idempotent: an already-ready pull request is returned unchanged.
+	ReadyForReview(ctx context.Context, request ReadyForReviewRequest) (PullRequest, error)
 	// PublishStatus writes one commit status or check.
 	PublishStatus(ctx context.Context, publication StatusPublication) (StatusReceipt, error)
 	// PublishComment writes one bounded comment onto the pull request.
@@ -87,7 +94,10 @@ type Forge interface {
 	WritebackEvidence(ctx context.Context, writeback EvidenceWriteback) (PullRequest, error)
 	// Merge merges the approved head and returns a provider-verified receipt.
 	// U7's lifecycle merge gate decides whether a merge may be dispatched; this
-	// call is the transport.
+	// call is the transport only. A receipt's Verified/Verification fields are
+	// transport evidence observed from the provider, never authority the
+	// caller may assert on its own: U7 must gate on its own dispatch record
+	// and approval binding.
 	Merge(ctx context.Context, request MergeRequest) (MergeReceipt, error)
 }
 
@@ -135,6 +145,13 @@ var (
 	// ErrPullRequestClosed reports that the pull request cannot be merged
 	// because the provider closed it.
 	ErrPullRequestClosed = errors.New("forge: pull request is closed without a merge")
+	// ErrPullRequestNotOpen reports that an existing pull request found by a
+	// publication retry is closed or already merged. Publication fails closed
+	// instead of reporting the dead pull request as a success.
+	ErrPullRequestNotOpen = errors.New("forge: existing pull request is not open")
+	// ErrPullRequestDraft reports that a merge was requested for a draft pull
+	// request. A draft must be promoted to ready-for-review first.
+	ErrPullRequestDraft = errors.New("forge: pull request is still a draft")
 	// ErrMergeNotConfirmed reports that the provider did not confirm a merge.
 	ErrMergeNotConfirmed = errors.New("forge: provider did not confirm the merge")
 	// ErrMergeReceiptMismatch reports a receipt that does not bind to the
@@ -148,6 +165,16 @@ var (
 	// ErrEvidenceBlockMissing reports a pull request whose evidence block
 	// cannot be found for a digest writeback.
 	ErrEvidenceBlockMissing = errors.New("forge: pull request evidence block is missing")
+	// ErrEvidenceChangeMismatch reports an evidence writeback whose change does
+	// not match the change recorded in the pull request's evidence block.
+	ErrEvidenceChangeMismatch = errors.New("forge: evidence block belongs to another change")
+	// ErrPaginationLimit reports a provider list that did not terminate within
+	// the bounded page cap. A truncated fact list is refused rather than
+	// reported as complete.
+	ErrPaginationLimit = errors.New("forge: provider list pagination exceeded the page cap")
+	// ErrPaginationUnsafe reports a provider continuation link that left the
+	// configured provider endpoint.
+	ErrPaginationUnsafe = errors.New("forge: provider pagination left the configured endpoint")
 	// ErrSecretInPayload reports outbound text that contains credential
 	// material, refused before it reaches the provider or evidence.
 	ErrSecretInPayload = errors.New("forge: payload contains credential material")
@@ -319,7 +346,9 @@ type Branch struct {
 	Existing bool `json:"existing"`
 }
 
-// PullRequestPublication publishes the draft pull request a human reviews.
+// PullRequestPublication publishes the pull request a human reviews. Draft
+// selects the initial provider state; a retried non-draft publication promotes
+// an existing draft rather than returning it unchanged.
 type PullRequestPublication struct {
 	Repository string `json:"repository"`
 	ChangeID   string `json:"change_id"`
@@ -332,7 +361,9 @@ type PullRequestPublication struct {
 	ArtifactDigest    string `json:"artifact_digest"`
 	RunEvidenceDigest string `json:"run_evidence_digest"`
 	EvidenceSummary   string `json:"evidence_summary,omitempty"`
-	Draft             bool   `json:"draft"`
+	// Draft requests a draft pull request. A non-draft publication converges on
+	// the ready-for-review state (see ForgeCapabilities.ReadyForReview).
+	Draft bool `json:"draft"`
 }
 
 // Validate rejects a publication that cannot produce one bounded, attributable
@@ -396,6 +427,27 @@ type PullRequest struct {
 	Existing bool `json:"existing"`
 }
 
+// ReadyForReviewRequest promotes one draft pull request to ready-for-review.
+type ReadyForReviewRequest struct {
+	Repository        string `json:"repository"`
+	PullRequestNumber int    `json:"pull_request_number"`
+}
+
+// Validate rejects a promotion request that cannot address one pull request.
+func (r ReadyForReviewRequest) Validate() error {
+	var problems []string
+	if _, err := validateRepository(r.Repository); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if r.PullRequestNumber <= 0 {
+		problems = append(problems, "pull request number is required")
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("%w: %s", ErrInvalidPublication, strings.Join(problems, "; "))
+	}
+	return nil
+}
+
 // StatusPublication writes one commit status or check. The lifecycle owns the
 // state transition; the adapter never clears a pending status on its own.
 type StatusPublication struct {
@@ -456,6 +508,10 @@ type CommentPublication struct {
 	Repository        string `json:"repository"`
 	PullRequestNumber int    `json:"pull_request_number"`
 	Body              string `json:"body"`
+	// OperationID optionally distinguishes two intentional writes with the
+	// same body. It is part of the deterministic comment marker, so a retried
+	// write converges on the comment the first attempt created.
+	OperationID string `json:"operation_id,omitempty"`
 }
 
 // Validate rejects a comment that cannot be written to a known pull request.
@@ -469,6 +525,11 @@ func (p CommentPublication) Validate() error {
 	}
 	if _, err := validateBoundedText("comment body", p.Body, maxCommentBodyBytes); err != nil {
 		problems = append(problems, err.Error())
+	}
+	if p.OperationID != "" {
+		if _, err := validateOperationID(p.OperationID); err != nil {
+			problems = append(problems, err.Error())
+		}
 	}
 	if len(problems) > 0 {
 		return fmt.Errorf("%w: %s", ErrInvalidPublication, strings.Join(problems, "; "))
@@ -484,6 +545,9 @@ type Comment struct {
 	PullRequestNumber int    `json:"pull_request_number"`
 	Body              string `json:"body"`
 	URL               string `json:"url,omitempty"`
+	// Existing reports that the comment was already present and this call
+	// converged on it instead of posting a duplicate.
+	Existing bool `json:"existing"`
 }
 
 // ReviewQuery selects the provider review facts for one pull request.
@@ -529,6 +593,11 @@ func (q ReviewQuery) Validate() error {
 // read-only collaborator, an unattributed review or a review for another head
 // is returned with Verified false and UnverifiedReason set; the adapter reports
 // the fact instead of guessing a decision.
+//
+// Superseded marks an earlier decision by the same actor that a later decision
+// by that actor replaced (for example an approval followed by a
+// changes-requested review). A superseded review is never Verified, so a
+// lifecycle cannot act on an approval the provider has already replaced.
 type Review struct {
 	Provider          string `json:"provider"`
 	Repository        string `json:"repository"`
@@ -546,6 +615,7 @@ type Review struct {
 	SubmittedAt        time.Time      `json:"submitted_at,omitempty"`
 	Verified           bool           `json:"verified"`
 	UnverifiedReason   string         `json:"unverified_reason,omitempty"`
+	Superseded         bool           `json:"superseded,omitempty"`
 }
 
 // PermissionQuery reads one actor's provider repository permission.
@@ -728,8 +798,12 @@ func (r MergeRequest) Validate() error {
 
 // MergeReceipt is the provider-verified result of one merge dispatch.
 //
-// A receipt is evidence of an external effect, not permission to deploy: the
-// lifecycle records it and still verifies deployment separately.
+// Trust seam: Verified and Verification are transport evidence that an adapter
+// observed the merged state from the provider. They are not a self-asserted
+// authority and not permission to deploy. U7 owns the lifecycle merge gate: it
+// decides whether to dispatch, gates on its own durable dispatch/approval
+// record, and still verifies deployment separately. A receipt that reports a
+// merge the lifecycle did not dispatch is identified by PreExisting.
 type MergeReceipt struct {
 	Provider     string              `json:"provider"`
 	OperationID  string              `json:"operation_id"`
@@ -738,6 +812,13 @@ type MergeReceipt struct {
 	MergeCommit  string              `json:"merge_commit"`
 	ObservedHead string              `json:"observed_head"`
 	MergedAt     time.Time           `json:"merged_at"`
+	// PreExisting reports that the pull request was already merged when this
+	// dispatch observed it. MergedBy is the provider-reported merging account
+	// (for example the human who merged it directly), when the provider names
+	// one. U7 uses these facts to distinguish a lifecycle-dispatched merge from
+	// an external one instead of trusting only its own request echo.
+	PreExisting bool   `json:"pre_existing,omitempty"`
+	MergedBy    string `json:"merged_by,omitempty"`
 	// Verified is set only by an adapter that observed the merged state from
 	// the provider rather than trusting its own dispatch response.
 	Verified     bool   `json:"verified"`
@@ -837,6 +918,9 @@ func ValidateMergeReceipt(request MergeRequest, receipt MergeReceipt) error {
 	if receipt.Provider == "" || (request.PullRequest.Provider != "" && receipt.Provider != request.PullRequest.Provider) {
 		problems = append(problems, "provider does not match the dispatched request")
 	}
+	if request.PullRequest.Provider == "" || receipt.PullRequest.Provider != request.PullRequest.Provider {
+		problems = append(problems, "pull request provider does not match the dispatched request")
+	}
 	if receipt.OperationID != request.OperationID {
 		problems = append(problems, fmt.Sprintf("operation id %q does not match %q", receipt.OperationID, request.OperationID))
 	}
@@ -854,6 +938,17 @@ func ValidateMergeReceipt(request MergeRequest, receipt MergeReceipt) error {
 	}
 	if receipt.MergedAt.IsZero() {
 		problems = append(problems, "merged_at is required")
+	}
+	if !request.IssuedAt.IsZero() && !receipt.MergedAt.IsZero() {
+		// Freshness is measured against the observed merge, not against the
+		// wall clock, so reconciling a receipt later still validates the
+		// original dispatch.
+		if request.IssuedAt.After(receipt.MergedAt.Add(maxMergeRequestSkew)) {
+			problems = append(problems, "merge request was issued in the future relative to the merge")
+		}
+		if request.IssuedAt.Before(receipt.MergedAt.Add(-maxMergeRequestAge)) {
+			problems = append(problems, "merge request is older than the maximum age")
+		}
 	}
 	if receipt.ArtifactDigest != "" && receipt.ArtifactDigest != request.ArtifactDigest {
 		problems = append(problems, "artifact digest does not match")
@@ -916,6 +1011,13 @@ const (
 	maxStatusDescriptionBytes = 140
 	maxCommentBodyBytes       = 64 << 10
 	maxRecordBytes            = 1 << 20
+	// maxMergeRequestAge bounds how long before a merge a request may have been
+	// issued. It is compared against the receipt's merge time, so later receipt
+	// reconciliation still validates the original dispatch.
+	maxMergeRequestAge = time.Hour
+	// maxMergeRequestSkew bounds how far in the future, relative to the merge,
+	// a request timestamp may be.
+	maxMergeRequestSkew = 5 * time.Minute
 )
 
 var (

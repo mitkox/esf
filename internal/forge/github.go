@@ -2,15 +2,21 @@ package forge
 
 // The GitHub reference forge adapter.
 //
-// It publishes a review branch and a draft pull request idempotently per change
-// and revision, publishes the lifecycle status and comments, reads provider
+// It publishes a review branch and a pull request idempotently per change and
+// revision, promotes a draft pull request to ready-for-review, publishes the
+// lifecycle status and marker-reconciled comments, reads paginated provider
 // review and permission facts, writes the final signed-bundle digest back, and
-// performs the merge transport with a provider-verified receipt. The operator
-// token is read from an absolute owner-only private file and never appears in
-// an error, a formatted adapter value or any returned fact.
+// performs the merge transport with a provider-verified receipt. Review reads
+// collapse the latest decision per actor and paginate under a bounded cap; an
+// incomplete list is refused. The operator token is read from an absolute
+// owner-only private file and never appears in an error, a formatted adapter
+// value or any returned fact.
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -32,6 +38,12 @@ type GitHubConfig struct {
 	// APIBaseURL is the REST base URL. It defaults to https://api.github.com
 	// and must use https unless it is an explicit loopback endpoint.
 	APIBaseURL string `toml:"api_base_url"`
+	// GraphQLURL is the GraphQL endpoint used to promote a draft pull request
+	// to ready-for-review. Empty derives it from APIBaseURL: <base>/graphql,
+	// with the GitHub Enterprise convention <host>/api/graphql when the REST
+	// base ends in /api/v3. It must use https unless it is an explicit loopback
+	// endpoint.
+	GraphQLURL string `toml:"graphql_url"`
 	// TokenFile is the absolute owner-only operator token file. The value is
 	// read through the shared private-file reader and is never stored on the
 	// config, printed or written to evidence.
@@ -79,6 +91,9 @@ func (c GitHubConfig) Validate() error {
 	if _, err := c.baseURL(); err != nil {
 		problems = append(problems, "api_base_url: "+err.Error())
 	}
+	if _, err := c.graphqlURL(); err != nil {
+		problems = append(problems, "graphql_url: "+err.Error())
+	}
 	if _, err := ParseRepositoryPermission(c.RepositoryPermission); err != nil {
 		problems = append(problems, err.Error())
 	}
@@ -125,6 +140,40 @@ func (c GitHubConfig) baseURL() (*url.URL, error) {
 	return parsed, nil
 }
 
+// graphqlURL parses and validates the configured GraphQL endpoint. An empty
+// setting derives the documented GitHub endpoint from the REST base.
+func (c GitHubConfig) graphqlURL() (*url.URL, error) {
+	if raw := strings.TrimSpace(c.GraphQLURL); raw != "" {
+		parsed, err := url.Parse(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid url: %w", err)
+		}
+		if parsed.Scheme == "" || parsed.Host == "" {
+			return nil, errors.New("must be an absolute http(s) URL")
+		}
+		if parsed.User != nil {
+			return nil, errors.New("must not embed credentials")
+		}
+		if parsed.RawQuery != "" || parsed.Fragment != "" {
+			return nil, errors.New("must not carry a query or fragment")
+		}
+		if parsed.Scheme != "https" && !(parsed.Scheme == "http" && httpsecurity.Loopback(parsed.Host)) {
+			return nil, errors.New("must use https unless the host is an explicit loopback endpoint")
+		}
+		return parsed, nil
+	}
+	base, err := c.baseURL()
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasSuffix(base.Path, "/api/v3") {
+		base.Path = strings.TrimSuffix(base.Path, "/api/v3") + "/api/graphql"
+	} else {
+		base.Path = strings.TrimSuffix(base.Path, "/") + "/graphql"
+	}
+	return base, nil
+}
+
 func (c GitHubConfig) httpPolicy() httpPolicy {
 	timeout := c.RequestTimeout.Std()
 	if timeout == 0 {
@@ -162,6 +211,7 @@ func (c GitHubConfig) effectiveStatusContext() string {
 // GitHub is the GitHub reference forge adapter.
 type GitHub struct {
 	baseURL       *url.URL
+	graphqlURL    *url.URL
 	token         []byte
 	permission    string
 	statusContext string
@@ -169,6 +219,9 @@ type GitHub struct {
 	client        *boundedClient
 	redactor      *redactor
 	now           func() time.Time
+	// pageCap bounds how many pages one provider list read follows. Tests lower
+	// it; production uses defaultListPageCap.
+	pageCap int
 }
 
 // NewGitHub validates the configuration, reads the operator token through the
@@ -189,6 +242,10 @@ func NewGitHub(cfg GitHubConfig) (*GitHub, error) {
 	if err != nil {
 		return nil, fmt.Errorf("forge: github: %w", err)
 	}
+	graphql, err := cfg.graphqlURL()
+	if err != nil {
+		return nil, fmt.Errorf("forge: github: %w", err)
+	}
 	client, err := newBoundedClient(cfg.httpPolicy(), token)
 	if err != nil {
 		return nil, fmt.Errorf("forge: github: %w", err)
@@ -199,12 +256,14 @@ func NewGitHub(cfg GitHubConfig) (*GitHub, error) {
 	}
 	return &GitHub{
 		baseURL:       base,
+		graphqlURL:    graphql,
 		token:         []byte(token),
 		permission:    permission,
 		statusContext: cfg.effectiveStatusContext(),
 		caps: ForgeCapabilities{
 			PublishBranch:      true,
 			PublishPullRequest: true,
+			ReadyForReview:     true,
 			PublishStatus:      true,
 			PublishComment:     true,
 			ReadReviews:        true,
@@ -215,8 +274,14 @@ func NewGitHub(cfg GitHubConfig) (*GitHub, error) {
 		client:   client,
 		redactor: client.redactor,
 		now:      func() time.Time { return time.Now().UTC() },
+		pageCap:  defaultListPageCap,
 	}, nil
 }
+
+// defaultListPageCap bounds the provider list pages one read follows (100
+// entries per page). A list that is still paginated at the cap is refused with
+// ErrPaginationLimit: a truncated fact list must never be reported as complete.
+const defaultListPageCap = 10
 
 // readGitHubToken loads the operator token through the shared bounded,
 // owner-only private-file reader and enforces the service-credential grammar.
@@ -311,6 +376,65 @@ func (g *GitHub) repoPath(repository, suffix string) (string, error) {
 	return "/repos/" + owner + "/" + name + suffix, nil
 }
 
+// pageLimit returns the bounded page cap for provider list reads.
+func (g *GitHub) pageLimit() int {
+	if g == nil || g.pageCap <= 0 {
+		return defaultListPageCap
+	}
+	return g.pageCap
+}
+
+// getPagedJSON reads every page of one provider list, following the Link
+// rel="next" header up to the bounded page cap. It refuses a continuation link
+// outside the configured provider origin (the credential must never be replayed
+// to an unconfigured host) and a list that is still paginated at the cap.
+func (g *GitHub) getPagedJSON(ctx context.Context, endpoint string) ([]json.RawMessage, error) {
+	current, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("forge: github: invalid list endpoint: %w", err)
+	}
+	var items []json.RawMessage
+	for page := 1; ; page++ {
+		if page > g.pageLimit() {
+			return nil, fmt.Errorf("%w: provider list is still paginated after %d pages", ErrPaginationLimit, g.pageLimit())
+		}
+		var batch []json.RawMessage
+		headers, err := g.client.doJSONResponse(ctx, http.MethodGet, current.String(), g.headers(), nil, &batch, true, true)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, batch...)
+		next, err := g.nextPage(current, headers.Get("Link"))
+		if err != nil {
+			return nil, err
+		}
+		if next == nil {
+			return items, nil
+		}
+		current = next
+	}
+}
+
+// nextPage resolves a provider continuation link. A continuation must stay on
+// the configured provider origin and scheme; anything else fails closed.
+func (g *GitHub) nextPage(current *url.URL, linkHeader string) (*url.URL, error) {
+	next := parseNextLink(linkHeader)
+	if next == "" {
+		return nil, nil
+	}
+	target, err := url.Parse(next)
+	if err != nil {
+		return nil, fmt.Errorf("%w: malformed continuation link", ErrPaginationUnsafe)
+	}
+	if !target.IsAbs() {
+		target = current.ResolveReference(target)
+	}
+	if !strings.EqualFold(target.Scheme, g.baseURL.Scheme) || !strings.EqualFold(target.Host, g.baseURL.Host) {
+		return nil, fmt.Errorf("%w: continuation host does not match the configured provider", ErrPaginationUnsafe)
+	}
+	return target, nil
+}
+
 // headers builds the authenticated provider headers. The token stays in memory
 // and is never logged.
 func (g *GitHub) headers() http.Header {
@@ -398,9 +522,11 @@ func (g *GitHub) ensureBranch(ctx context.Context, repository, branch, headSHA s
 	return branchState{}, fmt.Errorf("forge: github: create branch %q: %w", branch, createErr)
 }
 
-// PublishPullRequest publishes the draft pull request for the exact review
-// head. It ensures the deterministic branch first and converges on an existing
-// pull request for the same branch and base, so a retry creates no second one.
+// PublishPullRequest publishes the pull request for the exact review head. It
+// ensures the deterministic branch first and converges on an existing pull
+// request for the same branch and base, so a retry creates no second one. An
+// existing draft is promoted when this publication is not a draft, so a retried
+// non-draft publication never leaves a draft a merge would refuse.
 func (g *GitHub) PublishPullRequest(ctx context.Context, publication PullRequestPublication) (PullRequest, error) {
 	if err := g.require("pull request publication", g.Capabilities().PublishPullRequest); err != nil {
 		return PullRequest{}, err
@@ -433,17 +559,28 @@ func (g *GitHub) PublishPullRequest(ctx context.Context, publication PullRequest
 		return PullRequest{}, err
 	}
 	if existing != nil {
+		if err := existingPublicationState(*existing); err != nil {
+			return PullRequest{}, err
+		}
 		if existing.Head.SHA != publication.HeadSHA {
 			return PullRequest{}, fmt.Errorf("%w: existing pull request head is %s", ErrHeadMoved, existing.Head.SHA)
 		}
-		if !evidenceBindingMatches(existing.Body, publication.ChangeID, publication.ArtifactDigest, publication.RunEvidenceDigest) {
-			patched, patchErr := g.patchPullRequestBody(ctx, publication.Repository, existing.Number, mergeEvidenceBlock(existing.Body, body))
+		current := *existing
+		if !publication.Draft && current.Draft {
+			promoted, promoteErr := g.markPullRequestReady(ctx, publication.Repository, current)
+			if promoteErr != nil {
+				return PullRequest{}, promoteErr
+			}
+			current = promoted
+		}
+		if !evidenceBindingMatches(current.Body, publication.ChangeID, publication.ArtifactDigest, publication.RunEvidenceDigest) {
+			patched, patchErr := g.patchPullRequestBody(ctx, publication.Repository, current.Number, mergeEvidenceBlock(current.Body, body))
 			if patchErr != nil {
 				return PullRequest{}, patchErr
 			}
 			return g.pullResult(patched, publication.Repository, false, true), nil
 		}
-		return g.pullResult(*existing, publication.Repository, false, true), nil
+		return g.pullResult(current, publication.Repository, false, true), nil
 	}
 
 	pullsPath, err := g.repoPath(publication.Repository, "/pulls")
@@ -465,10 +602,20 @@ func (g *GitHub) PublishPullRequest(ctx context.Context, publication PullRequest
 		// pull request is never created.
 		if status, ok := providerStatus(createErr); ok && (status == http.StatusUnprocessableEntity || status >= http.StatusInternalServerError) {
 			if reconciled, findErr := g.findPullRequest(ctx, publication.Repository, branch, publication.BaseBranch); findErr == nil && reconciled != nil {
+				if stateErr := existingPublicationState(*reconciled); stateErr != nil {
+					return PullRequest{}, stateErr
+				}
 				if reconciled.Head.SHA != publication.HeadSHA {
 					return PullRequest{}, fmt.Errorf("%w: existing pull request head is %s", ErrHeadMoved, reconciled.Head.SHA)
 				}
-				return g.pullResult(*reconciled, publication.Repository, false, true), nil
+				current := *reconciled
+				if !publication.Draft && current.Draft {
+					current, err = g.markPullRequestReady(ctx, publication.Repository, current)
+					if err != nil {
+						return PullRequest{}, err
+					}
+				}
+				return g.pullResult(current, publication.Repository, false, true), nil
 			}
 		}
 		return PullRequest{}, fmt.Errorf("forge: github: create pull request: %w", createErr)
@@ -476,7 +623,30 @@ func (g *GitHub) PublishPullRequest(ctx context.Context, publication PullRequest
 	if created.Head.SHA != publication.HeadSHA {
 		return PullRequest{}, fmt.Errorf("%w: provider created the pull request at %s", ErrHeadMoved, created.Head.SHA)
 	}
+	if !publication.Draft && created.Draft {
+		created, err = g.markPullRequestReady(ctx, publication.Repository, created)
+		if err != nil {
+			return PullRequest{}, err
+		}
+	}
 	return g.pullResult(created, publication.Repository, true, false), nil
+}
+
+// existingPublicationState refuses a pull request a publication retry found in
+// a dead state. A closed or already-merged pull request is a publication
+// failure, never a converged success.
+func existingPublicationState(pull ghPull) error {
+	if pull.Merged || pull.State != "open" {
+		state := strings.TrimSpace(pull.State)
+		if pull.Merged {
+			state = "merged"
+		}
+		if state == "" {
+			state = "unknown"
+		}
+		return fmt.Errorf("%w: pull request %d is %s", ErrPullRequestNotOpen, pull.Number, state)
+	}
+	return nil
 }
 
 // findPullRequest finds the pull requests for one deterministic branch and base.
@@ -546,6 +716,89 @@ func (g *GitHub) pullResult(pull ghPull, repository string, created, existing bo
 	}
 }
 
+// ReadyForReview promotes one draft pull request to ready-for-review. It is
+// idempotent: a pull request that is already ready is returned unchanged, and a
+// promoted pull request is read back from the provider so the caller receives
+// the provider-observed state rather than its own request echo.
+func (g *GitHub) ReadyForReview(ctx context.Context, request ReadyForReviewRequest) (PullRequest, error) {
+	if err := g.require("ready-for-review", g.Capabilities().ReadyForReview); err != nil {
+		return PullRequest{}, err
+	}
+	if err := request.Validate(); err != nil {
+		return PullRequest{}, err
+	}
+	path, err := g.repoPath(request.Repository, "/pulls/"+strconv.Itoa(request.PullRequestNumber))
+	if err != nil {
+		return PullRequest{}, err
+	}
+	var current ghPull
+	if err := g.client.doJSON(ctx, http.MethodGet, g.apiURL(path, nil), g.headers(), nil, &current, true); err != nil {
+		return PullRequest{}, fmt.Errorf("forge: github: read pull request before ready-for-review: %w", err)
+	}
+	if err := existingPublicationState(current); err != nil {
+		return PullRequest{}, err
+	}
+	if !current.Draft {
+		return g.pullResult(current, request.Repository, false, true), nil
+	}
+	promoted, err := g.markPullRequestReady(ctx, request.Repository, current)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	return g.pullResult(promoted, request.Repository, false, true), nil
+}
+
+// markPullRequestReady dispatches the provider's ready-for-review mutation and
+// verifies the result by reading the pull request back. GitHub has no REST
+// operation for this transition, so the adapter uses the GraphQL mutation with
+// the pull request node id.
+func (g *GitHub) markPullRequestReady(ctx context.Context, repository string, pull ghPull) (ghPull, error) {
+	if err := g.require("ready-for-review", g.Capabilities().ReadyForReview); err != nil {
+		return ghPull{}, err
+	}
+	if strings.TrimSpace(pull.NodeID) == "" {
+		return ghPull{}, fmt.Errorf("forge: github: pull request %d does not report a provider node id", pull.Number)
+	}
+	request := struct {
+		Query     string            `json:"query"`
+		Variables map[string]string `json:"variables"`
+	}{
+		Query:     "mutation MarkReady($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id isDraft } } }",
+		Variables: map[string]string{"id": pull.NodeID},
+	}
+	var response ghGraphQLResponse
+	if err := g.client.doJSON(ctx, http.MethodPost, g.graphqlURL.String(), g.headers(), request, &response, true); err != nil {
+		return ghPull{}, fmt.Errorf("forge: github: mark pull request ready: %w", err)
+	}
+	if len(response.Errors) > 0 {
+		message := strings.TrimSpace(response.Errors[0].Message)
+		if message == "" {
+			message = "provider returned an error"
+		}
+		return ghPull{}, fmt.Errorf("forge: github: mark pull request ready: %s", g.redactor.Redact(truncateText(message, maxErrorBodyBytes)))
+	}
+	confirmed := response.Data.MarkPullRequestReadyForReview.PullRequest
+	if strings.TrimSpace(confirmed.ID) == "" {
+		return ghPull{}, fmt.Errorf("forge: github: provider did not confirm the ready-for-review transition")
+	}
+	if confirmed.IsDraft {
+		return ghPull{}, fmt.Errorf("%w: provider still reports pull request %d as a draft", ErrPullRequestDraft, pull.Number)
+	}
+	// Read the pull request back so every returned fact is provider-observed.
+	path, err := g.repoPath(repository, "/pulls/"+strconv.Itoa(pull.Number))
+	if err != nil {
+		return ghPull{}, err
+	}
+	var updated ghPull
+	if err := g.client.doJSON(ctx, http.MethodGet, g.apiURL(path, nil), g.headers(), nil, &updated, true); err != nil {
+		return ghPull{}, fmt.Errorf("forge: github: read pull request after ready-for-review: %w", err)
+	}
+	if updated.Draft {
+		return ghPull{}, fmt.Errorf("%w: provider still reports pull request %d as a draft", ErrPullRequestDraft, pull.Number)
+	}
+	return updated, nil
+}
+
 // PublishStatus writes one required status/check exactly as the lifecycle
 // requests it. It never clears a pending status on its own.
 func (g *GitHub) PublishStatus(ctx context.Context, publication StatusPublication) (StatusReceipt, error) {
@@ -585,6 +838,13 @@ func (g *GitHub) PublishStatus(ctx context.Context, publication StatusPublicatio
 }
 
 // PublishComment writes one bounded comment onto the pull request.
+//
+// A comment is not idempotent at the provider, so the adapter embeds a
+// deterministic marker in the body and reconciles an existing comment carrying
+// that marker before posting. A 5xx response is not retried blindly: it may mean
+// the comment was created, so the adapter reconciles again and only reports a
+// failure when no marked comment exists. A retry therefore converges on one
+// comment, and the returned Existing flag records which call created it.
 func (g *GitHub) PublishComment(ctx context.Context, publication CommentPublication) (Comment, error) {
 	if err := g.require("comment publication", g.Capabilities().PublishComment); err != nil {
 		return Comment{}, err
@@ -595,28 +855,82 @@ func (g *GitHub) PublishComment(ctx context.Context, publication CommentPublicat
 	if g.redactor.ContainsSecret(publication.Body) {
 		return Comment{}, ErrSecretInPayload
 	}
+	marker := commentMarker(ProviderGitHub, publication.Repository, publication.PullRequestNumber, publication.OperationID, publication.Body)
+	if existing, err := g.findComment(ctx, publication.Repository, publication.PullRequestNumber, marker); err != nil {
+		return Comment{}, err
+	} else if existing != nil {
+		return g.commentResult(*existing, publication.Repository, publication.PullRequestNumber, marker, true), nil
+	}
 	path, err := g.repoPath(publication.Repository, "/issues/"+strconv.Itoa(publication.PullRequestNumber)+"/comments")
 	if err != nil {
 		return Comment{}, err
 	}
 	body := struct {
 		Body string `json:"body"`
-	}{Body: publication.Body}
+	}{Body: publication.Body + "\n\n" + marker}
 	var comment ghComment
-	if err := g.client.doJSON(ctx, http.MethodPost, g.apiURL(path, nil), g.headers(), body, &comment, false); err != nil {
+	if _, err := g.client.doJSONResponse(ctx, http.MethodPost, g.apiURL(path, nil), g.headers(), body, &comment, false, false); err != nil {
+		// The write may have reached the provider even though the response did
+		// not. Reconcile by the deterministic marker before reporting failure.
+		if reconciled, findErr := g.findComment(ctx, publication.Repository, publication.PullRequestNumber, marker); findErr == nil && reconciled != nil {
+			return g.commentResult(*reconciled, publication.Repository, publication.PullRequestNumber, marker, true), nil
+		}
 		return Comment{}, fmt.Errorf("forge: github: publish comment: %w", err)
 	}
+	return g.commentResult(comment, publication.Repository, publication.PullRequestNumber, marker, false), nil
+}
+
+// commentResult converts a provider comment into the public fact. The internal
+// idempotency marker is removed so callers see the comment body they wrote.
+func (g *GitHub) commentResult(comment ghComment, repository string, number int, marker string, existing bool) Comment {
+	body := strings.TrimRight(strings.Replace(comment.Body, marker, "", 1), "\n ")
 	return Comment{
-		Provider: ProviderGitHub, Repository: publication.Repository,
-		ID: strconv.FormatInt(comment.ID, 10), PullRequestNumber: publication.PullRequestNumber,
-		Body: g.redactor.Redact(comment.Body), URL: comment.HTMLURL,
-	}, nil
+		Provider: ProviderGitHub, Repository: repository,
+		ID: strconv.FormatInt(comment.ID, 10), PullRequestNumber: number,
+		Body: g.redactor.Redact(body), URL: comment.HTMLURL, Existing: existing,
+	}
+}
+
+// commentMarker is the deterministic idempotency marker of one comment write.
+// It is derived from the provider, pull request, optional operation id and body,
+// so a retried publication of the same write converges on the first comment.
+func commentMarker(provider, repository string, number int, operationID, body string) string {
+	sum := sha256.Sum256([]byte("esf-forge-comment\x00" + provider + "\x00" + repository + "\x00" +
+		strconv.Itoa(number) + "\x00" + operationID + "\x00" + body))
+	return "<!-- esf:comment:" + hex.EncodeToString(sum[:16]) + " -->"
+}
+
+// findComment returns the first provider comment carrying marker, or nil when
+// none exists. It reads every page so a marker on a later page is not missed.
+func (g *GitHub) findComment(ctx context.Context, repository string, number int, marker string) (*ghComment, error) {
+	path, err := g.repoPath(repository, "/issues/"+strconv.Itoa(number)+"/comments")
+	if err != nil {
+		return nil, err
+	}
+	items, err := g.getPagedJSON(ctx, g.apiURL(path, url.Values{"per_page": []string{"100"}}))
+	if err != nil {
+		return nil, fmt.Errorf("forge: github: list comments: %w", err)
+	}
+	for _, item := range items {
+		var comment ghComment
+		if err := json.Unmarshal(item, &comment); err != nil {
+			return nil, fmt.Errorf("forge: github: decode comment: %w", err)
+		}
+		if strings.Contains(comment.Body, marker) {
+			return &comment, nil
+		}
+	}
+	return nil, nil
 }
 
 // ReadReviews reads provider review facts for one pull request. A review is
 // reported as verified only when the provider attributed it to a human account,
 // reported the actor's repository permission at or above the required minimum,
-// and the review binds to the expected head.
+// and the review binds to the expected head. It follows Link pagination with a
+// bounded page cap (an incomplete list is refused, never reported as complete)
+// and collapses the latest decision per actor: an approval a later
+// changes-requested review superseded is returned with Superseded set and
+// Verified false.
 func (g *GitHub) ReadReviews(ctx context.Context, query ReviewQuery) ([]Review, error) {
 	if err := g.require("review reads", g.Capabilities().ReadReviews); err != nil {
 		return nil, err
@@ -633,9 +947,17 @@ func (g *GitHub) ReadReviews(ctx context.Context, query ReviewQuery) ([]Review, 
 		return nil, err
 	}
 	requestURL := g.apiURL(path, url.Values{"per_page": []string{"100"}})
-	var raw []ghReview
-	if err := g.client.doJSON(ctx, http.MethodGet, requestURL, g.headers(), nil, &raw, true); err != nil {
+	items, err := g.getPagedJSON(ctx, requestURL)
+	if err != nil {
 		return nil, fmt.Errorf("forge: github: read reviews: %w", err)
+	}
+	raw := make([]ghReview, 0, len(items))
+	for _, item := range items {
+		var review ghReview
+		if err := json.Unmarshal(item, &review); err != nil {
+			return nil, fmt.Errorf("forge: github: decode review: %w", err)
+		}
+		raw = append(raw, review)
 	}
 
 	permissions := map[string]PermissionFact{}
@@ -695,7 +1017,59 @@ func (g *GitHub) ReadReviews(ctx context.Context, query ReviewQuery) ([]Review, 
 		fact.UnverifiedReason = reason
 		reviews = append(reviews, fact)
 	}
+	supersedeReviews(reviews, query.ExpectedHead)
 	return reviews, nil
+}
+
+// supersedeReviews collapses the decisions per actor: only the newest decision
+// for the expected head may remain Verified. A provider returns reviews in
+// ascending order, but the submitted time (then the review id) decides, so a
+// page boundary cannot flip authority. Comments and pending reviews do not
+// supersede a decision; a dismissed review is already unverified on its own.
+func supersedeReviews(reviews []Review, expectedHead string) {
+	latest := map[string]int{}
+	for i := range reviews {
+		fact := reviews[i]
+		if fact.Actor == "" || !fact.Decision.Decides() {
+			continue
+		}
+		if expectedHead != "" && fact.HeadSHA != expectedHead {
+			continue
+		}
+		if current, ok := latest[fact.Actor]; !ok || reviewAfter(fact, reviews[current]) {
+			latest[fact.Actor] = i
+		}
+	}
+	for actor, latestIndex := range latest {
+		for i := range reviews {
+			if i == latestIndex || reviews[i].Actor != actor || !reviews[i].Decision.Decides() {
+				continue
+			}
+			if expectedHead != "" && reviews[i].HeadSHA != expectedHead {
+				continue
+			}
+			reviews[i].Superseded = true
+			if reviews[i].Verified {
+				reviews[i].Verified = false
+				reviews[i].UnverifiedReason = "superseded by a later review from the same actor"
+			}
+		}
+	}
+}
+
+// reviewAfter reports whether a is a later review than b. Submitted time is the
+// provider's ordering fact; the review id breaks a tie, and list order breaks a
+// further tie (a later page is later).
+func reviewAfter(a, b Review) bool {
+	if !a.SubmittedAt.Equal(b.SubmittedAt) {
+		return a.SubmittedAt.After(b.SubmittedAt)
+	}
+	aID, aErr := strconv.ParseInt(a.ReviewID, 10, 64)
+	bID, bErr := strconv.ParseInt(b.ReviewID, 10, 64)
+	if aErr == nil && bErr == nil && aID != bID {
+		return aID > bID
+	}
+	return false
 }
 
 // ReadPermission reads one actor's provider repository permission. A provider
@@ -765,6 +1139,15 @@ func (g *GitHub) WritebackEvidence(ctx context.Context, writeback EvidenceWriteb
 	if err := g.client.doJSON(ctx, http.MethodGet, g.apiURL(path, nil), g.headers(), nil, &pull, true); err != nil {
 		return PullRequest{}, fmt.Errorf("forge: github: read pull request: %w", err)
 	}
+	block := extractEvidenceBlock(pull.Body)
+	if block == "" {
+		return PullRequest{}, fmt.Errorf("%w: no evidence block in the pull request body", ErrEvidenceBlockMissing)
+	}
+	if !strings.Contains(block, "- Change: `"+writeback.ChangeID+"`\n") {
+		// The pull request belongs to another change. Refuse rather than
+		// writing one change's bundle digest into another change's evidence.
+		return PullRequest{}, fmt.Errorf("%w: pull request %d does not record change %q", ErrEvidenceChangeMismatch, writeback.PullRequestNumber, writeback.ChangeID)
+	}
 	updatedBody, err := replaceEvidenceBundle(pull.Body, writeback.BundleDigest)
 	if err != nil {
 		return PullRequest{}, err
@@ -807,7 +1190,10 @@ func (g *GitHub) Merge(ctx context.Context, request MergeRequest) (MergeReceipt,
 		if current.Head.SHA != request.ApprovedHead {
 			return MergeReceipt{}, fmt.Errorf("%w: provider merged head %s", ErrHeadMoved, current.Head.SHA)
 		}
-		receipt := g.mergeReceipt(request, current)
+		// The provider reports the pull request as already merged: this was not
+		// the lifecycle's dispatch. Expose the facts so U7 can require its own
+		// dispatch record instead of accepting an external merge as its own.
+		receipt := g.mergeReceipt(request, current, true)
 		if err := ValidateMergeReceipt(request, receipt); err != nil {
 			return MergeReceipt{}, err
 		}
@@ -818,6 +1204,9 @@ func (g *GitHub) Merge(ctx context.Context, request MergeRequest) (MergeReceipt,
 	}
 	if current.Head.SHA != request.ApprovedHead {
 		return MergeReceipt{}, fmt.Errorf("%w: provider head is %s, approved head is %s", ErrHeadMoved, current.Head.SHA, request.ApprovedHead)
+	}
+	if current.Draft {
+		return MergeReceipt{}, fmt.Errorf("%w: pull request %d must be promoted to ready-for-review first", ErrPullRequestDraft, current.Number)
 	}
 	method := request.MergeMethod
 	if method == "" {
@@ -849,7 +1238,7 @@ func (g *GitHub) Merge(ctx context.Context, request MergeRequest) (MergeReceipt,
 	if merged.Head.SHA != request.ApprovedHead {
 		return MergeReceipt{}, fmt.Errorf("%w: provider merged head %s", ErrHeadMoved, merged.Head.SHA)
 	}
-	receipt := g.mergeReceipt(request, merged)
+	receipt := g.mergeReceipt(request, merged, false)
 	if err := ValidateMergeReceipt(request, receipt); err != nil {
 		return MergeReceipt{}, err
 	}
@@ -857,7 +1246,7 @@ func (g *GitHub) Merge(ctx context.Context, request MergeRequest) (MergeReceipt,
 }
 
 // mergeReceipt maps a provider-read pull request onto the receipt shape.
-func (g *GitHub) mergeReceipt(request MergeRequest, pull ghPull) MergeReceipt {
+func (g *GitHub) mergeReceipt(request MergeRequest, pull ghPull, preExisting bool) MergeReceipt {
 	mergedAt := g.now()
 	if pull.MergedAt != nil {
 		mergedAt = pull.MergedAt.UTC()
@@ -875,6 +1264,7 @@ func (g *GitHub) mergeReceipt(request MergeRequest, pull ghPull) MergeReceipt {
 		Provider: ProviderGitHub, OperationID: request.OperationID, ChangeID: request.ChangeID,
 		PullRequest: identity, MergeCommit: pull.MergeCommitSHA, ObservedHead: pull.Head.SHA,
 		MergedAt: mergedAt, Verified: true, Verification: "provider-readback",
+		PreExisting: preExisting, MergedBy: strings.TrimSpace(pull.MergedBy.Login),
 		ArtifactDigest: request.ArtifactDigest, PolicyDigest: request.PolicyDigest,
 	}
 }
@@ -1018,6 +1408,7 @@ type ghRef struct {
 
 type ghPull struct {
 	Number         int        `json:"number"`
+	NodeID         string     `json:"node_id"`
 	HTMLURL        string     `json:"html_url"`
 	State          string     `json:"state"`
 	Draft          bool       `json:"draft"`
@@ -1025,7 +1416,10 @@ type ghPull struct {
 	Merged         bool       `json:"merged"`
 	MergeCommitSHA string     `json:"merge_commit_sha"`
 	MergedAt       *time.Time `json:"merged_at"`
-	Head           struct {
+	MergedBy       struct {
+		Login string `json:"login"`
+	} `json:"merged_by"`
+	Head struct {
 		Ref string `json:"ref"`
 		SHA string `json:"sha"`
 	} `json:"head"`
@@ -1070,4 +1464,18 @@ type ghMergeResponse struct {
 	SHA     string `json:"sha"`
 	Merged  bool   `json:"merged"`
 	Message string `json:"message"`
+}
+
+type ghGraphQLResponse struct {
+	Data struct {
+		MarkPullRequestReadyForReview struct {
+			PullRequest struct {
+				ID      string `json:"id"`
+				IsDraft bool   `json:"isDraft"`
+			} `json:"pullRequest"`
+		} `json:"markPullRequestReadyForReview"`
+	} `json:"data"`
+	Errors []struct {
+		Message string `json:"message"`
+	} `json:"errors"`
 }
