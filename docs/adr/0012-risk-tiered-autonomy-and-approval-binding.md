@@ -71,9 +71,10 @@ migrations, the risk/approval/policy code itself, the deterministic verification
 package and the evidence helpers. A changed path in one of those classes is
 `high` risk and always needs a human.
 
-Configuration is validated when it is loaded and the lifecycle is enabled. A
-disabled lifecycle reads and validates no policy, so the direct-run path is
-unchanged.
+Configuration is validated when it is loaded and the lifecycle is enabled. The
+`[policies]` table is still decoded while the lifecycle is disabled, so a
+malformed table remains a startup error; only its semantic validation and use
+are gated on the lifecycle. The direct-run path is unchanged.
 
 ### 3. Provisional and enforceable tiers
 
@@ -84,6 +85,16 @@ derived from the work item identity, work type, verification profile, policy
 name and policy digest, with acceptance criteria built from the configured
 profile's gate ids and the policy rules. It is not model-generated. Its digest
 is recorded so an approval and the eventual change evidence can bind it.
+
+An enforced tier can newly require a spec that triage was not required to write
+(a low-risk maintenance change whose captured patch touches `deploy/` or
+`.github/workflows/`, for example). The post-gate evaluation then writes a
+second deterministic versioned artifact derived only from the durable triage
+record, the captured artifact digest, the approved head and the enforced
+decision, records its version and digest on the triage record, and an approval
+binds that digest. A retried evaluation derives the same digest, so retries do
+not mint versions. If intake was already required to write a spec and none is
+recorded, the evaluation fails closed instead of inventing one.
 
 After the child run passes every mandatory gate, the enforceable tier is
 recomputed from the captured patch artifact, the work type, the scope, the
@@ -96,10 +107,15 @@ pass.
 
 The captured-path rule is:
 
-1. A path inside the operator's docs or test allowlist does not raise the
+1. A built-in or operator-declared always-human path class is `high`, even when
+   a docs or test allowlist pattern also matches the path (`*.md` matching
+   `.github/README.md`, for example).
+2. A path inside the operator's docs or test allowlist does not raise the
    provisional tier.
-2. Any other path is at least `human-approval`.
-3. A built-in or operator-declared always-human path class is `high`.
+3. Any other path is at least `human-approval`.
+
+An allowlist entry that repeats an always-human class is refused at validation,
+because always-human wins and the entry could never apply.
 
 The enforced decision, its artifact digest, approved head, spec digest, policy
 digest and changed paths are recorded durably on the change's triage record and
@@ -110,7 +126,10 @@ the tier on the lifecycle record.
 `internal/factory/approval.go` stores one JSON record per decision under
 `<artifact-root>/changes/approvals/<change-id>/`, with a `.consumed` marker and
 an `.invalidated` marker beside it. Every file is owner-only and written
-atomically.
+atomically: the record is written and synced to an owner-only temporary file
+and then hard-linked into place, so a reader never sees a partial record and a
+duplicate approval id fails with an existing-file refusal instead of being
+rewritten.
 
 The record binds:
 
@@ -121,20 +140,42 @@ The record binds:
 - the decision (`approve` or `reject`),
 - the artifact digest, approved head, spec hash and policy digest,
 - the enforceable tier, the deployment target, the channel and the nonce,
-- the decision time, the record time and the expiry.
+- the decision time, the record time and the expiry. The expiry is derived from
+  the policy's `approval_lifetime` when absent and capped to it when the
+  provider offers a longer window; an approval whose decision time is after its
+  record time is refused as malformed.
+
+The nonce correlates a provider response with the approval request. The core
+generates one when the provider adapter does not supply it and stores it with
+the record; the apply path does not re-verify it, because the durable record
+and the action id are the authority.
 
 An approval is accepted only when all of those values match the durable triage
 record for the current change. The requester and sponsor recorded at intake
-cannot approve their own change. A CLI actor, a service token, a system actor or
-an unverified actor cannot create or satisfy a human-required approval: the
-approval core refuses them before it writes anything, and the apply path
-re-checks the actor and permission before it consumes the record.
+cannot approve their own change. The sponsor must be a provider account
+identifier (a forge or chat login): the comparison is against the
+provider-verified actor, so a free-form owner label or email address could not
+be compared safely and fails closed when an approval is evaluated. A CLI actor,
+a service token, a system actor or an unverified actor cannot create or satisfy
+a human-required approval: the approval core refuses them before it writes
+anything, and the apply path re-checks the actor and permission before it
+consumes the record.
 
 A decision recorded before its artifact exists is stored as `early`. It is
 never applied to a different artifact; a new decision is required once the
 artifact exists. A later commit, spec change, policy change, expiry, withdrawal,
 supersession or permission loss invalidates the record: the apply path records
 the invalidation and the workflow does not consume it.
+
+Every accepted approval is re-checked when another decision is counted: an
+entry that expired, was withdrawn or superseded, lost the policy's required
+permission or record, or binds a different policy digest is dropped and its
+removal is audited before the required total is evaluated.
+
+The named policy is re-resolved from the configuration in force when a decision
+or the policy's auto-approval is applied. If its digest no longer matches the
+triage snapshot, the approval is invalidated as stale and the refusal is
+recorded; an approval never outlives the policy it was granted under.
 
 The record is written before the signal that carries its id. The workflow
 applies an id only through an activity that re-resolves it against the durable
@@ -150,10 +191,14 @@ cancel, approvals decide.
   in the transition reason and in a recorded approval summary. No human actor is
   invented, and no human approval record is created.
 - Any other tier waits at `REVIEW` for a current approval or the approval
-  timer. The timer records `NEEDS_HUMAN`, never approval. An expired or
-  invalidated decision presented to the workflow records `APPROVAL_EXPIRED`.
-  A rejection records `REJECTED`. A stale or mismatched approval is refused and
-  leaves the change at `REVIEW` until the timer ends it at `NEEDS_HUMAN`.
+  timer. The timer records `NEEDS_HUMAN`, never approval, and appends a
+  `dead-man` entry to the change audit trail. An expired approval ends the wait
+  at `APPROVAL_EXPIRED`. A withdrawn, superseded, permission-lost, stale or
+  otherwise refused decision leaves the change at `REVIEW` until the timer ends
+  it at `NEEDS_HUMAN`; those outcomes are recorded in the change audit trail
+  rather than reported as `APPROVAL_EXPIRED`. A rejection records `REJECTED`.
+  Applied, pending, refused and expired decisions all append a change-audit
+  entry with their actor, digests, channel and outcome.
 - When policy requires more than one approval, only distinct verified humans
   count; each accepted record is single-use.
 
@@ -164,12 +209,15 @@ deployed.
 ### 6. The read surface is read-only
 
 `factory describe change` and `factory get changes` read the same durable
-records and show the work type, provisional and enforced tier, policy name and
-digest, spec version and digest, patch path count and every approval with its
-derived state (`current`, `early`, `stale`, `expired`, `withdrawn`,
-`permission-lost`, `refused` or `consumed`). The read path creates no files. No
-CLI approve or reject command exists: a human decision comes from the verified
-forge or chat surface, never from the CLI.
+records. `factory describe change` shows the work type, policy name and digest,
+provisional and enforced tier, spec version and digest, patch path count and
+every approval with its derived state (`current`, `early`, `stale`, `expired`,
+`withdrawn`, `permission-lost`, `refused` or `consumed`). `factory get changes`
+shows one row per change with its status, work type, enforced tier and a
+deterministic approval-state summary (`auto`, a `state:count` list, or `-`).
+The read path creates no files. No CLI approve or reject command exists: a
+human decision comes from the verified forge or chat surface, never from the
+CLI.
 
 ## Consequences
 

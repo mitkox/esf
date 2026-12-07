@@ -48,7 +48,9 @@ data_dir = "/var/lib/esf/factory"
 # Approvals are provider-verified forge or Teams decisions. No service token,
 # including the operator token, can satisfy a human-required lifecycle
 # approval. The automation sponsor is recorded at intake for scheduled and
-# automation work as an owner; it is never an approval.
+# automation work as an owner; it is never an approval. The sponsor must be a
+# provider account identifier (a forge or chat login), because the approval
+# path compares it with the provider-verified actor to exclude self-approval.
 #
 # Disabled by default: no file is read and the direct-run `factory review` path
 # keeps its current local OS-actor behavior. Enable this together with the
@@ -58,7 +60,7 @@ data_dir = "/var/lib/esf/factory"
 # operator_token_file  = "/run/credentials/factory-worker.service/operator.token"
 # pipeline_token_file  = "/run/credentials/factory-worker.service/pipeline.token"
 # read_only_token_file = "/run/credentials/factory-worker.service/read-only.token"
-# automation_sponsor   = "platform-owner@example.org"
+# automation_sponsor   = "platform-owner"
 
 # ── Change lifecycle ────────────────────────────────────────────────────────
 # The change lifecycle runs work from intake through independent review on a
@@ -101,8 +103,15 @@ dry_run             = false
 # tier above the ceiling is a configuration error. `approvals` is how many
 # provider-verified human approvals each tier needs.
 #
-# Disabled by default with [lifecycle]: a disabled lifecycle validates and
-# reads no policy.
+# An always-human path class wins over every allowlist: a docs file named
+# README.md under .github/ (built-in always human) or handbook/security.md
+# (operator-declared always human) stays high risk even though *.md is
+# allowlisted. An allowlist entry that duplicates an always-human class is a
+# configuration error, because it could never apply.
+#
+# The [policies] table is still decoded while [lifecycle] is disabled, so a
+# malformed policy table is a configuration error; only its semantic validation
+# and use are gated on the lifecycle being enabled.
 [policies.standard]
 ceiling             = "low"
 approvals           = { low = 0, human-approval = 1, high = 2 }
@@ -140,7 +149,9 @@ ceiling = "low"
 # tier, gate or verification profile, deploy target, host path) is refused; a
 # payload naming a repository, revision, harness or executable is ignored and
 # recorded, and the mapping wins. Sponsor is an accountability record, never an
-# approval.
+# approval. It must be a provider account identifier (for example a forge login)
+# rather than an email address or display name, so the self-approval comparison
+# is meaningful.
 #
 # The listener verifies `<timestamp>.<raw body>` with HMAC-SHA256, a replay
 # window, a body cap and a request rate, and refuses a non-loopback bind
@@ -176,7 +187,7 @@ enabled = false
 # environment          = "staging"
 # risk_policy          = "default"
 # work_type            = "maintenance"
-# sponsor              = "platform-owner@example.org"
+# sponsor              = "platform-owner"
 #
 # [forge.sources.github]
 # kind         = "github"

@@ -2,6 +2,7 @@ package factory
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -26,6 +27,27 @@ type approvalFixture struct {
 	acts      *ChangeLifecycleActivities
 	changeID  string
 	record    RiskTriageRecord
+}
+
+// approvalTestPolicy is a minimal valid operator policy whose resolved digest
+// binds the fixture's approval records to the policy in force.
+func approvalTestPolicy() RiskPolicy {
+	return RiskPolicy{
+		Ceiling:            string(RiskTierLow),
+		Approvals:          map[string]int{"low": 0, "human-approval": 1, "high": 2},
+		AutoMerge:          []string{"low"},
+		RequiredPermission: DefaultRiskPolicyPermission,
+		ApprovalLifetime:   tomlx.FromStd(24 * time.Hour),
+		WorkTypes:          map[string]WorkTypeRisk{"maintenance": {Tier: "low"}},
+		Scopes:             map[string]ScopeRisk{DefaultScope: {Ceiling: "low"}},
+	}
+}
+
+// approvalTestPolicyDigest resolves the fixture policy digest the same way the
+// fixture does, so a hand-built approval record binds it.
+func approvalTestPolicyDigest() string {
+	cfg := Config{Policies: map[string]RiskPolicy{"standard": approvalTestPolicy()}}
+	return cfg.RiskPolicySnapshot("standard").Digest
 }
 
 func newApprovalFixture(t *testing.T) *approvalFixture {
@@ -61,6 +83,20 @@ func newApprovalFixture(t *testing.T) *approvalFixture {
 		t.Fatalf("NewChangeLifecycleActivities: %v", err)
 	}
 
+	// Register the operator policy in force for this artifact root, exactly as
+	// Config.Validate does in a worker process. The decision activity
+	// re-resolves it to detect a policy that changed after intake.
+	cfg := Config{
+		Storage:  StorageConfig{DataDir: root},
+		Scopes:   map[string]ScopeConfig{DefaultScope: {}},
+		Policies: map[string]RiskPolicy{"standard": approvalTestPolicy()},
+	}
+	snapshot := cfg.RiskPolicySnapshot("standard")
+	if snapshot.FailClosedReason != "" {
+		t.Fatalf("fixture policy is unusable: %s", snapshot.FailClosedReason)
+	}
+	registerOperatorRiskPolicies(cfg)
+
 	now := time.Now().UTC()
 	lifecycle := NewChangeLifecycle(now)
 	for _, state := range []ChangeState{LifecycleTriaged, LifecycleReady, LifecycleImplementing, LifecycleVerifying, LifecycleReview} {
@@ -71,7 +107,7 @@ func newApprovalFixture(t *testing.T) *approvalFixture {
 	lifecycle.WorkType = "maintenance"
 	lifecycle.RiskTier = string(RiskTierHumanApproval)
 	lifecycle.Source = &ChangeSource{Kind: "github", ID: "WI-1", Requester: "alice"}
-	lifecycle.Sponsor = "owner@example.org"
+	lifecycle.Sponsor = "platform-owner"
 	change := Change{
 		ChangeID:          "chg-approval",
 		Repository:        "local",
@@ -86,15 +122,12 @@ func newApprovalFixture(t *testing.T) *approvalFixture {
 		t.Fatalf("save change: %v", err)
 	}
 	triage := RiskTriageRecord{
-		ChangeID:     change.ChangeID,
-		WorkType:     "maintenance",
-		Scope:        DefaultScope,
-		PolicyName:   "standard",
-		PolicyDigest: "sha256:policy",
-		Policy: RiskPolicy{
-			RequiredPermission: PermissionWrite,
-			ApprovalLifetime:   tomlx.FromStd(24 * time.Hour),
-		},
+		ChangeID:       change.ChangeID,
+		WorkType:       "maintenance",
+		Scope:          DefaultScope,
+		PolicyName:     "standard",
+		PolicyDigest:   snapshot.Digest,
+		Policy:         snapshot.Policy,
 		Provisional:    RiskDecision{Tier: RiskTierLow, RequiredApprovals: 0, AutoApprove: true},
 		Enforced:       &RiskDecision{Tier: RiskTierHumanApproval, RequiredApprovals: 1, RequiresSpec: false},
 		ArtifactDigest: "sha256:artifact",
@@ -153,7 +186,7 @@ func testApprovalRecord(changeID string) ApprovalRecord {
 		Channel:            "forge",
 		ArtifactDigest:     "sha256:artifact",
 		ApprovedHead:       "head-a",
-		PolicyDigest:       "sha256:policy",
+		PolicyDigest:       approvalTestPolicyDigest(),
 		Tier:               RiskTierHumanApproval,
 		Nonce:              "nonce-0123456789",
 		CreatedAt:          now,
@@ -164,15 +197,38 @@ func testApprovalRecord(changeID string) ApprovalRecord {
 
 func applyApproval(t *testing.T, f *approvalFixture) LifecycleDecisionResult {
 	t.Helper()
+	return applyDecision(t, f, "approval-bob")
+}
+
+// applyDecision applies one recorded approval id and fails on a workflow-level
+// error.
+func applyDecision(t *testing.T, f *approvalFixture, actionID string) LifecycleDecisionResult {
+	t.Helper()
 	result, err := f.acts.ApplyLifecycleDecision(context.Background(), LifecycleDecisionInput{
 		ChangeID:      f.changeID,
-		ActionID:      "approval-bob",
+		ActionID:      actionID,
 		ExpectedState: LifecycleReview,
 	})
 	if err != nil {
 		t.Fatalf("ApplyLifecycleDecision: %v", err)
 	}
 	return result
+}
+
+// hasChangeAuditOutcome reports whether the change audit trail has an entry for
+// one action id with the given outcome.
+func hasChangeAuditOutcome(t *testing.T, root, changeID, actionID, outcome string) bool {
+	t.Helper()
+	entries, err := ReadChangeAudit(root, changeID)
+	if err != nil {
+		t.Fatalf("ReadChangeAudit: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.ActionID == actionID && entry.Outcome == outcome {
+			return true
+		}
+	}
+	return false
 }
 
 func TestSubmitLifecycleApprovalRefusesActorsWhoCannotSatisfyAHumanTier(t *testing.T) {
@@ -296,7 +352,7 @@ func TestApplyLifecycleDecisionAcceptsACurrentVerifiedApproval(t *testing.T) {
 		t.Fatalf("recorded approvals = %d", len(change.Lifecycle.Approvals))
 	}
 	approval := change.Lifecycle.Approvals[0]
-	if approval.ArtifactDigest != "sha256:artifact" || approval.PolicyDigest != "sha256:policy" {
+	if approval.ArtifactDigest != "sha256:artifact" || approval.PolicyDigest != approvalTestPolicyDigest() {
 		t.Fatalf("approval digests not recorded: %+v", approval)
 	}
 	if approval.ApprovedHead != "head-a" || approval.Actor != "bob@example.org" {
@@ -336,6 +392,7 @@ func TestApplyLifecycleDecisionRefusesStaleOrUnusableApprovals(t *testing.T) {
 		afterAppend func(*approvalFixture, *ApprovalRecord)
 		want        string
 		expired     bool
+		outcome     string
 	}{
 		{
 			name:   "approval for commit A does not authorize commit B",
@@ -386,6 +443,7 @@ func TestApplyLifecycleDecisionRefusesStaleOrUnusableApprovals(t *testing.T) {
 			},
 			want:    "expired",
 			expired: true,
+			outcome: AuditOutcomeExpired,
 		},
 		{
 			name:   "withdrawal blocks the approval",
@@ -459,9 +517,23 @@ func TestApplyLifecycleDecisionRefusesStaleOrUnusableApprovals(t *testing.T) {
 		{
 			name: "the sponsor cannot approve their own change",
 			mutate: func(_ *approvalFixture, r *ApprovalRecord) {
-				r.Actor.ID = "owner@example.org"
+				r.Actor.ID = "platform-owner"
 			},
 			want: "sponsor",
+		},
+		{
+			name: "a free-form sponsor fails closed",
+			mutate: func(f *approvalFixture, _ *ApprovalRecord) {
+				change, err := f.changes.Load(f.changeID)
+				if err != nil {
+					t.Fatalf("load change: %v", err)
+				}
+				change.Lifecycle.Sponsor = "Platform Owner <owner@example.org>"
+				if err := f.changes.Save(change); err != nil {
+					t.Fatalf("save change: %v", err)
+				}
+			},
+			want: "provider account identifier",
 		},
 		{
 			name: "an approval for a different deployment target is stale",
@@ -495,6 +567,13 @@ func TestApplyLifecycleDecisionRefusesStaleOrUnusableApprovals(t *testing.T) {
 			if result.Expired != tc.expired {
 				t.Fatalf("expired = %v, want %v (%+v)", result.Expired, tc.expired, result)
 			}
+			wantOutcome := tc.outcome
+			if wantOutcome == "" {
+				wantOutcome = AuditOutcomeRefused
+			}
+			if !hasChangeAuditOutcome(t, fixture.root, fixture.changeID, record.ApprovalID, wantOutcome) {
+				t.Fatalf("no %s audit entry for refused approval %q", wantOutcome, record.ApprovalID)
+			}
 			if state := fixture.change(t).EffectiveState(); state != LifecycleReview {
 				t.Fatalf("change moved to %q on a refused approval", state)
 			}
@@ -516,7 +595,7 @@ func TestApplyLifecycleDecisionHoldsEarlyApproval(t *testing.T) {
 		Permission:         PermissionWrite,
 		PermissionVerified: true,
 		Channel:            "forge",
-		PolicyDigest:       "sha256:policy",
+		PolicyDigest:       approvalTestPolicyDigest(),
 		Tier:               RiskTierHumanApproval,
 		Nonce:              "nonce-early",
 		Early:              true,
@@ -589,6 +668,9 @@ func TestApplyLifecycleDecisionRejectsAndCountsRequiredApprovals(t *testing.T) {
 		}
 		if !result.Pending || result.Recorded != 1 || result.Required != 2 {
 			t.Fatalf("first approval result = %+v", result)
+		}
+		if !hasChangeAuditOutcome(t, fixture.root, fixture.changeID, first.ApprovalID, AuditOutcomePending) {
+			t.Fatal("a pending approval was not recorded in the change audit trail")
 		}
 		if state := fixture.change(t).EffectiveState(); state != LifecycleReview {
 			t.Fatalf("change moved to %q before all approvals", state)
@@ -706,6 +788,24 @@ func TestApprovalStoreIsSingleUseAndOwnerOnly(t *testing.T) {
 	if err := fixture.approvals.Append(record); err == nil {
 		t.Fatal("a duplicate approval id was accepted")
 	}
+	// The record is published atomically: no temporary file survives a
+	// successful or refused write, so a reader cannot observe a partial record.
+	entries, err := os.ReadDir(filepath.Join(fixture.approvals.root, fixture.changeID))
+	if err != nil {
+		t.Fatalf("read approval directory: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".tmp") {
+			t.Fatalf("temporary approval file survived: %s", entry.Name())
+		}
+	}
+	loaded, err := fixture.approvals.Load(fixture.changeID, record.ApprovalID)
+	if err != nil {
+		t.Fatalf("loaded record is not authoritative: %v", err)
+	}
+	if loaded.Actor.ID != record.Actor.ID || loaded.Decision != record.Decision {
+		t.Fatalf("loaded record = %+v", loaded)
+	}
 	path := filepath.Join(fixture.approvals.root, fixture.changeID, record.ApprovalID+".json")
 	info, err := os.Stat(path)
 	if err != nil {
@@ -763,5 +863,394 @@ func TestReadApprovalViewsReportsDerivedState(t *testing.T) {
 	}
 	if states[ApprovalStateCurrent] != record.ApprovalID || states[ApprovalStateStale] != stale.ApprovalID {
 		t.Fatalf("states = %+v", states)
+	}
+}
+
+// rewriteStoredExpiry moves a recorded approval's expiry into the past, which is
+// what a timer does over time without rewriting the logical record.
+func rewriteStoredExpiry(t *testing.T, f *approvalFixture, approvalID string, expiresAt time.Time) {
+	t.Helper()
+	path := filepath.Join(f.approvals.root, f.changeID, approvalID+".json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read stored approval: %v", err)
+	}
+	var stored ApprovalRecord
+	if err := json.Unmarshal(data, &stored); err != nil {
+		t.Fatalf("decode stored approval: %v", err)
+	}
+	stored.ExpiresAt = expiresAt.UTC()
+	data, err = json.MarshalIndent(stored, "", "  ")
+	if err != nil {
+		t.Fatalf("encode stored approval: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("rewrite stored approval: %v", err)
+	}
+}
+
+func TestApplyLifecycleDecisionRefusesAfterAnOperatorPolicyChange(t *testing.T) {
+	t.Parallel()
+
+	fixture := newApprovalFixture(t)
+	record := testApprovalRecord(fixture.changeID)
+	if err := fixture.approvals.Append(record); err != nil {
+		t.Fatalf("append approval: %v", err)
+	}
+
+	// The operator edits the named policy and the worker reloads it: the digest
+	// no longer matches the snapshot recorded at intake.
+	changed := approvalTestPolicy()
+	changed.DocsAllowlist = []string{"docs/"}
+	registerOperatorRiskPolicies(Config{
+		Storage:  StorageConfig{DataDir: fixture.root},
+		Scopes:   map[string]ScopeConfig{DefaultScope: {}},
+		Policies: map[string]RiskPolicy{"standard": changed},
+	})
+
+	result := applyApproval(t, fixture)
+	if result.Applied || !result.Refused {
+		t.Fatalf("approval applied after the policy changed: %+v", result)
+	}
+	if !strings.Contains(result.Reason, "changed after intake") {
+		t.Fatalf("reason %q does not name the policy change", result.Reason)
+	}
+	state, _, err := fixture.approvals.State(fixture.changeID, record.ApprovalID, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("approval state: %v", err)
+	}
+	if state != ApprovalStateStale {
+		t.Fatalf("approval state = %q, want %q", state, ApprovalStateStale)
+	}
+	if !hasChangeAuditOutcome(t, fixture.root, fixture.changeID, record.ApprovalID, AuditOutcomeRefused) {
+		t.Fatal("the policy-change refusal was not recorded in the change audit trail")
+	}
+	if state := fixture.change(t).EffectiveState(); state != LifecycleReview {
+		t.Fatalf("change moved to %q on a policy-change refusal", state)
+	}
+}
+
+func TestRecordPolicyApprovalRefusesAfterAnOperatorPolicyChange(t *testing.T) {
+	t.Parallel()
+
+	fixture := newApprovalFixture(t)
+	fixture.saveTriage(t, func(record *RiskTriageRecord) {
+		record.Enforced.AutoApprove = true
+	})
+	changed := approvalTestPolicy()
+	changed.Ceiling = string(RiskTierHumanApproval)
+	changed.AutoMerge = nil
+	registerOperatorRiskPolicies(Config{
+		Storage:  StorageConfig{DataDir: fixture.root},
+		Scopes:   map[string]ScopeConfig{DefaultScope: {}},
+		Policies: map[string]RiskPolicy{"standard": changed},
+	})
+
+	result, err := fixture.acts.RecordPolicyApproval(context.Background(), LifecyclePolicyApprovalInput{
+		ChangeID: fixture.changeID,
+	})
+	if err != nil {
+		t.Fatalf("RecordPolicyApproval: %v", err)
+	}
+	if result.Applied || !result.Refused {
+		t.Fatalf("auto-approval applied after the policy changed: %+v", result)
+	}
+	if !strings.Contains(result.Reason, "changed after intake") {
+		t.Fatalf("reason %q does not name the policy change", result.Reason)
+	}
+	if !hasChangeAuditOutcome(t, fixture.root, fixture.changeID, "", AuditOutcomeRefused) {
+		t.Fatal("the auto-approval refusal was not recorded in the change audit trail")
+	}
+	if state := fixture.change(t).EffectiveState(); state != LifecycleReview {
+		t.Fatalf("change moved to %q on a policy-change refusal", state)
+	}
+}
+
+func TestAcceptedApprovalsAreRevalidatedBeforeTheRequiredTotal(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		stale func(*testing.T, *approvalFixture, ApprovalRecord)
+	}{
+		{
+			name: "withdrawn",
+			stale: func(t *testing.T, f *approvalFixture, record ApprovalRecord) {
+				t.Helper()
+				if err := f.approvals.Invalidate(f.changeID, record.ApprovalID, ApprovalStateWithdrawn, "withdrawn at the source", time.Now().UTC()); err != nil {
+					t.Fatalf("invalidate: %v", err)
+				}
+			},
+		},
+		{
+			name: "expired",
+			stale: func(t *testing.T, f *approvalFixture, record ApprovalRecord) {
+				t.Helper()
+				rewriteStoredExpiry(t, f, record.ApprovalID, time.Now().UTC().Add(-time.Minute))
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fixture := newApprovalFixture(t)
+			fixture.saveTriage(t, func(record *RiskTriageRecord) {
+				record.Enforced.RequiredApprovals = 2
+			})
+			first := testApprovalRecord(fixture.changeID)
+			first.ApprovalID = "approval-first"
+			if err := fixture.approvals.Append(first); err != nil {
+				t.Fatalf("append first approval: %v", err)
+			}
+			pending := applyDecision(t, fixture, first.ApprovalID)
+			if !pending.Pending || pending.Recorded != 1 {
+				t.Fatalf("first approval result = %+v", pending)
+			}
+
+			// The first approval stops being authoritative before the second is
+			// counted toward the required total.
+			tc.stale(t, fixture, first)
+
+			second := testApprovalRecord(fixture.changeID)
+			second.ApprovalID = "approval-second"
+			second.Actor = identity.Actor{ID: "dave@example.org", Source: identity.SourceForge, Verified: true}
+			second.Nonce = "nonce-dave"
+			if err := fixture.approvals.Append(second); err != nil {
+				t.Fatalf("append second approval: %v", err)
+			}
+			result := applyDecision(t, fixture, second.ApprovalID)
+			if result.Applied {
+				t.Fatalf("a stale accepted approval still counted: %+v", result)
+			}
+			if !result.Pending || result.Recorded != 1 || result.Required != 2 {
+				t.Fatalf("result = %+v, want only the second approval counted", result)
+			}
+			if state := fixture.change(t).EffectiveState(); state != LifecycleReview {
+				t.Fatalf("change moved to %q before the required approvals", state)
+			}
+			triage, err := fixture.triage.Load(fixture.changeID)
+			if err != nil {
+				t.Fatalf("load triage: %v", err)
+			}
+			if len(triage.AcceptedApprovals) != 1 || triage.AcceptedApprovals[0].ApprovalID != second.ApprovalID {
+				t.Fatalf("accepted approvals = %+v, want only the second", triage.AcceptedApprovals)
+			}
+			if !hasChangeAuditOutcome(t, fixture.root, fixture.changeID, first.ApprovalID, AuditOutcomeRefused) {
+				t.Fatal("the dropped accepted approval was not recorded in the change audit trail")
+			}
+		})
+	}
+}
+
+func TestSubmitLifecycleApprovalEnforcesThePolicyLifetime(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		mutate  func(*ApprovalRecord)
+		wantErr string
+		check   func(*testing.T, ApprovalRecord)
+	}{
+		{
+			name:   "expiry is derived from the policy lifetime",
+			mutate: func(record *ApprovalRecord) { record.ExpiresAt = time.Time{} },
+			check: func(t *testing.T, record ApprovalRecord) {
+				t.Helper()
+				if want := record.ApprovedAt.Add(24 * time.Hour); !record.ExpiresAt.Equal(want) {
+					t.Fatalf("expires_at = %s, want %s (approved_at + policy lifetime)", record.ExpiresAt, want)
+				}
+			},
+		},
+		{
+			name:   "a longer provider expiry is capped to the policy lifetime",
+			mutate: func(record *ApprovalRecord) { record.ExpiresAt = record.ApprovedAt.Add(1000 * time.Hour) },
+			check: func(t *testing.T, record ApprovalRecord) {
+				t.Helper()
+				if want := record.ApprovedAt.Add(24 * time.Hour); !record.ExpiresAt.Equal(want) {
+					t.Fatalf("expires_at = %s, want the capped %s", record.ExpiresAt, want)
+				}
+			},
+		},
+		{
+			name:   "a shorter provider expiry is retained",
+			mutate: func(record *ApprovalRecord) { record.ExpiresAt = record.ApprovedAt.Add(time.Hour) },
+			check: func(t *testing.T, record ApprovalRecord) {
+				t.Helper()
+				if want := record.ApprovedAt.Add(time.Hour); !record.ExpiresAt.Equal(want) {
+					t.Fatalf("expires_at = %s, want the provider's %s", record.ExpiresAt, want)
+				}
+			},
+		},
+		{
+			name:    "approved_at after created_at is refused",
+			mutate:  func(record *ApprovalRecord) { record.ApprovedAt = record.CreatedAt.Add(time.Minute) },
+			wantErr: "approved_at",
+		},
+		{
+			name:    "an already expired expiry is refused",
+			mutate:  func(record *ApprovalRecord) { record.ExpiresAt = record.CreatedAt.Add(-time.Hour) },
+			wantErr: "expiry",
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fixture := newApprovalFixture(t)
+			record := testApprovalRecord(fixture.changeID)
+			tc.mutate(&record)
+			signaler := &recordingApprovalSignaler{t: t, approvals: fixture.approvals, changeID: fixture.changeID}
+			submitted, err := SubmitLifecycleApproval(context.Background(), fixture.approvals, signaler, record)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("%s was accepted: %+v", tc.name, submitted)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error %q does not mention %q", err, tc.wantErr)
+				}
+				if signaler.signals != 0 {
+					t.Fatal("a refused approval signalled the workflow")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SubmitLifecycleApproval: %v", err)
+			}
+			tc.check(t, submitted)
+		})
+	}
+}
+
+func TestRecordPolicyApprovalIsIdempotentOnRetry(t *testing.T) {
+	t.Parallel()
+
+	fixture := newApprovalFixture(t)
+	fixture.saveTriage(t, func(record *RiskTriageRecord) {
+		record.Enforced.AutoApprove = true
+	})
+	first, err := fixture.acts.RecordPolicyApproval(context.Background(), LifecyclePolicyApprovalInput{
+		ChangeID: fixture.changeID,
+	})
+	if err != nil {
+		t.Fatalf("RecordPolicyApproval: %v", err)
+	}
+	if !first.Applied || first.State != LifecycleMergeReady {
+		t.Fatalf("first auto-approval = %+v", first)
+	}
+	second, err := fixture.acts.RecordPolicyApproval(context.Background(), LifecyclePolicyApprovalInput{
+		ChangeID: fixture.changeID,
+	})
+	if err != nil {
+		t.Fatalf("RecordPolicyApproval retry: %v", err)
+	}
+	if !second.Applied || !second.AlreadyApplied {
+		t.Fatalf("retry = %+v, want an idempotent replay", second)
+	}
+	change := fixture.change(t)
+	if got := len(change.Lifecycle.Approvals); got != 1 {
+		t.Fatalf("retry recorded %d approvals, want 1", got)
+	}
+	transitions := 0
+	for _, transition := range change.Lifecycle.History {
+		if transition.From == LifecycleReview && transition.To == LifecycleMergeReady {
+			transitions++
+		}
+	}
+	if transitions != 1 {
+		t.Fatalf("REVIEW -> MERGE_READY transitions = %d, want 1", transitions)
+	}
+
+	// A crash between the transition and the triage write leaves AutoApproved
+	// unset; the retry must close that gap instead of refusing the applied
+	// approval and leaving the workflow waiting for a human.
+	fixture.saveTriage(t, func(record *RiskTriageRecord) {
+		record.AutoApproved = false
+	})
+	recovered, err := fixture.acts.RecordPolicyApproval(context.Background(), LifecyclePolicyApprovalInput{
+		ChangeID: fixture.changeID,
+	})
+	if err != nil {
+		t.Fatalf("RecordPolicyApproval crash recovery: %v", err)
+	}
+	if !recovered.Applied || !recovered.AlreadyApplied {
+		t.Fatalf("crash recovery = %+v, want an idempotent replay", recovered)
+	}
+	triage, err := fixture.triage.Load(fixture.changeID)
+	if err != nil {
+		t.Fatalf("load triage: %v", err)
+	}
+	if !triage.AutoApproved {
+		t.Fatal("the retry did not restore the auto-approved marker")
+	}
+}
+
+func TestApplyLifecycleDecisionTreatsAnEmptyActionIDAsUnknown(t *testing.T) {
+	t.Parallel()
+
+	fixture := newApprovalFixture(t)
+	result, err := fixture.acts.ApplyLifecycleDecision(context.Background(), LifecycleDecisionInput{
+		ChangeID:      fixture.changeID,
+		ActionID:      "   ",
+		ExpectedState: LifecycleReview,
+	})
+	if err != nil {
+		t.Fatalf("an empty action id failed the activity: %v", err)
+	}
+	if !result.Unknown || result.Applied || result.Refused {
+		t.Fatalf("result = %+v, want Unknown", result)
+	}
+	if state := fixture.change(t).EffectiveState(); state != LifecycleReview {
+		t.Fatalf("state = %q, want REVIEW", state)
+	}
+}
+
+func TestAcceptedApprovalsBoundToAnOlderArtifactDoNotCount(t *testing.T) {
+	t.Parallel()
+
+	fixture := newApprovalFixture(t)
+	fixture.saveTriage(t, func(record *RiskTriageRecord) {
+		record.Enforced.RequiredApprovals = 2
+	})
+	first := testApprovalRecord(fixture.changeID)
+	first.ApprovalID = "approval-old-artifact"
+	if err := fixture.approvals.Append(first); err != nil {
+		t.Fatalf("append first approval: %v", err)
+	}
+	if pending := applyDecision(t, fixture, first.ApprovalID); !pending.Pending || pending.Recorded != 1 {
+		t.Fatalf("first approval result = %+v", pending)
+	}
+
+	// A rework produces a new captured artifact and head. The first approval
+	// must no longer count toward the new target.
+	fixture.saveTriage(t, func(record *RiskTriageRecord) {
+		record.ArtifactDigest = "sha256:artifact-v2"
+		record.Head = "head-b"
+	})
+	second := testApprovalRecord(fixture.changeID)
+	second.ApprovalID = "approval-new-artifact"
+	second.Actor = identity.Actor{ID: "dave@example.org", Source: identity.SourceForge, Verified: true}
+	second.Nonce = "nonce-new-artifact"
+	second.ArtifactDigest = "sha256:artifact-v2"
+	second.ApprovedHead = "head-b"
+	if err := fixture.approvals.Append(second); err != nil {
+		t.Fatalf("append second approval: %v", err)
+	}
+	result := applyDecision(t, fixture, second.ApprovalID)
+	if result.Applied {
+		t.Fatalf("an approval for the old artifact still counted: %+v", result)
+	}
+	if !result.Pending || result.Recorded != 1 || result.Required != 2 {
+		t.Fatalf("result = %+v, want only the new-artifact approval counted", result)
+	}
+	triage, err := fixture.triage.Load(fixture.changeID)
+	if err != nil {
+		t.Fatalf("load triage: %v", err)
+	}
+	if len(triage.AcceptedApprovals) != 1 || triage.AcceptedApprovals[0].ApprovalID != second.ApprovalID {
+		t.Fatalf("accepted approvals = %+v, want only the new-artifact approval", triage.AcceptedApprovals)
+	}
+	if !hasChangeAuditOutcome(t, fixture.root, fixture.changeID, first.ApprovalID, AuditOutcomeRefused) {
+		t.Fatal("the dropped artifact-bound approval was not recorded in the change audit trail")
 	}
 }

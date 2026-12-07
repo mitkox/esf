@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -47,6 +49,17 @@ const lifecycleSourcePatch = `diff --git a/internal/factory/workflow.go b/intern
 const lifecycleDocsPatch = `diff --git a/docs/guide.md b/docs/guide.md
 --- a/docs/guide.md
 +++ b/docs/guide.md
+@@ -1 +1 @@
+-old
++new
+`
+
+// lifecycleDeployPatch touches a built-in always-human class from a work type
+// whose provisional tier is low, so the post-gate evaluation re-tiers it to
+// high and newly requires a spec.
+const lifecycleDeployPatch = `diff --git a/deploy/production.yaml b/deploy/production.yaml
+--- a/deploy/production.yaml
++++ b/deploy/production.yaml
 @@ -1 +1 @@
 -old
 +new
@@ -96,7 +109,7 @@ func newLifecycleFixture(t *testing.T, changeID, runID string) *lifecycleFixture
 	lifecycle.WorkType = "maintenance"
 	lifecycle.RiskTier = string(RiskTierLow)
 	lifecycle.Source = &ChangeSource{Kind: "github", ID: "WI-1", Requester: "alice"}
-	lifecycle.Sponsor = "owner@example.org"
+	lifecycle.Sponsor = "platform-owner"
 	if err := changes.Save(Change{
 		ChangeID:          changeID,
 		Repository:        "local",
@@ -141,6 +154,11 @@ func newLifecycleFixture(t *testing.T, changeID, runID string) *lifecycleFixture
 	if err := triageStore.Save(triage); err != nil {
 		t.Fatalf("save fixture triage: %v", err)
 	}
+	// Register the operator policy in force for this artifact root, exactly as
+	// Config.Validate does in a worker process.
+	cfg := riskTestConfig()
+	cfg.Storage.DataDir = root
+	registerOperatorRiskPolicies(cfg)
 	fixture.writePatch(t, lifecycleSourcePatch)
 	return fixture
 }
@@ -695,6 +713,19 @@ func TestLifecycleApprovalTimeoutEndsNeedsHuman(t *testing.T) {
 	if !strings.Contains(transitions[0].Reason, "timeout") {
 		t.Fatalf("timeout reason %q does not record the timeout", transitions[0].Reason)
 	}
+	entries, err := ReadChangeAudit(fixture.root, fixture.changeID)
+	if err != nil {
+		t.Fatalf("ReadChangeAudit: %v", err)
+	}
+	deadMan := false
+	for _, entry := range entries {
+		if entry.Action == AuditDeadMan && entry.Outcome == AuditOutcomeDeadMan {
+			deadMan = true
+		}
+	}
+	if !deadMan {
+		t.Fatalf("approval timeout left no dead-man audit entry: %+v", entries)
+	}
 }
 
 func TestLifecycleAutoApprovesADocsOnlyPatchUnderPolicy(t *testing.T) {
@@ -995,5 +1026,122 @@ func TestSubmitLifecycleActionRecordsBeforeSignaling(t *testing.T) {
 	}
 	if _, err := fixture.actions.Load(fixture.changeID, "action-retry"); err != nil {
 		t.Fatalf("action record was not durable after a transport failure: %v", err)
+	}
+}
+
+func TestLifecycleIgnoresSignalsWithoutAUsableActionID(t *testing.T) {
+	fixture := newLifecycleFixture(t, "change-badsignal", "run-badsignal")
+
+	env := fixture.newWorkflowEnv()
+	fixture.mockChildSucceeds(t, env)
+	env.RegisterDelayedCallback(func() {
+		// A payload of the wrong shape, an empty action id and an id with no
+		// durable record all authorize nothing. None may fail the workflow or
+		// stall it past the approval timer.
+		env.SignalWorkflow(LifecycleSignalName, "not-a-lifecycle-action")
+		env.SignalWorkflow(LifecycleSignalName, LifecycleActionSignal{ActionID: ""})
+		env.SignalWorkflow(LifecycleSignalName, LifecycleActionSignal{ActionID: "no-such-approval"})
+	}, time.Minute)
+
+	in := fixture.input()
+	in.ApprovalTimeout = 30 * time.Minute
+	result, err := fixture.run(env, in)
+	if err != nil {
+		t.Fatalf("a signal without a usable action id failed the workflow: %v", err)
+	}
+	if result.State != LifecycleNeedsHuman {
+		t.Fatalf("result state = %q, want NEEDS_HUMAN after the approval timer (detail: %s)", result.State, result.Detail)
+	}
+	if state := fixture.state(t); state != LifecycleNeedsHuman {
+		t.Fatalf("change state = %q, want NEEDS_HUMAN", state)
+	}
+	if got := fixture.historyHas(t, LifecycleReview, LifecycleMergeReady); len(got) != 0 {
+		t.Fatal("a signal without a usable action id moved the change to MERGE_READY")
+	}
+}
+
+func TestLifecyclePostGateHighTierGeneratesTheSpecAnApprovalBinds(t *testing.T) {
+	fixture := newLifecycleFixture(t, "change-postgate", "run-postgate")
+	fixture.writePatch(t, lifecycleDeployPatch)
+
+	var setupErr error
+	var specDigest string
+	env := fixture.newWorkflowEnv()
+	fixture.mockChildSucceeds(t, env)
+	env.RegisterDelayedCallback(func() {
+		triage, err := fixture.triage.Load(fixture.changeID)
+		if err != nil {
+			setupErr = err
+			return
+		}
+		if triage.Enforced == nil || triage.Enforced.Tier != RiskTierHigh || !triage.Enforced.RequiresSpec {
+			setupErr = fmt.Errorf("enforced decision = %+v, want high requiring a spec", triage.Enforced)
+			return
+		}
+		if triage.SpecVersion < 1 || triage.SpecDigest == "" {
+			setupErr = fmt.Errorf("post-gate spec = version %d digest %q", triage.SpecVersion, triage.SpecDigest)
+			return
+		}
+		specDigest = triage.SpecDigest
+
+		first := fixture.approvalRecord(t)
+		first.Tier = RiskTierHigh
+		first.SpecHash = specDigest
+		fixture.appendApproval(t, first)
+
+		second := fixture.approvalRecord(t)
+		second.ApprovalID = "approval-postgate-second"
+		second.Actor = identity.Actor{ID: "dave@example.org", Source: identity.SourceForge, Verified: true}
+		second.Nonce = "nonce-postgate-second"
+		second.Tier = RiskTierHigh
+		second.SpecHash = specDigest
+		fixture.appendApproval(t, second)
+
+		env.SignalWorkflow(LifecycleSignalName, LifecycleActionSignal{ActionID: first.ApprovalID})
+		env.SignalWorkflow(LifecycleSignalName, LifecycleActionSignal{ActionID: second.ApprovalID})
+	}, time.Minute)
+
+	result, err := fixture.run(env, fixture.input())
+	if err != nil {
+		t.Fatalf("lifecycle workflow: %v", err)
+	}
+	if setupErr != nil {
+		t.Fatalf("post-gate setup: %v", setupErr)
+	}
+	if result.State != LifecycleMergeReady {
+		t.Fatalf("result state = %q, want MERGE_READY (detail: %s)", result.State, result.Detail)
+	}
+	if state := fixture.state(t); state != LifecycleMergeReady {
+		t.Fatalf("change state = %q, want MERGE_READY", state)
+	}
+
+	triage, err := fixture.triage.Load(fixture.changeID)
+	if err != nil {
+		t.Fatalf("load triage: %v", err)
+	}
+	if triage.Enforced == nil || triage.Enforced.Tier != RiskTierHigh || triage.Enforced.RequiredApprovals != 2 {
+		t.Fatalf("enforced decision = %+v", triage.Enforced)
+	}
+	if triage.SpecDigest != specDigest || triage.SpecVersion != 1 {
+		t.Fatalf("spec = v%d %s, want v1 %s", triage.SpecVersion, triage.SpecDigest, specDigest)
+	}
+	path, err := riskSpecPath(fixture.root, fixture.changeID, triage.SpecVersion, triage.SpecDigest)
+	if err != nil {
+		t.Fatalf("riskSpecPath: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("post-gate spec artifact is missing: %v", err)
+	}
+	if len(triage.AcceptedApprovals) != 2 {
+		t.Fatalf("accepted approvals = %d, want 2", len(triage.AcceptedApprovals))
+	}
+	for _, accepted := range triage.AcceptedApprovals {
+		if accepted.SpecHash != specDigest {
+			t.Fatalf("accepted approval spec hash = %q, want the generated %q", accepted.SpecHash, specDigest)
+		}
+	}
+	change := fixture.loadChange(t)
+	if got := len(change.Lifecycle.Approvals); got != 2 {
+		t.Fatalf("recorded approvals = %d, want 2", got)
 	}
 }

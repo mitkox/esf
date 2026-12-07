@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -131,6 +132,65 @@ Binary files /dev/null and b/assets/logo.png differ
 			patch:   "just some text\n",
 			wantErr: true,
 		},
+		{
+			name: "in-hunk content that looks like a file header is not a header",
+			patch: `diff --git a/docs/guide.md b/docs/guide.md
+--- a/docs/guide.md
++++ b/docs/guide.md
+@@ -1,2 +1,2 @@
+ context
+--- a removed line that begins with two dashes
++++ an added line that begins with two pluses
+diff --git a/other.go b/other.go
+--- a/other.go
++++ b/other.go
+@@ -1 +1 @@
+-old
++new
+`,
+			want: []string{"docs/guide.md", "other.go"},
+		},
+		{
+			name: "an absolute path is malformed",
+			patch: `diff --git a//etc/passwd b//etc/passwd
+@@ -1 +1 @@
+-old
++new
+`,
+			wantErr: true,
+		},
+		{
+			name: "a traversing path is malformed",
+			patch: `--- a/../secrets
++++ b/../secrets
+@@ -1 +1 @@
+-old
++new
+`,
+			wantErr: true,
+		},
+		{
+			name: "a/ and b/ prefixes are stripped once per side",
+			patch: `diff --git a/b/notes.md b/b/notes.md
+--- a/b/notes.md
++++ b/b/notes.md
+@@ -1 +1 @@
+-old
++new
+`,
+			want: []string{"b/notes.md"},
+		},
+		{
+			name: "git octal quoting is decoded",
+			patch: `diff --git "a/caf\303\251.md" "b/caf\303\251.md"
+--- "a/caf\303\251.md"
++++ "b/caf\303\251.md"
+@@ -1 +1 @@
+-old
++new
+`,
+			want: []string{"café.md"},
+		},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -213,6 +273,30 @@ func TestEvaluateRiskScenarios(t *testing.T) {
 			wantTier:      RiskTierHigh,
 			wantApprovals: 2,
 			wantSpec:      true,
+		},
+		{
+			name:          "an allowlisted README in the CI class stays high",
+			facts:         RiskFacts{WorkType: "docs", ChangedPaths: []string{".github/README.md"}, VerificationSucceeded: true},
+			wantTier:      RiskTierHigh,
+			wantApprovals: 2,
+			wantSpec:      true,
+			reason:        "always-human",
+		},
+		{
+			name:          "an allowlisted README in the deploy class stays high",
+			facts:         RiskFacts{WorkType: "docs", ChangedPaths: []string{"deploy/README.md"}, VerificationSucceeded: true},
+			wantTier:      RiskTierHigh,
+			wantApprovals: 2,
+			wantSpec:      true,
+			reason:        "always-human",
+		},
+		{
+			name:          "an allowlisted README in the identity class stays high",
+			facts:         RiskFacts{WorkType: "docs", ChangedPaths: []string{"internal/identity/README.md"}, VerificationSucceeded: true},
+			wantTier:      RiskTierHigh,
+			wantApprovals: 2,
+			wantSpec:      true,
+			reason:        "always-human",
 		},
 		{
 			name:          "authentication path is high risk",
@@ -406,6 +490,7 @@ func TestRiskPolicyValidation(t *testing.T) {
 		{"lifetime too small", func(p *RiskPolicy) { p.ApprovalLifetime = tomlx.FromStd(time.Second) }, "approval_lifetime"},
 		{"absolute allowlist pattern", func(p *RiskPolicy) { p.DocsAllowlist = []string{"/etc/passwd"} }, "repository-relative"},
 		{"traversing allowlist pattern", func(p *RiskPolicy) { p.DocsAllowlist = []string{"../secrets"} }, "must not traverse"},
+		{"allowlist duplicates an always-human class", func(p *RiskPolicy) { p.DocsAllowlist = append(p.DocsAllowlist, "deploy/") }, "always-human"},
 		{"no work types", func(p *RiskPolicy) { p.WorkTypes = nil }, "work_types"},
 		{"undeclared work type tier", func(p *RiskPolicy) { p.WorkTypes["docs"] = WorkTypeRisk{} }, "unknown risk tier"},
 		{"scope above the ceiling", func(p *RiskPolicy) { p.Scopes = map[string]ScopeRisk{"default": {Ceiling: "high"}} }, "may only narrow"},
@@ -652,5 +737,112 @@ func TestRiskTriageStoreRefusesAnEscapingChangeID(t *testing.T) {
 	}
 	if _, err := store.Load("chg-missing"); !errors.Is(err, ErrRiskTriageNotFound) {
 		t.Fatalf("missing record error = %v", err)
+	}
+}
+
+func TestOperatorDeclaredAlwaysHumanClassWinsOverTheDocsAllowlist(t *testing.T) {
+	t.Parallel()
+
+	policy := riskTestPolicy()
+	policy.AlwaysHumanPaths = []string{"handbook/"}
+	cfg := Config{
+		Storage:  StorageConfig{DataDir: t.TempDir()},
+		Scopes:   map[string]ScopeConfig{DefaultScope: {}},
+		Policies: map[string]RiskPolicy{"standard": policy},
+	}
+	snapshot := cfg.RiskPolicySnapshot("standard")
+	if snapshot.FailClosedReason != "" {
+		t.Fatalf("test policy is unusable: %s", snapshot.FailClosedReason)
+	}
+
+	// handbook/security.md matches both the operator's always-human class and
+	// the *.md docs allowlist. Always-human must win.
+	decision := EvaluateRisk(snapshot, RiskFacts{
+		WorkType:              "docs",
+		ChangedPaths:          []string{"handbook/security.md"},
+		VerificationSucceeded: true,
+	})
+	if decision.Tier != RiskTierHigh || decision.RequiredApprovals != 2 || decision.AutoApprove {
+		t.Fatalf("handbook/security.md decision = %+v, want high with two approvals", decision)
+	}
+	if !decision.RequiresSpec {
+		t.Fatalf("a high tier must require a spec: %+v", decision)
+	}
+	if !strings.Contains(strings.Join(decision.Evidence, "; "), "always-human") {
+		t.Fatalf("evidence does not name the always-human rule: %+v", decision.Evidence)
+	}
+
+	// The allowlist still applies to a docs path outside every always-human
+	// class, so the guard did not turn the unattended path off wholesale.
+	allowed := EvaluateRisk(snapshot, RiskFacts{
+		WorkType:              "docs",
+		ChangedPaths:          []string{"docs/README.md"},
+		VerificationSucceeded: true,
+	})
+	if allowed.Tier != RiskTierLow || !allowed.AutoApprove {
+		t.Fatalf("docs/README.md decision = %+v, want the allowlisted low tier", allowed)
+	}
+}
+
+func TestPostGateRiskSpecIsDeterministicVersionedAndBindable(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	record := RiskTriageRecord{
+		ChangeID:       "chg-postgate-spec",
+		WorkType:       "maintenance",
+		Scope:          DefaultScope,
+		PolicyName:     "standard",
+		PolicyDigest:   "sha256:policy",
+		Provisional:    RiskDecision{Tier: RiskTierLow},
+		ArtifactDigest: "sha256:artifact",
+		Head:           "head-a",
+		CreatedAt:      time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC),
+	}
+	decision := RiskDecision{Tier: RiskTierHigh, RequiredApprovals: 2, RequiresSpec: true}
+	if err := ensurePostGateRiskSpec(root, &record, decision); err != nil {
+		t.Fatalf("ensurePostGateRiskSpec: %v", err)
+	}
+	if record.SpecVersion != 1 || record.SpecDigest == "" {
+		t.Fatalf("post-gate spec = version %d digest %q", record.SpecVersion, record.SpecDigest)
+	}
+	firstVersion, firstDigest := record.SpecVersion, record.SpecDigest
+
+	// A retried evaluation derives the same digest and does not mint a version.
+	if err := ensurePostGateRiskSpec(root, &record, decision); err != nil {
+		t.Fatalf("ensurePostGateRiskSpec retry: %v", err)
+	}
+	if record.SpecVersion != firstVersion || record.SpecDigest != firstDigest {
+		t.Fatalf("retry changed the spec: version %d digest %q", record.SpecVersion, record.SpecDigest)
+	}
+
+	path, err := riskSpecPath(root, record.ChangeID, firstVersion, firstDigest)
+	if err != nil {
+		t.Fatalf("riskSpecPath: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read post-gate spec: %v", err)
+	}
+	var spec RiskSpecArtifact
+	if err := json.Unmarshal(data, &spec); err != nil {
+		t.Fatalf("decode post-gate spec: %v", err)
+	}
+	if !spec.PostGate || spec.EnforcedTier != RiskTierHigh || spec.Version != firstVersion {
+		t.Fatalf("post-gate spec = %+v", spec)
+	}
+	if len(spec.AcceptanceCriteria) == 0 {
+		t.Fatal("post-gate spec has no acceptance criteria")
+	}
+
+	// A changed enforced decision mints the next version rather than reusing a
+	// digest that described different requirements.
+	changed := decision
+	changed.RequiredApprovals = 3
+	if err := ensurePostGateRiskSpec(root, &record, changed); err != nil {
+		t.Fatalf("ensurePostGateRiskSpec changed decision: %v", err)
+	}
+	if record.SpecVersion != firstVersion+1 || record.SpecDigest == firstDigest {
+		t.Fatalf("changed decision did not version the spec: version %d digest %q", record.SpecVersion, record.SpecDigest)
 	}
 }

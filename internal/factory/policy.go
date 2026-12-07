@@ -25,7 +25,9 @@ import (
 	pathpkg "path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mitkox/esf/internal/tomlx"
@@ -323,6 +325,22 @@ func (p RiskPolicy) Validate(name string) error {
 			}
 		}
 	}
+	// An allowlist entry that repeats an always-human class is contradictory:
+	// always-human wins, so the entry can never apply. Refusing it at load keeps
+	// the operator from believing they granted an exemption they did not.
+	alwaysHuman := append(builtinAlwaysHumanPaths(), p.AlwaysHumanPaths...)
+	for _, list := range []struct {
+		field  string
+		values []string
+	}{{"docs_allowlist", p.DocsAllowlist}, {"test_allowlist", p.TestAllowlist}} {
+		for _, pattern := range list.values {
+			for _, human := range alwaysHuman {
+				if sameRiskPathPattern(pattern, human) {
+					problems = append(problems, fmt.Sprintf("%s.%s: pattern %q is also an always-human class; always-human wins, so the allowlist entry can never apply", label, list.field, strings.TrimSpace(pattern)))
+				}
+			}
+		}
+	}
 
 	for _, environment := range p.SensitiveEnvironments {
 		if strings.TrimSpace(environment) == "" {
@@ -512,9 +530,10 @@ func (c Config) RiskPolicySnapshot(name string) RiskPolicySnapshot {
 	return snapshot
 }
 
-// validateRiskPolicies checks every configured risk policy at load. It runs
-// only while the lifecycle is enabled, so a disabled section changes no
-// direct-run behavior.
+// validateRiskPolicies checks every configured risk policy at load. Its
+// semantic checks run only while the lifecycle is enabled, so a disabled
+// lifecycle changes no direct-run behavior; the TOML section is still decoded,
+// so a malformed section remains a configuration error.
 func (c Config) validateRiskPolicies() []string {
 	var problems []string
 	for _, name := range sortedStringKeys(c.Policies) {
@@ -690,13 +709,16 @@ func EvaluateRisk(snapshot RiskPolicySnapshot, facts RiskFacts) RiskDecision {
 	humanRequired := snapshot.Policy.isSensitiveEnvironment(facts.Environment)
 	evidence := append([]string(nil), provisional.Evidence...)
 	for _, candidate := range paths {
-		if snapshot.pathAllowed(candidate) {
-			continue
-		}
+		// Always-human classes win over every allowlist. A docs or test
+		// pattern that also matches a sensitive name (for example `*.md`
+		// matching `.github/README.md`) must never lower the tier.
 		if snapshot.pathAlwaysHuman(candidate) {
 			tier = higherRiskTier(tier, RiskTierHigh)
 			humanRequired = true
 			evidence = append(evidence, candidate+" is an always-human path class")
+			continue
+		}
+		if snapshot.pathAllowed(candidate) {
 			continue
 		}
 		tier = higherRiskTier(tier, RiskTierHumanApproval)
@@ -751,6 +773,18 @@ func validateRiskPathPattern(pattern string) error {
 		}
 	}
 	return nil
+}
+
+// sameRiskPathPattern reports whether two configured patterns describe the
+// same path class after the normalization the matcher applies. It is used to
+// refuse an allowlist entry that duplicates an always-human class.
+func sameRiskPathPattern(a, b string) bool {
+	normalize := func(value string) string {
+		value = strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(value), "\\", "/"), "./")
+		return strings.TrimSuffix(value, "/")
+	}
+	left, right := normalize(a), normalize(b)
+	return left != "" && left == right
 }
 
 // matchRiskPath matches a repository-relative path against one operator
@@ -854,62 +888,134 @@ var ErrEmptyPatch = errors.New("captured patch is empty")
 // touches: adds, deletes, renames, copies and binary files. Both sides of a
 // rename are returned, because deleting a sensitive path is as sensitive as
 // editing it. A malformed patch is an error and the caller fails closed.
+//
+// The reader is hunk-aware: a removed line whose content begins with "-- "
+// renders as a "--- " line and an added line whose content begins with "++ "
+// renders as a "+++ " line, so a "--- "/"+++ " marker is only a file header
+// outside a hunk. An absolute path or a path that traverses out of the
+// repository is malformed, not normalized silently.
 func ParsePatchPaths(patch []byte) ([]string, error) {
 	if len(bytes.TrimSpace(patch)) == 0 {
 		return nil, ErrEmptyPatch
 	}
 	var paths []string
 	seen := make(map[string]bool)
-	add := func(raw string) {
-		cleaned := normalizePatchPath(raw)
+	var pathErr error
+	add := func(raw string, side patchPathSide) {
+		if pathErr != nil {
+			return
+		}
+		cleaned, err := normalizePatchPath(raw, side)
+		if err != nil {
+			pathErr = err
+			return
+		}
 		if cleaned == "" || seen[cleaned] {
+			return
+		}
+		if err := validatePatchPath(cleaned); err != nil {
+			pathErr = err
 			return
 		}
 		seen[cleaned] = true
 		paths = append(paths, cleaned)
 	}
 	sawFileHeader := false
-	for _, line := range strings.Split(string(patch), "\n") {
-		line = strings.TrimRight(line, "\r")
+	inHunk := false
+	remainingOld, remainingNew := 0, 0
+	for _, rawLine := range strings.Split(string(patch), "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if inHunk {
+			switch {
+			case strings.HasPrefix(line, "diff --git "):
+				// A new file section always ends the previous hunk, even when a
+				// truncated patch left the declared line counts unconsumed.
+				inHunk = false
+			case strings.HasPrefix(line, "@@"):
+				// A hunk header cannot start a hunk body line, so this is a new
+				// hunk of the same file (or a malformed count). Parse it.
+				oldCount, newCount, err := parseHunkHeader(line)
+				if err != nil {
+					return nil, err
+				}
+				remainingOld, remainingNew = oldCount, newCount
+				continue
+			case strings.HasPrefix(line, `\`):
+				// "\ No newline at end of file" carries no line.
+				continue
+			default:
+				switch {
+				case strings.HasPrefix(line, "-"):
+					remainingOld--
+				case strings.HasPrefix(line, "+"):
+					remainingNew--
+				default:
+					// A context line, including an empty line whose leading
+					// space was stripped in transit.
+					remainingOld--
+					remainingNew--
+				}
+				if remainingOld < 0 || remainingNew < 0 {
+					return nil, fmt.Errorf("malformed patch: hunk body exceeds the line counts in its header at %q", line)
+				}
+				if remainingOld == 0 && remainingNew == 0 {
+					inHunk = false
+				}
+				continue
+			}
+		}
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
 			oldPath, newPath, err := parseDiffGitHeader(strings.TrimPrefix(line, "diff --git "))
 			if err != nil {
 				return nil, err
 			}
-			add(oldPath)
-			add(newPath)
+			add(oldPath, patchPathOld)
+			add(newPath, patchPathNew)
 			sawFileHeader = true
 		case strings.HasPrefix(line, "--- "):
-			if candidate := parsePatchMarker(strings.TrimPrefix(line, "--- ")); candidate != "" {
-				add(candidate)
-				sawFileHeader = true
+			candidate, err := parsePatchMarker(strings.TrimPrefix(line, "--- "), patchPathOld)
+			if err != nil {
+				return nil, err
 			}
+			add(candidate, patchPathNone)
+			sawFileHeader = true
 		case strings.HasPrefix(line, "+++ "):
-			if candidate := parsePatchMarker(strings.TrimPrefix(line, "+++ ")); candidate != "" {
-				add(candidate)
-				sawFileHeader = true
+			candidate, err := parsePatchMarker(strings.TrimPrefix(line, "+++ "), patchPathNew)
+			if err != nil {
+				return nil, err
 			}
+			add(candidate, patchPathNone)
+			sawFileHeader = true
 		case strings.HasPrefix(line, "rename from "), strings.HasPrefix(line, "rename to "),
 			strings.HasPrefix(line, "copy from "), strings.HasPrefix(line, "copy to "):
 			fields := strings.SplitN(line, " ", 3)
 			if len(fields) != 3 {
 				return nil, fmt.Errorf("malformed patch: unreadable header %q", line)
 			}
-			add(fields[2])
+			add(fields[2], patchPathNone)
 			sawFileHeader = true
 		case strings.HasPrefix(line, "Binary files "):
 			oldPath, newPath, err := parseBinaryFilesHeader(strings.TrimPrefix(line, "Binary files "))
 			if err != nil {
 				return nil, err
 			}
-			add(oldPath)
-			add(newPath)
+			add(oldPath, patchPathOld)
+			add(newPath, patchPathNew)
 			sawFileHeader = true
 		case strings.HasPrefix(line, "@@"):
 			if !sawFileHeader {
 				return nil, errors.New("malformed patch: hunk header before any file header")
 			}
+			oldCount, newCount, err := parseHunkHeader(line)
+			if err != nil {
+				return nil, err
+			}
+			remainingOld, remainingNew = oldCount, newCount
+			inHunk = true
+		}
+		if pathErr != nil {
+			return nil, pathErr
 		}
 	}
 	if len(paths) == 0 {
@@ -917,6 +1023,60 @@ func ParsePatchPaths(patch []byte) ([]string, error) {
 	}
 	sort.Strings(paths)
 	return paths, nil
+}
+
+// patchPathSide selects the a/ or b/ prefix git uses for one side of a diff.
+type patchPathSide int
+
+const (
+	// patchPathNone is a raw path: rename/copy headers carry no prefix.
+	patchPathNone patchPathSide = iota
+	// patchPathOld is the pre-image side; its prefix is "a/".
+	patchPathOld
+	// patchPathNew is the post-image side; its prefix is "b/".
+	patchPathNew
+)
+
+// parseHunkHeader reads the two declared line counts of a `@@ -a,b +c,d @@`
+// header. An omitted count means one line, exactly as unified diff defines it.
+func parseHunkHeader(line string) (int, int, error) {
+	rest := strings.TrimPrefix(line, "@@")
+	end := strings.Index(rest, "@@")
+	if end < 0 {
+		return 0, 0, fmt.Errorf("malformed patch: unreadable hunk header %q", line)
+	}
+	fields := strings.Fields(rest[:end])
+	if len(fields) != 2 || !strings.HasPrefix(fields[0], "-") || !strings.HasPrefix(fields[1], "+") {
+		return 0, 0, fmt.Errorf("malformed patch: unreadable hunk header %q", line)
+	}
+	oldCount, err := parseHunkCount(fields[0][1:])
+	if err != nil {
+		return 0, 0, fmt.Errorf("malformed patch: %v in hunk header %q", err, line)
+	}
+	newCount, err := parseHunkCount(fields[1][1:])
+	if err != nil {
+		return 0, 0, fmt.Errorf("malformed patch: %v in hunk header %q", err, line)
+	}
+	return oldCount, newCount, nil
+}
+
+// parseHunkCount parses one `start[,count]` range declaration.
+func parseHunkCount(spec string) (int, error) {
+	parts := strings.SplitN(spec, ",", 2)
+	if len(parts) != 2 {
+		if _, err := strconv.Atoi(parts[0]); err != nil {
+			return 0, fmt.Errorf("invalid hunk range %q", spec)
+		}
+		return 1, nil
+	}
+	if _, err := strconv.Atoi(parts[0]); err != nil {
+		return 0, fmt.Errorf("invalid hunk range %q", spec)
+	}
+	count, err := strconv.Atoi(parts[1])
+	if err != nil || count < 0 {
+		return 0, fmt.Errorf("invalid hunk range %q", spec)
+	}
+	return count, nil
 }
 
 // parseDiffGitHeader reads the two paths of a `diff --git` line. Git quotes a
@@ -983,41 +1143,73 @@ func splitGitPathTokens(value string) ([]string, error) {
 
 // parsePatchMarker strips a diff prefix and the optional timestamp from a
 // `---`/`+++` marker line. /dev/null means the file did not exist on that side.
-func parsePatchMarker(value string) string {
+func parsePatchMarker(value string, side patchPathSide) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" || value == "/dev/null" {
-		return ""
+		return "", nil
 	}
 	if strings.HasPrefix(value, `"`) {
-		if tokens, err := splitGitPathTokens(value); err == nil && len(tokens) == 1 {
-			if unquoted, err := unquoteGitPath(tokens[0]); err == nil {
-				return normalizePatchPath(unquoted)
-			}
+		tokens, err := splitGitPathTokens(value)
+		if err != nil {
+			return "", err
 		}
+		if len(tokens) != 1 {
+			return "", fmt.Errorf("malformed patch: unreadable file marker %q", value)
+		}
+		return normalizePatchPath(tokens[0], side)
 	}
 	if index := strings.IndexByte(value, '\t'); index >= 0 {
 		value = value[:index]
 	}
-	return normalizePatchPath(value)
+	return normalizePatchPath(value, side)
 }
 
 // normalizePatchPath turns a git path token into a repository-relative path.
-func normalizePatchPath(raw string) string {
+// Exactly the prefix of the side the token belongs to is stripped: a file
+// literally named "a/b.go" keeps its first segment when it names the new side.
+func normalizePatchPath(raw string, side patchPathSide) (string, error) {
 	value := strings.TrimSpace(raw)
 	if value == "" || value == "/dev/null" {
-		return ""
+		return "", nil
 	}
 	if strings.HasPrefix(value, `"`) {
-		if unquoted, err := unquoteGitPath(value); err == nil {
-			value = unquoted
+		unquoted, err := unquoteGitPath(value)
+		if err != nil {
+			return "", fmt.Errorf("malformed patch: %w", err)
 		}
+		value = unquoted
 	}
 	value = strings.ReplaceAll(value, "\\", "/")
-	value = strings.TrimPrefix(value, "a/")
-	value = strings.TrimPrefix(value, "b/")
 	value = strings.TrimPrefix(value, "./")
-	value = strings.TrimPrefix(value, "/")
-	return value
+	switch side {
+	case patchPathOld:
+		value = strings.TrimPrefix(value, "a/")
+	case patchPathNew:
+		value = strings.TrimPrefix(value, "b/")
+	}
+	return value, nil
+}
+
+// validatePatchPath refuses a path that is absolute or that traverses out of
+// the repository. A capture that names such a path is malformed evidence, so
+// the caller fails closed instead of evaluating a different path.
+func validatePatchPath(candidate string) error {
+	value := strings.ReplaceAll(strings.TrimSpace(candidate), "\\", "/")
+	if value == "" {
+		return errors.New("malformed patch: empty path")
+	}
+	if strings.HasPrefix(value, "/") {
+		return fmt.Errorf("malformed patch: absolute path %q is refused", candidate)
+	}
+	for _, segment := range strings.Split(value, "/") {
+		if segment == ".." {
+			return fmt.Errorf("malformed patch: path %q traverses out of the repository", candidate)
+		}
+	}
+	if strings.ContainsRune(value, 0) {
+		return fmt.Errorf("malformed patch: path %q contains a NUL byte", candidate)
+	}
+	return nil
 }
 
 // unquoteGitPath decodes a git C-quoted path.
@@ -1036,21 +1228,52 @@ func unquoteGitPath(value string) (string, error) {
 			return "", errors.New("trailing escape in quoted path")
 		}
 		switch value[i] {
+		case 'a':
+			builder.WriteByte('\a')
+		case 'b':
+			builder.WriteByte('\b')
+		case 'f':
+			builder.WriteByte('\f')
 		case 'n':
 			builder.WriteByte('\n')
 		case 't':
 			builder.WriteByte('\t')
 		case 'r':
 			builder.WriteByte('\r')
+		case 'v':
+			builder.WriteByte('\v')
 		case '\\':
 			builder.WriteByte('\\')
 		case '"':
 			builder.WriteByte('"')
 		default:
-			builder.WriteByte(value[i])
+			// Git C-quotes every byte outside its safe set as exactly three
+			// octal digits.
+			if value[i] < '0' || value[i] > '7' {
+				return "", fmt.Errorf("unknown escape \\%c in quoted path", value[i])
+			}
+			if i+2 >= len(value)-1 {
+				return "", errors.New("truncated octal escape in quoted path")
+			}
+			high, okHigh := octalDigit(value[i])
+			mid, okMid := octalDigit(value[i+1])
+			low, okLow := octalDigit(value[i+2])
+			if !okHigh || !okMid || !okLow {
+				return "", errors.New("invalid octal escape in quoted path")
+			}
+			builder.WriteByte(high<<6 | mid<<3 | low)
+			i += 2
 		}
 	}
 	return builder.String(), nil
+}
+
+// octalDigit decodes one octal digit.
+func octalDigit(value byte) (byte, bool) {
+	if value < '0' || value > '7' {
+		return 0, false
+	}
+	return value - '0', true
 }
 
 // ── Durable triage record ───────────────────────────────────────────────────
@@ -1062,7 +1285,7 @@ const (
 
 	// RiskSpecVersion is the version of the deterministic spec artifact
 	// content. A later content shape must bump it.
-	RiskSpecVersion = 1
+	RiskSpecVersion = 2
 )
 
 // ErrRiskTriageNotFound reports that no triage record exists for a change.
@@ -1095,6 +1318,16 @@ type RiskTriageRecord struct {
 	Scope            string `json:"scope,omitempty"`
 	Environment      string `json:"environment,omitempty"`
 	DeploymentTarget string `json:"deployment_target,omitempty"`
+	// SourceKind, SourceID, Requester and InputDigest are the intake
+	// provenance the deterministic spec is derived from. They are recorded so
+	// the post-gate evaluation can derive a spec artifact without the original
+	// intake request.
+	SourceKind  string `json:"source_kind,omitempty"`
+	SourceID    string `json:"source_id,omitempty"`
+	Requester   string `json:"requester,omitempty"`
+	InputDigest string `json:"input_digest,omitempty"`
+	// VerificationProfile is the configured profile the run executes.
+	VerificationProfile string `json:"verification_profile,omitempty"`
 
 	PolicyName       string     `json:"policy_name,omitempty"`
 	PolicyDigest     string     `json:"policy_digest,omitempty"`
@@ -1234,19 +1467,24 @@ func ReadRiskTriage(artifactRoot, changeID string) (RiskTriageRecord, error) {
 // for feature and high-risk work. Every field comes from the work item, the
 // resolved policy or the verification profile; no model judgment contributes.
 type RiskSpecArtifact struct {
-	Version             int       `json:"version"`
-	ChangeID            string    `json:"change_id"`
-	WorkType            string    `json:"work_type"`
-	SourceKind          string    `json:"source_kind,omitempty"`
-	SourceID            string    `json:"source_id,omitempty"`
-	Requester           string    `json:"requester,omitempty"`
-	InputDigest         string    `json:"input_digest,omitempty"`
-	VerificationProfile string    `json:"verification_profile,omitempty"`
-	PolicyName          string    `json:"policy_name"`
-	PolicyDigest        string    `json:"policy_digest"`
-	ProvisionalTier     RiskTier  `json:"provisional_tier"`
-	AcceptanceCriteria  []string  `json:"acceptance_criteria"`
-	CreatedAt           time.Time `json:"created_at"`
+	Version             int      `json:"version"`
+	ChangeID            string   `json:"change_id"`
+	WorkType            string   `json:"work_type"`
+	SourceKind          string   `json:"source_kind,omitempty"`
+	SourceID            string   `json:"source_id,omitempty"`
+	Requester           string   `json:"requester,omitempty"`
+	InputDigest         string   `json:"input_digest,omitempty"`
+	VerificationProfile string   `json:"verification_profile,omitempty"`
+	PolicyName          string   `json:"policy_name"`
+	PolicyDigest        string   `json:"policy_digest"`
+	ProvisionalTier     RiskTier `json:"provisional_tier"`
+	// PostGate marks a spec the post-gate evaluation generated because the
+	// enforced tier newly required one. EnforcedTier is the tier that required
+	// it; both are empty on an intake spec.
+	PostGate           bool      `json:"post_gate,omitempty"`
+	EnforcedTier       RiskTier  `json:"enforced_tier,omitempty"`
+	AcceptanceCriteria []string  `json:"acceptance_criteria"`
+	CreatedAt          time.Time `json:"created_at"`
 }
 
 // Marshal returns the canonical bytes of the spec artifact.
@@ -1310,6 +1548,84 @@ func buildRiskSpec(cfg Config, in LifecycleIntakeRequest, snapshot RiskPolicySna
 	}
 }
 
+// buildPostGateRiskSpec derives the deterministic spec artifact the enforceable
+// tier may newly require when intake did not write one (a maintenance change
+// whose captured patch touches an always-human path, for example).
+//
+// Every input is durable: the triage record and the enforced decision. It
+// deliberately carries no wall-clock value beyond the recorded triage time, so
+// a retried activity derives the same digest instead of minting a new version.
+func buildPostGateRiskSpec(record RiskTriageRecord, decision RiskDecision, version int) RiskSpecArtifact {
+	criteria := []string{
+		fmt.Sprintf("The captured patch (digest %s) is the only changed-path evidence; the enforceable %s tier was computed from it after the deterministic gates.", record.ArtifactDigest, decision.Tier),
+		fmt.Sprintf("The change needs %d provider-verified human approval(s) for the %s tier, each bound to artifact digest %s, approved head %s, this spec digest and policy digest %s.", decision.RequiredApprovals, decision.Tier, record.ArtifactDigest, record.Head, record.PolicyDigest),
+		fmt.Sprintf("Every changed path is recorded under risk policy %q and no merge or deploy occurs unless every mandatory gate passed and the approval is current.", record.PolicyName),
+	}
+	sort.Strings(criteria)
+	createdAt := record.CreatedAt
+	if !createdAt.IsZero() {
+		createdAt = createdAt.UTC()
+	}
+	return RiskSpecArtifact{
+		Version:             version,
+		ChangeID:            strings.TrimSpace(record.ChangeID),
+		WorkType:            strings.TrimSpace(record.WorkType),
+		SourceKind:          strings.TrimSpace(record.SourceKind),
+		SourceID:            strings.TrimSpace(record.SourceID),
+		Requester:           strings.TrimSpace(record.Requester),
+		InputDigest:         strings.TrimSpace(record.InputDigest),
+		VerificationProfile: strings.TrimSpace(record.VerificationProfile),
+		PolicyName:          strings.TrimSpace(record.PolicyName),
+		PolicyDigest:        strings.TrimSpace(record.PolicyDigest),
+		ProvisionalTier:     record.Provisional.Tier,
+		PostGate:            true,
+		EnforcedTier:        decision.Tier,
+		AcceptanceCriteria:  criteria,
+		CreatedAt:           createdAt,
+	}
+}
+
+// ensurePostGateRiskSpec records the versioned spec artifact an enforced tier
+// newly requires. It is idempotent: a retry derives the same digest and
+// rewrites identical bytes, while a changed decision mints the next version.
+// The caller persists the returned version and digest on the triage record.
+func ensurePostGateRiskSpec(artifactRoot string, record *RiskTriageRecord, decision RiskDecision) error {
+	if record == nil {
+		return errors.New("risk spec: triage record is required")
+	}
+	version := record.SpecVersion
+	if version < 1 {
+		version = 1
+	}
+	spec := buildPostGateRiskSpec(*record, decision, version)
+	digest, err := spec.Digest()
+	if err != nil {
+		return err
+	}
+	if record.SpecVersion > 0 && record.SpecDigest != "" && digest != record.SpecDigest {
+		version = record.SpecVersion + 1
+		spec = buildPostGateRiskSpec(*record, decision, version)
+		digest, err = spec.Digest()
+		if err != nil {
+			return err
+		}
+	}
+	path, err := riskSpecPath(artifactRoot, record.ChangeID, version, digest)
+	if err != nil {
+		return err
+	}
+	data, err := spec.Marshal()
+	if err != nil {
+		return err
+	}
+	if err := writeOwnerOnlyAtomic(path, data); err != nil {
+		return fmt.Errorf("risk spec: write post-gate version %d: %w", version, err)
+	}
+	record.SpecVersion = version
+	record.SpecDigest = digest
+	return nil
+}
+
 // riskSpecPath returns where one versioned spec artifact lives.
 func riskSpecPath(artifactRoot, changeID string, version int, digest string) (string, error) {
 	if err := validateLifecyclePathSegment("change id", changeID); err != nil {
@@ -1339,18 +1655,23 @@ func PrepareRiskTriage(cfg Config, in LifecycleIntakeRequest, now time.Time) (Ri
 	}
 	snapshot := cfg.RiskPolicySnapshot(in.RiskPolicy)
 	record := RiskTriageRecord{
-		ChangeID:         strings.TrimSpace(in.ChangeID),
-		WorkType:         strings.TrimSpace(in.WorkType),
-		Scope:            strings.TrimSpace(in.Scope),
-		Environment:      strings.TrimSpace(in.Environment),
-		DeploymentTarget: strings.TrimSpace(in.DeployTarget),
-		PolicyName:       snapshot.Name,
-		PolicyDigest:     snapshot.Digest,
-		Policy:           snapshot.Policy,
-		PolicyFailClosed: snapshot.FailClosedReason,
-		Provisional:      snapshot.Provisional(in.WorkType, in.Scope, in.Environment),
-		CreatedAt:        now,
-		UpdatedAt:        now,
+		ChangeID:            strings.TrimSpace(in.ChangeID),
+		WorkType:            strings.TrimSpace(in.WorkType),
+		Scope:               strings.TrimSpace(in.Scope),
+		Environment:         strings.TrimSpace(in.Environment),
+		DeploymentTarget:    strings.TrimSpace(in.DeployTarget),
+		SourceKind:          strings.TrimSpace(in.Source.Kind),
+		SourceID:            strings.TrimSpace(in.Source.ID),
+		Requester:           strings.TrimSpace(in.Source.Requester),
+		InputDigest:         strings.TrimSpace(in.InputDigest),
+		VerificationProfile: strings.TrimSpace(in.VerificationProfile),
+		PolicyName:          snapshot.Name,
+		PolicyDigest:        snapshot.Digest,
+		Policy:              snapshot.Policy,
+		PolicyFailClosed:    snapshot.FailClosedReason,
+		Provisional:         snapshot.Provisional(in.WorkType, in.Scope, in.Environment),
+		CreatedAt:           now,
+		UpdatedAt:           now,
 	}
 	existing, err := store.Load(record.ChangeID)
 	switch {
@@ -1627,8 +1948,27 @@ func (a *ChangeLifecycleActivities) EvaluateChangeRisk(_ context.Context, in Lif
 		ChangedPaths:          paths,
 	})
 	if decision.RequiresSpec && strings.TrimSpace(record.SpecDigest) == "" {
-		decision = snapshot.decide(higherRiskTier(decision.Tier, RiskTierHumanApproval), record.Scope, true, true, true,
-			"risk policy requires a versioned spec artifact but none is recorded", decision.Evidence)
+		switch {
+		case decision.FailClosed:
+			// A fail-closed decision is never approvable, so minting a spec for
+			// it would only add misleading evidence.
+		case record.Provisional.RequiresSpec:
+			// Intake was required to write the spec and did not. That is an
+			// inconsistent record, not a newly enforced requirement: fail closed
+			// rather than inventing the artifact an approval was meant to bind.
+			decision = snapshot.decide(higherRiskTier(decision.Tier, RiskTierHumanApproval), record.Scope, true, true, true,
+				"risk policy requires a versioned spec artifact but none is recorded", decision.Evidence)
+		default:
+			// The enforceable tier newly requires a spec that intake was not
+			// required to write (a low-risk work type whose captured patch
+			// touched an always-human class, for example). Derive the
+			// deterministic post-gate artifact now so the approval can bind a
+			// real digest; without it every approval would be refused and the
+			// change could never be approved.
+			if err := ensurePostGateRiskSpec(a.artifacts.Root(), &record, decision); err != nil {
+				return output, err
+			}
+		}
 	}
 	return finish(decision, digestOfBytes(patch), head, paths)
 }
@@ -1638,6 +1978,85 @@ func firstNonEmptyTrimmed(values ...string) string {
 		if trimmed := strings.TrimSpace(value); trimmed != "" {
 			return trimmed
 		}
+	}
+	return ""
+}
+
+// ── Current operator policy resolution ──────────────────────────────────────
+
+// operatorPolicyRegistry holds the resolved policies of the operator
+// configuration in force in this process, keyed by the canonical artifact
+// root. Config.Validate installs it at startup; tests install it explicitly.
+//
+// Workflow code cannot read configuration and the triage record is a snapshot,
+// so a decision activity re-resolves the named policy here. A policy edited and
+// the worker restarted produces a different digest, which is how a change that
+// was triaged under the old policy is detected before its approval is applied.
+var operatorPolicyRegistry sync.Map
+
+// operatorPolicySet is the immutable policy resolution captured at validation.
+type operatorPolicySet struct {
+	policies map[string]RiskPolicySnapshot
+}
+
+// registerOperatorRiskPolicies captures the current policy resolution for a
+// configuration's artifact root. Re-registering the same root replaces the
+// captured set, which is exactly what a reloaded worker configuration does.
+func registerOperatorRiskPolicies(cfg Config) {
+	root := strings.TrimSpace(cfg.Storage.DataDir)
+	if root == "" {
+		return
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return
+	}
+	policies := make(map[string]RiskPolicySnapshot, len(cfg.Policies))
+	for name := range cfg.Policies {
+		policies[name] = cfg.RiskPolicySnapshot(name)
+	}
+	operatorPolicyRegistry.Store(abs, operatorPolicySet{policies: policies})
+}
+
+// currentOperatorRiskPolicy re-resolves one named policy for an artifact root.
+func currentOperatorRiskPolicy(artifactRoot, name string) (RiskPolicySnapshot, bool) {
+	abs, err := filepath.Abs(artifactRoot)
+	if err != nil {
+		return RiskPolicySnapshot{}, false
+	}
+	value, ok := operatorPolicyRegistry.Load(abs)
+	if !ok {
+		return RiskPolicySnapshot{}, false
+	}
+	set, ok := value.(operatorPolicySet)
+	if !ok {
+		return RiskPolicySnapshot{}, false
+	}
+	snapshot, ok := set.policies[strings.TrimSpace(name)]
+	return snapshot, ok
+}
+
+// policyChangeProblem reports why the operator policy that is currently in
+// force no longer matches the policy snapshot the change was triaged under, or
+// an empty string when it still matches. An unresolvable policy fails closed:
+// an approval must never outlive the rules it was granted under.
+func policyChangeProblem(artifactRoot string, triage RiskTriageRecord) string {
+	name := strings.TrimSpace(triage.PolicyName)
+	current, ok := currentOperatorRiskPolicy(artifactRoot, name)
+	if !ok {
+		if name == "" {
+			return "no operator risk policy is recorded for this change; the decision cannot bind to a policy"
+		}
+		return fmt.Sprintf("operator risk policy %q can no longer be resolved from the current configuration", name)
+	}
+	if reason := current.failClosedReason(); reason != "" {
+		return fmt.Sprintf("operator risk policy %q is not usable: %s", name, reason)
+	}
+	if strings.TrimSpace(triage.PolicyDigest) == "" {
+		return "the triage record does not bind a policy digest; the decision cannot be bound"
+	}
+	if current.Digest != triage.PolicyDigest {
+		return fmt.Sprintf("operator risk policy %q changed after intake (intake digest %s, current digest %s); the approval is refused", name, triage.PolicyDigest, current.Digest)
 	}
 	return ""
 }

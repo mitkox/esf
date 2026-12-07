@@ -98,7 +98,7 @@ func intakeCLIConfig(t *testing.T) factory.Config {
 			DeployTarget:        "staging",
 			Environment:         "staging",
 			RiskPolicy:          "default",
-			Sponsor:             "platform-owner@example.org",
+			Sponsor:             "platform-owner",
 		},
 		Sources: map[string]forge.SourceConfig{
 			"unregistered-provider": {Kind: "unregistered-provider"},
@@ -604,7 +604,7 @@ scope                = "default"
 deploy_target        = "staging"
 environment          = "staging"
 risk_policy          = "default"
-sponsor              = "platform-owner@example.org"
+sponsor              = "platform-owner"
 
 [forge.sources.github]
 kind = "github"

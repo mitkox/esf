@@ -536,7 +536,7 @@ func newIdentityTestFixture(t *testing.T) identityTestFixture {
 		OperatorTokenFile: paths[identity.RoleOperator],
 		PipelineTokenFile: paths[identity.RolePipeline],
 		ReadOnlyTokenFile: paths[identity.RoleReadOnly],
-		AutomationSponsor: "platform-owner@example.org",
+		AutomationSponsor: "platform-owner",
 	}
 	return identityTestFixture{config: cfg, dir: dir, tokens: tokens, paths: paths}
 }
@@ -721,7 +721,7 @@ enabled              = true
 operator_token_file  = %q
 pipeline_token_file  = %q
 read_only_token_file = %q
-automation_sponsor   = "sre@example.org"
+automation_sponsor   = "sre-owner"
 `, operator, pipeline, readOnly)
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
@@ -731,7 +731,7 @@ automation_sponsor   = "sre@example.org"
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	if !cfg.Identity.Enabled || cfg.Identity.OperatorTokenFile != operator || cfg.Identity.PipelineTokenFile != pipeline ||
-		cfg.Identity.ReadOnlyTokenFile != readOnly || cfg.Identity.AutomationSponsor != "sre@example.org" {
+		cfg.Identity.ReadOnlyTokenFile != readOnly || cfg.Identity.AutomationSponsor != "sre-owner" {
 		t.Fatalf("identity section decoded incorrectly: %+v", cfg.Identity)
 	}
 	if err := cfg.Validate(); err != nil {
@@ -1056,7 +1056,7 @@ func forgeTestConfig(t *testing.T) Config {
 			VerificationProfile: "default",
 			Scope:               DefaultScope,
 			RiskPolicy:          "default",
-			Sponsor:             "platform-owner@example.org",
+			Sponsor:             "platform-owner",
 		},
 		Sources: map[string]forge.SourceConfig{"github": {Kind: "github"}},
 	}
@@ -1077,6 +1077,7 @@ func TestForgeConfigRequiresLifecycleAndDeclaredResources(t *testing.T) {
 		{"unknown scope", func(c *Config) { c.Forge.Mapping.Scope = "missing" }, "scope"},
 		{"non-loopback plaintext bind", func(c *Config) { c.Forge.Webhook.Bind = "0.0.0.0:8090" }, "TLS"},
 		{"missing sponsor", func(c *Config) { c.Forge.Mapping.Sponsor = "" }, "sponsor"},
+		{"free-form sponsor", func(c *Config) { c.Forge.Mapping.Sponsor = "Platform Owner <owner@example.org>" }, "provider account identifier"},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -1110,7 +1111,7 @@ func TestForgeSecretsCannotReuseIdentityTokenFiles(t *testing.T) {
 	cfg.Identity = IdentityConfig{
 		Enabled:           true,
 		OperatorTokenFile: tokenPath,
-		AutomationSponsor: "platform-owner@example.org",
+		AutomationSponsor: "platform-owner",
 	}
 	cfg.Forge.Webhook.SecretFile = tokenPath
 	err := cfg.Validate()
@@ -1122,7 +1123,7 @@ func TestForgeSecretsCannotReuseIdentityTokenFiles(t *testing.T) {
 	cfg.Identity = IdentityConfig{
 		Enabled:           true,
 		OperatorTokenFile: tokenPath,
-		AutomationSponsor: "platform-owner@example.org",
+		AutomationSponsor: "platform-owner",
 	}
 	cfg.Forge.Webhook.ReadOnlyCloneCredentialFile = tokenPath
 	cfg.Forge.Webhook.SecretFile = writeIdentityToken(t, dir, "webhook.secret")
@@ -1180,7 +1181,7 @@ harness = "opencode2"
 verification_profile = "default"
 scope = "default"
 risk_policy = "default"
-sponsor = "platform-owner@example.org"
+sponsor = "platform-owner"
 
 [forge.sources.github]
 kind = "github"

@@ -259,12 +259,16 @@ func awaitLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivitie
 	signal := workflow.GetSignalChannel(ctx, LifecycleSignalName)
 	timer := workflow.NewTimer(ctx, in.ApprovalTimeout)
 	for {
-		var payload LifecycleActionSignal
+		// Receive into a generic value: a payload that does not match
+		// LifecycleActionSignal must be ignored as an unknown action, never
+		// block the selector (and with it the approval timer) or fail the
+		// workflow.
+		var rawSignal any
 		received := false
 		timedOut := false
 		workflow.NewSelector(ctx).
 			AddReceive(signal, func(ch workflow.ReceiveChannel, _ bool) {
-				ch.Receive(ctx, &payload)
+				ch.Receive(ctx, &rawSignal)
 				received = true
 			}).
 			AddFuture(timer, func(workflow.Future) {
@@ -276,46 +280,93 @@ func awaitLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivitie
 			return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while waiting for review")
 		}
 		if received {
+			actionID, ok := lifecycleActionIDFromSignal(rawSignal)
+			if !ok {
+				// An empty or undecodable action id is Unknown: ignore it and
+				// keep waiting for a usable durable decision.
+				workflow.GetLogger(ctx).Warn("lifecycle signal without a usable action id ignored",
+					"payload_type", fmt.Sprintf("%T", rawSignal))
+				continue
+			}
 			var decision LifecycleDecisionResult
 			if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.ApplyLifecycleDecision, LifecycleDecisionInput{
 				ChangeID:      in.ChangeID,
-				ActionID:      payload.ActionID,
+				ActionID:      actionID,
 				ExpectedState: LifecycleReview,
 			}).Get(ctx, &decision); err != nil {
 				if lifecycleCancelled(ctx) {
 					return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while applying a review action")
 				}
-				return result, fmt.Errorf("apply lifecycle action %q: %w", payload.ActionID, err)
+				return result, fmt.Errorf("apply lifecycle action %q: %w", actionID, err)
 			}
 			switch {
 			case decision.Applied:
 				result.State = decision.State
-				result.ActionID = payload.ActionID
+				result.ActionID = actionID
 				result.Detail = decision.Reason
 				return result, nil
 			case decision.Pending:
 				workflow.GetLogger(ctx).Info("a required approval was recorded; waiting for the remaining approvals",
-					"action_id", payload.ActionID, "recorded", decision.Recorded, "required", decision.Required)
+					"action_id", actionID, "recorded", decision.Recorded, "required", decision.Required)
 			case decision.Expired:
 				return recordLifecycleTerminal(ctx, acts, in, result, LifecycleApprovalExpired,
-					fmt.Sprintf("approval %q is expired or no longer current: %s", payload.ActionID, decision.Reason))
+					fmt.Sprintf("approval %q is expired or no longer current: %s", actionID, decision.Reason))
 			case decision.Unknown:
 				workflow.GetLogger(ctx).Warn("lifecycle signal without a durable decision record ignored",
-					"action_id", payload.ActionID)
+					"action_id", actionID)
 			case decision.Consumed:
 				workflow.GetLogger(ctx).Warn("lifecycle action already consumed",
-					"action_id", payload.ActionID)
+					"action_id", actionID)
 			default:
 				workflow.GetLogger(ctx).Warn("lifecycle decision refused",
-					"action_id", payload.ActionID, "reason", decision.Reason)
+					"action_id", actionID, "reason", decision.Reason)
 			}
 			continue
 		}
 		if timedOut {
+			timeoutDetail := fmt.Sprintf("approval timeout after %s: no current verified approval was recorded", in.ApprovalTimeout)
+			// A timeout is silence, not a decision. Record a visible dead-man
+			// entry before the NEEDS_HUMAN outcome so an operator can find it.
+			// Delivery to an external paging channel is U6's source writeback.
+			if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.RecordLifecycleDeadMan, LifecycleDeadManInput{
+				ChangeID: in.ChangeID,
+				Timeout:  in.ApprovalTimeout.String(),
+				Reason:   timeoutDetail,
+			}).Get(ctx, nil); err != nil {
+				if lifecycleCancelled(ctx) {
+					return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while recording the approval timeout")
+				}
+				return result, fmt.Errorf("record approval timeout evidence: %w", err)
+			}
 			return recordLifecycleTerminal(ctx, acts, in, result, LifecycleNeedsHuman,
-				fmt.Sprintf("approval timeout after %s: no current verified approval was recorded", in.ApprovalTimeout))
+				timeoutDetail)
 		}
 	}
+}
+
+// lifecycleActionIDFromSignal extracts the action id from a decoded signal
+// payload. The workflow receives the payload generically so a signal whose
+// shape does not match LifecycleActionSignal is ignored as Unknown instead of
+// being dropped by the typed decoder (which would stall the selector while the
+// approval timer waits). A missing, non-string or empty id is not usable.
+func lifecycleActionIDFromSignal(value any) (string, bool) {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return "", false
+	}
+	raw, present := object["action_id"]
+	if !present {
+		return "", false
+	}
+	actionID, ok := raw.(string)
+	if !ok {
+		return "", false
+	}
+	actionID = strings.TrimSpace(actionID)
+	if actionID == "" {
+		return "", false
+	}
+	return actionID, true
 }
 
 // recordLifecycleChildFailure classifies a failed child run from its durable

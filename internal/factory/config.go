@@ -87,9 +87,9 @@ type Config struct {
 
 	// Policies are the named, operator-owned risk policies a change selects by
 	// name from its operator mapping. A missing or unknown policy fails closed
-	// to the human-approval tier. The section is validated only while the
-	// lifecycle is enabled, so a disabled lifecycle changes no direct-run
-	// behavior.
+	// to the human-approval tier. The TOML section is always decoded, so a
+	// malformed section is still a configuration error; only its semantic
+	// validation and use are gated on the lifecycle being enabled.
 	Policies map[string]RiskPolicy `toml:"policies"`
 
 	// Verification holds the deterministic gate profiles.
@@ -129,8 +129,9 @@ const (
 // worker.
 //
 // The section is disabled by default. While it is disabled the factory starts
-// no lifecycle worker and validates no lifecycle setting, so the direct run
-// path is unchanged.
+// no lifecycle worker and skips the section's semantic validation, so the
+// direct run path is unchanged. The TOML section is still decoded, so a
+// malformed value is still a configuration error.
 type LifecycleConfig struct {
 	// Enabled starts the second worker and admits lifecycle workflows.
 	Enabled bool `toml:"enabled"`
@@ -187,7 +188,7 @@ func (c LifecycleConfig) Validate() error {
 type IdentityConfig struct {
 	// Enabled turns service-token attribution on. When false the factory reads
 	// no identity file and the direct-run review path keeps its current local
-	// OS-actor behavior.
+	// OS-actor behavior. The section is still decoded.
 	Enabled bool `toml:"enabled"`
 	// OperatorTokenFile holds the operator-role token. A token file path is
 	// configuration; the token value is never part of configuration.
@@ -257,6 +258,8 @@ func (c IdentityConfig) load() (*identity.Credentials, []string) {
 	}
 	if strings.TrimSpace(c.AutomationSponsor) == "" {
 		problems = append(problems, "automation_sponsor is required when identity is enabled")
+	} else if err := validateProviderAccountIdentifier("automation_sponsor", c.AutomationSponsor); err != nil {
+		problems = append(problems, err.Error())
 	}
 	return credentials, problems
 }
@@ -775,6 +778,10 @@ func (c Config) Validate() error {
 	if len(problems) > 0 {
 		return fmt.Errorf("invalid factory configuration: %s", strings.Join(problems, "; "))
 	}
+	// Capture the resolved policies of the configuration in force. Lifecycle
+	// decision activities have no access to Config and must re-resolve the
+	// operator policy rather than trust the triage snapshot forever.
+	registerOperatorRiskPolicies(c)
 	return nil
 }
 
@@ -848,6 +855,12 @@ func (c Config) validateForgeResources() []string {
 		problems = append(problems, "forge: lifecycle.enabled must be true when forge intake is enabled")
 	}
 	mapping := c.Forge.Mapping
+	// The sponsor is compared with a provider-verified login when the approval
+	// path excludes self-approval, so it must be a provider account identifier.
+	// A free-form owner label or an email address cannot be compared safely.
+	if err := validateProviderAccountIdentifier("forge.mapping.sponsor", mapping.Sponsor); err != nil {
+		problems = append(problems, err.Error())
+	}
 	if strings.TrimSpace(mapping.Repository) != "" {
 		approved := false
 		for _, prefix := range c.Repositories.Allowed {
@@ -876,6 +889,46 @@ func (c Config) validateForgeResources() []string {
 		}
 	}
 	return problems
+}
+
+// validateProviderAccountIdentifier checks that a configured sponsor is the
+// identifier a provider actually verifies (a forge or chat login), not a
+// free-form display name or an email address. The approval path compares it
+// with the provider-verified actor, so anything else makes the comparison
+// meaningless.
+func validateProviderAccountIdentifier(field, value string) error {
+	if trimmed := strings.TrimSpace(value); trimmed != "" && isProviderAccountIdentifier(trimmed) {
+		return nil
+	}
+	return fmt.Errorf("%s %q must be a provider account identifier (1-64 characters, for example a forge login; not an email address or display name)", field, value)
+}
+
+// isProviderAccountIdentifier reports whether value is a provider login: one
+// leading letter or digit followed by letters, digits, dot, underscore or
+// hyphen. That is the intersection of the forge and chat provider account
+// namespaces the approval path compares against.
+func isProviderAccountIdentifier(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || len(trimmed) > 64 {
+		return false
+	}
+	for index := 0; index < len(trimmed); index++ {
+		character := trimmed[index]
+		alphanumeric := character >= 'a' && character <= 'z' ||
+			character >= 'A' && character <= 'Z' ||
+			character >= '0' && character <= '9'
+		if index == 0 {
+			if !alphanumeric {
+				return false
+			}
+			continue
+		}
+		if alphanumeric || character == '.' || character == '_' || character == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // VerificationProfiles returns the configured profiles as a resolved set.

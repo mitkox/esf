@@ -238,14 +238,46 @@ func getChanges(runtime *factory.Runtime, scope, name string, asJSON bool) error
 		fmt.Println("no changes")
 		return nil
 	}
-	fmt.Printf("%-28s %-10s %-6s %-14s %-12s %-10s %-8s %s\n", "CHANGE", "STATUS", "TRIES", "WORK TYPE", "TIER", "LAST", "COST", "REPO")
+	fmt.Printf("%-28s %-10s %-6s %-14s %-12s %-22s %-10s %-8s %s\n", "CHANGE", "STATUS", "TRIES", "WORK TYPE", "TIER", "APPROVALS", "LAST", "COST", "REPO")
 	for _, c := range filtered {
-		fmt.Printf("%-28s %-10s %-6d %-14s %-12s %-10s %-8.4f %s\n",
+		fmt.Printf("%-28s %-10s %-6d %-14s %-12s %-22s %-10s %-8.4f %s\n",
 			truncate(c.ChangeID, 28), c.EffectiveState(), c.Attempts,
-			truncate(changeWorkType(c), 14), truncate(changeRiskTier(c), 12), orDash(string(c.LastResult)),
+			truncate(changeWorkType(c), 14), truncate(changeRiskTier(c), 12),
+			truncate(changeApprovalSummary(runtime, c), 22), orDash(string(c.LastResult)),
 			c.TotalCostUSD, truncate(c.Repository, 40))
 	}
 	return nil
+}
+
+// changeApprovalSummary renders the recorded approval states for the changes
+// listing. It reads the same durable triage and approval records as
+// `describe change`, so the list never claims an approval the detail view would
+// not show. A change with no lifecycle record has no approval surface.
+func changeApprovalSummary(runtime *factory.Runtime, change factory.Change) string {
+	if !change.HasLifecycle() {
+		return "-"
+	}
+	if triage, err := factory.ReadRiskTriage(runtime.Artifacts.Root(), change.ChangeID); err == nil && triage.AutoApproved {
+		return "auto"
+	}
+	views, err := factory.ReadApprovalViews(runtime.Artifacts.Root(), change.ChangeID)
+	if err != nil || len(views) == 0 {
+		return "-"
+	}
+	counts := map[string]int{}
+	for _, view := range views {
+		counts[view.State]++
+	}
+	states := make([]string, 0, len(counts))
+	for state := range counts {
+		states = append(states, state)
+	}
+	sort.Strings(states)
+	parts := make([]string, 0, len(states))
+	for _, state := range states {
+		parts = append(parts, fmt.Sprintf("%s:%d", state, counts[state]))
+	}
+	return strings.Join(parts, ",")
 }
 
 // getSandboxes lists live sandboxes, including ones the factory does not own:
