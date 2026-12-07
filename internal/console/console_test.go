@@ -2,7 +2,11 @@ package console
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/factory"
 	"github.com/mitkox/esf/internal/threatmon"
 )
@@ -912,5 +917,199 @@ func TestSummarizeRunOmitsZeroTimestamps(t *testing.T) {
 	}
 	if strings.Contains(string(encoded), "0001-01-01") {
 		t.Fatalf("summary rendered a year-1 timestamp: %s", encoded)
+	}
+}
+
+// ── Signed change evidence (U9) ─────────────────────────────────────────────
+
+func writeConsoleEvidenceKey(t *testing.T) (privatePath, publicPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(privateKey)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	privatePath = filepath.Join(dir, "evidence-signing-key.pem")
+	if err := os.WriteFile(privatePath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write signing key: %v", err)
+	}
+	publicPEM, err := evidence.EncodePublicKeyPEM(privateKey.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatalf("encode public key: %v", err)
+	}
+	publicPath = filepath.Join(dir, "evidence-public-key.pem")
+	if err := os.WriteFile(publicPath, publicPEM, 0o600); err != nil {
+		t.Fatalf("write public key: %v", err)
+	}
+	return privatePath, publicPath
+}
+
+// writeConsoleChangeEvidence creates a terminal change and its signed bundle so
+// the console can read and verify it over the same filesystem layout the
+// lifecycle writes.
+func writeConsoleChangeEvidence(t *testing.T, root, changeID string, now time.Time) (bundlePath, bundleDigest, publicKeyPath string) {
+	t.Helper()
+	privatePath, publicKeyPath := writeConsoleEvidenceKey(t)
+	bundle := evidence.Bundle{
+		SchemaVersion: evidence.SchemaVersion,
+		Change: evidence.ChangeIdentity{
+			ID: changeID, Scope: "default", Repository: "github.com/acme/api",
+			RiskTier: "human-approval", FinalState: evidence.FinalStateRejected,
+		},
+		WorkItem:       evidence.WorkItem{Kind: evidence.WorkItemForge, ID: "WI-1", Requester: "alice"},
+		TaskHash:       strings.Repeat("a", 64),
+		ArtifactDigest: "sha256:" + strings.Repeat("b", 64),
+		BaselineCommit: strings.Repeat("1", 40),
+		ResultCommit:   strings.Repeat("2", 40),
+		Policy:         evidence.PolicyEvidence{Name: "standard", Digest: "sha256:" + strings.Repeat("c", 64), Tier: "human-approval", RequiredApprovals: 1},
+		Stages: []evidence.StageTimestamp{
+			{Stage: "INTAKE", At: now.Add(-time.Hour)},
+			{Stage: "REJECTED", At: now.Add(-time.Minute)},
+		},
+		NonClaims: evidence.DefaultNonClaims(),
+	}
+	directory := filepath.Join(root, factory.ChangeDirName, factory.ChangeEvidenceDirName)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatalf("mkdir evidence: %v", err)
+	}
+	bundlePath = filepath.Join(directory, changeID+".json")
+	signature, err := evidence.SignAndWrite(bundlePath, bundle, evidence.SignOptions{
+		PrivateKeyPath: privatePath, KeyRef: "console-evidence-key", SignedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("sign bundle: %v", err)
+	}
+	lifecycle := factory.NewChangeLifecycle(now.Add(-time.Hour))
+	lifecycle.State = factory.LifecycleRejected
+	lifecycle.UpdatedAt = now.Add(-time.Minute)
+	lifecycle.Evidence = &factory.ChangeEvidence{
+		BundleDigest: signature.BundleDigest,
+		Path:         bundlePath,
+		SignedAt:     timePointer(now),
+	}
+	writeJSONFile(t, filepath.Join(root, factory.ChangeDirName, changeID+".json"), factory.Change{
+		ChangeID: changeID, Scope: "default", Repository: "github.com/acme/api",
+		RequestedRevision: strings.Repeat("1", 40), Task: "rejected change", TaskHash: strings.Repeat("a", 64),
+		CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Minute), Status: factory.ChangeAbandoned,
+		Lifecycle: &lifecycle, Attempts: 1, LastRunID: "run-" + changeID,
+		Activations: []factory.Activation{{RunID: "run-" + changeID, Reason: "initial", CreatedAt: now.Add(-time.Hour)}},
+	})
+	return bundlePath, signature.BundleDigest, publicKeyPath
+}
+
+func timePointer(value time.Time) *time.Time { return &value }
+
+func TestCaptureArtifactIsAllowlistedAndPreviewable(t *testing.T) {
+	root, clock := buildFixtureStore(t)
+	writeTextFile(t, filepath.Join(root, "runs", "run-success", factory.ArtifactPatchCapture), `{"patch":"changes.patch"}`)
+	if !allowedArtifactPath(factory.ArtifactPatchCapture) {
+		t.Fatal("patch-capture.json is not on the console artifact allowlist")
+	}
+	server := newTestServer(t, root, clock, nil)
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/runs/run-success/artifacts?path="+factory.ArtifactPatchCapture, testToken)
+	if status != http.StatusOK {
+		t.Fatalf("capture artifact status = %d: %s", status, body)
+	}
+	var artifact struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	decode(t, body, &artifact)
+	if artifact.Path != factory.ArtifactPatchCapture || !strings.Contains(artifact.Content, "changes.patch") {
+		t.Fatalf("capture artifact = %+v", artifact)
+	}
+}
+
+func TestChangeEvidenceAllowlistOnlyExposesSignedBundles(t *testing.T) {
+	valid := factory.ChangeDirName + "/" + factory.ChangeEvidenceDirName + "/change-one.json"
+	if !allowedChangeEvidencePath(valid) {
+		t.Fatalf("signed bundle path %q was refused", valid)
+	}
+	for _, path := range []string{
+		"changes/change-one.json",
+		"changes/evidence/../change-one.json",
+		"changes/evidence/nested/change-one.json",
+		"runs/run-one/run.json",
+		"changes/evidence/change-one.txt",
+		"changes/evidence/.json",
+		"/changes/evidence/change-one.json",
+	} {
+		if allowedChangeEvidencePath(path) {
+			t.Fatalf("path %q was exposed by the change evidence allowlist", path)
+		}
+	}
+}
+
+func TestChangeDetailVerifiesSignedEvidenceBundle(t *testing.T) {
+	root := t.TempDir()
+	clock := &testClock{current: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
+	_, digest, publicKeyPath := writeConsoleChangeEvidence(t, root, "change-evidence", clock.current)
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Evidence.PublicKeyFiles = []string{publicKeyPath}
+	})
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/changes/change-evidence", testToken)
+	if status != http.StatusOK {
+		t.Fatalf("change detail status = %d: %s", status, body)
+	}
+	var detail ChangeDetail
+	decode(t, body, &detail)
+	if detail.Evidence == nil || !detail.Evidence.Available || !detail.Evidence.Verified {
+		t.Fatalf("evidence summary = %+v (warnings %v)", detail.Evidence, detail.Warnings)
+	}
+	if detail.Evidence.BundleDigest != digest || detail.Evidence.KeyRef != "console-evidence-key" {
+		t.Fatalf("evidence summary = %+v", detail.Evidence)
+	}
+	if detail.Evidence.FinalState != string(evidence.FinalStateRejected) || detail.Evidence.Path == "" {
+		t.Fatalf("evidence summary = %+v", detail.Evidence)
+	}
+	for _, warning := range detail.Warnings {
+		if strings.Contains(warning, "not verified") || strings.Contains(warning, "evidence bundle") {
+			t.Fatalf("verified evidence produced an evidence warning: %v", detail.Warnings)
+		}
+	}
+}
+
+func TestChangeDetailDoesNotPresentTamperedEvidenceAsValid(t *testing.T) {
+	root := t.TempDir()
+	clock := &testClock{current: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
+	bundlePath, _, publicKeyPath := writeConsoleChangeEvidence(t, root, "change-evidence-tampered", clock.current)
+	data, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := []byte(strings.Replace(string(data), `"final_state":"REJECTED"`, `"final_state":"CANCELLED"`, 1))
+	if string(tampered) == string(data) {
+		t.Fatal("the tamper fixture did not change the signed bundle")
+	}
+	if err := os.WriteFile(bundlePath, tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Evidence.PublicKeyFiles = []string{publicKeyPath}
+	})
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/changes/change-evidence-tampered", testToken)
+	if status != http.StatusOK {
+		t.Fatalf("change detail status = %d: %s", status, body)
+	}
+	var detail ChangeDetail
+	decode(t, body, &detail)
+	if detail.Evidence == nil || detail.Evidence.Verified {
+		t.Fatalf("tampered evidence was presented as verified: %+v", detail.Evidence)
+	}
+	if detail.Evidence.VerificationError == "" {
+		t.Fatal("tampered evidence carries no verification error")
+	}
+	found := false
+	for _, warning := range detail.Warnings {
+		if strings.Contains(warning, "not verified") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("tampered evidence produced no warning: %v", detail.Warnings)
 	}
 }

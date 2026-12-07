@@ -2094,3 +2094,198 @@ func TestExampleConfigDeploySectionIsDisabled(t *testing.T) {
 		t.Fatalf("example configuration is invalid: %v", err)
 	}
 }
+
+// ── Signed change evidence configuration (U9) ───────────────────────────────
+
+func TestEvidenceConfigurationIsDisabledByDefault(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	cfg := Default()
+	if cfg.Evidence.Enabled {
+		t.Fatal("evidence must be disabled by default")
+	}
+	if cfg.Evidence.RetentionDays != DefaultEvidenceRetentionDays {
+		t.Fatalf("default evidence retention = %d, want %d", cfg.Evidence.RetentionDays, DefaultEvidenceRetentionDays)
+	}
+	// A disabled section reads no key file: impossible paths must not change
+	// the default configuration contract.
+	cfg.Evidence.SigningKeyFile = "/nonexistent/evidence-signing-key.pem"
+	cfg.Evidence.PublicKeyFiles = []string{"/nonexistent/evidence-public-keys.pem"}
+	cfg.Evidence.RetentionDays = -1
+	cfg.Hardening.AcknowledgeOpenEgress = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a disabled evidence section changed the default contract: %v", err)
+	}
+	delivery, err := lifecycleDeliveryFromConfig(cfg, t.TempDir())
+	if err != nil {
+		t.Fatalf("disabled lifecycle built an evidence surface: %v", err)
+	}
+	if delivery.Evidence != nil {
+		t.Fatalf("disabled evidence built a surface: %+v", delivery.Evidence)
+	}
+}
+
+func TestEvidenceConfigDecodesDisabledSectionWithoutReadingFiles(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+	path := filepath.Join(t.TempDir(), "factory.toml")
+	body := `schema_version = 1
+
+[hardening]
+acknowledge_open_egress = true
+
+[evidence]
+enabled               = false
+signing_key_file      = "/nonexistent/evidence-signing-key.pem"
+key_ref               = "factory-evidence-example"
+public_key_files      = ["/nonexistent/evidence-public-keys.pem"]
+verification_key_file = "/nonexistent/evidence-verification.pem"
+retention_days        = 400
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Evidence.Enabled || cfg.Evidence.RetentionDays != 400 || cfg.Evidence.KeyRef != "factory-evidence-example" {
+		t.Fatalf("evidence section did not decode: %+v", cfg.Evidence)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a disabled evidence section read a key file: %v", err)
+	}
+}
+
+func TestEvidenceConfigRequiresTheLifecycleAndAUsableKey(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.Evidence = EvidenceConfig{
+		Enabled:        true,
+		SigningKeyFile: "/nonexistent/evidence-signing-key.pem",
+		RetentionDays:  DefaultEvidenceRetentionDays,
+	}
+
+	// Evidence without the lifecycle can never take effect.
+	cfg.Lifecycle.Enabled = false
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "lifecycle.enabled") {
+		t.Fatalf("evidence without the lifecycle was accepted: %v", err)
+	}
+
+	cfg.Lifecycle.Enabled = true
+	err = cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "signing") {
+		t.Fatalf("an unreadable signing key was accepted: %v", err)
+	}
+
+	// A key file with the wrong mode is refused by the shared secret loader.
+	privatePath, publicPath := writeLifecycleEvidenceKeyPair(t)
+	if err := os.Chmod(privatePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Evidence = EvidenceConfig{
+		Enabled:        true,
+		SigningKeyFile: privatePath,
+		KeyRef:         "factory-evidence-test",
+		PublicKeyFiles: []string{publicPath},
+		RetentionDays:  DefaultEvidenceRetentionDays,
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("a group-readable signing key was accepted")
+	}
+
+	if err := os.Chmod(privatePath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid evidence configuration was rejected: %v", err)
+	}
+}
+
+func TestEvidenceConfigValidatesRetentionKeyReferenceAndRing(t *testing.T) {
+	privatePath, publicPath := writeLifecycleEvidenceKeyPair(t)
+	base := func() Config {
+		cfg := forgeTestConfig(t)
+		cfg.Evidence = EvidenceConfig{
+			Enabled:        true,
+			SigningKeyFile: privatePath,
+			KeyRef:         "factory-evidence-test",
+			PublicKeyFiles: []string{publicPath},
+			RetentionDays:  DefaultEvidenceRetentionDays,
+		}
+		return cfg
+	}
+	cases := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{"retention too small", func(c *Config) { c.Evidence.RetentionDays = 1 }, "retention_days"},
+		{"retention negative", func(c *Config) { c.Evidence.RetentionDays = -1 }, "retention_days"},
+		{"retention too large", func(c *Config) { c.Evidence.RetentionDays = MaxEvidenceRetentionDays + 1 }, "retention_days"},
+		{"relative key path", func(c *Config) {
+			c.Evidence.SigningKeyFile = "evidence-signing-key.pem"
+		}, "absolute"},
+		{"unstable key reference", func(c *Config) { c.Evidence.KeyRef = "key with spaces" }, "key_ref"},
+		{"ring without the signing key", func(c *Config) {
+			_, otherPublic := writeLifecycleEvidenceKeyPair(t)
+			c.Evidence.PublicKeyFiles = []string{otherPublic}
+		}, "do not contain the configured signing key"},
+		{"relative verification key", func(c *Config) {
+			c.Evidence.VerificationKeyFile = "verification.pem"
+		}, "absolute"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			tc.mutate(&cfg)
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("%s was accepted", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not mention %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestEvidenceDeliveryBuilderFailsClosedOnAnUnusableKey(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.Evidence = EvidenceConfig{
+		Enabled:        true,
+		SigningKeyFile: "/nonexistent/evidence-signing-key.pem",
+		RetentionDays:  DefaultEvidenceRetentionDays,
+	}
+	if _, err := buildLifecycleEvidenceOptions(cfg, t.TempDir()); err == nil || !strings.Contains(strings.ToLower(err.Error()), "signing key") {
+		t.Fatalf("the lifecycle worker accepted an unusable evidence key: %v", err)
+	}
+
+	privatePath, publicPath := writeLifecycleEvidenceKeyPair(t)
+	cfg.Evidence.SigningKeyFile = privatePath
+	cfg.Evidence.PublicKeyFiles = []string{publicPath}
+	root := t.TempDir()
+	options, err := buildLifecycleEvidenceOptions(cfg, root)
+	if err != nil {
+		t.Fatalf("buildLifecycleEvidenceOptions: %v", err)
+	}
+	if options == nil || options.SigningKeyFile != privatePath || options.Directory == "" || options.RetentionDays != DefaultEvidenceRetentionDays {
+		t.Fatalf("evidence options = %+v", options)
+	}
+	if info, err := os.Stat(options.Directory); err != nil || !info.IsDir() {
+		t.Fatalf("evidence bundle directory was not created: %v", err)
+	}
+
+	// A disabled lifecycle builds no evidence surface at all, even with a
+	// fully usable evidence section: the direct run path stays unchanged.
+	cfg.Lifecycle.Enabled = false
+	disabled, err := buildLifecycleEvidenceOptions(cfg, root)
+	if err != nil {
+		t.Fatalf("disabled lifecycle built an evidence surface: %v", err)
+	}
+	if disabled != nil {
+		t.Fatalf("disabled lifecycle evidence surface = %+v", disabled)
+	}
+}

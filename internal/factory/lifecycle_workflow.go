@@ -131,6 +131,12 @@ type LifecycleWorkflowInput struct {
 	// change ends in a bounded blocked state. Zero selects
 	// DefaultLifecycleDeployTimeout.
 	DeployTimeout time.Duration `json:"deploy_timeout,omitempty"`
+	// EvidenceEnabled asks the workflow to sign and publish the change evidence
+	// bundle after a durable terminal transition. It is resolved from the
+	// operator's [evidence] configuration at intake and is never a payload
+	// field. A change started while evidence is disabled keeps the pre-U9
+	// completion behavior.
+	EvidenceEnabled bool `json:"evidence_enabled,omitempty"`
 }
 
 // LifecycleActionSignal is the transport payload for a durable action. It
@@ -151,6 +157,10 @@ type LifecycleResult struct {
 	State    ChangeState `json:"state"`
 	ActionID string      `json:"action_id,omitempty"`
 	Detail   string      `json:"detail,omitempty"`
+	// EvidenceDigest and EvidencePath name the signed bundle written after the
+	// terminal transition. They are empty when evidence is not configured.
+	EvidenceDigest string `json:"evidence_digest,omitempty"`
+	EvidencePath   string `json:"evidence_path,omitempty"`
 }
 
 // childRequest returns the implementation request for the child run.
@@ -193,6 +203,23 @@ func lifecycleChildWorkflowOptions(in LifecycleWorkflowInput) workflow.ChildWork
 // the merge and deploy phases record the operation they intended and dispatch
 // nothing.
 func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (LifecycleResult, error) {
+	result, err := runChangeLifecycle(ctx, in)
+	if err != nil {
+		return result, err
+	}
+	// The bundle is written only after the durable terminal transition. A
+	// failure here fails the workflow: completion is never claimed without the
+	// signed evidence (R17/R18/R38).
+	if !in.EvidenceEnabled || !result.State.Terminal() {
+		return result, nil
+	}
+	return finalizeLifecycleEvidence(ctx, in, result)
+}
+
+// runChangeLifecycle is the lifecycle body. The exported workflow wraps it so
+// the signed evidence write happens at exactly one place after any terminal
+// result, including a cancellation outcome.
+func runChangeLifecycle(ctx workflow.Context, in LifecycleWorkflowInput) (LifecycleResult, error) {
 	result := LifecycleResult{ChangeID: in.ChangeID, RunID: in.RunID}
 	if err := validateLifecycleWorkflowInput(in); err != nil {
 		return result, err
@@ -211,6 +238,21 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 	// upgrade; see the operator guide.
 	deployVersion := workflow.GetVersion(ctx, lifecycleDeployVersionID, workflow.DefaultVersion, lifecycleDeployVersion)
 	deployEnabled := deployVersion >= lifecycleDeployVersion
+
+	// Evidence is resolved from operator configuration at intake. A configured
+	// but unusable key fails before any implementation work, so the workflow
+	// never reaches a terminal state it cannot evidence.
+	if in.EvidenceEnabled {
+		var preflight LifecycleEvidenceOutput
+		if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.PreflightChangeEvidence, LifecycleEvidenceInput{
+			ChangeID: in.ChangeID,
+		}).Get(ctx, &preflight); err != nil {
+			return result, fmt.Errorf("signed change evidence preflight: %w", err)
+		}
+		if !preflight.Configured {
+			return result, errors.New("signed change evidence is enabled for this change, but the worker did not report an evidence surface")
+		}
+	}
 
 	// 1. Start at READY: record the activation, then enter IMPLEMENTING.
 	var started LifecycleStateOutput
@@ -1662,6 +1704,32 @@ func recordLifecycleTerminal(ctx workflow.Context, acts *ChangeLifecycleActiviti
 	return result, nil
 }
 
+// finalizeLifecycleEvidence signs and publishes the change evidence bundle
+// after a durable terminal transition. It runs under a disconnected context
+// when the workflow was cancelled: the cancellation already has a durable
+// outcome, and the bundle that records it must still be written.
+func finalizeLifecycleEvidence(ctx workflow.Context, in LifecycleWorkflowInput, result LifecycleResult) (LifecycleResult, error) {
+	acts := &ChangeLifecycleActivities{}
+	actx := ctx
+	if lifecycleCancelled(ctx) {
+		actx, _ = workflow.NewDisconnectedContext(ctx)
+	}
+	var written LifecycleEvidenceOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(actx), acts.FinalizeChangeEvidence, LifecycleEvidenceInput{
+		ChangeID: in.ChangeID,
+	}).Get(actx, &written); err != nil {
+		return result, fmt.Errorf("write signed change evidence for %s: %w", in.ChangeID, err)
+	}
+	if written.Configured {
+		result.EvidenceDigest = written.BundleDigest
+		result.EvidencePath = written.BundlePath
+	}
+	if written.BundleDigest != "" {
+		result.Detail = joinLifecycleDetail(result.Detail, "signed evidence bundle "+written.BundleDigest)
+	}
+	return result, nil
+}
+
 // finishLifecycleCancelled records the cancellation with a disconnected context,
 // so cancellation of the workflow cannot cancel the write that records it.
 //
@@ -1910,6 +1978,7 @@ func SubmitLifecycleIntake(ctx context.Context, cfg Config, changes *ChangeStore
 		BaseBranch:          strings.TrimSpace(in.BaseBranch),
 		DryRun:              cfg.Lifecycle.DryRun,
 		DeployTimeout:       cfg.Lifecycle.DeployTimeout.Std(),
+		EvidenceEnabled:     cfg.Evidence.Enabled,
 	}
 	if input.ApprovalTimeout <= 0 {
 		input.ApprovalTimeout = DefaultLifecycleApprovalTimeout

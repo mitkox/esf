@@ -95,6 +95,39 @@ max_rework_attempts = 3
 # performs no external mutation.
 dry_run             = false
 
+# ── Signed change evidence (U9) ─────────────────────────────────────────────
+# Every completed change can publish one signed, portable evidence bundle under
+# <storage.data_dir>/changes/evidence/<change-id>.json. The bundle links the
+# work item, task and spec hashes, baseline and result commits, deterministic
+# gate and CI results, policy digest, approvals, merge, deploy and rollback
+# receipts, per-stage timestamps, explicit non-claims and attachment digests.
+# Approvals, merge, deploy and rollback are authoritative records; an AI review
+# is advisory and never satisfies a human approval, and a deploy adapter's 2xx
+# is never deployment evidence.
+#
+# Evidence is disabled by default and requires [lifecycle] enabled = true. The
+# signing key is an absolute, owner-only Ed25519 PKCS#8 PEM file the factory
+# holds; its material never enters a sandbox, a workflow payload or a bundle.
+# `factory evidence verify <bundle> --public-key <path|->` verifies a bundle
+# offline. Keep the public half of the signing key in `public_key_files` (or
+# `verification_key_file`); during rotation retain the old public key so an
+# earlier bundle keeps verifying, and record the revocation in operator policy.
+#
+# Retention previews with `factory retention preview --kind change-evidence`
+# and never deletes a bundle without `apply` plus the preview plan digest.
+# Export is operator-controlled: copy the bundle and its attachments to the
+# customer-owned store; the factory never exports on its own.
+#
+# Local conformance is not production qualification. The bundle records what
+# this factory observed; it is not an independent security attestation.
+[evidence]
+enabled               = false
+signing_key_file      = "/etc/esf/evidence-signing-key.pem"
+key_ref               = "factory-evidence-example"
+public_key_files      = ["/etc/esf/evidence-public-keys.pem"]
+verification_key_file = ""
+retention_days        = 365
+
 # ── Risk policy (operator-owned) ────────────────────────────────────────────
 # The factory computes the risk tier; a forge label, a pull-request title or
 # the author can never lower it. Triage records a provisional tier, the tier is

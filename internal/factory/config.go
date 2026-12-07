@@ -1,10 +1,12 @@
 package factory
 
 import (
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/mitkox/esf/internal/agentharness"
 	"github.com/mitkox/esf/internal/chat"
 	"github.com/mitkox/esf/internal/deploy"
+	"github.com/mitkox/esf/internal/evidence"
 	artifacts "github.com/mitkox/esf/internal/factoryartifacts"
 	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/identity"
@@ -102,6 +105,12 @@ type Config struct {
 	// Chat configures the optional chat-approval surface. It decodes [chat]
 	// and [chat.teams]; a disabled section reads no credential.
 	Chat ChatApprovalConfig `toml:"chat"`
+
+	// Evidence configures the signed change evidence bundle and its offline
+	// verification keys. It is disabled by default; a disabled section reads no
+	// key file and no bundle is written. Enabling it requires the lifecycle,
+	// because the bundle is a lifecycle completion artifact.
+	Evidence EvidenceConfig `toml:"evidence"`
 
 	// Policies are the named, operator-owned risk policies a change selects by
 	// name from its operator mapping. A missing or unknown policy fails closed
@@ -279,6 +288,13 @@ const (
 	// A larger value is a configuration error rather than an accepted retry
 	// loop.
 	MaxLifecycleReworkAttempts = 10
+	// DefaultEvidenceRetentionDays is how long a signed change evidence bundle
+	// is retained before the operator's retention policy lists it as expired.
+	// Retention never deletes a bundle without an explicit `factory retention
+	// apply` with the preview's plan digest.
+	DefaultEvidenceRetentionDays = 365
+	// MaxEvidenceRetentionDays bounds the operator-configurable retention age.
+	MaxEvidenceRetentionDays = 36500
 )
 
 // LifecycleConfig configures the change lifecycle workflow and its separate
@@ -344,6 +360,133 @@ func (c LifecycleConfig) Validate() error {
 		return errors.New(strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+// EvidenceConfig is the [evidence] operator section: the factory-held Ed25519
+// signing key, its stable key reference, the retained verification-key ring and
+// the retention age.
+//
+// The section is disabled by default. While it is disabled the factory writes
+// no bundle, reads no key and changes no lifecycle behavior. A bundle is a
+// lifecycle completion artifact, so enabling evidence requires the lifecycle.
+type EvidenceConfig struct {
+	// Enabled turns on signed change evidence. A change started while it is
+	// disabled completes without a bundle.
+	Enabled bool `toml:"enabled"`
+	// SigningKeyFile is the absolute, owner-only Ed25519 PKCS#8 PEM private
+	// key. It is read through internal/secretfile; the value is never printed,
+	// stored in a bundle or placed in a workflow payload.
+	SigningKeyFile string `toml:"signing_key_file"`
+	// KeyRef is the operator's stable label for the signing key, recorded in
+	// every signature block. Empty defaults to the key id at signing time; set
+	// it to make rotation legible (for example "factory-evidence-2027-01").
+	KeyRef string `toml:"key_ref"`
+	// PublicKeyFiles are the retained verification-key files. A rotated key
+	// and every old key whose bundles are still retained belong here. Each
+	// file may hold several PKIX PEM blocks or OpenSSH ssh-ed25519 lines.
+	PublicKeyFiles []string `toml:"public_key_files"`
+	// VerificationKeyFile is the optional single key the console and operator
+	// tooling use when no explicit public-key path is supplied.
+	VerificationKeyFile string `toml:"verification_key_file"`
+	// RetentionDays is the age after which a signed bundle is listed as
+	// expired by `factory retention preview --kind change-evidence`. It never
+	// deletes without `apply` and the preview plan digest.
+	RetentionDays int `toml:"retention_days"`
+}
+
+// Validate checks an evidence section. A disabled section is always valid and
+// reads no key file, so an upgrade that leaves evidence off cannot fail on
+// fields it does not use.
+func (c EvidenceConfig) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	var problems []string
+	if strings.TrimSpace(c.SigningKeyFile) == "" {
+		problems = append(problems, "signing_key_file is required when evidence is enabled")
+	} else {
+		signingKey, err := evidence.LoadSigningKey(c.SigningKeyFile)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("signing_key_file: %v", err))
+		} else {
+			ring, ringProblems := c.verificationKeys()
+			problems = append(problems, ringProblems...)
+			if pub, ok := signingKey.Public().(ed25519.PublicKey); ok && len(ring) > 0 && !containsEvidenceKeyID(ring, evidence.KeyID(pub)) {
+				problems = append(problems, "public_key_files/verification_key_file do not contain the configured signing key; retain the public half of the signing key so bundles verify offline")
+			}
+		}
+	}
+	if strings.TrimSpace(c.KeyRef) != "" && !evidenceKeyRefPattern.MatchString(strings.TrimSpace(c.KeyRef)) {
+		problems = append(problems, "key_ref must be a stable operator label (letters, digits, '.', '_', ':' and '-')")
+	}
+	// A configured key reference must not contain credential-shaped text; the
+	// signer refuses it, so configuration validation reports it at startup
+	// instead of at the first completion.
+	if evidence.RedactText(c.KeyRef) != c.KeyRef {
+		problems = append(problems, "key_ref contains a credential-shaped value; choose a stable operator label")
+	}
+	if c.RetentionDays < 7 || c.RetentionDays > MaxEvidenceRetentionDays {
+		problems = append(problems, fmt.Sprintf("retention_days must be between 7 and %d", MaxEvidenceRetentionDays))
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// evidenceKeyRefPattern mirrors the signer's key-reference grammar. It is
+// duplicated rather than exported from internal/evidence so configuration
+// validation stays a pure read of the value.
+var evidenceKeyRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@#-]{0,127}$`)
+
+// verificationKeys loads every configured public verification key. A malformed
+// or unreadable key file is a configuration error when evidence is enabled.
+func (c EvidenceConfig) verificationKeys() ([]ed25519.PublicKey, []string) {
+	var keys []ed25519.PublicKey
+	var problems []string
+	paths := append([]string(nil), c.PublicKeyFiles...)
+	if path := strings.TrimSpace(c.VerificationKeyFile); path != "" {
+		paths = append(paths, path)
+	}
+	for _, path := range paths {
+		if strings.TrimSpace(path) != path || path == "" || !filepath.IsAbs(path) {
+			problems = append(problems, fmt.Sprintf("verification key path %q must be absolute", path))
+			continue
+		}
+		loaded, err := evidence.LoadPublicKeys(path)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("verification key %s: %v", path, err))
+			continue
+		}
+		keys = append(keys, loaded...)
+	}
+	return keys, problems
+}
+
+func containsEvidenceKeyID(keys []ed25519.PublicKey, id string) bool {
+	for _, key := range keys {
+		if evidence.KeyID(key) == id {
+			return true
+		}
+	}
+	return false
+}
+
+// validateEvidence cross-checks the evidence section with the lifecycle. The
+// bundle is written at lifecycle completion, so evidence without the lifecycle
+// is a configuration that can never take effect.
+func (c Config) validateEvidence() []string {
+	if !c.Evidence.Enabled {
+		return nil
+	}
+	var problems []string
+	if !c.Lifecycle.Enabled {
+		problems = append(problems, "evidence.enabled requires lifecycle.enabled = true: a bundle is a lifecycle completion artifact")
+	}
+	if err := c.Evidence.Validate(); err != nil {
+		problems = append(problems, "evidence: "+err.Error())
+	}
+	return problems
 }
 
 // DeployCapabilitiesConfig is the [deploy.<target>.capabilities] section.
@@ -916,6 +1059,7 @@ func Default() Config {
 		Forge:          forgeConfig,
 		ForgeConnector: defaultForgeConnectorConfig(forgeConfig),
 		Chat:           defaultChatApprovalConfig(),
+		Evidence:       EvidenceConfig{Enabled: false, RetentionDays: DefaultEvidenceRetentionDays},
 		Policies:       map[string]RiskPolicy{},
 		Hardening: HardeningConfig{
 			// Deliberately fail-closed: a deployment whose egress policy does
@@ -1040,6 +1184,7 @@ func (c Config) Validate() error {
 		problems = append(problems, c.validateRiskPolicies()...)
 	}
 	problems = append(problems, c.validateDeployTargets()...)
+	problems = append(problems, c.validateEvidence()...)
 	if err := c.Forge.Validate(); err != nil {
 		problems = append(problems, err.Error())
 	}
@@ -1515,6 +1660,12 @@ func (c Config) validateDeliveryCredentialSeparation() []string {
 		problems = append(problems, add("chat.teams.inbound_credential_file", c.Chat.Teams.InboundCredentialFile)...)
 		problems = append(problems, add("chat.teams.signing_key_file", c.Chat.Teams.SigningKeyFile)...)
 		problems = append(problems, add("chat.teams.links_file", c.Chat.Teams.LinksFile)...)
+	}
+	if c.Evidence.Enabled {
+		// The evidence signing key must not double as a connector, deploy or
+		// chat credential: key possession is authority over every bundle the
+		// factory will ever sign.
+		problems = append(problems, add("evidence.signing_key_file", c.Evidence.SigningKeyFile)...)
 	}
 	return problems
 }

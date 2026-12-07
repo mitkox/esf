@@ -845,6 +845,144 @@ An execution that started before this change replays its merge-only path and
 stops at `MERGED`. Disable the lifecycle or let in-flight lifecycle workflows
 drain before rolling a mixed-version worker pool.
 
+### Signed change evidence, verification, retention, and export (U9)
+
+Every lifecycle completion can publish one signed, portable evidence bundle.
+Evidence is **off by default** and requires the lifecycle:
+
+```toml
+[lifecycle]
+enabled = true
+
+[evidence]
+enabled               = true
+signing_key_file      = "/etc/esf/evidence-signing-key.pem"
+key_ref               = "factory-evidence-2026-12"
+public_key_files      = ["/etc/esf/evidence-public-keys.pem"]
+verification_key_file = ""
+retention_days        = 365
+```
+
+Generate the factory-held Ed25519 key once and keep it owner-only:
+
+```bash
+sudo install -d -m 0700 /etc/esf
+sudo openssl genpkey -algorithm ed25519 -out /etc/esf/evidence-signing-key.pem
+sudo chmod 600 /etc/esf/evidence-signing-key.pem
+sudo openssl pkey -in /etc/esf/evidence-signing-key.pem -pubout \
+  -out /etc/esf/evidence-public-keys.pem
+sudo chmod 644 /etc/esf/evidence-public-keys.pem
+```
+
+The private key is read through the shared owner-only reader. It never enters a
+sandbox, a workflow payload, a log line or a bundle, and this binary never
+prints it. The worker refuses to start when `[evidence]` is enabled and the key
+is missing, group/world-readable, a symlink, not PEM-encoded, or not Ed25519
+PKCS#8. When a public-key ring is configured it must contain the signing key's
+public half; that is the cross-check that the bundle will verify offline.
+
+The bundle is written after the durable terminal transition at
+`<storage.data_dir>/changes/evidence/<change-id>.json`, and its digest, path and
+signing time are recorded on the change. It links:
+
+- the change identity, work item, task hash, approved spec hash, captured
+  artifact digest, baseline and result commits, and the enforced risk policy;
+- deterministic gate commands and results and the authenticated CI results for
+  the reviewed head;
+- the provider-verified human approval records, the verified merge operation,
+  and the deploy and rollback receipts with the factory's own observations;
+- per-stage timestamps from `INTAKE` through the terminal state, explicit
+  non-claims, and the post-redaction digests of the immutable attached records.
+
+An approval auto-granted by policy, a service or CLI decision, an AI review and
+a deploy adapter's 2xx are never represented as completion: the approvals
+section carries only provider-verified human records, and a deploy record is
+written only from the factory's independent observation. A missing key fails
+the change at preflight (while it is still `READY`); an incomplete projection or
+a failed bundle write fails the workflow instead of claiming completion. The
+final digest is written back to the published pull request's evidence block.
+
+Verify a bundle offline, with no factory, Temporal, Cube or provider access:
+
+```bash
+./bin/factory evidence verify /var/lib/esf/changes/evidence/chg-123.json \
+  --public-key /etc/esf/evidence-public-keys.pem
+# optionally recompute every attachment digest under the artifact root:
+./bin/factory evidence verify /var/lib/esf/changes/evidence/chg-123.json \
+  --public-key /etc/esf/evidence-public-keys.pem --attachments /var/lib/esf
+```
+
+`--public-key -` reads the ring from stdin. Verification fails closed on a
+tampered field, a tampered attachment, an unknown signature version or an
+unknown key. `verification_key_file` / `public_key_files` are the configured
+keys the read-only console uses; the `factory evidence verify` command
+currently still requires an explicit `--public-key` (a configured-key fallback
+is a later CLI change).
+
+**Key backup, rotation, revocation.**
+
+- Back up the private key offline (encrypted) or in the operator secret manager.
+  The bundle is not a key backup.
+- Rotation: generate a new key, give it a new `key_ref`, and point
+  `signing_key_file` at it. Keep every old public key in `public_key_files`;
+  each bundle records the key id that signed it, so verification selects the
+  right key. The console reports which key verified a bundle.
+- Revocation: remove the revoked public key from the ring and stop using its
+  private key, then record the revocation in operator policy. Retiring a public
+  key makes the bundles it signed fail as signed by an unknown key, so retire
+  only after their retention period. Old signatures remain valid mathematically;
+  revocation is a verifier-side trust decision.
+
+**Retention and export.**
+
+Retention is a preview/apply plan, never an automatic delete:
+
+```bash
+# List bundles older than the configured retention age with sizes.
+./bin/factory retention preview --kind change-evidence
+
+# Delete exactly the previewed bundles; the digest binds the plan.
+./bin/factory retention apply --kind change-evidence \
+  --plan-digest <digest-from-preview>
+```
+
+`--older-than-days` overrides the policy for one run. Apply rechecks every
+candidate and refuses a changed file or a missing/stale digest. It deletes only
+the signed bundle files; the change record and the per-run evidence stay under
+their own retention. `factory retention preview` (without `--kind`) keeps the
+older behavior of listing interrupted atomic-write temp files only.
+
+`factory storage usage` reports `changes_bytes`, `evidence_bytes`,
+`evidence_bundles` and `capture_bytes` (the `patch-capture.json` records)
+separately so evidence growth is visible without a manual walk.
+
+Export is operator-controlled: copy the signed bundle plus the files named in
+its `attachments` list to the customer-owned store. The factory performs no
+automatic export and no evidence deletion without the explicit apply above.
+The console exposes a change's evidence summary (path, digest, signing key and
+verification verdict) over the same read-only evidence store; an unverified
+bundle is shown as unverified, never as valid.
+
+**Non-claims and boundaries.**
+
+- Local conformance is not production qualification. The bundle records what
+  this factory observed; it is not an independent security attestation and its
+  deployment section is the adapter's recorded observation, not a live health
+  check.
+- The v1 bundle requires the deployment receipt's revision to equal the
+  provider's verified merge commit. U8 currently dispatches the reviewed head,
+  so a provider that creates a new merge commit (for example a squash merge)
+  fails the bundle write closed. Enablement must deploy the merged revision or
+  reconcile the records; a fast-forward merge is unaffected.
+- A lifecycle with no deploy target stops at `MERGED`, which is not a terminal
+  completion state and produces no bundle. A terminal success bundle requires a
+  configured deploy target.
+- Evidence applies only to changes started after it is enabled; the
+  replayable `evidence_enabled` workflow input carries the decision, so an
+  execution started while it was disabled replays its pre-U9 commands. Drain
+  in-flight lifecycles before a mixed-version worker rollout, as with the other
+  lifecycle version insertions.
+
 ### Operator access to a live sandbox
 
 `factory attach` and `factory preview` are **default closed**. Enable them with

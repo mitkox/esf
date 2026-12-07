@@ -18,6 +18,7 @@ import (
 	"github.com/mitkox/esf/internal/agentharness"
 	"github.com/mitkox/esf/internal/chat"
 	"github.com/mitkox/esf/internal/deploy"
+	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/factoryartifacts"
 	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/repository"
@@ -267,7 +268,39 @@ func lifecycleDeliveryFromConfig(cfg Config, artifactRoot string) (LifecycleDeli
 		return delivery, err
 	}
 	delivery.Deploy = deploySurface
+	evidenceSurface, err := buildLifecycleEvidenceOptions(cfg, artifactRoot)
+	if err != nil {
+		return delivery, err
+	}
+	delivery.Evidence = evidenceSurface
 	return delivery, nil
+}
+
+// buildLifecycleEvidenceOptions builds the signed-evidence surface. It is
+// fail-closed: when the operator enables evidence, an unreadable, non-owner-only
+// or non-Ed25519 signing key stops the lifecycle worker instead of silently
+// completing changes without a bundle. A disabled section reads no key and
+// creates no directory.
+func buildLifecycleEvidenceOptions(cfg Config, artifactRoot string) (*LifecycleEvidenceOptions, error) {
+	if !cfg.Lifecycle.Enabled || !cfg.Evidence.Enabled {
+		return nil, nil
+	}
+	if _, err := evidence.LoadSigningKey(cfg.Evidence.SigningKeyFile); err != nil {
+		return nil, fmt.Errorf("build lifecycle evidence signer: %w", err)
+	}
+	directory, err := ChangeEvidenceDir(artifactRoot, true)
+	if err != nil {
+		return nil, fmt.Errorf("build lifecycle evidence store: %w", err)
+	}
+	return &LifecycleEvidenceOptions{
+		SigningKeyFile: strings.TrimSpace(cfg.Evidence.SigningKeyFile),
+		KeyRef:         strings.TrimSpace(cfg.Evidence.KeyRef),
+		Directory:      directory,
+		RetentionDays:  cfg.Evidence.RetentionDays,
+		// The same operator-registered secrets the redactor uses also scrub
+		// free text in a bundle; the list is held in memory only.
+		Secrets: collectSecrets(cfg, nil),
+	}, nil
 }
 
 // buildLifecycleDeployOptions builds one runtime binding per enabled deploy

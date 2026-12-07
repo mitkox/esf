@@ -8,15 +8,21 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/mitkox/esf/internal/factory"
 )
 
 type storageUsage struct {
-	Root       string `json:"root"`
-	Bytes      int64  `json:"bytes"`
-	RunsBytes  int64  `json:"runs_bytes"`
-	OtherBytes int64  `json:"other_bytes"`
-	Files      int64  `json:"files"`
-	Runs       int64  `json:"runs"`
+	Root            string `json:"root"`
+	Bytes           int64  `json:"bytes"`
+	RunsBytes       int64  `json:"runs_bytes"`
+	ChangesBytes    int64  `json:"changes_bytes"`
+	EvidenceBytes   int64  `json:"evidence_bytes"`
+	CaptureBytes    int64  `json:"capture_bytes"`
+	OtherBytes      int64  `json:"other_bytes"`
+	Files           int64  `json:"files"`
+	Runs            int64  `json:"runs"`
+	EvidenceBundles int64  `json:"evidence_bundles"`
 }
 
 func newStorageCommand(configPath *string) *cobra.Command {
@@ -58,9 +64,12 @@ func newStorageCommand(configPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if strings.HasPrefix(rel, "runs"+string(os.PathSeparator)) {
+			switch {
+			case strings.HasPrefix(rel, "runs"+string(os.PathSeparator)):
 				result.RunsBytes += info.Size()
-			} else {
+			case strings.HasPrefix(rel, "changes"+string(os.PathSeparator)):
+				result.ChangesBytes += info.Size()
+			default:
 				result.OtherBytes += info.Size()
 			}
 			return nil
@@ -68,10 +77,22 @@ func newStorageCommand(configPath *string) *cobra.Command {
 		if err != nil {
 			return fmt.Errorf("inspect factory storage: %w", err)
 		}
+		// The signed-bundle store and the captured-patch records are accounted
+		// separately so an operator can see evidence growth without walking the
+		// run tree again by hand.
+		bundles, evidenceBytes, captureBytes, err := factory.ChangeEvidenceUsage(root)
+		if err != nil {
+			return fmt.Errorf("inspect signed evidence storage: %w", err)
+		}
+		result.EvidenceBundles = bundles
+		result.EvidenceBytes = evidenceBytes
+		result.CaptureBytes = captureBytes
 		if output == "json" {
 			return printJSON(result)
 		}
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s: %d bytes (%d runs, %d files; %d run bytes, %d other bytes)\n", result.Root, result.Bytes, result.Runs, result.Files, result.RunsBytes, result.OtherBytes)
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s: %d bytes (%d runs, %d files; %d run bytes, %d change bytes, %d other bytes; %d signed evidence bundles, %d evidence bytes, %d capture bytes)\n",
+			result.Root, result.Bytes, result.Runs, result.Files, result.RunsBytes, result.ChangesBytes, result.OtherBytes,
+			result.EvidenceBundles, result.EvidenceBytes, result.CaptureBytes)
 		return err
 	}}
 	usage.Flags().StringVar(&output, "output", "", "output format: json")

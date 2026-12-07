@@ -50,6 +50,12 @@ replace `run.json`, the patch or the gate logs. The lifecycle writes the final
 signed-bundle digest back to the published change after signing, as R36
 requires.
 
+Attachments are limited to files that are immutable at signing time. The change
+document and the publication record are deliberately not attachments: the
+bundle write updates both (the evidence reference and the digest writeback), so
+a digest computed before signing would not describe the stored file. The
+bundle digest recorded on the change is the link to the signed document.
+
 ### 2. Canonical JSON is the signed representation
 
 The document is canonical JSON: object keys sorted, no insignificant
@@ -215,9 +221,9 @@ The version lives in the document and is covered by the signed payload.
   "best effort" decode. Until such a tool ships, a bundle of another version is
   verified only by the binary release that wrote it.
 
-### 9. Package and CLI surface for lifecycle integration
+### 9. Lifecycle integration
 
-The U9 lifecycle integration uses:
+The lifecycle integration uses:
 
 ```go
 // Build the bundle from the durable change, run evidence, policy, approval,
@@ -246,22 +252,146 @@ result, err := evidence.VerifyFile(bundlePath, evidence.VerifyOptions{
 })
 ```
 
-The package does not read factory configuration and does not write the
-lifecycle record. So that the package and CLI half can merge first, this change
-ships no lifecycle wiring. The remaining U9 integration must:
+`[evidence]` is disabled by default and requires `[lifecycle] enabled = true`:
 
-1. add `[evidence]` operator configuration (absolute private-key path, key ref,
-   verifier public-key ring, retention policy) and validate it at load;
-2. project the durable `Change`, run manifest, triage/spec record, approval
-   records, merge operation, deploy and rollback receipts into `evidence.Bundle`
-   and block completion when a projection is incomplete;
-3. call `evidence.SignAndWrite` after the terminal transition is durable, store
-   the returned key id and `BundleDigest` in `ChangeEvidence`, and write the
-   digest back to the published change (R36);
-4. add the bundle path to the console artifact allowlist and storage/retention
-   accounting, with the "never delete evidence without an operator apply" rule;
-5. keep the per-run evidence and the change bundle separate in documentation
-   and in the console.
+```toml
+[evidence]
+enabled               = true
+signing_key_file      = "/etc/esf/evidence-signing-key.pem"
+key_ref               = "factory-evidence-2026-12"
+public_key_files      = ["/etc/esf/evidence-public-keys.pem"]
+verification_key_file = ""
+retention_days        = 365
+```
+
+Load-time validation reads no key while the section is disabled. When it is
+enabled, the signing key must be an absolute, owner-only, Ed25519 PKCS#8 PEM
+file; every configured verification-key file must be readable; and a supplied
+ring must contain the configured signing key's public half. The worker and
+the activity-set constructor fail closed if the surface is unusable.
+
+The lifecycle signs one bundle at `<storage.data_dir>/changes/evidence/<change-id>.json`:
+
+1. `PreflightChangeEvidence` runs before the implementation activation when the
+   change was started with evidence enabled. A missing or invalid key fails the
+   workflow while the change is still `READY`, so completion is never claimed
+   and then found unverifiable.
+2. `FinalizeChangeEvidence` runs once, after the durable terminal transition,
+   and projects:
+   - the change identity, provider-native repository identity when a
+     publication/merge record names one, requested revision, work type, risk
+     tier and terminal state;
+   - the work item and input digest, the task hash recomputed from the task
+     text, the approved spec digest, the captured artifact digest, and the
+     baseline and reviewed/result commits;
+   - the resolved policy name, digest, enforced tier, approval count and spec
+     requirement;
+   - the deterministic gate commands, exit codes, verdicts and stdout digests,
+     plus the authenticated CI results current on the reviewed head (a result
+     naming another repository fails the projection closed);
+   - the provider-verified human approval records only (an auto-approval, a
+     service or CLI decision, an AI review, or a refused decision stays in the
+     append-only audit and never enters the approvals section);
+   - the verified merge operation (with the gate's base revision when
+     available), and the authoritative deploy and rollback receipts including
+     the factory's own observed revision, generation and health;
+   - every lifecycle stage timestamp from `INTAKE` through the terminal state;
+   - explicit non-claims and the post-redaction digests of the immutable
+     durable files the bundle links.
+3. The signed digest, bundle path and signing time are stored in
+   `Change.lifecycle.evidence`; the key id is recorded in the signature block
+   and the append-only change audit.
+4. The final digest is written back to the published pull request's evidence
+   block through `WritebackBundleDigest` (R36). A configured writeback failure
+   fails completion, so the published record cannot disagree with the durable
+   bundle.
+
+A rollback can complete outside the workflow: the operator recovery action
+records the linked revert or deploy block and advances the change to
+`ROLLED_BACK`. That completion activity writes the bundle itself, and the
+workflow's finalize step converges on the already-recorded bundle if it runs
+afterwards.
+
+The integration surface the operator console/CLI unit builds on:
+
+```go
+// Lifecycle evidence surface, built by the worker from [evidence].
+type LifecycleEvidenceOptions struct {
+    SigningKeyFile string
+    KeyRef         string
+    Directory      string
+    RetentionDays  int
+    Secrets        []string
+}
+
+// Activities on ChangeLifecycleActivities.
+PreflightChangeEvidence(ctx, LifecycleEvidenceInput{ChangeID: id}) (LifecycleEvidenceOutput, error)
+FinalizeChangeEvidence(ctx, LifecycleEvidenceInput{ChangeID: id}) (LifecycleEvidenceOutput, error)
+// LifecycleEvidenceOutput: Configured, Written, AlreadyWritten, BundleDigest,
+// BundlePath, KeyID, KeyRef, SignedAt, Writeback.
+```
+
+`PreflightChangeEvidence` is idempotent and reads the key only. A future
+operator action that moves a change to a terminal state outside the workflow
+must call `FinalizeChangeEvidence` after the durable transition (the rollback
+completion path already does). The console/CLI reads the bundle path from
+`Change.lifecycle.evidence`; library helpers `ChangeEvidencePath`,
+`ChangeEvidenceDir`, `ScanExpiredChangeEvidence`,
+`ApplyExpiredChangeEvidence` and `ChangeEvidenceUsage` are the only supported
+ways to locate, retain or account for the files.
+
+`LifecycleWorkflowInput.EvidenceEnabled` is resolved from operator
+configuration at intake and carried in the workflow input; a change started
+while evidence was disabled keeps the pre-U9 completion behavior. Because the
+field is part of the fixed, replayable workflow input, an execution started
+before evidence was enabled replays without the preflight and finalize
+commands, and a change started with evidence enabled records them in its own
+history. Operators should still drain in-flight lifecycles before a
+mixed-version worker rollout, as for the other lifecycle version insertions.
+
+The console reads the bundle path recorded on the change only through a
+dedicated allowlist (`changes/evidence/<change-id>.json`) and verifies it with
+the operator's configured public-key ring. An unverified bundle is reported as
+unverified with its error, never as valid. The `patch-capture.json` artifact is
+on the run artifact allowlist. Storage accounting reports signed bundles and
+capture artifacts separately.
+
+Retention is operator-controlled:
+
+- `factory retention preview --kind change-evidence` lists the bundles whose
+  recorded signing time is older than the retention age, with change id, path,
+  size and plan digest. Preview deletes nothing.
+- `factory retention apply --kind change-evidence --plan-digest <digest>`
+  deletes exactly the previewed bundle files after rechecking each candidate.
+  It never deletes the change record or the run evidence, and it refuses a
+  changed candidate or a missing/stale digest.
+- Export is a deliberate operator action: copy the signed bundle and the files
+  its `attachments` list names to the customer-owned store. The factory never
+  exports on its own and never deletes evidence without an explicit apply.
+
+### 10. Known integration boundaries
+
+- The v1 bundle requires the deployment receipt's revision to equal the
+  provider's verified merge commit. U8's deploy path currently dispatches the
+  reviewed head; a provider that creates a new merge commit (for example a
+  squash merge) therefore fails the bundle projection closed instead of signing
+  a bundle that contradicts the merge record. Enablement must either deploy the
+  merged revision or reconcile the two records in a later unit. A fast-forward
+  or provider where the merged commit is the reviewed head is unaffected.
+- A lifecycle with no deploy target configured stops at `MERGED`, which is not
+  a terminal completion state, so no bundle is written. A terminal success
+  bundle requires a configured deploy target (with or without a deploy step).
+- A change rejected or abandoned before its implementation activation has no
+  run manifest and therefore no baseline/result commit; the bundle projection
+  fails closed rather than inventing revisions. Intake-level terminal changes
+  are outside this unit's evidence path.
+- The configured verification key is wired into the read-only console and the
+  evidence retention/export path. The `factory evidence verify` command still
+  requires `--public-key`; using the configured key as its fallback belongs to
+  the lifecycle console/CLI unit that owns `cmd/factory/evidence.go`.
+- Local conformance is not production qualification. The bundle records what
+  this factory observed; it is not an independent security attestation or a
+  live health check.
 
 ## Consequences
 

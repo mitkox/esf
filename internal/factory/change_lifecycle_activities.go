@@ -110,6 +110,11 @@ func NewChangeLifecycleActivities(opts ChangeLifecycleActivitiesOptions) (*Chang
 			}
 		}
 	}
+	if opts.Delivery.Evidence != nil {
+		if err := opts.Delivery.Evidence.Validate(); err != nil {
+			return nil, fmt.Errorf("factory: lifecycle evidence: %w", err)
+		}
+	}
 	redactor := opts.Redactor
 	if redactor == nil {
 		redactor = NewRedactor()

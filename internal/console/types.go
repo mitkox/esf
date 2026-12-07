@@ -321,11 +321,39 @@ type ReviewContext struct {
 
 // ChangeDetail is one change with its activations.
 type ChangeDetail struct {
-	Change      ChangeSummary `json:"change"`
-	Runs        []RunSummary  `json:"runs"`
-	Review      ReviewContext `json:"review"`
-	GeneratedAt time.Time     `json:"generated_at"`
-	Warnings    []string      `json:"warnings"`
+	Change      ChangeSummary          `json:"change"`
+	Runs        []RunSummary           `json:"runs"`
+	Review      ReviewContext          `json:"review"`
+	Evidence    *ChangeEvidenceSummary `json:"evidence,omitempty"`
+	GeneratedAt time.Time              `json:"generated_at"`
+	Warnings    []string               `json:"warnings"`
+}
+
+// ChangeEvidenceSummary is the read-only console projection of a change's
+// signed evidence bundle. The console never verifies with a private key: it
+// uses the operator's configured public verification ring and reports an
+// unverified bundle as unverified, never as valid.
+//
+// The bundle document itself is not returned here; the signed file stays in
+// the customer-owned store at Path. A dedicated read route belongs to the
+// lifecycle console unit that owns server route registration.
+type ChangeEvidenceSummary struct {
+	Available         bool       `json:"available"`
+	Path              string     `json:"path,omitempty"`
+	Bytes             int64      `json:"bytes,omitempty"`
+	BundleDigest      string     `json:"bundle_digest,omitempty"`
+	KeyID             string     `json:"key_id,omitempty"`
+	KeyRef            string     `json:"key_ref,omitempty"`
+	SignedAt          *time.Time `json:"signed_at,omitempty"`
+	FinalState        string     `json:"final_state,omitempty"`
+	Verified          bool       `json:"verified"`
+	VerificationError string     `json:"verification_error,omitempty"`
+	Approvals         int        `json:"approvals,omitempty"`
+	CurrentApprovals  int        `json:"current_approvals,omitempty"`
+	MergeCommit       string     `json:"merge_commit,omitempty"`
+	DeployTarget      string     `json:"deploy_target,omitempty"`
+	RolledBack        bool       `json:"rolled_back,omitempty"`
+	NonClaims         []string   `json:"non_claims,omitempty"`
 }
 
 // ── List responses ──────────────────────────────────────────────────────────
