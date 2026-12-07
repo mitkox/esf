@@ -203,6 +203,7 @@ enabled             = false
 task_queue          = "factory-lifecycle"   # must differ from temporal.task_queue
 approval_timeout    = "24h"
 ci_timeout          = "30m"
+decision_poll_interval = "30s"              # bounds provider decision polling
 deploy_timeout      = "30m"
 max_rework_attempts = 3
 dry_run             = false
@@ -223,6 +224,27 @@ review gate disabled — the lifecycle's own verified decision is the acceptance
 gate. A child whose mandatory gates fail ends `VERIFICATION_FAILED`; an
 unavailable or inconsistent child record ends `NEEDS_HUMAN`. A passing child
 moves through `VERIFYING` to `REVIEW`.
+
+At `REVIEW` the workflow publishes the change's review surface before it waits
+for anything: a draft branch and draft pull request (idempotent per change and
+revision), the required status in `pending`, and an evidence comment naming the
+exact artifact digest and the run-evidence digest available at publication.
+When the forge adapter is configured, the pull request body carries the same
+digests. The required status is never cleared by this unit: the merge gate that
+clears it ships with U7. A lifecycle with no forge adapter keeps the
+durable-approval/CLI path and publishes nothing.
+
+When CI ingestion is configured, the workflow then waits for an authenticated
+CI result on the exact head. A result for another commit is stale, a result
+concluded as failure ends `VERIFICATION_FAILED`, and a pending or unavailable
+CI surface that reaches `ci_timeout` ends `NEEDS_HUMAN` — a missing CI result is
+never read as green. The decision wait then polls the provider surface on
+`decision_poll_interval` through an activity and still applies only a durable,
+digest-bound approval record. An approval that reaches `MERGE_READY` promotes
+the draft pull request to ready-for-review and records the promotion, using the
+adapter's `ReadyForReview` capability; a promotion failure ends `NEEDS_HUMAN`
+rather than claiming a merge-ready change whose pull request a future merge
+would refuse.
 
 At `REVIEW` the workflow does not trust a raw signal or the tier recorded
 before implementation. Triage records a provisional tier; after the child
@@ -511,6 +533,88 @@ running lifecycle workflow stays idempotent; if the deterministic lifecycle
 workflow id already belongs to a closed execution while the change is `READY`,
 intake records `FAILED` on the change and reports the failure instead of a
 successful start.
+
+### Forge and Teams delivery surfaces (U6c)
+
+The delivery adapters publish the lifecycle's review surface and read provider
+facts back. All of them are **disabled by default**; a disabled section reads
+no credential or key file and validates nothing. Enabling any adapter requires
+both `[lifecycle] enabled = true` and `[forge] enabled = true`, because the
+lifecycle is started by connector intake.
+
+```toml
+[forge.github]
+enabled               = false
+api_base_url          = "https://api.github.com"
+token_file            = "/etc/factory/forge/api.token"   # absolute, owner-only, 0600
+repository_permission = "write"
+status_context        = "esf/change-lifecycle"
+request_timeout       = "30s"
+max_attempts          = 3
+retry_base_backoff    = "1s"
+retry_max_backoff     = "30s"
+max_response_bytes    = 1048576
+
+[forge.ci]
+enabled          = false
+provider         = "github-actions"
+check_context    = "esf/verified"
+signing_key_file = "/etc/factory/forge/ci-result.key"    # absolute, owner-only
+max_clock_skew   = "5m"
+
+[forge.outbox]
+enabled      = false
+max_attempts = 5
+base_backoff = "1s"
+max_backoff  = "1m"
+
+[chat.teams]
+enabled                 = false
+tenant_id               = "00000000-0000-0000-0000-000000000000"
+app_id                  = "00000000-0000-0000-0000-000000000000"
+endpoint                = "https://smba.trafficmanager.net/teams/"
+credential_file         = "/etc/factory/teams/bot.token"       # absolute, owner-only
+inbound_credential_file = "/etc/factory/teams/ingress.token"   # absolute, owner-only
+signing_key_file        = "/etc/factory/teams/card.key"        # absolute, owner-only
+links_file              = "/etc/factory/teams-links.json"      # absolute, owner-only
+replay_window           = "5m"
+card_expiry             = "1h"
+conversation_id         = "19:example@thread.tacv2"
+```
+
+`forge.github.enabled` requires `forge.outbox.enabled`; the required status is
+only ever written through the durable outbox. `forge.ci` requires
+`forge.github` and a configured `check_context`. `chat.teams` requires
+`forge.github`, because a Teams identity alone can never authorize a change: the
+linked GitHub login's repository permission is always resolved through the forge
+adapter. Credential files are absolute, owner-only, and must be distinct from
+each other and from every scoped identity token; startup refuses a configuration
+that reuses one.
+
+Publication is idempotent per change and revision. The draft pull request body
+and the evidence comment name the exact artifact digest and the run-evidence
+digest available at publication; the final signed-bundle digest is written back
+through the U9 seam when the bundle exists. A failed status writeback stays in
+the outbox and never changes factory truth. A lifecycle with no forge adapter
+publishes nothing and keeps the durable-approval path.
+
+Provider reviews become authority only when the provider verifies a human
+account and the forge adapter resolves the required repository permission; a
+bot, a read-only collaborator, an unverified review, a review for another head,
+a superseded decision and a comment are all refused. A Microsoft Teams decision
+is verified by the Teams adapter for tenant and human identity and then resolved
+against the forge permission; `repository_permission_verified` from Teams is
+never trusted. Forge comments, labels and reactions are evidence only.
+The inbound Teams surface calls `chat.Teams.VerifyAction` and then the
+lifecycle's `RecordChatDecision` activity; that activity re-checks the card
+binding against the durable triage record and writes no approval until the
+forge adapter resolves the linked login's permission.
+
+CI results enter through the lifecycle's authenticated ingestion activity, not
+through a new command: the operator/CI surface signs a result and calls
+`IngestCIResult`; the lifecycle reads it back with `ReadCIResult` for the exact
+head. An unsigned, unattributable or stale result is refused and stored nowhere.
+The lifecycle stops at `MERGE_READY`; it dispatches no merge or deploy call.
 
 ### Operator access to a live sandbox
 

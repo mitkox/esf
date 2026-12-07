@@ -1425,3 +1425,173 @@ func TestExampleConfigCarriesAUsableRiskPolicy(t *testing.T) {
 		t.Fatalf("the example policy is invalid with the lifecycle enabled: %v", err)
 	}
 }
+
+// ── Forge delivery adapter configuration (U6c) ──────────────────────────────
+
+func TestForgeDeliveryAdaptersAreDisabledByDefault(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	cfg := Default()
+	if cfg.ForgeConnector.GitHub.Enabled {
+		t.Fatal("forge.github must be disabled by default")
+	}
+	if cfg.ForgeConnector.CI.Enabled {
+		t.Fatal("forge.ci must be disabled by default")
+	}
+	if cfg.ForgeConnector.Outbox.Enabled {
+		t.Fatal("forge.outbox must be disabled by default")
+	}
+	if cfg.Chat.Teams.Enabled {
+		t.Fatal("chat.teams must be disabled by default")
+	}
+	if cfg.Lifecycle.DecisionPollInterval.Std() != DefaultLifecycleDecisionPollInterval {
+		t.Fatalf("default decision poll interval = %s", cfg.Lifecycle.DecisionPollInterval.Std())
+	}
+	// A disabled adapter reads no credential file: impossible paths must not
+	// change the default configuration contract.
+	cfg.ForgeConnector.GitHub.TokenFile = "/nonexistent/github.token"
+	cfg.ForgeConnector.CI.SigningKeyFile = "/nonexistent/ci.key"
+	cfg.Chat.Teams.SigningKeyFile = "/nonexistent/teams.key"
+	cfg.Hardening.AcknowledgeOpenEgress = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a disabled delivery section changed the default contract: %v", err)
+	}
+}
+
+func TestForgeDeliveryConfigDecodesDisabledSectionsWithoutReadingFiles(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+	path := filepath.Join(t.TempDir(), "factory.toml")
+	body := `schema_version = 1
+
+[hardening]
+acknowledge_open_egress = true
+
+[forge]
+enabled = false
+
+[forge.github]
+enabled        = false
+token_file     = "/nonexistent/github.token"
+status_context = "esf/example"
+
+[forge.ci]
+enabled          = false
+provider         = "github-actions"
+check_context    = "esf/verified"
+signing_key_file = "/nonexistent/ci.key"
+
+[forge.outbox]
+enabled      = false
+max_attempts = 7
+base_backoff = "2s"
+max_backoff  = "20s"
+
+[chat.teams]
+enabled         = false
+tenant_id       = "00000000-0000-0000-0000-000000000000"
+conversation_id = "19:example@thread.tacv2"
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Forge.Enabled {
+		t.Fatal("the [forge] table did not decode into the connector value")
+	}
+	if cfg.ForgeConnector.GitHub.StatusContext != "esf/example" {
+		t.Fatalf("forge.github did not decode: %+v", cfg.ForgeConnector.GitHub)
+	}
+	if cfg.ForgeConnector.Outbox.MaxAttempts != 7 {
+		t.Fatalf("forge.outbox did not decode: %+v", cfg.ForgeConnector.Outbox)
+	}
+	if cfg.Chat.Teams.ConversationID != "19:example@thread.tacv2" {
+		t.Fatalf("chat.teams did not decode: %+v", cfg.Chat.Teams)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("disabled delivery sections must not read or validate files: %v", err)
+	}
+}
+
+func writeDeliveryTestFile(t *testing.T, name, value string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(value), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestForgeDeliveryValidationRequiresLifecycleForgeAndOutbox(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+	cfg.ForgeConnector.GitHub.Enabled = true
+	cfg.ForgeConnector.GitHub.TokenFile = writeDeliveryTestFile(t, "github.token", strings.Repeat("t", 40))
+
+	// GitHub publication needs the durable status outbox.
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "forge.outbox.enabled must be true") {
+		t.Fatalf("github without the durable outbox was accepted: %v", err)
+	}
+	cfg.ForgeConnector.Outbox.Enabled = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid delivery configuration was rejected: %v", err)
+	}
+
+	// Every delivery adapter requires the lifecycle, and intake requires it
+	// too: enabling a surface with the lifecycle off must fail closed without
+	// reading the credential.
+	cfg.Lifecycle.Enabled = false
+	cfg.ForgeConnector.GitHub.TokenFile = "/nonexistent/github.token"
+	err = cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "lifecycle.enabled") {
+		t.Fatalf("delivery enabled with the lifecycle off was accepted: %v", err)
+	}
+	if strings.Contains(err.Error(), "/nonexistent/github.token") {
+		t.Fatalf("a disabled lifecycle read the delivery credential: %v", err)
+	}
+}
+
+func TestForgeCIDeliveryRequiresGitHubAndACheckContext(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+	cfg.ForgeConnector.Outbox.Enabled = true
+	cfg.ForgeConnector.CI.Enabled = true
+	cfg.ForgeConnector.CI.Provider = "github-actions"
+	cfg.ForgeConnector.CI.CheckContext = "esf/verified"
+	cfg.ForgeConnector.CI.SigningKeyFile = writeDeliveryTestFile(t, "ci.key", strings.Repeat("k", 40))
+
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "forge.ci requires forge.github") {
+		t.Fatalf("CI ingestion without the forge adapter was accepted: %v", err)
+	}
+
+	cfg.ForgeConnector.GitHub.Enabled = true
+	cfg.ForgeConnector.GitHub.TokenFile = writeDeliveryTestFile(t, "github.token", strings.Repeat("t", 40))
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid CI delivery configuration was rejected: %v", err)
+	}
+
+	cfg.ForgeConnector.CI.CheckContext = ""
+	err = cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "check_context") {
+		t.Fatalf("CI ingestion without a check context was accepted: %v", err)
+	}
+}
+
+func TestTeamsDeliveryRequiresTheForgeAdapter(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+	cfg.ForgeConnector.Outbox.Enabled = true
+	cfg.Chat.Teams.Enabled = true
+	cfg.Chat.Teams.ConversationID = "19:example@thread.tacv2"
+
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "chat.teams requires forge.github") {
+		t.Fatalf("Teams without the forge adapter was accepted: %v", err)
+	}
+}

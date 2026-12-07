@@ -23,6 +23,14 @@ type ChangeLifecycleActivities struct {
 	actions   *LifecycleActionStore
 	artifacts artifacts.Factory
 	redactor  *Redactor
+	// delivery wires the optional forge, chat, CI and outbox surfaces. Every
+	// one is optional; when they are absent the lifecycle keeps the pre-U6c
+	// durable-approval behavior.
+	delivery LifecycleDeliveryOptions
+	// signaler delivers a durable decision id to the workflow after the record
+	// exists. The workflow also polls durably, so a signaler failure cannot lose
+	// a decision; a nil signaler is the poll-only path.
+	signaler LifecycleSignaler
 }
 
 // ChangeLifecycleActivitiesOptions wires the lifecycle activity set.
@@ -35,6 +43,13 @@ type ChangeLifecycleActivitiesOptions struct {
 	Artifacts artifacts.Factory
 	// Redactor is applied to free-form stored text.
 	Redactor *Redactor
+	// Delivery wires the optional external review surfaces. A configured
+	// adapter that cannot perform its lifecycle operations fails construction
+	// instead of producing a half-wired lifecycle.
+	Delivery LifecycleDeliveryOptions
+	// Signaler transports a durable decision id to the workflow. Nil selects the
+	// poll-only path.
+	Signaler LifecycleSignaler
 }
 
 // NewChangeLifecycleActivities validates and returns the lifecycle activity set.
@@ -48,15 +63,42 @@ func NewChangeLifecycleActivities(opts ChangeLifecycleActivitiesOptions) (*Chang
 	if opts.Artifacts == nil {
 		return nil, errors.New("factory: lifecycle artifact factory is required")
 	}
+	if opts.Delivery.Forge != nil {
+		caps := opts.Delivery.Forge.Capabilities()
+		required := map[string]bool{
+			"publish_branch":       caps.PublishBranch,
+			"publish_pull_request": caps.PublishPullRequest,
+			"ready_for_review":     caps.ReadyForReview,
+			"publish_status":       caps.PublishStatus,
+			"publish_comment":      caps.PublishComment,
+			"read_reviews":         caps.ReadReviews,
+			"read_permission":      caps.ReadPermission,
+			"writeback_evidence":   caps.WritebackEvidence,
+		}
+		for operation, available := range required {
+			if !available {
+				return nil, fmt.Errorf("factory: lifecycle forge adapter %q does not implement %s", opts.Delivery.Forge.Name(), operation)
+			}
+		}
+		if opts.Delivery.Outbox == nil {
+			return nil, errors.New("factory: lifecycle status writeback requires the durable outbox")
+		}
+	}
 	redactor := opts.Redactor
 	if redactor == nil {
 		redactor = NewRedactor()
+	}
+	signaler := opts.Signaler
+	if signaler == nil {
+		signaler = lifecyclePollOnlySignaler{}
 	}
 	return &ChangeLifecycleActivities{
 		changes:   opts.Changes,
 		actions:   opts.Actions,
 		artifacts: opts.Artifacts,
 		redactor:  redactor,
+		delivery:  opts.Delivery,
+		signaler:  signaler,
 	}, nil
 }
 

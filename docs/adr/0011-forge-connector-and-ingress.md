@@ -145,6 +145,47 @@ execution; intake observes the execution status, and a closed prior run while
 the change is `READY` is recorded as `FAILED` and reported as a failure instead
 of a successful start.
 
+### 7. Delivery surfaces are provider-fact only and default-off
+
+The lifecycle's outbound half is wired through capability-declaring adapters
+that live below `internal/factory`: the GitHub forge adapter, the authenticated
+CI ingester, the durable status-writeback outbox and the Microsoft Teams
+chat-approval adapter. Every adapter is configured in its own disabled-by-default
+section (`[forge.github]`, `[forge.ci]`, `[forge.outbox]`, `[chat.teams]`). A
+disabled section reads no credential or key file; an enabled one requires both
+the lifecycle and intake to be enabled.
+
+The lifecycle publishes its review surface before any wait: a draft branch and
+pull request idempotent per change and revision, the required status in
+`pending`, and an evidence comment naming the artifact digest and run-evidence
+digest. Provider responses are facts, not authority. A review becomes a durable
+`ApprovalRecord` only when the provider verifies a human account, the review
+binds the exact approved head, and the forge adapter separately resolves the
+policy's required repository permission. Bot accounts, read-only collaborators,
+unverified reviews, superseded decisions and reviews for another head are
+refused. A Microsoft Teams decision is verified for tenant and human identity by
+the chat adapter and then resolved against the forge permission; the Teams
+adapter's `repository_permission_verified` flag is never trusted. Comments,
+labels and reactions never authorize a transition.
+
+The inbound Teams surface verifies the card with `chat.Teams.VerifyAction` and
+then calls the lifecycle's `RecordChatDecision` activity. That activity
+re-checks the card binding against the durable triage record and writes no
+approval record until the forge adapter resolves the linked login's permission.
+
+Status writeback is a durable outbox: a write is enqueued before it is sent,
+delivered in order per repository, commit and context, and bounded by retry
+policy. A failed writeback never changes factory truth. The required status
+stays `pending` in this unit: the merge gate that clears it, and every merge or
+deploy dispatch, belongs to U7/U8. The final signed-bundle digest is written
+back through an activity seam that U9 calls.
+
+CI ingestion is an activity seam, not a new command: the operator/CI surface
+signs a result and calls `IngestCIResult`, and the lifecycle reads it back with
+`ReadCIResult` for the exact head. An unsigned, unattributable or stale result
+is refused and stored nowhere. A CI wait that reaches its bound ends
+`NEEDS_HUMAN`; it is never read as success.
+
 ## Consequences
 
 - The connector contract is testable without a provider: the webhook, schedule,
@@ -157,6 +198,11 @@ of a successful start.
 - Intake does not claim production qualification. It proves the contract,
   normalization, transport and dedupe behavior in unit and command tests. Live
   provider evidence remains a separate acceptance artifact.
+- The lifecycle's delivery adapters are exercised against `httptest` provider
+  fakes and fake provider-boundary adapters. A live GitHub/Teams/CI deployment
+  is operator acceptance evidence, not claimed by unit tests.
+- While the lifecycle is disabled no adapter is built and no lifecycle worker
+  starts; the direct `factory run` contract is unchanged.
 
 ## Verification
 
@@ -176,3 +222,14 @@ start-failure and closed-prior-run recording, and credential separation.
 `factory intake status` reports the bind, TLS mode, source adapter registration,
 signature-secret validity, clone-credential validity, mapping and lifecycle
 state without printing a secret.
+
+`go test ./internal/factory/...` additionally covers the U6c delivery wiring:
+idempotent publication with the exact artifact and run-evidence digests in the
+pull-request body and evidence comment, the pending required status, promotion
+of a draft pull request before a future merge, provider reviews mapped to
+durable approvals only with a forge-resolved permission, bot/read-only/
+unverified/stale-head/superseded/comment refusals, Teams decisions refused until
+the forge resolves the linked login's permission, binding mismatches refused,
+CI current/stale/unsigned/pending-timeout behavior, a failed writeback leaving
+factory truth unchanged, the disabled-by-default configuration and credential
+separation, and the absence of any merge or deploy dispatch.

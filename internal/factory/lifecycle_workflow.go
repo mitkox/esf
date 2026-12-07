@@ -42,6 +42,13 @@ const (
 	// lifecycleActivityStartToClose bounds one lifecycle activity. Store work
 	// is local and small; a longer bound would hide a stuck disk.
 	lifecycleActivityStartToClose = 30 * time.Second
+
+	// lifecycleDefaultPollInterval bounds the workflow's provider decision
+	// poll when the input carries no operator interval.
+	lifecycleDefaultPollInterval = 30 * time.Second
+	// lifecycleDefaultCITimeout bounds a CI wait when the input carries no
+	// configured bound.
+	lifecycleDefaultCITimeout = 30 * time.Minute
 )
 
 // LifecycleWorkflowIDForChange derives the lifecycle workflow id for a change.
@@ -89,6 +96,15 @@ type LifecycleWorkflowInput struct {
 	// ApprovalTimeout bounds the wait for a verified review action. Expiry is
 	// recorded as NEEDS_HUMAN, never as approval.
 	ApprovalTimeout time.Duration `json:"approval_timeout"`
+	// CITimeout bounds the wait for authenticated CI on the exact head. A
+	// pending or unavailable CI surface at the bound records NEEDS_HUMAN.
+	CITimeout time.Duration `json:"ci_timeout,omitempty"`
+	// PollInterval bounds how often the workflow polls the provider decision
+	// surface. Zero selects the lifecycle default.
+	PollInterval time.Duration `json:"poll_interval,omitempty"`
+	// BaseBranch is the operator-mapped base branch the review branch is
+	// published against. It is required when a forge adapter is configured.
+	BaseBranch string `json:"base_branch,omitempty"`
 }
 
 // LifecycleActionSignal is the transport payload for a durable action. It
@@ -227,7 +243,42 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 		return result, fmt.Errorf("advance lifecycle to review: %w", err)
 	}
 
-	// 5. A tier the policy permits to act unattended is approved by the policy
+	// 5. Publish the review surface before any wait: the draft branch, the draft
+	// pull request carrying the exact artifact and run-evidence digests, the
+	// required pending status and the evidence comment. A lifecycle without a
+	// configured forge reports Configured=false and keeps the durable
+	// approval-only path unchanged.
+	var published LifecyclePublicationOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.PublishReviewSurface, LifecyclePublicationInput{
+		ChangeID:   in.ChangeID,
+		RunID:      in.RunID,
+		BaseBranch: in.BaseBranch,
+	}).Get(ctx, &published); err != nil {
+		if lifecycleCancelled(ctx) {
+			return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while publishing the review surface")
+		}
+		return recordLifecycleTerminal(ctx, acts, in, result, LifecycleNeedsHuman,
+			"publishing the review surface failed; operator review is required")
+	}
+
+	// 6. When CI is configured, wait for an authenticated result on the exact
+	// head before a decision is considered. A failure records
+	// VERIFICATION_FAILED; a pending or unavailable surface that reaches the
+	// bound records NEEDS_HUMAN. Neither is ever read as success.
+	if published.Configured {
+		ciState, ciDetail, err := waitForLifecycleCI(ctx, acts, in)
+		if err != nil {
+			if lifecycleCancelled(ctx) {
+				return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while waiting for external CI")
+			}
+			return result, err
+		}
+		if ciState != "" {
+			return recordLifecycleTerminal(ctx, acts, in, result, ciState, ciDetail)
+		}
+	}
+
+	// 7. A tier the policy permits to act unattended is approved by the policy
 	// with a system attribution, never by a fake human. Everything else waits
 	// for a current, digest-bound approval or the approval timer.
 	if risk.Decision.AutoApprove {
@@ -243,21 +294,128 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 		if auto.Applied {
 			result.State = auto.State
 			result.Detail = auto.Reason
+			if published.Configured && result.State == LifecycleMergeReady {
+				return promoteLifecycleReview(ctx, acts, in, result)
+			}
 			return result, nil
 		}
 		workflow.GetLogger(ctx).Warn("policy auto-approval was refused; waiting for a verified human decision",
 			"change_id", in.ChangeID, "reason", auto.Reason)
 	}
-	return awaitLifecycleDecision(ctx, acts, in, result)
+
+	// 8. Wait at REVIEW for a durable decision. When a provider surface was
+	// published, the workflow also polls it on a deterministic timer through an
+	// activity; the durable approval store remains the only authority.
+	result, err := awaitLifecycleDecision(ctx, acts, in, result, published.Configured)
+	if err != nil || result.State != LifecycleMergeReady || !published.Configured {
+		return result, err
+	}
+	return promoteLifecycleReview(ctx, acts, in, result)
+}
+
+// waitForLifecycleCI waits for an authenticated CI result on the exact head.
+//
+// It returns a non-empty terminal state when the wait must end the change:
+// VERIFICATION_FAILED for a concluded failure and NEEDS_HUMAN when the bound
+// expires with no usable result. An empty state means the lifecycle may
+// continue (success or no CI surface configured). Every wait is bounded by
+// ci_timeout and polls on the deterministic interval.
+func waitForLifecycleCI(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput) (ChangeState, string, error) {
+	timeout := in.CITimeout
+	if timeout <= 0 {
+		timeout = lifecycleDefaultCITimeout
+	}
+	interval := in.PollInterval
+	if interval <= 0 {
+		interval = lifecycleDefaultPollInterval
+	}
+	deadline := workflow.Now(ctx).Add(timeout)
+	lastDetail := "no authenticated CI result was reported"
+	for {
+		var read LifecycleCIReadOutput
+		err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.ReadCIResult, LifecycleCIReadInput{
+			ChangeID: in.ChangeID,
+		}).Get(ctx, &read)
+		if err != nil {
+			// A provider or store read failure is not a CI verdict. Keep
+			// waiting until the bound expires, then hand the change to a human.
+			workflow.GetLogger(ctx).Warn("external CI read failed; continuing the bounded wait",
+				"change_id", in.ChangeID, "detail", "the provider read did not complete")
+			lastDetail = "the external CI surface could not be read"
+		} else {
+			switch read.State {
+			case LifecycleCIStateUnconfigured:
+				return "", "", nil
+			case LifecycleCIStateSuccess:
+				return "", "", nil
+			case LifecycleCIStateFailure:
+				detail := "external CI failed for the reviewed head"
+				if strings.TrimSpace(read.Conclusion) != "" {
+					detail += ": " + strings.TrimSpace(read.Conclusion)
+				}
+				if strings.TrimSpace(read.Detail) != "" {
+					detail += " (" + strings.TrimSpace(read.Detail) + ")"
+				}
+				return LifecycleVerificationFailed, detail, nil
+			default:
+				lastDetail = strings.TrimSpace(read.Detail)
+				if lastDetail == "" {
+					lastDetail = "the required CI check has not concluded on the reviewed head"
+				}
+			}
+		}
+		remaining := deadline.Sub(workflow.Now(ctx))
+		if remaining <= 0 {
+			return LifecycleNeedsHuman, fmt.Sprintf("external CI did not clear within %s: %s", timeout, lastDetail), nil
+		}
+		wait := interval
+		if wait > remaining {
+			wait = remaining
+		}
+		if err := workflow.NewTimer(ctx, wait).Get(ctx, nil); err != nil {
+			return "", "", err
+		}
+	}
+}
+
+// promoteLifecycleReview promotes the published draft pull request to
+// ready-for-review. A promotion failure records NEEDS_HUMAN instead of claiming
+// a merge-ready change whose pull request a future merge would refuse.
+func promoteLifecycleReview(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult) (LifecycleResult, error) {
+	var promoted LifecyclePromoteOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.PromoteReviewPullRequest, LifecyclePromoteInput{
+		ChangeID: in.ChangeID,
+	}).Get(ctx, &promoted); err != nil {
+		if lifecycleCancelled(ctx) {
+			return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while promoting the reviewed pull request")
+		}
+		return recordLifecycleTerminal(ctx, acts, in, result, LifecycleNeedsHuman,
+			"the reviewed pull request could not be promoted to ready for review; operator review is required")
+	}
+	if result.Detail == "" {
+		result.Detail = "the reviewed pull request is ready for review"
+	} else {
+		result.Detail += "; the reviewed pull request is ready for review"
+	}
+	return result, nil
 }
 
 // awaitLifecycleDecision waits at REVIEW for a durable, digest-bound approval
 // or rejection. Every wait has a timer: expiry records NEEDS_HUMAN, never
 // approval. A pending approval keeps the same timer; the workflow does not
-// reset it on every signal.
-func awaitLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult) (LifecycleResult, error) {
+// reset it on every signal. When a provider surface is published, a separate
+// deterministic poll timer reads provider decisions through an activity.
+func awaitLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, pollProvider bool) (LifecycleResult, error) {
 	signal := workflow.GetSignalChannel(ctx, LifecycleSignalName)
 	timer := workflow.NewTimer(ctx, in.ApprovalTimeout)
+	pollInterval := in.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = lifecycleDefaultPollInterval
+	}
+	var pollTimer workflow.Future
+	if pollProvider {
+		pollTimer = workflow.NewTimer(ctx, pollInterval)
+	}
 	for {
 		// Receive into a generic value: a payload that does not match
 		// LifecycleActionSignal must be ignored as an unknown action, never
@@ -266,15 +424,21 @@ func awaitLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivitie
 		var rawSignal any
 		received := false
 		timedOut := false
-		workflow.NewSelector(ctx).
-			AddReceive(signal, func(ch workflow.ReceiveChannel, _ bool) {
-				ch.Receive(ctx, &rawSignal)
-				received = true
-			}).
-			AddFuture(timer, func(workflow.Future) {
-				timedOut = true
-			}).
-			Select(ctx)
+		shouldPoll := false
+		selector := workflow.NewSelector(ctx)
+		selector.AddReceive(signal, func(ch workflow.ReceiveChannel, _ bool) {
+			ch.Receive(ctx, &rawSignal)
+			received = true
+		})
+		selector.AddFuture(timer, func(workflow.Future) {
+			timedOut = true
+		})
+		if pollTimer != nil {
+			selector.AddFuture(pollTimer, func(workflow.Future) {
+				shouldPoll = true
+			})
+		}
+		selector.Select(ctx)
 
 		if lifecycleCancelled(ctx) {
 			return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while waiting for review")
@@ -288,38 +452,38 @@ func awaitLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivitie
 					"payload_type", fmt.Sprintf("%T", rawSignal))
 				continue
 			}
-			var decision LifecycleDecisionResult
-			if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.ApplyLifecycleDecision, LifecycleDecisionInput{
-				ChangeID:      in.ChangeID,
-				ActionID:      actionID,
-				ExpectedState: LifecycleReview,
-			}).Get(ctx, &decision); err != nil {
-				if lifecycleCancelled(ctx) {
-					return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while applying a review action")
-				}
-				return result, fmt.Errorf("apply lifecycle action %q: %w", actionID, err)
+			applied, finished, err := resolveLifecycleDecision(ctx, acts, in, result, actionID)
+			if err != nil || finished {
+				return applied, err
 			}
-			switch {
-			case decision.Applied:
-				result.State = decision.State
-				result.ActionID = actionID
-				result.Detail = decision.Reason
-				return result, nil
-			case decision.Pending:
-				workflow.GetLogger(ctx).Info("a required approval was recorded; waiting for the remaining approvals",
-					"action_id", actionID, "recorded", decision.Recorded, "required", decision.Required)
-			case decision.Expired:
-				return recordLifecycleTerminal(ctx, acts, in, result, LifecycleApprovalExpired,
-					fmt.Sprintf("approval %q is expired or no longer current: %s", actionID, decision.Reason))
-			case decision.Unknown:
-				workflow.GetLogger(ctx).Warn("lifecycle signal without a durable decision record ignored",
-					"action_id", actionID)
-			case decision.Consumed:
-				workflow.GetLogger(ctx).Warn("lifecycle action already consumed",
-					"action_id", actionID)
-			default:
-				workflow.GetLogger(ctx).Warn("lifecycle decision refused",
-					"action_id", actionID, "reason", decision.Reason)
+			result = applied
+			continue
+		}
+		if shouldPoll {
+			pollTimer = workflow.NewTimer(ctx, pollInterval)
+			var polled LifecycleDecisionPollOutput
+			err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.PollReviewDecisions, LifecycleDecisionPollInput{
+				ChangeID: in.ChangeID,
+			}).Get(ctx, &polled)
+			if err != nil {
+				// The provider surface is an optimization over the durable
+				// store. A read failure must not fail the change; keep the
+				// approval timer running.
+				workflow.GetLogger(ctx).Warn("provider decision poll failed; the durable approval wait continues",
+					"change_id", in.ChangeID)
+				continue
+			}
+			if !polled.Configured {
+				// The adapter disappeared (configuration changed on replay);
+				// stop polling and keep the durable wait.
+				pollTimer = nil
+			}
+			for _, actionID := range polled.ApprovalIDs {
+				applied, finished, err := resolveLifecycleDecision(ctx, acts, in, result, actionID)
+				if err != nil || finished {
+					return applied, err
+				}
+				result = applied
 			}
 			continue
 		}
@@ -342,6 +506,48 @@ func awaitLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivitie
 				timeoutDetail)
 		}
 	}
+}
+
+// resolveLifecycleDecision applies one durable decision id and classifies the
+// outcome. finished reports that the workflow must stop waiting: the decision
+// applied or the approval expired.
+func resolveLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, actionID string) (LifecycleResult, bool, error) {
+	var decision LifecycleDecisionResult
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.ApplyLifecycleDecision, LifecycleDecisionInput{
+		ChangeID:      in.ChangeID,
+		ActionID:      actionID,
+		ExpectedState: LifecycleReview,
+	}).Get(ctx, &decision); err != nil {
+		if lifecycleCancelled(ctx) {
+			applied, cancelErr := finishLifecycleCancelled(ctx, acts, in, result, "cancelled while applying a review action")
+			return applied, true, cancelErr
+		}
+		return result, false, fmt.Errorf("apply lifecycle action %q: %w", actionID, err)
+	}
+	switch {
+	case decision.Applied:
+		result.State = decision.State
+		result.ActionID = actionID
+		result.Detail = decision.Reason
+		return result, true, nil
+	case decision.Pending:
+		workflow.GetLogger(ctx).Info("a required approval was recorded; waiting for the remaining approvals",
+			"action_id", actionID, "recorded", decision.Recorded, "required", decision.Required)
+	case decision.Expired:
+		applied, err := recordLifecycleTerminal(ctx, acts, in, result, LifecycleApprovalExpired,
+			fmt.Sprintf("approval %q is expired or no longer current: %s", actionID, decision.Reason))
+		return applied, true, err
+	case decision.Unknown:
+		workflow.GetLogger(ctx).Warn("lifecycle signal without a durable decision record ignored",
+			"action_id", actionID)
+	case decision.Consumed:
+		workflow.GetLogger(ctx).Warn("lifecycle action already consumed",
+			"action_id", actionID)
+	default:
+		workflow.GetLogger(ctx).Warn("lifecycle decision refused",
+			"action_id", actionID, "reason", decision.Reason)
+	}
+	return result, false, nil
 }
 
 // lifecycleActionIDFromSignal extracts the action id from a decoded signal
@@ -670,6 +876,9 @@ func SubmitLifecycleIntake(ctx context.Context, cfg Config, changes *ChangeStore
 		VerificationTimeout: cfg.Limits.VerificationTimeout.Std(),
 		TotalTimeout:        cfg.Limits.TotalTimeout.Std(),
 		ApprovalTimeout:     cfg.Lifecycle.ApprovalTimeout.Std(),
+		CITimeout:           cfg.Lifecycle.CITimeout.Std(),
+		PollInterval:        cfg.Lifecycle.DecisionPollInterval.Std(),
+		BaseBranch:          strings.TrimSpace(in.BaseBranch),
 	}
 	if input.ApprovalTimeout <= 0 {
 		input.ApprovalTimeout = DefaultLifecycleApprovalTimeout

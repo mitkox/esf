@@ -11,6 +11,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/mitkox/esf/internal/agentharness"
+	"github.com/mitkox/esf/internal/chat"
 	artifacts "github.com/mitkox/esf/internal/factoryartifacts"
 	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/identity"
@@ -81,9 +82,17 @@ type Config struct {
 	Lifecycle LifecycleConfig `toml:"lifecycle"`
 
 	// Forge configures the signed work-item intake and its operator mapping. It
-	// is disabled by default; a disabled section reads no secret file and adds
-	// no ingress surface.
-	Forge forge.Config `toml:"forge"`
+	// is decoded through ForgeConnector (the same TOML table) and copied here
+	// after load, so readers keep one canonical connector value.
+	Forge forge.Config `toml:"-"`
+	// ForgeConnector decodes the complete [forge] table: the intake connector
+	// plus the U6c delivery adapters. It is disabled by default; a disabled
+	// section reads no secret file and adds no external surface.
+	ForgeConnector ForgeConnectorConfig `toml:"forge"`
+
+	// Chat configures the optional chat-approval surface. It decodes [chat]
+	// and [chat.teams]; a disabled section reads no credential.
+	Chat ChatApprovalConfig `toml:"chat"`
 
 	// Policies are the named, operator-owned risk policies a change selects by
 	// name from its operator mapping. A missing or unknown policy fails closed
@@ -101,6 +110,85 @@ type Config struct {
 	Observability ObservabilityConfig `toml:"observability"`
 }
 
+// ForgeConnectorConfig is the decoded [forge] table. The connector contract is
+// embedded so every pre-U6c setting keeps its meaning, and the delivery
+// adapters are explicit sub-tables.
+type ForgeConnectorConfig struct {
+	forge.Config
+	// GitHub is the reference forge adapter that publishes and reads provider
+	// facts.
+	GitHub forge.GitHubConfig `toml:"github"`
+	// CI is the authenticated CI result ingester.
+	CI ForgeCIConfig `toml:"ci"`
+	// Outbox is the durable status-writeback queue.
+	Outbox ForgeOutboxConfig `toml:"outbox"`
+}
+
+// ForgeCIConfig is the [forge.ci] section. The ingester configuration is
+// embedded from internal/forge; only the enable switch and the required check
+// context belong to the factory.
+type ForgeCIConfig struct {
+	Enabled bool `toml:"enabled"`
+	// CheckContext is the required CI check this lifecycle accepts. It must be
+	// configured when CI reading is enabled.
+	CheckContext string `toml:"check_context"`
+	forge.CIConfig
+}
+
+// ForgeOutboxConfig is the [forge.outbox] section. The queue itself is built
+// by internal/forge from these bounded retry settings.
+type ForgeOutboxConfig struct {
+	Enabled     bool           `toml:"enabled"`
+	MaxAttempts int            `toml:"max_attempts"`
+	BaseBackoff tomlx.Duration `toml:"base_backoff"`
+	MaxBackoff  tomlx.Duration `toml:"max_backoff"`
+}
+
+// retryPolicy returns the configured bounds with operator defaults.
+func (c ForgeOutboxConfig) retryPolicy() forge.RetryPolicy {
+	policy := forge.DefaultRetryPolicy()
+	if c.MaxAttempts > 0 {
+		policy.MaxAttempts = c.MaxAttempts
+	}
+	if c.BaseBackoff.Std() > 0 {
+		policy.BaseBackoff = c.BaseBackoff.Std()
+	}
+	if c.MaxBackoff.Std() > 0 {
+		policy.MaxBackoff = c.MaxBackoff.Std()
+	}
+	return policy
+}
+
+// forgeConfig builds the adapter configuration for one provider.
+func (c ForgeOutboxConfig) forgeConfig(provider, artifactRoot string) forge.OutboxConfig {
+	return forge.OutboxConfig{Provider: provider, ArtifactRoot: artifactRoot, Policy: c.retryPolicy()}
+}
+
+// ChatApprovalConfig is the [chat] table. Only the Microsoft Teams adapter
+// exists in this phase.
+type ChatApprovalConfig struct {
+	Teams TeamsApprovalConfig `toml:"teams"`
+}
+
+// TeamsApprovalConfig is the [chat.teams] section: the adapter contract plus
+// the operator-configured destination conversation.
+type TeamsApprovalConfig struct {
+	chat.TeamsConfig
+	// ConversationID is the operator-configured Teams conversation the approval
+	// card is sent to. It is configuration, never read from a payload.
+	ConversationID string `toml:"conversation_id"`
+}
+
+// resolveForgeConnector fills Forge from the decoded [forge] table. LoadConfig
+// calls it after decode; Config values constructed in code keep working because
+// their Forge field is set directly.
+func (c *Config) resolveForgeConnector() {
+	if c == nil {
+		return
+	}
+	c.Forge = c.ForgeConnector.Config
+}
+
 // Defaults for the change lifecycle. They are named here so the worker, the
 // workflow and the operator documentation cannot drift.
 const (
@@ -114,6 +202,14 @@ const (
 	// DefaultLifecycleCITimeout bounds external CI ingestion once the shipping
 	// path uses it.
 	DefaultLifecycleCITimeout = 30 * time.Minute
+	// DefaultLifecycleDecisionPollInterval is how often the lifecycle workflow
+	// polls the provider decision surface while it waits at REVIEW. The durable
+	// approval store is still the authority; the poll only discovers a
+	// provider-verified decision that was written after the last signal.
+	DefaultLifecycleDecisionPollInterval = 30 * time.Second
+	// MaxLifecycleDecisionPollInterval is the largest operator-configurable
+	// poll interval.
+	MaxLifecycleDecisionPollInterval = time.Hour
 	// DefaultLifecycleDeployTimeout bounds a deploy once the shipping path uses
 	// it.
 	DefaultLifecycleDeployTimeout = 30 * time.Minute
@@ -143,6 +239,9 @@ type LifecycleConfig struct {
 	ApprovalTimeout tomlx.Duration `toml:"approval_timeout"`
 	// CITimeout bounds external CI result ingestion.
 	CITimeout tomlx.Duration `toml:"ci_timeout"`
+	// DecisionPollInterval bounds how often the workflow polls the provider
+	// decision surface. Empty defaults to DefaultLifecycleDecisionPollInterval.
+	DecisionPollInterval tomlx.Duration `toml:"decision_poll_interval"`
 	// DeployTimeout bounds a deploy.
 	DeployTimeout tomlx.Duration `toml:"deploy_timeout"`
 	// MaxReworkAttempts bounds automated rework activations.
@@ -167,6 +266,9 @@ func (c LifecycleConfig) Validate() error {
 	}
 	if c.CITimeout <= 0 {
 		problems = append(problems, "ci_timeout must be positive")
+	}
+	if c.DecisionPollInterval < 0 || (c.DecisionPollInterval > 0 && (c.DecisionPollInterval.Std() < time.Second || c.DecisionPollInterval.Std() > MaxLifecycleDecisionPollInterval)) {
+		problems = append(problems, fmt.Sprintf("decision_poll_interval must be between 1s and %s", MaxLifecycleDecisionPollInterval))
 	}
 	if c.DeployTimeout <= 0 {
 		problems = append(problems, "deploy_timeout must be positive")
@@ -436,6 +538,7 @@ type HarnessConfig struct {
 // Defaults are a convenience, not an assumption: every value is overridable and
 // Validate reports what is missing.
 func Default() Config {
+	forgeConfig := forge.DefaultConfig()
 	return Config{
 		FactoryVersion: Version,
 		SchemaVersion:  ConfigSchemaVersion,
@@ -500,15 +603,18 @@ func Default() Config {
 		},
 		Intake: IntakeConfig{Model: "jev-latest", Timeout: tomlx.FromStd(15 * time.Second)},
 		Lifecycle: LifecycleConfig{
-			Enabled:           false,
-			TaskQueue:         DefaultLifecycleTaskQueue,
-			ApprovalTimeout:   tomlx.FromStd(DefaultLifecycleApprovalTimeout),
-			CITimeout:         tomlx.FromStd(DefaultLifecycleCITimeout),
-			DeployTimeout:     tomlx.FromStd(DefaultLifecycleDeployTimeout),
-			MaxReworkAttempts: DefaultLifecycleMaxReworkAttempts,
+			Enabled:              false,
+			TaskQueue:            DefaultLifecycleTaskQueue,
+			ApprovalTimeout:      tomlx.FromStd(DefaultLifecycleApprovalTimeout),
+			CITimeout:            tomlx.FromStd(DefaultLifecycleCITimeout),
+			DecisionPollInterval: tomlx.FromStd(DefaultLifecycleDecisionPollInterval),
+			DeployTimeout:        tomlx.FromStd(DefaultLifecycleDeployTimeout),
+			MaxReworkAttempts:    DefaultLifecycleMaxReworkAttempts,
 		},
-		Forge:    forge.DefaultConfig(),
-		Policies: map[string]RiskPolicy{},
+		Forge:          forgeConfig,
+		ForgeConnector: defaultForgeConnectorConfig(forgeConfig),
+		Chat:           defaultChatApprovalConfig(),
+		Policies:       map[string]RiskPolicy{},
 		Hardening: HardeningConfig{
 			// Deliberately fail-closed: a deployment whose egress policy does
 			// not deny public internet must acknowledge that explicitly. Nil
@@ -527,6 +633,31 @@ func Default() Config {
 	}
 }
 
+// defaultForgeConnectorConfig returns the [forge] defaults, including the
+// disabled delivery adapters.
+func defaultForgeConnectorConfig(connector forge.Config) ForgeConnectorConfig {
+	return ForgeConnectorConfig{
+		Config: connector,
+		GitHub: forge.DefaultGitHubConfig(),
+		CI: ForgeCIConfig{
+			Enabled:  false,
+			CIConfig: forge.DefaultCIConfig(),
+		},
+		Outbox: ForgeOutboxConfig{
+			Enabled:     false,
+			MaxAttempts: forge.DefaultRetryPolicy().MaxAttempts,
+			BaseBackoff: tomlx.FromStd(forge.DefaultRetryPolicy().BaseBackoff),
+			MaxBackoff:  tomlx.FromStd(forge.DefaultRetryPolicy().MaxBackoff),
+		},
+	}
+}
+
+// defaultChatApprovalConfig returns the [chat] defaults: the Teams adapter is
+// disabled, so no credential or link file is read.
+func defaultChatApprovalConfig() ChatApprovalConfig {
+	return ChatApprovalConfig{Teams: TeamsApprovalConfig{TeamsConfig: chat.DefaultTeamsConfig()}}
+}
+
 // LoadConfig reads a TOML configuration file and applies environment overrides.
 func LoadConfig(path string) (Config, error) {
 	cfg := Default()
@@ -541,6 +672,7 @@ func LoadConfig(path string) (Config, error) {
 			return Config{}, fmt.Errorf("parse factory config %q: %w", path, err)
 		}
 	}
+	cfg.resolveForgeConnector()
 	applyEnvOverrides(&cfg)
 	return cfg, nil
 }
@@ -609,6 +741,7 @@ func (c Config) Validate() error {
 	if c.Forge.Enabled {
 		problems = append(problems, c.validateForgeResources()...)
 	}
+	problems = append(problems, c.validateForgeDelivery()...)
 	if err := c.validateHardening(); err != nil {
 		problems = append(problems, err.Error())
 	}
@@ -842,6 +975,35 @@ func (c Config) validateIdentityCredentialIsolation() error {
 			}
 		}
 	}
+	// Delivery credentials are a third authority surface: a control-plane
+	// identity token must never be reused as the forge-write, CI or chat
+	// credential.
+	deliverySecrets := map[string]string{}
+	if c.ForgeConnector.GitHub.Enabled {
+		deliverySecrets["forge github token"] = c.ForgeConnector.GitHub.TokenFile
+	}
+	if c.ForgeConnector.CI.Enabled {
+		deliverySecrets["forge ci signing key"] = c.ForgeConnector.CI.SigningKeyFile
+	}
+	if c.Chat.Teams.Enabled {
+		deliverySecrets["teams credential"] = c.Chat.Teams.CredentialFile
+		deliverySecrets["teams inbound credential"] = c.Chat.Teams.InboundCredentialFile
+		deliverySecrets["teams signing key"] = c.Chat.Teams.SigningKeyFile
+		deliverySecrets["teams links file"] = c.Chat.Teams.LinksFile
+	}
+	for _, entry := range c.Identity.CredentialFiles() {
+		if strings.TrimSpace(entry.Path) == "" {
+			continue
+		}
+		for surface, path := range deliverySecrets {
+			if strings.TrimSpace(path) == "" {
+				continue
+			}
+			if filepath.Clean(entry.Path) == filepath.Clean(path) {
+				return fmt.Errorf("identity.%s_token_file must not reuse the %s file %s", entry.Role, surface, path)
+			}
+		}
+	}
 	return nil
 }
 
@@ -887,6 +1049,141 @@ func (c Config) validateForgeResources() []string {
 		if _, ok := c.Scopes[mapping.Scope]; !ok {
 			problems = append(problems, fmt.Sprintf("forge.mapping.scope %q is not configured", mapping.Scope))
 		}
+	}
+	return problems
+}
+
+// validateForgeDelivery checks the U6c delivery adapters. A disabled section
+// reads no credential and validates nothing; an enabled one is validated only
+// when the lifecycle (and, for every provider surface, forge intake) is also
+// enabled.
+func (c Config) validateForgeDelivery() []string {
+	var problems []string
+	githubEnabled := c.ForgeConnector.GitHub.Enabled
+	ciEnabled := c.ForgeConnector.CI.Enabled
+	outboxEnabled := c.ForgeConnector.Outbox.Enabled
+	teamsEnabled := c.Chat.Teams.Enabled
+	anyAdapter := githubEnabled || ciEnabled || outboxEnabled || teamsEnabled
+	if !anyAdapter {
+		return nil
+	}
+	if !c.Lifecycle.Enabled {
+		return []string{"forge.github, forge.ci, forge.outbox and chat.teams require lifecycle.enabled = true"}
+	}
+	if !c.Forge.Enabled {
+		return []string{"forge.github, forge.ci, forge.outbox and chat.teams require forge.enabled = true: the lifecycle is started by connector intake"}
+	}
+	artifactRoot, err := filepath.Abs(strings.TrimSpace(c.Storage.DataDir))
+	if err != nil {
+		return []string{"storage.data_dir could not be resolved: " + err.Error()}
+	}
+
+	if githubEnabled {
+		if err := c.ForgeConnector.GitHub.Validate(); err != nil {
+			problems = append(problems, err.Error())
+		}
+		// The required merge-gate status must never be delivered directly: it is
+		// enqueued durably before it is sent.
+		if !outboxEnabled {
+			problems = append(problems, "forge.outbox.enabled must be true when forge.github is enabled: status writeback is durable")
+		}
+	}
+	if ciEnabled {
+		if !githubEnabled {
+			problems = append(problems, "forge.ci requires forge.github: CI results are bound to the published pull-request head")
+		}
+		if strings.TrimSpace(c.ForgeConnector.CI.CheckContext) == "" {
+			problems = append(problems, "forge.ci.check_context is required when CI ingestion is enabled")
+		}
+		ciConfig := c.ForgeConnector.CI.CIConfig
+		ciConfig.ArtifactRoot = artifactRoot
+		if err := ciConfig.Validate(); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+	if outboxEnabled {
+		if !githubEnabled {
+			problems = append(problems, "forge.outbox requires forge.github: the outbox delivers through a configured status publisher")
+		}
+		policy := c.ForgeConnector.Outbox.retryPolicy()
+		if err := policy.Validate(); err != nil {
+			problems = append(problems, err.Error())
+		}
+		if err := c.ForgeConnector.Outbox.forgeConfig(forge.ProviderGitHub, artifactRoot).Validate(); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+	if teamsEnabled {
+		if !githubEnabled {
+			problems = append(problems, "chat.teams requires forge.github: a Teams decision needs the linked login's provider repository permission")
+		}
+		if err := c.Chat.Teams.TeamsConfig.Validate(); err != nil {
+			problems = append(problems, err.Error())
+		}
+		if err := validateTeamsConversationID(c.Chat.Teams.ConversationID); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+	problems = append(problems, c.validateDeliveryCredentialSeparation()...)
+	return problems
+}
+
+// validateTeamsConversationID bounds the operator-configured Teams destination.
+func validateTeamsConversationID(value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return errors.New("chat.teams.conversation_id is required when the Teams adapter is enabled")
+	}
+	if trimmed != value {
+		return errors.New("chat.teams.conversation_id must not have leading or trailing whitespace")
+	}
+	if len(trimmed) > 512 {
+		return errors.New("chat.teams.conversation_id is unreasonably long")
+	}
+	for index := 0; index < len(trimmed); index++ {
+		if trimmed[index] < 0x20 || trimmed[index] == 0x7f {
+			return errors.New("chat.teams.conversation_id must not contain control characters")
+		}
+	}
+	return nil
+}
+
+// validateDeliveryCredentialSeparation refuses two enabled surfaces sharing one
+// credential file. A forge-write token must not double as a deploy, webhook,
+// chat or CI secret.
+func (c Config) validateDeliveryCredentialSeparation() []string {
+	files := map[string]string{}
+	add := func(surface, path string) []string {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			return nil
+		}
+		cleaned := filepath.Clean(path)
+		if previous, exists := files[cleaned]; exists {
+			return []string{fmt.Sprintf("%s must not reuse the %s credential file %s", surface, previous, path)}
+		}
+		files[cleaned] = surface
+		return nil
+	}
+	var problems []string
+	if c.Forge.Enabled {
+		problems = append(problems, add("forge webhook secret", c.Forge.Webhook.SecretFile)...)
+		problems = append(problems, add("read-only clone credential", c.Forge.Webhook.ReadOnlyCloneCredentialFile)...)
+		for name, source := range c.Forge.Sources {
+			problems = append(problems, add("forge source "+name+" api key", source.APIKeyFile)...)
+		}
+	}
+	if c.ForgeConnector.GitHub.Enabled {
+		problems = append(problems, add("forge.github.token_file", c.ForgeConnector.GitHub.TokenFile)...)
+	}
+	if c.ForgeConnector.CI.Enabled {
+		problems = append(problems, add("forge.ci.signing_key_file", c.ForgeConnector.CI.SigningKeyFile)...)
+	}
+	if c.Chat.Teams.Enabled {
+		problems = append(problems, add("chat.teams.credential_file", c.Chat.Teams.CredentialFile)...)
+		problems = append(problems, add("chat.teams.inbound_credential_file", c.Chat.Teams.InboundCredentialFile)...)
+		problems = append(problems, add("chat.teams.signing_key_file", c.Chat.Teams.SigningKeyFile)...)
+		problems = append(problems, add("chat.teams.links_file", c.Chat.Teams.LinksFile)...)
 	}
 	return problems
 }

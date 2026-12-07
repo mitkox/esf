@@ -15,7 +15,9 @@ import (
 	"go.temporal.io/sdk/worker"
 
 	"github.com/mitkox/esf/internal/agentharness"
+	"github.com/mitkox/esf/internal/chat"
 	"github.com/mitkox/esf/internal/factoryartifacts"
+	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/repository"
 	"github.com/mitkox/esf/internal/sandbox"
 	"github.com/mitkox/esf/internal/sandbox/cube"
@@ -146,7 +148,7 @@ func (r *Runtime) Activities() (*Activities, error) {
 // they are registered on the lifecycle worker's queue only, so the factory
 // queue never executes a lifecycle transition and the lifecycle queue never
 // creates a sandbox.
-func (r *Runtime) LifecycleActivities() (*ChangeLifecycleActivities, error) {
+func (r *Runtime) LifecycleActivities(signaler LifecycleSignaler) (*ChangeLifecycleActivities, error) {
 	changes, err := NewChangeStore(r.Config.Storage.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("build lifecycle change store: %w", err)
@@ -155,12 +157,65 @@ func (r *Runtime) LifecycleActivities() (*ChangeLifecycleActivities, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build lifecycle action store: %w", err)
 	}
+	delivery, err := lifecycleDeliveryFromConfig(r.Config, r.Artifacts.Root())
+	if err != nil {
+		return nil, err
+	}
 	return NewChangeLifecycleActivities(ChangeLifecycleActivitiesOptions{
 		Changes:   changes,
 		Actions:   actions,
 		Artifacts: r.Artifacts,
 		Redactor:  r.Redactor,
+		Delivery:  delivery,
+		Signaler:  signaler,
 	})
+}
+
+// lifecycleDeliveryFromConfig builds the optional forge, CI, outbox and Teams
+// adapters. It is fail-closed: a configured adapter that cannot be built stops
+// the lifecycle worker instead of degrading to a lifecycle that publishes
+// nothing. A disabled section is never built and reads no credential file.
+func lifecycleDeliveryFromConfig(cfg Config, artifactRoot string) (LifecycleDeliveryOptions, error) {
+	var delivery LifecycleDeliveryOptions
+	if !cfg.Lifecycle.Enabled {
+		return delivery, nil
+	}
+	if cfg.ForgeConnector.GitHub.Enabled {
+		github, err := forge.NewGitHub(cfg.ForgeConnector.GitHub)
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle github adapter: %w", err)
+		}
+		delivery.Forge = github
+		delivery.StatusContext = github.StatusContext()
+		delivery.RequiredPermission = github.RepositoryPermission()
+	}
+	if cfg.ForgeConnector.CI.Enabled {
+		ciConfig := cfg.ForgeConnector.CI.CIConfig
+		ciConfig.ArtifactRoot = artifactRoot
+		ingester, err := forge.NewCIIngester(ciConfig)
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle CI ingester: %w", err)
+		}
+		delivery.CI = ingester
+		delivery.CIReader = ingester
+		delivery.CheckContext = strings.TrimSpace(cfg.ForgeConnector.CI.CheckContext)
+	}
+	if cfg.ForgeConnector.Outbox.Enabled {
+		outbox, err := forge.NewOutbox(cfg.ForgeConnector.Outbox.forgeConfig(forge.ProviderGitHub, artifactRoot))
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle status outbox: %w", err)
+		}
+		delivery.Outbox = outbox
+	}
+	if cfg.Chat.Teams.Enabled {
+		teams, err := chat.NewTeams(cfg.Chat.Teams.TeamsConfig)
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle teams adapter: %w", err)
+		}
+		delivery.Chat = teams
+		delivery.TeamsConversationID = strings.TrimSpace(cfg.Chat.Teams.ConversationID)
+	}
+	return delivery, nil
 }
 
 // lifecycleWorkerSettings reports the queue of the optional lifecycle worker.
@@ -276,7 +331,7 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 	lifecycleQueue, lifecycleEnabled := lifecycleWorkerSettings(r.Config)
 	var lifecycleWorker worker.Worker
 	if lifecycleEnabled {
-		lifecycleActs, err := r.LifecycleActivities()
+		lifecycleActs, err := r.LifecycleActivities(temporalClient)
 		if err != nil {
 			return err
 		}
@@ -390,6 +445,30 @@ func collectSecrets(cfg Config, harnesses *agentharness.Registry) []string {
 			if data, err := os.ReadFile(source); err == nil {
 				secrets = append(secrets, jsonLeafStrings(data)...)
 			}
+		}
+	}
+	// Forge delivery credentials never enter a payload or a sandbox, but a
+	// provider error or a spooled diagnostic could still echo one. Seed the
+	// redactor with the configured values so no delivery secret can be
+	// persisted into change evidence or workflow history.
+	deliverySecrets := map[string]string{}
+	if cfg.ForgeConnector.GitHub.Enabled {
+		deliverySecrets["github token"] = cfg.ForgeConnector.GitHub.TokenFile
+	}
+	if cfg.ForgeConnector.CI.Enabled {
+		deliverySecrets["ci signing key"] = cfg.ForgeConnector.CI.SigningKeyFile
+	}
+	if cfg.Chat.Teams.Enabled {
+		deliverySecrets["teams credential"] = cfg.Chat.Teams.CredentialFile
+		deliverySecrets["teams inbound credential"] = cfg.Chat.Teams.InboundCredentialFile
+		deliverySecrets["teams signing key"] = cfg.Chat.Teams.SigningKeyFile
+	}
+	for _, path := range deliverySecrets {
+		if strings.TrimSpace(path) == "" {
+			continue
+		}
+		if value, err := readCredentialFile(path); err == nil {
+			secrets = append(secrets, value)
 		}
 	}
 	_ = harnesses
