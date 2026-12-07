@@ -1,12 +1,22 @@
 import { useCallback, useMemo } from "react";
-import { ClipboardCheck, FileWarning, GitBranch, Play, TriangleAlert } from "lucide-react";
+import { ClipboardCheck, FileWarning, GitBranch, Play, ShieldCheck, Siren, Terminal, TriangleAlert } from "lucide-react";
 import { useApi } from "@/lib/hooks";
 import { useWorkspace } from "@/lib/workspace";
 import {
+  approvalStateLabel,
+  approvalStateTone,
+  deadManAge,
+  deadManLabel,
+  deadManTone,
+  deployStateLabel,
+  deployStateTone,
+  evidenceVerdict,
   formatDate,
   formatDateTime,
   formatNumber,
+  lifecycleStageLabel,
   repoLabel,
+  riskTierLabel,
   shortSha,
   timeAgo,
 } from "@/lib/format";
@@ -102,6 +112,7 @@ export function ChangeDetailPage({ changeID }) {
   const runs = useMemo(() => (Array.isArray(data?.runs) ? data.runs : []), [data]);
   const review = data?.review || {};
   const warnings = useMemo(() => (Array.isArray(data?.warnings) ? data.warnings : []), [data]);
+  const lifecycle = data?.lifecycle_detail || null;
   const latest = runs.length ? runs[0] : null;
 
   const warningNotes = useMemo(() => {
@@ -268,6 +279,8 @@ export function ChangeDetailPage({ changeID }) {
 
         <StatStrip items={stats} label="Change lifecycle and aggregate spend" columnsClassName={STRIP_COLUMNS} />
 
+        {lifecycle ? <LifecycleOperatorPanel lifecycle={lifecycle} /> : null}
+
         {error ? (
           <Notice tone="warning" title="Refresh failed" icon={<FileWarning />}>
             {error.message} Showing evidence generated {data?.generated_at ? timeAgo(data.generated_at) : "recently"}.
@@ -292,5 +305,185 @@ export function ChangeDetailPage({ changeID }) {
         </p>
       </div>
     </div>
+  );
+}
+
+// LifecycleOperatorPanel is the read-only operator view of the authoritative
+// lifecycle record: approvals with their real authority, merge/deploy/rollback
+// receipts, reconciliation and the dead-man signal. It renders every action as
+// a copyable CLI command and never approves, rejects or mutates anything.
+function LifecycleFact({ label, children, title }) {
+  return (
+    <div className="flex min-w-0 items-baseline justify-between gap-3 border-b border-border/60 py-1.5 last:border-0">
+      <span className="shrink-0 text-[10.5px] uppercase tracking-[0.08em] text-muted-foreground">{label}</span>
+      <span className="min-w-0 truncate text-right text-[11.5px] text-foreground" title={title}>
+        {children}
+      </span>
+    </div>
+  );
+}
+
+function ReceiptState({ recorded, verified, state, label }) {
+  if (!recorded) return <Badge variant="muted" size="sm">{label} not recorded</Badge>;
+  if (verified) return <Badge variant="success" size="sm" dot>{label} verified</Badge>;
+  return <Badge variant={deployStateTone(state)} size="sm" dot>{deployStateLabel(state)}</Badge>;
+}
+
+function LifecycleOperatorPanel({ lifecycle }) {
+  const verdict = evidenceVerdict(lifecycle, lifecycle.evidence);
+  const merge = lifecycle.merge;
+  const deploy = lifecycle.deploy;
+  const rollback = lifecycle.rollback;
+  const approvals = Array.isArray(lifecycle.approvals) ? lifecycle.approvals : [];
+  const actions = Array.isArray(lifecycle.actions) ? lifecycle.actions : [];
+  const deadMan = lifecycle.dead_man || {};
+
+  return (
+    <Card className="overflow-hidden">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-4 py-2.5">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">Lifecycle operations</span>
+        <StatusPill kind="change" state={lifecycle.state} />
+        <Badge variant="muted" size="sm">{lifecycleStageLabel(lifecycle.stage)}</Badge>
+        <Badge variant={deadManTone(deadMan)} size="sm" dot title={deadMan.detail || "derived from durable timestamps and the configured bounds"}>
+          {deadManLabel(deadMan)}
+          {deadManAge(deadMan) ? ` · ${deadManAge(deadMan)}` : ""}
+        </Badge>
+        <Badge variant={verdict.tone === "muted" ? "muted" : verdict.tone} size="sm" title={verdict.detail}>
+          Bundle: {verdict.label}
+        </Badge>
+        <span className="ml-auto text-[10.5px] text-muted-foreground">Read-only · no action is executed here</span>
+      </div>
+
+      {deadMan.stuck ? (
+        <div className="border-b border-border p-3">
+          <Notice tone={deadManTone(deadMan) === "danger" ? "danger" : "warning"} title={`Dead-man signal: ${deadManLabel(deadMan)}`} icon={<Siren />}>
+            {deadMan.detail}
+            {deadMan.bound_seconds ? ` (bound ${Math.round(Number(deadMan.bound_seconds) / 60)}m, waited ${deadManAge(deadMan)}).` : "."}
+            {" "}This is derived from durable timestamps; it is not a paging delivery.
+          </Notice>
+        </div>
+      ) : null}
+
+      {lifecycle.reconciliation?.active ? (
+        <div className="border-b border-border p-3">
+          <Notice tone="warning" title="Reconciling an external operation" icon={<ShieldCheck />}>
+            {lifecycle.reconciliation.kind || "operation"}
+            {lifecycle.reconciliation.operation_id ? ` ${lifecycle.reconciliation.operation_id}` : ""} is{" "}
+            {lifecycle.reconciliation.state || "unresolved"}. A retry of the same operation id is only safe after
+            reconciliation proves the target never applied it.
+          </Notice>
+        </div>
+      ) : null}
+
+      <div className="grid grid-cols-1 gap-0 divide-y divide-border lg:grid-cols-3 lg:divide-x lg:divide-y-0">
+        <div className="min-w-0 p-4">
+          <p className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">Risk and policy</p>
+          <LifecycleFact label="Final tier" title={lifecycle.final_risk_tier_source}>
+            {riskTierLabel(lifecycle.final_risk_tier, lifecycle.final_risk_tier_source)}
+          </LifecycleFact>
+          <LifecycleFact label="Tier source">{lifecycle.final_risk_tier_source || "not measured"}</LifecycleFact>
+          {lifecycle.provisional_tier ? <LifecycleFact label="Provisional tier">{lifecycle.provisional_tier}</LifecycleFact> : null}
+          <LifecycleFact label="Required approvals">{lifecycle.required_approvals ? formatNumber(lifecycle.required_approvals) : "not measured"}</LifecycleFact>
+          <LifecycleFact label="Work type">{lifecycle.work_type || "not recorded"}</LifecycleFact>
+          <LifecycleFact label="Sponsor">{lifecycle.sponsor || "not recorded"}</LifecycleFact>
+          <LifecycleFact label="Policy" title={lifecycle.policy_digest}>{lifecycle.policy_name || "not measured"}</LifecycleFact>
+        </div>
+
+        <div className="min-w-0 p-4">
+          <p className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">Approvals</p>
+          {approvals.length === 0 ? (
+            <p className="text-[11.5px] leading-relaxed text-muted-foreground">
+              No approval is recorded. A human-required tier needs a provider-verified forge or Teams decision; this
+              console and the CLI cannot create one.
+            </p>
+          ) : (
+            <ul className="space-y-2">
+              {approvals.map((approval, index) => (
+                <li key={approval.approval_id || `approval-${index}`} className="rounded-lg border border-border/70 px-2.5 py-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant={approvalStateTone(approval.state)} size="sm" dot>
+                      {approvalStateLabel(approval.state)}
+                    </Badge>
+                    <span className="mono min-w-0 truncate text-[11px]" title={approval.actor}>
+                      {approval.actor || "unknown actor"}
+                    </span>
+                    <span className="text-[10.5px] text-muted-foreground">{approval.channel || "no channel"}</span>
+                  </div>
+                  {approval.detail ? <p className="mt-0.5 break-words text-[10.5px] leading-4 text-muted-foreground">{approval.detail}</p> : null}
+                  <p className="mt-0.5 text-[10px] text-muted-foreground" title={approval.approved_head}>
+                    {approval.decision || "decision"} · expires {approval.expires_at ? formatDateTime(approval.expires_at) : "not recorded"}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="min-w-0 p-4">
+          <p className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">Receipts</p>
+          <div className="mb-2 flex flex-wrap items-center gap-1.5">
+            <ReceiptState recorded={merge?.recorded} verified={merge?.verified} state={merge?.state} label="Merge" />
+            <ReceiptState recorded={deploy?.recorded} verified={deploy?.verified} state={deploy?.state} label="Deploy" />
+          </div>
+          <LifecycleFact label="Merge commit" title={merge?.commit}>{merge?.recorded ? (merge.commit ? shortSha(merge.commit, 12) : merge.operation_id || "recorded") : "no receipt"}</LifecycleFact>
+          <LifecycleFact label="Deploy target">{deploy?.recorded ? `${deploy.target || "?"}/${deploy.environment || "?"}` : "not recorded"}</LifecycleFact>
+          <LifecycleFact label="Deployed revision" title={deploy?.observed_revision}>
+            {deploy?.recorded ? shortSha(deploy.observed_revision || deploy.revision || "", 12) || "not observed" : "not measured"}
+          </LifecycleFact>
+          <LifecycleFact label="Prior revision" title={deploy?.prior_revision}>
+            {deploy?.prior_revision ? shortSha(deploy.prior_revision, 12) : "no rollback target recorded"}
+          </LifecycleFact>
+          {deploy?.not_measured ? (
+            <p className="mt-1 text-[10.5px] leading-4 text-warning">
+              {deploy.not_measured_reason || "no deployment receipt is recorded"}. Deployment is not measured, not
+              successful.
+            </p>
+          ) : null}
+          {rollback?.recorded ? (
+            <>
+              <LifecycleFact label="Rollback" title={rollback.migration_outcome}>
+                {rollback.state || "recorded"}
+                {rollback.class ? ` · ${rollback.class}` : ""}
+              </LifecycleFact>
+              <LifecycleFact label="Restored revision" title={rollback.target_revision}>
+                {rollback.target_revision ? shortSha(rollback.target_revision, 12) : "not recorded"}
+              </LifecycleFact>
+            </>
+          ) : null}
+          <LifecycleFact label="Bundle digest" title={lifecycle.bundle_digest}>
+            {lifecycle.bundle_digest ? shortSha(lifecycle.bundle_digest.replace(/^sha256:/, ""), 16) : "no bundle recorded"}
+          </LifecycleFact>
+          <LifecycleFact label="Signing key">{lifecycle.evidence?.key_id || "not verified here"}</LifecycleFact>
+        </div>
+      </div>
+
+      <div className="border-t border-border px-4 py-3">
+        <div className="mb-1.5 flex items-center gap-1.5">
+          <Terminal aria-hidden="true" className="h-3.5 w-3.5 text-muted-foreground" />
+          <p className="text-[10.5px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">Copyable CLI actions</p>
+        </div>
+        <ul className="grid grid-cols-1 gap-1.5 xl:grid-cols-2">
+          {actions.map((action) => (
+            <li
+              key={action.id}
+              className="flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-surface-raised/40 px-2.5 py-1.5"
+              title={action.note || undefined}
+            >
+              <Badge variant={action.available ? "secondary" : "muted"} size="sm" className="shrink-0">
+                {action.label}
+              </Badge>
+              <code className={action.available ? "mono min-w-0 flex-1 truncate text-[11px]" : "mono min-w-0 flex-1 truncate text-[11px] text-muted-foreground line-through"}>
+                {action.command}
+              </code>
+              <CopyButton value={action.command} label={`${action.label} command`} size="xs" />
+            </li>
+          ))}
+        </ul>
+        <p className="mt-2 text-[10.5px] leading-relaxed text-muted-foreground">
+          Unavailable actions stay visible with the reason they are refused. There is deliberately no approve or reject
+          command: lifecycle decisions arrive only from the provider-verified forge or Teams surface.
+        </p>
+      </div>
+    </Card>
   );
 }

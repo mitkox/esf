@@ -238,13 +238,13 @@ func getChanges(runtime *factory.Runtime, scope, name string, asJSON bool) error
 		fmt.Println("no changes")
 		return nil
 	}
-	fmt.Printf("%-28s %-10s %-6s %-14s %-12s %-22s %-10s %-8s %s\n", "CHANGE", "STATUS", "TRIES", "WORK TYPE", "TIER", "APPROVALS", "LAST", "COST", "REPO")
+	fmt.Printf("%-28s %-10s %-6s %-14s %-12s %-22s %-10s %-8s %-20s %s\n", "CHANGE", "STATUS", "TRIES", "WORK TYPE", "TIER", "APPROVALS", "LAST", "COST", "DEAD-MAN", "REPO")
 	for _, c := range filtered {
-		fmt.Printf("%-28s %-10s %-6d %-14s %-12s %-22s %-10s %-8.4f %s\n",
+		fmt.Printf("%-28s %-10s %-6d %-14s %-12s %-22s %-10s %-8.4f %-20s %s\n",
 			truncate(c.ChangeID, 28), c.EffectiveState(), c.Attempts,
 			truncate(changeWorkType(c), 14), truncate(changeRiskTier(c), 12),
 			truncate(changeApprovalSummary(runtime, c), 22), orDash(string(c.LastResult)),
-			c.TotalCostUSD, truncate(c.Repository, 40))
+			c.TotalCostUSD, truncate(changeDeadManSummary(runtime, c), 20), truncate(c.Repository, 40))
 	}
 	return nil
 }
@@ -540,6 +540,7 @@ func describeChange(runtime *factory.Runtime, changeID string, asJSON bool) erro
 		fmt.Printf("Sponsor:     %s\n", orDash(change.Lifecycle.Sponsor))
 	}
 	describeChangeRisk(runtime, change)
+	describeChangeLifecycle(runtime, change)
 	fmt.Printf("Attempts:    %d\n", change.Attempts)
 	fmt.Printf("Spend:       %.4f USD, %d tokens (recorded)\n", change.TotalCostUSD, change.TotalTokens)
 	if change.ReworkNote != "" {
@@ -554,7 +555,100 @@ func describeChange(runtime *factory.Runtime, changeID string, asJSON bool) erro
 		}
 		fmt.Printf("  %-28s %-10s %-10s %s\n", truncate(a.RunID, 28), a.Reason, orDash(result), orDash(a.ParentRunID))
 	}
+	describeChangeAudit(runtime, change)
 	return nil
+}
+
+// describeChangeLifecycle prints the durable lifecycle facts a recovery
+// decision needs: the exact state, the merge/deploy/rollback receipts, the
+// reconciling operation, the dead-man bound, and the audited CLI commands that
+// would act on it. Nothing here mutates the change.
+func describeChangeLifecycle(runtime *factory.Runtime, change factory.Change) {
+	if !change.HasLifecycle() {
+		fmt.Printf("Lifecycle:   legacy change (no lifecycle record)\n")
+		return
+	}
+	lifecycle := change.Lifecycle
+	fmt.Printf("Lifecycle:   %s (%s)\n", lifecycle.State, lifecycle.State.Stage())
+	fmt.Printf("Supersedes:  %s %s\n", orDash(lifecycle.SupersededBy), orDash(lifecycle.SupersededRevision))
+	if lifecycle.Prior != nil {
+		fmt.Printf("Prior:       %s at %s by %s\n", lifecycle.Prior.State,
+			lifecycle.Prior.At.Format(time.RFC3339), orDash(lifecycle.Prior.Actor))
+	}
+
+	root := runtime.Artifacts.Root()
+	if lifecycle.Merge != nil {
+		fmt.Printf("Merge:       %s commit %s revision %s at %s\n",
+			orDash(lifecycle.Merge.OperationID), orDash(shortRevision(lifecycle.Merge.Commit)),
+			orDash(shortRevision(lifecycle.Merge.Revision)), timeOrDash(lifecycle.Merge.At))
+	}
+	if lifecycle.Deploy != nil {
+		fmt.Printf("Deploy:      %s %s/%s revision %s prior %s generation %s at %s\n",
+			orDash(lifecycle.Deploy.OperationID), orDash(lifecycle.Deploy.Target),
+			orDash(lifecycle.Deploy.Environment), orDash(shortRevision(lifecycle.Deploy.Revision)),
+			orDash(shortRevision(lifecycle.Deploy.PriorRevision)), orDash(lifecycle.Deploy.Generation),
+			timeOrDash(lifecycle.Deploy.At))
+	}
+	if lifecycle.Rollback != nil {
+		fmt.Printf("Rollback:    %s class %s restored %s at %s (%s)\n",
+			orDash(lifecycle.Rollback.OperationID), orDash(lifecycle.Rollback.Class),
+			orDash(shortRevision(lifecycle.Rollback.TargetRevision)), timeOrDash(lifecycle.Rollback.At),
+			orDash(lifecycle.Rollback.Reason))
+	}
+	if deployment, ok := readLatestLifecycleDeployRecord(root, change.ChangeID); ok {
+		fmt.Printf("Deploy op:   %s state %s target %s failure %s\n",
+			orDash(deployment.OperationID), orDash(deployment.State),
+			orDash(deployment.Target.Name), orDash(deployment.FailureClass))
+	}
+	if rollback, ok := readLatestLifecycleRollbackRecord(root, change.ChangeID); ok {
+		fmt.Printf("Rollback op: %s state %s class %s migration %s failure %s\n",
+			orDash(rollback.OperationID), orDash(rollback.State),
+			orDash(string(rollback.RollbackClass)), orDash(rollback.MigrationOutcome), orDash(rollback.FailureClass))
+	}
+	if lifecycle.State == factory.LifecycleReconciling {
+		if mergeOps, err := factory.ReadMergeOperations(root, change.ChangeID); err == nil && len(mergeOps) > 0 {
+			latest := mergeOps[len(mergeOps)-1]
+			if latest.State == factory.MergeOperationAmbiguous {
+				fmt.Printf("Reconcile:   merge %s (ambiguous)\n", latest.OperationID)
+			}
+		}
+	}
+	fmt.Printf("Dead-man:    %s\n", describeDeadManSignal(runtime.Config, change))
+	for _, command := range lifecycleOperatorCommands(change) {
+		fmt.Printf("Next:        %s\n", command)
+	}
+}
+
+// describeChangeAudit prints the change-scoped audit trail, which is how a
+// lifecycle operator action and its actor are recorded.
+func describeChangeAudit(runtime *factory.Runtime, change factory.Change) {
+	entries, err := factory.ReadChangeAudit(runtime.Artifacts.Root(), change.ChangeID)
+	if err != nil {
+		fmt.Printf("\nAudit:       unreadable (%v)\n", err)
+		return
+	}
+	if len(entries) == 0 {
+		return
+	}
+	fmt.Println("\nAudit:")
+	for _, entry := range entries {
+		fmt.Printf("  %s %-16s %-10s %s %s %s\n", entry.At.Format(time.RFC3339), entry.Action,
+			entry.Outcome, orDash(entry.ActorID), orDash(entry.Channel), entry.Error)
+	}
+}
+
+func timeOrDash(value *time.Time) string {
+	if value == nil || value.IsZero() {
+		return "-"
+	}
+	return value.UTC().Format(time.RFC3339)
+}
+
+func shortRevision(value string) string {
+	if len(value) > 12 {
+		return value[:12]
+	}
+	return value
 }
 
 // describeChangeRisk prints the recorded risk and approval state. Every value

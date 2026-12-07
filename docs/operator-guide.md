@@ -447,6 +447,58 @@ There is deliberately no `factory lifecycle approve` or `reject` command. A
 human decision comes from the provider-verified forge or chat surface; the
 console and the CLI can only read it.
 
+#### Operator recovery actions
+
+`factory lifecycle` is the authenticated action surface for work the lifecycle
+workflow cannot finish on its own. It reuses the same durable action core as the
+workflow: store transitions for reopen, supersede and abandon, and the lifecycle
+activity set for merge, deploy, rollback and reconciliation. There is no second
+authorization model.
+
+Every mutating command requires `--confirm` and is refused while
+`[lifecycle] enabled = false`. Before it acts, the command appends an
+`ATTEMPTED` entry to the change's own audit trail
+(`changes/<id>.audit.jsonl`); after it finishes it appends `SUCCESS` or `FAILED`
+with the error. The actor is `--actor`, else `$FACTORY_ACTOR`, else the current
+OS user. It is recorded with source `cli`, channel `cli`, verified `false`:
+the local CLI identifies the operator but does not authenticate them, exactly
+like `factory review`.
+
+| Command | What it does | Durable rule |
+| --- | --- | --- |
+| `factory lifecycle reopen <change> --reason <text> --confirm` | Returns a terminal change to `READY` as an audited operator transition. | Only a terminal, reopenable state. A superseded change is not reopened. |
+| `factory lifecycle supersede <change> --by <change-or-rev> --reason <text> --confirm` | Marks a terminal change replaced and invalidates its pending approvals. | Only a terminal change that is not already superseded. |
+| `factory lifecycle abandon <change> --reason <text> --confirm` | Closes a change that will not ship. | Never a merged or deployed change; cancel or roll back instead. |
+| `factory lifecycle cancel <change> --reason <text> --confirm` | Cancels the change's Temporal workflow, which reconciles any in-flight merge or deploy before recording `CANCELLED`. | An active (non-terminal) change only. |
+| `factory lifecycle merge <change> --confirm` | Evaluates the merge gate and dispatches the verified merge. | Requires `MERGE_READY` and a satisfied gate bound to the captured artifact and policy; refused when `dry_run = true`. |
+| `factory lifecycle deploy <change> --confirm` | Runs one deploy pass for a merged change. | Requires `MERGED` and a verified merge receipt; a deploy with no recorded rollback target is refused by the activity set. |
+| `factory lifecycle retry-deploy <change> [--operation <id>] --confirm` | Reconciles the recorded deploy operation by id, then re-dispatches it only when the target proves it never applied it. | Never a blind retry; a failed operation requires rollback, not a retry. |
+| `factory lifecycle rollback <change> [--operation <id>] --reason <text> --confirm` | Rolls a recorded failed deployment back to the prior revision. | Uses the recorded deployment receipt and the target's rollback class. A forward-only migration is never restored automatically. |
+| `factory lifecycle force-rollback <change> [--operation <id>] --reason <text> --confirm` | Rolls back a deployment whose operation was already verified (a deliberate operator rollback). | Still refuses a migration class that does not permit an automatic rollback; the refusal is recorded as the migration outcome. |
+| `factory lifecycle reconcile <change> --kind <merge\|deploy> --operation <id> --confirm` | Resolves an ambiguous external operation by its durable operation id and records the classified outcome. | Requires `RECONCILING`; never dispatches a new operation. |
+| `factory lifecycle verify-evidence <change> [--public-key <path>]` | Resolves the change's signed bundle and verifies it offline with the configured public key ring. | Read-only; fails closed without a key. Prints the same verdict as `factory evidence verify`. |
+
+Rollback accepts `--revert <commit>` or `--deploy-block <id>` to record the
+linked revert or durable deploy block that a `ROLLED_BACK` completion requires;
+without one, a verified rollback stays in rework and says so.
+
+`factory describe changes <id>` prints the lifecycle state and stage, the
+approval states, the merge, deploy and rollback receipts, the reconciling
+operation, the dead-man derivation and the copyable actions valid in the current
+state, followed by the change audit trail. `factory get changes` adds a
+`DEAD-MAN` column.
+
+Dead-man behavior is identical to the console: the signal is derived from the
+durable `updated_at` and the configured bounds. A `REVIEW`/`MERGE_READY` wait
+uses `[lifecycle] approval_timeout`, an in-flight `MERGING` uses 15 minutes, and
+`DEPLOYING`, `POST_DEPLOY_VERIFY` and `RECONCILING` use
+`[lifecycle] deploy_timeout`. An expired or stale-only approval at `REVIEW`
+raises the signal immediately. The derivation is a finding, not a paging
+delivery, and `describe` labels it that way.
+
+Approvals stay on the provider-verified path. No command in this group can
+approve or reject a change, and none creates an `ApprovalRecord`.
+
 ### Forge intake (signed webhook, schedule, CLI)
 
 Work items enter through one connector contract. The signed webhook, a
@@ -1054,8 +1106,10 @@ distinguishable from an unmonitored one.
 
 `factory console` serves an embedded, read-only dashboard over the durable
 evidence: overview, dispatch command composer, runs and patches, changes,
-review queue, security, operations and redacted settings. It never submits a
-run, approves a review or cancels a workflow.
+review queue, lifecycle/deploy/evidence views, security, operations and redacted
+settings. It never submits a run, approves a review, cancels a workflow or
+performs a lifecycle action. The lifecycle page renders each operator action as
+a copyable CLI command (see the [console guide](console.md)).
 
 ```sh
 make console-build
@@ -1214,9 +1268,10 @@ are destroyed; new runs receive the rotated value.
 
 The lifecycle attributes every operator action to a verified actor and records
 it durably. `[identity]` configures the scoped service credentials the identity
-layer authenticates; the role boundaries are enforced centrally, and the
-lifecycle CLI actions that consume them ship with the lifecycle worker. The
-section is disabled by default. When it is disabled, no identity file is read
+layer authenticates for the connector surfaces; the role boundaries are
+enforced centrally. The local lifecycle CLI is attributed through the same
+actor type but its source is `cli` and it is not token-authenticated, exactly
+like the direct-run `factory review` path. The section is disabled by default. When it is disabled, no identity file is read
 and the direct-run `factory review` path keeps its current local OS-actor
 behavior.
 

@@ -95,6 +95,7 @@ rebuilds the SPA from source and verifies the checked-in output is current.
 | Runs | What happened, and why? | `runs/<id>/run.json`, conditions, verification result, patch, hardening, audit |
 | Changes | What work is in flight across attempts? | `changes/<id>.json` (legacy status plus the authoritative lifecycle record when present) plus each activation's manifest |
 | Reviews | What needs a human decision? | Legacy changes in `IN_REVIEW`, paused live workflows, per-run preview links. Lifecycle changes report their own state and are not counted as legacy reviews. |
+| Lifecycle | What is the lifecycle, deploy and evidence state of every change? | `changes/<id>.json` lifecycle records, the triage and approval stores, merge operation receipts, deploy and rollback receipts, the signed bundle and the change audit trail. |
 | Security | Did any run step outside its boundary? | Per-run hardening evidence aggregated across the window |
 | Operations | Are sandboxes, budgets, harnesses and infrastructure in order? | Cleanup evidence, live Cube inventory, configuration, TCP probes |
 | Settings | What policy is this factory running? | Redacted `factory.toml` catalog |
@@ -129,6 +130,69 @@ The review queue remains the legacy durable-review view. A lifecycle change may
 still have a run-derived `IN_REVIEW` status from its activation, but the
 overview review count and attention panel exclude it: its lifecycle state is the
 authority, and it appears on the change pages.
+
+## Lifecycle, deploy and evidence views
+
+The lifecycle screens read the same durable store as the rest of the console and
+are strictly GET-only. `POST`, `PUT`, `PATCH` and `DELETE` on a lifecycle route
+return `405 Method Not Allowed` with `Allow: GET, HEAD`; the console holds no
+write credential and has no action endpoint. A read-only console reader can
+therefore see lifecycle state but cannot perform a lifecycle action: every
+action is a copyable command for the authenticated CLI.
+
+Routes:
+
+| Route | Returns |
+| --- | --- |
+| `GET /api/v1/console/lifecycle` | Paginated lifecycle ledger: state, stage, final risk tier and its source, approval authority, merge receipt, deployment receipt, rollback state, reconciliation, dead-man signal, bundle digest and the SPA's actions. Supports `window`, `query`, `state`, `stage`, `repository`, `scope`, `stuck=true`, `sort`, `limit` and `cursor`. |
+| `GET /api/v1/console/lifecycle/{id}` | One change with the full projection plus its durable change audit trail (who acted, from which channel, with what outcome). |
+| `GET /api/v1/console/lifecycle/{id}/evidence` | The read-only signed-bundle verification view: verdict, bundle digest, signing key id/ref, non-claims and the copyable offline verification command. Bundle content is never returned. |
+
+What the views show, and what they refuse to claim:
+
+- **Stage and final risk tier.** The stage is derived from the lifecycle state.
+  The final tier is the enforced triage tier when one is recorded, the
+  provisional tier when only that exists (labelled provisional), and
+  **not measured** when neither exists. The console never guesses a tier from
+  the work type.
+- **Approvals.** Every recorded approval is shown with the authority the
+  approval store derives: `current`, `stale`, `expired`, `consumed`, `refused`,
+  `withdrawn`, `superseded` or `permission-lost`. Only `current` is rendered as
+  current. Approvals are provider-verified forge or Teams decisions; the
+  console cannot create one and there is no approve or reject route.
+- **Merge receipt.** The durable merge operation receipt, its commit and
+  revision, whether the gate was satisfied, and the provider verification. A
+  change with no merge operation shows "no receipt"; state alone is not
+  evidence of a merge.
+- **Deployment receipt.** The durable deploy operation, target, environment,
+  revision, observed revision/generation and prior revision (the rollback
+  target). A merged or deployed change with no deploy receipt is shown as
+  **not measured**, never as a successful deployment.
+- **Rollback state.** The durable rollback operation, its class, restored
+  revision, migration outcome and the linked revert or deploy block that
+  completion requires.
+- **Reconciliation.** When the change is `RECONCILING`, the view names the
+  operation kind and id that must be resolved before any retry.
+- **Bundle digest and key id.** The recorded digest is shown even when the
+  bundle file or verification key is unavailable; verification state is
+  separate and explicit.
+- **Dead-man signal.** Derived from durable timestamps and the configured
+  bounds: the approval timeout for a `REVIEW`/`MERGE_READY` wait, 15 minutes for
+  an in-flight `MERGING`, and the configured deploy timeout for
+  `DEPLOYING`, `POST_DEPLOY_VERIFY` and `RECONCILING`. An expired or stale
+  approval at `REVIEW` raises the signal immediately, because no decision can
+  complete the wait. The signal is a console finding, not a paging delivery;
+  the CLI's `factory describe changes <id>` prints the same derivation.
+
+The change detail page (`/changes/{id}`) carries the same projection in
+`lifecycle_detail`, so the SPA can show approvals, receipts and the copyable
+commands without a second request. Every command is shell-quoted with a single
+argument quoter; the rendered command is exactly what the CLI accepts.
+
+The lifecycle is disabled by default. While `[lifecycle] enabled = false` the
+console still shows durable records (it must be able to explain what happened),
+but it states in the response and on the page that the lifecycle admits no new
+work.
 
 ## Data refresh and scale
 

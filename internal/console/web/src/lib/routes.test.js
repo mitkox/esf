@@ -3,7 +3,7 @@ import test from "node:test";
 import { activeNavItem, hrefFor, NAV_GROUPS, routeFromHash } from "../routes.js";
 
 test("routeFromHash resolves every top-level view", () => {
-  for (const view of ["overview", "dispatch", "runs", "changes", "reviews", "security", "operations", "settings"]) {
+  for (const view of ["overview", "dispatch", "runs", "changes", "reviews", "lifecycle", "security", "operations", "settings"]) {
     assert.deepEqual(routeFromHash(`#/${view}`), { view, id: "" });
   }
   assert.deepEqual(routeFromHash(""), { view: "overview", id: "" });
@@ -34,5 +34,5 @@ test("activeNavItem maps detail views to their parent navigation item", () => {
 
 test("navigation exposes every screen exactly once", () => {
   const ids = NAV_GROUPS.flatMap((group) => group.items.map((item) => item.id));
-  assert.deepEqual(ids.sort(), ["changes", "dispatch", "operations", "overview", "reviews", "runs", "security", "settings"]);
+  assert.deepEqual(ids.sort(), ["changes", "dispatch", "lifecycle", "operations", "overview", "reviews", "runs", "security", "settings"]);
 });

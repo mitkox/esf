@@ -49,6 +49,7 @@ func (s *Server) handleSession(response http.ResponseWriter, _ *http.Request) {
 			LiveSandboxes: s.cfg.Live,
 			Search:        true,
 			Artifacts:     true,
+			Lifecycle:     true,
 		},
 	})
 }
@@ -1004,9 +1005,16 @@ func (s *Server) handleChangeDetail(response http.ResponseWriter, request *http.
 	} else if evidenceSummary != nil && !evidenceSummary.Verified {
 		warnings = append(warnings, "The signed evidence bundle is present but was not verified: "+firstNonEmpty(evidenceSummary.VerificationError, "the configured verification key did not prove it"))
 	}
+	var lifecycleDetail *LifecycleView
+	if change.HasLifecycle() {
+		view, lifecycleWarnings := s.buildLifecycleView(change, true, true, evidenceSummary, s.now().UTC())
+		lifecycleDetail = &view
+		warnings = uniqueStrings(append(warnings, lifecycleWarnings...))
+	}
 	writeJSON(response, http.StatusOK, ChangeDetail{
 		Change: summary, Runs: summaries, Review: review, Evidence: evidenceSummary,
-		GeneratedAt: s.now().UTC(), Warnings: warnings,
+		LifecycleDetail: lifecycleDetail,
+		GeneratedAt:     s.now().UTC(), Warnings: warnings,
 	})
 }
 

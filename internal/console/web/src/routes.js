@@ -10,6 +10,7 @@ export const NAV_GROUPS = [
       { id: "runs", label: "Runs", icon: "Play" },
       { id: "changes", label: "Changes", icon: "GitBranch" },
       { id: "reviews", label: "Reviews", icon: "ClipboardCheck" },
+      { id: "lifecycle", label: "Lifecycle", icon: "GitBranch" },
     ],
   },
   {
@@ -22,7 +23,7 @@ export const NAV_GROUPS = [
   },
 ];
 
-const PAGES = new Set(["overview", "dispatch", "runs", "changes", "reviews", "security", "operations", "settings"]);
+const PAGES = new Set(["overview", "dispatch", "runs", "changes", "reviews", "lifecycle", "security", "operations", "settings"]);
 
 // A detail id is a single path segment. Decoding a percent-encoded slash must
 // not smuggle a second segment into a page or its API request.
