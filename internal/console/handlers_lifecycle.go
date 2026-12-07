@@ -790,9 +790,11 @@ func (s *Server) lifecycleCommands(change factory.Change, view LifecycleView) []
 	state := view.State
 	operationID := ""
 	if view.Reconciliation.OperationID != "" {
+		// The reconciliation operation is authoritative for the reconcile
+		// command. A recorded deploy operation must not overwrite it: an
+		// ambiguous rollback reconciles its own rollback operation id.
 		operationID = shellArg(view.Reconciliation.OperationID)
-	}
-	if view.Deploy != nil && view.Deploy.OperationID != "" {
+	} else if view.Deploy != nil && view.Deploy.OperationID != "" {
 		operationID = shellArg(view.Deploy.OperationID)
 	}
 	opArg := operation
@@ -828,7 +830,9 @@ func (s *Server) lifecycleCommands(change factory.Change, view LifecycleView) []
 		{ID: "rollback", Label: "Rollback", Command: "factory lifecycle rollback " + id + " " + opArg + " " + reason + " --confirm",
 			Available: rollbackAvailable, Note: availabilityNote(rollbackAvailable, "no deployment receipt is recorded")},
 		{ID: "force-rollback", Label: "Force rollback", Command: "factory lifecycle force-rollback " + id + " " + opArg + " " + reason + " --confirm",
-			Available: forceAvailable, Note: availabilityNote(forceAvailable, "no deployment receipt is recorded")},
+			Available: forceAvailable,
+			Note: availabilityNote(forceAvailable,
+				"force-rollback requires an active deploy state (DEPLOYING, POST_DEPLOY_VERIFY or RECONCILING); a DEPLOYED or ROLLBACK_FAILED change is terminal")},
 		{ID: "reconcile", Label: "Reconcile", Command: "factory lifecycle reconcile " + id + " --kind " + firstNonEmpty(view.Reconciliation.Kind, "deploy") + " " + opArg + " --confirm",
 			Available: reconcileAvailable, Note: availabilityNote(reconcileAvailable, "the change is not reconciling a known operation")},
 		{ID: "cancel", Label: "Cancel", Command: "factory lifecycle cancel " + id + " " + reason + " --confirm",

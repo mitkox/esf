@@ -632,8 +632,12 @@ func describeChangeAudit(runtime *factory.Runtime, change factory.Change) {
 	}
 	fmt.Println("\nAudit:")
 	for _, entry := range entries {
+		actor := orDash(entry.ActorID)
+		if entry.ActorID == "" && entry.Actor != "" {
+			actor = entry.Actor + " (unverified)"
+		}
 		fmt.Printf("  %s %-16s %-10s %s %s %s\n", entry.At.Format(time.RFC3339), entry.Action,
-			entry.Outcome, orDash(entry.ActorID), orDash(entry.Channel), entry.Error)
+			entry.Outcome, actor, orDash(entry.Channel), entry.Error)
 	}
 }
 

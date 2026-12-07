@@ -313,9 +313,12 @@ failure with the recorded reason rather than leaving the gate green.
 With a deploy surface configured, the verified merge continues into the deploy
 and rollback phase described below: the deploy dispatches the verified merge
 commit, the factory observes the deployed revision and generation itself, and
-only that observation completes `DEPLOYED`. With no deploy target configured,
-the change stops at `MERGED` (an active, not terminal, state) and no signed
-bundle is written.
+only that observation completes `DEPLOYED`. The automatic deploy runs only
+when the policy's `auto_deploy` list contains the change's enforced risk tier;
+otherwise the change stops at `MERGED` and waits for the audited operator
+`factory lifecycle deploy` action. With no deploy target configured, the change
+stops at `MERGED` (an active, not terminal, state) and no signed bundle is
+written.
 
 An approval wait that exceeds `approval_timeout` is recorded as `NEEDS_HUMAN`,
 never as approval. Cancelling the workflow records `CANCELLED` with what was
@@ -326,6 +329,15 @@ stays `RECONCILING`, and a cancellation with no external effect becomes
 `CANCELLED`. The child run's sandbox cleanup path runs under the child
 workflow, and the child's durable manifest remains the authoritative record of
 the run.
+
+A cancellation during a deploy or rollback is reconciled by the operation that
+was actually in flight. A verified deployment is recorded and completes only
+through its own verification; an unresolved deploy is `BLOCKED` for operator
+reconciliation. A cancellation while the rollback runs reconciles the rollback
+record by its own operation id, not the failed deploy id: a verified rollback
+waits in `RECONCILING` for the linked revert or deploy block and then completes
+`ROLLED_BACK`, a failed rollback records the `ROLLBACK_FAILED` incident with its
+alert, and an unresolved rollback is `BLOCKED`.
 
 `dry_run = true` records the merge operation the lifecycle intended to dispatch
 — the gate decision, the operation receipt and the audit entry — and makes no
@@ -395,10 +407,13 @@ requires_spec = true
 ceiling = "low"
 ```
 
-`auto_deploy` is declared and validated — a listed tier above the ceiling is a
-configuration error — but the current deploy phase runs after the merge
-decision and does not consult a separate deploy approval tier. Keep it empty
-until a later phase defines that gate.
+`auto_deploy` is the deploy phase's autonomy list. After a verified merge, the
+phase deploys automatically only when the change's enforced tier is listed in
+`auto_deploy`; any other tier stops at `MERGED` and requires the audited
+operator action `factory lifecycle deploy <change> --confirm`. A listed tier
+above the ceiling is a configuration error. The list is empty in the shipped
+example, so a new deployment deploys nothing unattended until the operator
+names the tiers they trust.
 
 The change selects a policy by name from its operator mapping
 (`[forge.mapping].risk_policy`). Tiers are ordered `low`, `human-approval`,
@@ -491,9 +506,12 @@ Every mutating command requires `--confirm` and is refused while
 `ATTEMPTED` entry to the change's own audit trail
 (`changes/<id>.audit.jsonl`); after it finishes it appends `SUCCESS` or `FAILED`
 with the error. The actor is `--actor`, else `$FACTORY_ACTOR`, else the current
-OS user. It is recorded with source `cli`, channel `cli`, verified `false`:
-the local CLI identifies the operator but does not authenticate them, exactly
-like `factory review`.
+OS user. It is **local operating-system attribution, not authentication**: the
+value is recorded in the audit entry's `actor` field with source `cli`, channel
+`cli`, `verified: false` and `actor_verified: false`, and the provider-verified
+`actor_id` field stays empty. A self-declared `--actor` or `$FACTORY_ACTOR` is
+an operator label for the local audit trail; it cannot manufacture a verified
+identity, and no new authentication system is involved.
 
 | Command | What it does | Durable rule |
 | --- | --- | --- |
@@ -504,14 +522,21 @@ like `factory review`.
 | `factory lifecycle merge <change> --confirm` | Evaluates the merge gate and dispatches the verified merge. | Requires `MERGE_READY` and a satisfied gate bound to the captured artifact and policy; refused when `dry_run = true`. |
 | `factory lifecycle deploy <change> --confirm` | Runs one deploy pass for a merged change. | Requires `MERGED` and a verified merge receipt; a deploy with no recorded rollback target is refused by the activity set. |
 | `factory lifecycle retry-deploy <change> [--operation <id>] --confirm` | Reconciles the recorded deploy operation by id, then re-dispatches it only when the target proves it never applied it. | Never a blind retry; a failed operation requires rollback, not a retry. |
-| `factory lifecycle rollback <change> [--operation <id>] --reason <text> --confirm` | Rolls a recorded failed deployment back to the prior revision. | Uses the recorded deployment receipt and the target's rollback class. A forward-only migration is never restored automatically. |
-| `factory lifecycle force-rollback <change> [--operation <id>] --reason <text> --confirm` | Rolls back a deployment whose operation was already verified (a deliberate operator rollback). | Still refuses a migration class that does not permit an automatic rollback; the refusal is recorded as the migration outcome. |
-| `factory lifecycle reconcile <change> --kind <merge\|deploy> --operation <id> --confirm` | Resolves an ambiguous external operation by its durable operation id and records the classified outcome. | Requires `RECONCILING`; never dispatches a new operation. |
+| `factory lifecycle rollback <change> [--operation <id>] --reason <text> --confirm` | Rolls a recorded failed deployment back to the prior revision. | Requires an active deploy state (`DEPLOYING`, `POST_DEPLOY_VERIFY` or `RECONCILING`). Uses the recorded deployment receipt and the target's rollback class. A forward-only migration is never restored automatically. |
+| `factory lifecycle force-rollback <change> [--operation <id>] --reason <text> --confirm` | Rolls back a deployment whose operation was already verified (a deliberate operator rollback). | Same active deploy states as `rollback`. A `DEPLOYED` change is a completed deployment and a `ROLLBACK_FAILED` change is already an incident: neither can be force-rolled back. Restore the prior revision through the deploy target's own procedure and record the result as a new change, or reopen the change as a new audited activation. Still refuses a migration class that does not permit an automatic rollback. |
+| `factory lifecycle reconcile <change> --kind <merge\|deploy\|rollback> --operation <id> --confirm` | Resolves an ambiguous external operation by its durable operation id and records the classified outcome. | Requires `RECONCILING`; never dispatches a new operation. `--kind rollback` names the rollback operation id (not the failed deploy id) and records a verified rollback, the failed incident or the bounded unresolved outcome. |
 | `factory lifecycle verify-evidence <change> [--public-key <path>]` | Resolves the change's signed bundle and verifies it offline with the configured public key ring. | Read-only; fails closed without a key. Prints the same verdict as `factory evidence verify`. |
 
 Rollback accepts `--revert <commit>` or `--deploy-block <id>` to record the
 linked revert or durable deploy block that a `ROLLED_BACK` completion requires;
-without one, a verified rollback stays in rework and says so.
+without one, a verified rollback stays in rework and says so. The factory
+validates the shape only: a lowercase commit sha and a bounded block id. It
+cannot verify that the revert exists on the base branch or that the block id
+names a durable provider block, so the record is labelled
+`attestation: "operator-attested"` and the completion audit carries
+`linked_completion_attestation: "operator-attested"`. It is never presented as
+factory-verified. The rollback's restored revision, by contrast, is verified
+from the factory's own target observation.
 
 `factory describe changes <id>` prints the lifecycle state and stage, the
 approval states, the merge, deploy and rollback receipts, the reconciling
@@ -766,7 +791,10 @@ credential helper cannot redirect the push or run a host command.
 The draft pull request body and the evidence comment name the exact artifact
 digest and the run-evidence digest available at publication; the final
 signed-bundle digest is written back to the evidence block after signing
-(ADR 0013), and a configured writeback failure fails completion. A failed
+(ADR 0013), and a configured writeback failure fails completion, except for
+the documented pre-publication `VERIFICATION_FAILED`/`CANCELLED` limit below
+(no published change exists to update there; the signed bundle is still
+recorded and the limit is audited). A failed
 status writeback stays in the outbox and never changes factory truth, and the
 lifecycle worker retries it on `[forge.outbox] drain_interval` (default 30s)
 instead of waiting for the next publication. A lifecycle with no forge adapter
@@ -915,8 +943,23 @@ deploy id, observed revision/generation/health, rollback class, status, failure
 class and timestamps. A 2xx answer is never success: only the factory's own
 observation completes the deployment.
 
+The automatic post-merge deploy observes the policy: it dispatches only when
+the change's enforced risk tier is listed in `[policies.<name>].auto_deploy`.
+Any other tier stops at `MERGED` with the reason recorded, and the audited
+operator action is required:
+
+```bash
+./bin/factory lifecycle deploy <change-id> --confirm
+```
+
 Failure handling:
 
+- The prior-deployment baseline is re-read under the per-target lock and must
+  match the baseline the deploy phase prepared against. If another change
+  deployed in between, the prepared operation is superseded: it is refused and
+  never overwrites a deployment it did not name. The target's current-state
+  read must also match that baseline; an unreadable or empty observation is
+  **unverified**, never "no newer deployment", and the change ends `BLOCKED`.
 - The deploy is refused before dispatch when no current prior deployment (the
   recorded receipt or the operator baseline) records the rollback target, when
   the merge evidence is missing or stale, when the target is not configured, or
@@ -948,7 +991,11 @@ is an operator decision; local conformance evidence is not production
 qualification. The deploy credential is separate from the forge write, CI and
 identity credentials, is read only through the shared owner-only reader, and is
 seeded into the redactor so it cannot be persisted into evidence, a workflow
-result or a log.
+result or a log. Configuration validation enforces that separation: an enabled
+deploy target's `token_file` must not reuse the forge webhook or clone
+credential, the forge-write token, a CI or Teams credential, the evidence
+signing key, another enabled deploy target's token file, or an identity token
+file.
 
 **Upgrade note.** The deploy phase is inserted after the verified merge and
 gated with the Temporal workflow version `change-lifecycle-deploy` (version 3).
@@ -1012,6 +1059,19 @@ written only from the factory's independent observation. A missing key fails
 the change at preflight (while it is still `READY`); an incomplete projection or
 a failed bundle write fails the workflow instead of claiming completion. The
 final digest is written back to the published pull request's evidence block.
+
+**Evidence limit for pre-capture terminal states.** A change can reach a
+terminal state before the post-gate artifacts exist: deterministic
+verification can fail before `REVIEW`, or the workflow can be cancelled while
+the implementation run is in flight. Those outcomes are `VERIFICATION_FAILED`
+and `CANCELLED`. For them the factory does not fail the workflow after its
+durable terminal transition. If a complete bundle can be built, it is signed
+and recorded, and only the pull-request writeback is unavailable because no
+review surface was published; that limit is recorded as a durable `PARTIAL`
+evidence audit entry. If the capture is too incomplete to build a bundle, no
+bundle is written and the durable audit records a `SKIPPED` evidence entry with
+the reason. Neither entry claims a signed bundle, and every other terminal
+state still requires its bundle or fails the workflow.
 
 Verify a bundle offline, with no factory, Temporal, Cube or provider access:
 

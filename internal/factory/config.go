@@ -1403,6 +1403,18 @@ func (c Config) validateIdentityCredentialIsolation() error {
 	if err := check("hardening.alert_webhook_token_file", c.Hardening.AlertWebhookTokenFile); err != nil {
 		return err
 	}
+	// A deploy credential is its own authority surface: a control-plane
+	// identity token must never be reused as the token that mutates a deploy
+	// target.
+	for _, name := range sortedStringKeys(c.Deploy) {
+		target := c.Deploy[name]
+		if !target.Enabled {
+			continue
+		}
+		if err := check("deploy."+name+".token_file", target.TokenFile); err != nil {
+			return err
+		}
+	}
 	// Forge intake secrets are a different authority surface: a control-plane
 	// identity token must not be reused as the webhook HMAC key, and the
 	// read-only clone credential must not be a merge or deploy credential.
@@ -1660,6 +1672,17 @@ func (c Config) validateDeliveryCredentialSeparation() []string {
 		problems = append(problems, add("chat.teams.inbound_credential_file", c.Chat.Teams.InboundCredentialFile)...)
 		problems = append(problems, add("chat.teams.signing_key_file", c.Chat.Teams.SigningKeyFile)...)
 		problems = append(problems, add("chat.teams.links_file", c.Chat.Teams.LinksFile)...)
+	}
+	// A deploy credential is a distinct authority surface from every control
+	// and delivery credential. Check it against the files added above and
+	// against every other enabled deploy target, so the deploy token can never
+	// double as a forge-write, CI, Teams, webhook or evidence credential.
+	for _, name := range sortedStringKeys(c.Deploy) {
+		target := c.Deploy[name]
+		if !target.Enabled {
+			continue
+		}
+		problems = append(problems, add("deploy."+name+".token_file", target.TokenFile)...)
 	}
 	if c.Evidence.Enabled {
 		// The evidence signing key must not double as a connector, deploy or

@@ -58,7 +58,7 @@ labels and its author can never select, widen or lower the policy.
 | --- | --- |
 | `ceiling` | Highest tier that may follow an unattended path. Default `low`. |
 | `approvals` | Provider-verified human approvals required per tier. Defaults: `low = 0`, `human-approval = 1`, `high = 2`. |
-| `auto_merge`, `auto_deploy` | Tiers the policy permits to act without a human. A listed tier above the ceiling is a configuration error. `auto_deploy` is declared and validated but the current deploy phase follows the merge decision; it does not yet consult a separate deploy tier. |
+| `auto_merge`, `auto_deploy` | Tiers the policy permits to act without a human. A listed tier above the ceiling is a configuration error. `auto_merge` gates the review decision; `auto_deploy` gates the automatic post-merge deploy phase. A tier not listed in `auto_deploy` stops at `MERGED` and requires the audited operator `factory lifecycle deploy` action. |
 | `docs_allowlist`, `test_allowlist` | The only path classes that may take the unattended path. An empty list makes every path human. |
 | `always_human_paths` | Extra always-human path classes. Operator entries can only add to the built-in classes. |
 | `sensitive_environments` | Environments that always need a human. `production` and `prod` are always included. |
@@ -212,6 +212,16 @@ deploy and rollback phase when a deploy surface is configured. `DEPLOYED`,
 `MERGED_NO_DEPLOY` and `ROLLED_BACK` are recorded only from authoritative
 merge, deploy and rollback receipts (ADR 0010, ADR 0011), never from an
 approval.
+
+Deploy autonomy is a separate policy list, not a consequence of the merge
+decision. The automatic post-merge deploy dispatches only when the enforced
+tier is listed in `auto_deploy`; every other tier stops at `MERGED`. The
+audited operator deploy action (`factory lifecycle deploy`) is the explicit
+human step for that tier, and it is recorded on the change audit trail with
+local operating-system attribution: the CLI identity is a label, not a
+provider-verified approval and not a second authorization model. A deploy
+credential is a distinct authority surface from the forge, CI, Teams, identity
+and evidence credentials, and configuration validation refuses reuse.
 
 ### 6. The read surface is read-only
 

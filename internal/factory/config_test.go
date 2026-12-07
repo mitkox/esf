@@ -2067,6 +2067,140 @@ func TestDeployConfigDecodesAndBuildsTheTarget(t *testing.T) {
 	}
 }
 
+// deployTargetConfigForTest builds a valid deploy-step target so credential
+// separation tests exercise the real configuration surface.
+func deployTargetConfigForTest(tokenFile string) DeployTargetConfig {
+	return DeployTargetConfig{
+		Enabled:          true,
+		Environment:      "staging",
+		CompletionClass:  string(deploy.CompletionDeployedAndVerified),
+		RollbackClass:    string(deploy.RollbackSafe),
+		PriorRevision:    strings.Repeat("a", 40),
+		PriorGeneration:  7,
+		Endpoint:         "https://deploy.example.com",
+		DeployPath:       "/v1/deploy",
+		StatusPath:       "/v1/status",
+		RollbackPath:     "/v1/rollback",
+		TokenFile:        tokenFile,
+		RequestTimeout:   tomlx.FromStd(5 * time.Second),
+		MaxAttempts:      2,
+		RetryBaseBackoff: tomlx.FromStd(10 * time.Millisecond),
+		RetryMaxBackoff:  tomlx.FromStd(50 * time.Millisecond),
+		MaxResponseBytes: 4096,
+		PollInterval:     tomlx.FromStd(10 * time.Millisecond),
+		PollTimeout:      tomlx.FromStd(100 * time.Millisecond),
+		Capabilities: DeployCapabilitiesConfig{
+			IdempotencyKey:         true,
+			OperationStatus:        true,
+			PostDeployVerification: true,
+			Rollback:               true,
+		},
+	}
+}
+
+// TestDeployCredentialMustNotReuseAnotherAuthority proves a deploy token is a
+// separate authority surface: it cannot be the forge-write token, the CI or
+// Teams credential, the evidence signing key, another deploy target's token or
+// an identity token.
+func TestDeployCredentialMustNotReuseAnotherAuthority(t *testing.T) {
+	shared := writeDeliveryTestFile(t, "shared.credential", strings.Repeat("s", 40))
+
+	cases := []struct {
+		name   string
+		mutate func(cfg *Config)
+		want   string
+	}{
+		{
+			name: "second deploy target",
+			mutate: func(cfg *Config) {
+				cfg.Deploy["production"] = deployTargetConfigForTest(shared)
+			},
+		},
+		{
+			name: "forge github token",
+			mutate: func(cfg *Config) {
+				cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+				cfg.ForgeConnector.GitHub.Enabled = true
+				cfg.ForgeConnector.GitHub.TokenFile = shared
+			},
+		},
+		{
+			name: "forge ci signing key",
+			mutate: func(cfg *Config) {
+				cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+				cfg.ForgeConnector.GitHub.Enabled = true
+				cfg.ForgeConnector.CI.Enabled = true
+				cfg.ForgeConnector.CI.CheckContext = "esf/verified"
+				cfg.ForgeConnector.CI.SigningKeyFile = shared
+			},
+		},
+		{
+			name: "teams credential",
+			mutate: func(cfg *Config) {
+				cfg.Chat.Teams.Enabled = true
+				cfg.Chat.Teams.CredentialFile = shared
+			},
+		},
+		{
+			name: "evidence signing key",
+			mutate: func(cfg *Config) {
+				cfg.Evidence.Enabled = true
+				cfg.Evidence.SigningKeyFile = shared
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := deployConfigWithOneTarget(t, shared)
+			tc.mutate(&cfg)
+			problems := cfg.validateDeliveryCredentialSeparation()
+			if len(problems) == 0 {
+				t.Fatalf("a deploy token reused as %s was accepted", tc.name)
+			}
+			found := false
+			for _, problem := range problems {
+				if strings.Contains(problem, "must not reuse") &&
+					strings.Contains(problem, "deploy.staging.token_file") {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("credential separation problems = %v, want the deploy token named", problems)
+			}
+			for _, problem := range problems {
+				if strings.Contains(problem, strings.Repeat("s", 32)) {
+					t.Fatalf("a separation error leaked credential material: %v", problem)
+				}
+			}
+		})
+	}
+
+	t.Run("identity operator token", func(t *testing.T) {
+		fixture := newIdentityTestFixture(t)
+		cfg := fixture.config
+		cfg.Lifecycle.Enabled = true
+		cfg.Deploy = map[string]DeployTargetConfig{
+			"staging": deployTargetConfigForTest(fixture.paths[identity.RoleOperator]),
+		}
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "must not reuse") ||
+			!strings.Contains(err.Error(), "deploy.staging.token_file") {
+			t.Fatalf("a deploy token reused as the identity operator token was accepted: %v", err)
+		}
+	})
+}
+
+// deployConfigWithOneTarget builds a lifecycle-enabled configuration whose only
+// credential-bearing surface is one enabled deploy target.
+func deployConfigWithOneTarget(t *testing.T, tokenFile string) Config {
+	t.Helper()
+	cfg := hardenedDefaults()
+	cfg.Lifecycle.Enabled = true
+	cfg.Deploy = map[string]DeployTargetConfig{"staging": deployTargetConfigForTest(tokenFile)}
+	return cfg
+}
+
 func TestDeployDisabledTargetReadsNoCredential(t *testing.T) {
 	cfg := forgeTestConfig(t)
 	cfg.Deploy = map[string]DeployTargetConfig{"staging": {

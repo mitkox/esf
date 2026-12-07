@@ -174,9 +174,13 @@ What the views show, and what they refuse to claim:
   **not measured**, never as a successful deployment.
 - **Rollback state.** The durable rollback operation, its class, restored
   revision, migration outcome and the linked revert or deploy block that
-  completion requires.
+  completion requires. The restored revision is a factory observation; the
+  linked revert/block is the operator's attested declaration (the record is
+  labelled `operator-attested`, not verified).
 - **Reconciliation.** When the change is `RECONCILING`, the view names the
-  operation kind and id that must be resolved before any retry.
+  operation kind and id that must be resolved before any retry. An ambiguous
+  rollback is reconciled by its rollback operation id, not by the failed
+  deploy id; the rendered `--kind rollback` command accepts that id.
 - **Bundle digest and key id.** The recorded digest is shown even when the
   bundle file or verification key is unavailable; verification state is
   separate and explicit.
@@ -203,7 +207,7 @@ or deploy credential. The actions themselves live in the authenticated CLI:
 factory lifecycle reopen|supersede|abandon|cancel <change-id> --confirm ...
 factory lifecycle merge|deploy|retry-deploy <change-id> --confirm
 factory lifecycle rollback|force-rollback <change-id> --confirm ...
-factory lifecycle reconcile <change-id> --kind <merge|deploy> --operation <id> --confirm
+factory lifecycle reconcile <change-id> --kind <merge|deploy|rollback> --operation <id> --confirm
 factory lifecycle verify-evidence <change-id>       # uses the configured key ring
 factory evidence verify <bundle> --public-key <path|->  # offline, no config
 ```
@@ -211,6 +215,12 @@ factory evidence verify <bundle> --public-key <path|->  # offline, no config
 Approvals are different: there is no lifecycle approve/reject command at all.
 A human decision comes from the provider-verified forge review or Microsoft
 Teams card, and the console only displays the durable approval records.
+The lifecycle CLI actor shown in the change audit trail is local
+operating-system attribution (`verified: false`); it is not a provider-verified
+identity, and the console never renders it as one. `force-rollback` is shown
+only for an active deploy state (`DEPLOYING`, `POST_DEPLOY_VERIFY`,
+`RECONCILING`); a `DEPLOYED` or `ROLLBACK_FAILED` change is terminal for that
+action.
 
 Evidence retention and export are also operator CLI actions, not console
 routes: `factory retention preview --kind change-evidence` lists bundles past

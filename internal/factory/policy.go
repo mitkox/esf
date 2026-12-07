@@ -482,6 +482,18 @@ func (p RiskPolicy) allowsAutoMerge(tier RiskTier) bool {
 	return false
 }
 
+// allowsAutoDeploy reports whether the policy lists this tier for an
+// unattended deploy. It is the consumer of the declared auto_deploy list: the
+// deploy phase stops at MERGED for any tier not listed here.
+func (p RiskPolicy) allowsAutoDeploy(tier RiskTier) bool {
+	for _, listed := range p.AutoDeploy {
+		if parsed, err := ParseRiskTier(listed); err == nil && parsed == tier {
+			return true
+		}
+	}
+	return false
+}
+
 func (p RiskPolicy) isSensitiveEnvironment(environment string) bool {
 	value := strings.TrimSpace(environment)
 	if value == "" {

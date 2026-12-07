@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/mock"
+
 	"github.com/mitkox/esf/internal/agentharness"
 	"github.com/mitkox/esf/internal/deploy"
 	"github.com/mitkox/esf/internal/evidence"
@@ -166,6 +168,7 @@ func newEvidenceDeployFixtureWithBinding(t *testing.T, changeID, runID string, m
 	})
 	fixture, fakeDeployer := attachDeploySurface(t, base, deploy.RollbackSafe, mutateBinding)
 	setDeployTarget(t, fixture)
+	fixture.allowAutoDeploy(t)
 	now := time.Now().UTC()
 	writeLifecycleVerificationResult(t, fixture.artifacts, runID, verification.Result{
 		Profile: "default", Passed: true,
@@ -635,6 +638,121 @@ func TestChangeEvidenceOlderSchemaIsRejected(t *testing.T) {
 	if _, err := evidence.Marshal(bundle); err == nil {
 		t.Fatal("an older schema version was marshaled")
 	}
+}
+
+// assertPreCaptureEvidenceSkipped proves a pre-capture terminal state recorded a
+// documented evidence limit instead of failing the workflow. The evidence is
+// either a durable no-bundle reason (nothing could be captured) or a signed
+// partial bundle whose only unavailable step is the provider writeback because
+// the change ended before publication.
+func assertPreCaptureEvidenceSkipped(t *testing.T, fixture *evidenceDeployFixture, result LifecycleResult, want ChangeState) {
+	t.Helper()
+	if result.State != want {
+		t.Fatalf("state = %q, want %q (detail: %s)", result.State, want, result.Detail)
+	}
+	path, err := ChangeEvidencePath(fixture.root, fixture.changeID)
+	if err != nil {
+		t.Fatalf("ChangeEvidencePath: %v", err)
+	}
+	audit, err := ReadChangeAudit(fixture.root, fixture.changeID)
+	if err != nil {
+		t.Fatalf("ReadChangeAudit: %v", err)
+	}
+	if result.EvidenceDigest != "" {
+		// The signed bundle exists and verifies; only the writeback to a
+		// published change is unavailable before publication.
+		if _, statErr := os.Stat(path); statErr != nil {
+			t.Fatalf("a partial bundle was claimed but not written: %v", statErr)
+		}
+		verdict, err := evidence.VerifyFile(path, evidence.VerifyOptions{PublicKeyPath: fixture.publicKeyPath})
+		if err != nil {
+			t.Fatalf("partial bundle does not verify offline: %v", err)
+		}
+		if verdict.BundleDigest != result.EvidenceDigest {
+			t.Fatalf("partial bundle digest %s != result %s", verdict.BundleDigest, result.EvidenceDigest)
+		}
+		found := false
+		for _, entry := range audit {
+			if entry.Action == AuditEvidence && entry.Outcome == "PARTIAL" {
+				found = true
+				if !strings.Contains(entry.Error, "before publication") {
+					t.Fatalf("partial audit reason = %q, want the publication limit", entry.Error)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("no durable evidence PARTIAL audit entry: %+v", audit)
+		}
+		return
+	}
+	if result.EvidencePath != "" {
+		t.Fatalf("a pre-capture terminal state claimed an evidence path without a digest: %+v", result)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatalf("a pre-capture terminal state wrote a bundle: %v", statErr)
+	}
+	change := fixture.loadChange(t)
+	if change.Lifecycle.Evidence != nil {
+		t.Fatalf("a pre-capture terminal state recorded a bundle: %+v", change.Lifecycle.Evidence)
+	}
+	found := false
+	for _, entry := range audit {
+		if entry.Action != AuditEvidence || entry.Outcome != "SKIPPED" {
+			continue
+		}
+		found = true
+		if !strings.Contains(entry.Error, "before the post-gate artifact capture") {
+			t.Fatalf("skip audit reason = %q, want the documented capture limit", entry.Error)
+		}
+	}
+	if !found {
+		t.Fatalf("no durable evidence SKIPPED audit entry: %+v", audit)
+	}
+}
+
+// TestChangeEvidenceVerificationFailureSkipsTheBundle proves a run that fails
+// deterministic verification (before the post-gate artifact capture) does not
+// fail the workflow for missing evidence; the limit is recorded durably.
+func TestChangeEvidenceVerificationFailureSkipsTheBundle(t *testing.T) {
+	fixture := newEvidenceDeployFixture(t, "change-evidence-verify-fail", "run-evidence-verify-fail", nil)
+	writeLifecycleRunManifest(t, fixture.artifacts, fixture.runID, RunManifest{
+		RunID:              fixture.runID,
+		ChangeID:           fixture.changeID,
+		FactoryResult:      StateVerificationFailed,
+		VerificationResult: OutcomeFailed,
+		CleanupResult:      CleanupResult{Outcome: OutcomeSuccess, Verified: true},
+	})
+	env := fixture.newWorkflowEnv()
+	env.OnWorkflow(SoftwareChangeWorkflow, mock.Anything, mock.Anything).Return(
+		RunManifest{}, errors.New("verification failed: gates [build] did not pass"))
+	in := fixture.input()
+	in.EvidenceEnabled = true
+	result, err := fixture.run(env, in)
+	if err != nil {
+		t.Fatalf("lifecycle workflow must not fail on the documented evidence limit: %v", err)
+	}
+	assertPreCaptureEvidenceSkipped(t, fixture, result, LifecycleVerificationFailed)
+}
+
+// TestChangeEvidenceCancellationSkipsTheBundle proves a cancellation before any
+// post-gate artifact capture does not fail the workflow for missing evidence.
+func TestChangeEvidenceCancellationSkipsTheBundle(t *testing.T) {
+	fixture := newEvidenceDeployFixture(t, "change-evidence-cancel", "run-evidence-cancel", nil)
+	// Model a cancellation before the post-gate artifact capture: the run never
+	// reached the point where the captured patch digest is recorded.
+	fixture.writeTriage(t, func(triage *RiskTriageRecord) { triage.ArtifactDigest = "" })
+	env := fixture.newWorkflowEnv()
+	env.OnWorkflow(SoftwareChangeWorkflow, mock.Anything, mock.Anything).After(10*time.Minute).Return(RunManifest{
+		RunID: fixture.runID, ChangeID: fixture.changeID, FactoryResult: StateSucceeded,
+	}, nil)
+	env.RegisterDelayedCallback(func() { env.CancelWorkflow() }, time.Minute)
+	in := fixture.input()
+	in.EvidenceEnabled = true
+	result, err := fixture.run(env, in)
+	if err != nil {
+		t.Fatalf("lifecycle workflow must not fail on the documented evidence limit: %v", err)
+	}
+	assertPreCaptureEvidenceSkipped(t, fixture, result, LifecycleCancelled)
 }
 
 func TestChangeEvidenceDisabledWritesNoBundle(t *testing.T) {

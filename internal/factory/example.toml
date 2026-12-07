@@ -151,10 +151,11 @@ retention_days        = 365
 # ([forge.mapping].risk_policy). `ceiling` is the highest tier that may follow
 # an unattended path, and a per-scope ceiling may only narrow it. `auto_merge`
 # lists the tiers permitted to merge without a human; listing a tier above the
-# ceiling is a configuration error. `auto_deploy` is declared and validated
-# the same way, but the current deploy phase follows the merge decision and
-# does not yet consult a separate deploy tier. `approvals` is how many
-# provider-verified human approvals each tier needs.
+# ceiling is a configuration error. `auto_deploy` gates the automatic
+# post-merge deploy phase: a tier not listed stops at MERGED and needs the
+# audited operator `factory lifecycle deploy` action. The list is empty below,
+# so no tier deploys unattended until the operator names it. `approvals` is how
+# many provider-verified human approvals each tier needs.
 #
 # An always-human path class wins over every allowlist: a docs file named
 # README.md under .github/ (built-in always human) or handbook/security.md

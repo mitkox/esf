@@ -1433,6 +1433,62 @@ func TestLifecycleDeadManCoversMergeDeployAndRollback(t *testing.T) {
 	}
 }
 
+// TestLifecycleReconcileCommandUsesTheRollbackOperation proves an ambiguous
+// rollback renders a valid CLI reconcile command naming the rollback operation
+// id, even when the change also has a recorded deploy operation.
+func TestLifecycleReconcileCommandUsesTheRollbackOperation(t *testing.T) {
+	root, clock := buildFixtureStore(t)
+	now := clock.current
+	const (
+		changeID   = "change-reconcile-rollback"
+		deployID   = "deploy-0123456789abcdef"
+		rollbackID = "rollback-0123456789abcdef"
+	)
+	reconciling := lifecycleTestLifecycle(factory.LifecycleReconciling, now.Add(-time.Minute))
+	lifecycleTestChange(t, root, factory.Change{
+		ChangeID: changeID, Repository: "github.com/acme/rollback", Lifecycle: &reconciling, UpdatedAt: now.Add(-time.Minute),
+	})
+	// A deploy record is present too: the reconcile command must not let it
+	// overwrite the rollback operation the change is actually reconciling.
+	writeLifecycleDeployRecord(t, root, changeID, deployID, "failed", now.Add(-2*time.Minute))
+	writeLifecycleRollbackRecord(t, root, changeID, rollbackID, "ambiguous", now.Add(-time.Minute))
+
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Lifecycle.Enabled = true
+	})
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/lifecycle/"+changeID, testToken)
+	if status != http.StatusOK {
+		t.Fatalf("lifecycle detail status = %d: %s", status, body)
+	}
+	var detail LifecycleDetailResponse
+	decode(t, body, &detail)
+	if detail.Change.Reconciliation.Kind != "rollback" || detail.Change.Reconciliation.OperationID != rollbackID {
+		t.Fatalf("reconciliation = %+v", detail.Change.Reconciliation)
+	}
+	found := false
+	for _, action := range detail.Change.Actions {
+		if action.ID != "reconcile" {
+			continue
+		}
+		found = true
+		if !action.Available {
+			t.Fatalf("the reconcile action is unavailable: %+v", action)
+		}
+		if !strings.Contains(action.Command, "--kind rollback ") {
+			t.Fatalf("reconcile command does not use --kind rollback: %q", action.Command)
+		}
+		if !strings.Contains(action.Command, rollbackID) {
+			t.Fatalf("reconcile command does not name the rollback operation: %q", action.Command)
+		}
+		if strings.Contains(action.Command, deployID) {
+			t.Fatalf("reconcile command names the deploy operation instead: %q", action.Command)
+		}
+	}
+	if !found {
+		t.Fatalf("no reconcile action: %+v", detail.Change.Actions)
+	}
+}
+
 func TestLifecycleEvidenceViewReportsVerdictAndMissingBundle(t *testing.T) {
 	root := t.TempDir()
 	clock := &testClock{current: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}

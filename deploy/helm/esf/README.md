@@ -38,6 +38,15 @@ the single direct-run worker it always has while `factory.lifecycle.enabled` is
 3. optionally mounting lifecycle-only credentials with
    `factory.lifecycle.credentialSecret`.
 
+The two credential Secrets are independent. With only
+`factory.credentialSecret` set, the chart renders only the private-credential
+init container and volume; with only `factory.lifecycle.credentialSecret` set,
+it renders only the lifecycle-credential init container and volume. Each init
+container is never emitted without the volumes it mounts, so upgrading an
+existing private-credential deployment does not add a crash-looping lifecycle
+init container. `factory.lifecycle.credentialSecret` also requires
+`factory.lifecycle.enabled = true`.
+
 The chart refuses an empty lifecycle queue and a lifecycle queue equal to
 `factory.taskQueue` (the direct-run queue recorded in the operator config), so a
 release cannot silently mix the two workflows. The enabled Deployment carries

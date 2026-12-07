@@ -37,9 +37,11 @@ type fakeLifecycleBackend struct {
 	verify              factory.LifecycleDeployOutput
 	deployReconcile     factory.LifecycleDeployOutput
 	rollback            factory.LifecycleRollbackOutput
+	rollbackReconcile   factory.LifecycleRollbackOutput
 	completion          factory.LifecycleRollbackCompletionOutput
 	latestDeployment    factory.DeploymentOperationRecord
 	hasLatestDeployment bool
+	prepareOperator     bool
 }
 
 func (f *fakeLifecycleBackend) Load(string) (factory.Change, error) {
@@ -113,8 +115,9 @@ func (f *fakeLifecycleBackend) RecordVerifiedMerge(_ context.Context, changeID, 
 	return factory.LifecycleMerged, nil
 }
 
-func (f *fakeLifecycleBackend) PrepareDeployment(context.Context, string) (factory.LifecycleDeployPrepareOutput, error) {
+func (f *fakeLifecycleBackend) PrepareDeployment(_ context.Context, _ string, operator bool) (factory.LifecycleDeployPrepareOutput, error) {
 	f.calls = append(f.calls, "prepare-deploy")
+	f.prepareOperator = operator
 	return f.prepare, nil
 }
 
@@ -131,6 +134,11 @@ func (f *fakeLifecycleBackend) VerifyDeployment(context.Context, string, string)
 func (f *fakeLifecycleBackend) ReconcileDeployment(context.Context, string, string) (factory.LifecycleDeployOutput, error) {
 	f.calls = append(f.calls, "reconcile-deploy")
 	return f.deployReconcile, nil
+}
+
+func (f *fakeLifecycleBackend) ReconcileRollback(context.Context, string, string) (factory.LifecycleRollbackOutput, error) {
+	f.calls = append(f.calls, "reconcile-rollback")
+	return f.rollbackReconcile, nil
 }
 
 func (f *fakeLifecycleBackend) RecordVerifiedDeployment(_ context.Context, changeID, operationID string) (factory.ChangeState, error) {
@@ -286,9 +294,15 @@ func TestLifecycleReopenIsAuditedAndAttributed(t *testing.T) {
 		t.Fatalf("result entry = %+v", result)
 	}
 	for _, entry := range backend.audits {
-		if entry.ActorID != "alice@example.com" || entry.Actor != "alice@example.com" ||
+		// The CLI actor is local OS attribution, not a provider-verified
+		// identity: it stays in Actor and is labelled unverified. ActorID, the
+		// field a verified identity occupies, must stay empty.
+		if entry.Actor != "alice@example.com" || entry.ActorID != "" || entry.Verified ||
 			entry.ActorSource != "cli" || entry.Channel != "cli" {
 			t.Fatalf("audit attribution = %+v", entry)
+		}
+		if entry.Detail["attribution"] != "local-os" || entry.Detail["actor_verified"] != false {
+			t.Fatalf("audit attribution label = %+v", entry.Detail)
 		}
 	}
 	history := backend.change.Lifecycle.History
@@ -351,6 +365,37 @@ func TestLifecycleReconcileDeployRecordsTheReconciledOutcome(t *testing.T) {
 	}
 	if backend.audits[0].Action != factory.AuditReconcile {
 		t.Fatalf("audit = %+v", backend.audits)
+	}
+}
+
+// TestLifecycleReconcileRollbackUsesTheRollbackOperation proves the CLI accepts
+// --kind rollback for an ambiguous rollback and reconciles the rollback
+// operation id, never the failed deploy operation.
+func TestLifecycleReconcileRollbackUsesTheRollbackOperation(t *testing.T) {
+	backend := &fakeLifecycleBackend{
+		change: lifecycleFakeChange(factory.LifecycleReconciling),
+		rollbackReconcile: factory.LifecycleRollbackOutput{
+			Outcome: factory.RollbackOutcomeRolledBack, OperationID: "rollback-0123456789abcdef",
+		},
+		completion: factory.LifecycleRollbackCompletionOutput{Completed: true, State: factory.LifecycleRolledBack},
+	}
+	out, err := executeLifecycle(t, backend, lifecycleTestConfig(t),
+		"reconcile", "change-test", "--kind", "rollback", "--operation", "rollback-0123456789abcdef", "--confirm")
+	if err != nil {
+		t.Fatalf("reconcile rollback: %v", err)
+	}
+	if containsOrdered(backend.calls, []string{"reconcile-deploy"}) {
+		t.Fatalf("--kind rollback reconciled the deploy operation: %v", backend.calls)
+	}
+	if !containsOrdered(backend.calls, []string{"load", "reconcile-rollback", "complete-rollback"}) {
+		t.Fatalf("calls = %v, want the rollback operation reconciled", backend.calls)
+	}
+	if len(backend.audits) == 0 || backend.audits[0].Detail["kind"] != "rollback" ||
+		backend.audits[0].Detail["operation_id"] != "rollback-0123456789abcdef" {
+		t.Fatalf("reconcile audit = %+v", backend.audits)
+	}
+	if !strings.Contains(out, "rollback") {
+		t.Fatalf("reconcile output does not name the rollback: %q", out)
 	}
 }
 
@@ -497,7 +542,8 @@ func TestConsoleRenderedLifecycleCommandParsesAndRuns(t *testing.T) {
 	if backend.change.Lifecycle.State != factory.LifecycleReady {
 		t.Fatalf("command did not reopen the change: %s", backend.change.Lifecycle.State)
 	}
-	if len(backend.audits) == 0 || backend.audits[0].ActorID != "console-reader" {
+	if len(backend.audits) == 0 || backend.audits[0].Actor != "console-reader" ||
+		backend.audits[0].ActorID != "" || backend.audits[0].Verified {
 		t.Fatalf("command was not attributed to the running actor: %+v", backend.audits)
 	}
 }
@@ -670,6 +716,73 @@ func TestLifecycleRollbackRecordsVerifiedCompletion(t *testing.T) {
 	}
 	if backend.audits[0].Action != factory.AuditRollback {
 		t.Fatalf("audit = %+v", backend.audits)
+	}
+}
+
+// TestLifecycleForceRollbackRefusesTerminalStates proves force-rollback states
+// its supported active deploy states and refuses a DEPLOYED or ROLLBACK_FAILED
+// change without dispatching anything.
+func TestLifecycleForceRollbackRefusesTerminalStates(t *testing.T) {
+	for _, state := range []factory.ChangeState{factory.LifecycleDeployed, factory.LifecycleRollbackFailed} {
+		state := state
+		t.Run(string(state), func(t *testing.T) {
+			backend := &fakeLifecycleBackend{
+				change:              lifecycleFakeChange(state),
+				hasLatestDeployment: true,
+				latestDeployment: factory.DeploymentOperationRecord{
+					OperationID: "deploy-0123456789abcdef", State: factory.DeployOperationVerified,
+				},
+			}
+			_, err := executeLifecycle(t, backend, lifecycleTestConfig(t),
+				"force-rollback", "change-test", "--reason", "undo the deployment", "--confirm")
+			if err == nil {
+				t.Fatal("force-rollback accepted a terminal change")
+			}
+			for _, want := range []string{"DEPLOYING", "POST_DEPLOY_VERIFY", "RECONCILING"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error %q does not state the supported state %q", err, want)
+				}
+			}
+			for _, call := range backend.calls {
+				if call == "rollback" {
+					t.Fatalf("a terminal change reached the rollback activity: %v", backend.calls)
+				}
+			}
+		})
+	}
+}
+
+// TestLifecycleOperatorCommandsSuggestSupportedActions proves the describe
+// suggestions match what the CLI actually accepts: an ambiguous change offers a
+// rollback reconcile, and a terminal ROLLBACK_FAILED change is never offered a
+// force-rollback the command would refuse.
+func TestLifecycleOperatorCommandsSuggestSupportedActions(t *testing.T) {
+	rollbackFailed := lifecycleOperatorCommands(lifecycleFakeChange(factory.LifecycleRollbackFailed))
+	for _, command := range rollbackFailed {
+		if strings.Contains(command, "force-rollback") {
+			t.Fatalf("describe suggests a force-rollback that the CLI refuses: %v", rollbackFailed)
+		}
+	}
+	reopened := false
+	for _, command := range rollbackFailed {
+		if strings.HasPrefix(command, "factory lifecycle reopen ") {
+			reopened = true
+		}
+	}
+	if !reopened {
+		t.Fatalf("describe does not suggest the supported reopen action: %v", rollbackFailed)
+	}
+
+	reconciling := lifecycleOperatorCommands(lifecycleFakeChange(factory.LifecycleReconciling))
+	found := false
+	for _, command := range reconciling {
+		if strings.HasPrefix(command, "factory lifecycle reconcile ") &&
+			strings.Contains(command, "--kind <merge|deploy|rollback>") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("describe does not suggest the supported rollback reconcile: %v", reconciling)
 	}
 }
 

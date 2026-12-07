@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"go.temporal.io/sdk/workflow"
 
 	"github.com/mitkox/esf/internal/deploy"
 	"github.com/mitkox/esf/internal/forge"
@@ -31,6 +34,9 @@ const (
 	// testDeployAltSHA is a revision the target reports when another deployment
 	// superseded the change.
 	testDeployAltSHA = "dddddddddddddddddddddddddddddddddddddddd"
+	// testHelmImageDigest is a syntactically qualified image digest for chart
+	// rendering. The chart rejects an unqualified digest.
+	testHelmImageDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 // ── Provider-boundary fake ─────────────────────────────────────────────────
@@ -383,11 +389,23 @@ func newDeployFixture(t *testing.T, changeID, runID string) (*deployFixture, *fa
 	return newDeployFixtureWith(t, changeID, runID, deploy.RollbackSafe, nil)
 }
 
+// newDeployFixtureWithoutAutoDeploy builds the same fixture but leaves the
+// policy's auto_deploy list empty, so the automatic post-merge deploy phase must
+// stop at MERGED until an audited operator deploy action runs.
+func newDeployFixtureWithoutAutoDeploy(t *testing.T, changeID, runID string) (*deployFixture, *fakeDeployer) {
+	t.Helper()
+	base, _ := newMergeForgeFixture(t, changeID, runID)
+	fixture, fake := attachDeploySurface(t, base, deploy.RollbackSafe, nil)
+	setDeployTarget(t, fixture)
+	return fixture, fake
+}
+
 func newDeployFixtureWith(t *testing.T, changeID, runID string, rollbackClass deploy.RollbackClass, mutate func(*LifecycleDeployTarget)) (*deployFixture, *fakeDeployer) {
 	t.Helper()
 	base, _ := newMergeForgeFixture(t, changeID, runID)
 	fixture, fake := attachDeploySurface(t, base, rollbackClass, mutate)
 	setDeployTarget(t, fixture)
+	fixture.allowAutoDeploy(t)
 	return fixture, fake
 }
 
@@ -406,7 +424,24 @@ func newMergedDeployFixtureWith(t *testing.T, changeID, runID string, rollbackCl
 	fixture, fake := attachDeploySurface(t, base, rollbackClass, mutate)
 	fixture.driveToMerged(t)
 	setDeployTarget(t, fixture)
+	fixture.allowAutoDeploy(t)
 	return fixture, fake
+}
+
+// allowAutoDeploy models an operator policy that permits the change's enforced
+// risk tier to deploy without a separate operator deploy action. The shipped
+// example policy keeps auto_deploy empty; a test that exercises the automatic
+// deploy path opts in explicitly, and TestDeployAutoDeployTierGate proves the
+// empty-list behavior.
+func (f *deployFixture) allowAutoDeploy(t *testing.T) {
+	t.Helper()
+	f.writeTriage(t, func(triage *RiskTriageRecord) {
+		tier := enforcedRiskTier(*triage)
+		triage.Policy.AutoDeploy = []string{string(tier)}
+		// Configuration validation requires a listed tier to be at or below the
+		// policy ceiling; model that contract rather than an invalid policy.
+		triage.Policy.Ceiling = string(tier)
+	})
 }
 
 func (f *deployFixture) driveToMerged(t *testing.T) {
@@ -492,6 +527,71 @@ func (f *deployFixture) classification(t *testing.T) DeploymentClassificationRec
 }
 
 // ── Configuration ───────────────────────────────────────────────────────────
+
+// renderHelmChart renders the shipped chart with the given --set overrides. It
+// skips when helm is unavailable; the demo self-check runs the same renders in
+// the packaged environment.
+func renderHelmChart(t *testing.T, sets ...string) string {
+	t.Helper()
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm is not installed; the chart render check runs in the demo self-check")
+	}
+	args := []string{
+		"template", "esf", filepath.Join("..", "..", "deploy", "helm", "esf"),
+		"--set", "factory.configSecret=cfg",
+		"--set", "factory.image.digest=" + testHelmImageDigest,
+	}
+	for _, set := range sets {
+		args = append(args, "--set", set)
+	}
+	output, err := exec.Command(helm, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template %v: %v\n%s", sets, err, output)
+	}
+	return string(output)
+}
+
+// TestHelmChartCredentialVolumeCombinations pins the credential-volume guard:
+// the lifecycle credentials init container and its volumes are rendered only
+// when lifecycle.credentialSecret is set. A private-credential-only deployment
+// must not render a lifecycle init container that would crash mounting volumes
+// the chart did not create.
+func TestHelmChartCredentialVolumeCombinations(t *testing.T) {
+	t.Parallel()
+
+	defaultRender := renderHelmChart(t)
+	if strings.Contains(defaultRender, "initContainers:") || strings.Contains(defaultRender, "lifecycle-credentials") {
+		t.Fatalf("a default render has credential init containers: %s", defaultRender)
+	}
+
+	privateRender := renderHelmChart(t, "factory.credentialSecret=private-credentials")
+	if !strings.Contains(privateRender, "name: private-credentials") {
+		t.Fatalf("a private-credential render has no private init container: %s", privateRender)
+	}
+	if !strings.Contains(privateRender, "name: credentials\n") {
+		t.Fatalf("a private-credential render has no private credential volume: %s", privateRender)
+	}
+	if strings.Contains(privateRender, "lifecycle-credentials") {
+		t.Fatalf("a private-credential-only render emitted the lifecycle init container or volumes: %s", privateRender)
+	}
+
+	lifecycleRender := renderHelmChart(t, "factory.lifecycle.enabled=true",
+		"factory.lifecycle.credentialSecret=lifecycle-credentials")
+	for _, want := range []string{
+		"name: lifecycle-credentials",
+		"name: lifecycle-credentials-source",
+		"mountPath: /etc/esf/lifecycle-credentials",
+		"secretName: \"lifecycle-credentials\"",
+	} {
+		if !strings.Contains(lifecycleRender, want) {
+			t.Fatalf("a lifecycle render is missing %q: %s", want, lifecycleRender)
+		}
+	}
+	if strings.Contains(lifecycleRender, "name: private-credentials") {
+		t.Fatalf("a lifecycle-only render emitted the private credential init container: %s", lifecycleRender)
+	}
+}
 
 func TestDeployConfigurationIsDisabledByDefault(t *testing.T) {
 	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
@@ -917,7 +1017,12 @@ func TestDeployObservationMismatchDoesNotComplete(t *testing.T) {
 				if err != nil {
 					return observation, err
 				}
-				tc.mutate(&observation)
+				// The pre-dispatch current-state read must see the recorded prior
+				// baseline; this test is about the post-dispatch observation of
+				// the operation itself.
+				if query.OperationID != "" {
+					tc.mutate(&observation)
+				}
 				return observation, nil
 			})
 			result, err := fixture.deployWorkflow(t)
@@ -984,6 +1089,88 @@ func TestDeployUnconfiguredLifecycleStopsAtMerged(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(fixture.root, ChangeDirName, "deploy")); !os.IsNotExist(err) {
 		t.Fatalf("a deploy-disabled lifecycle wrote deploy state: %v", err)
+	}
+}
+
+// TestDeployAutoDeployTierGateStopsAtMerged proves the deploy phase enforces the
+// policy's auto_deploy list: a tier the policy does not list stops at MERGED and
+// only the audited operator deploy action can dispatch it.
+func TestDeployAutoDeployTierGateStopsAtMerged(t *testing.T) {
+	fixture, fake := newDeployFixtureWithoutAutoDeploy(t, "change-deploy-autogate", "run-deploy-autogate")
+	result, err := fixture.deployWorkflow(t)
+	if err != nil {
+		t.Fatalf("lifecycle workflow: %v", err)
+	}
+	if result.State != LifecycleMerged {
+		t.Fatalf("state = %q, want MERGED while the tier is not in auto_deploy (detail: %s)", result.State, result.Detail)
+	}
+	if !strings.Contains(result.Detail, "auto_deploy") || !strings.Contains(result.Detail, "factory lifecycle deploy") {
+		t.Fatalf("detail %q does not state the auto-deploy refusal and the operator path", result.Detail)
+	}
+	if calls, _, _, effects := fake.counts(); calls != 0 || effects != 0 {
+		t.Fatalf("a refused auto-deploy dispatched %d deploys with %d effects", calls, effects)
+	}
+	if state := fixture.state(t); state != LifecycleMerged {
+		t.Fatalf("durable state = %q, want MERGED", state)
+	}
+	audit, err := ReadChangeAudit(fixture.root, fixture.changeID)
+	if err != nil {
+		t.Fatalf("ReadChangeAudit: %v", err)
+	}
+	audited := false
+	for _, entry := range audit {
+		if entry.Action == AuditDeploy && entry.Outcome == "AUTO_DEPLOY_REFUSED" {
+			audited = true
+		}
+	}
+	if !audited {
+		t.Fatalf("the auto-deploy refusal was not recorded on the change audit: %+v", audit)
+	}
+
+	// The same preparation without the operator marker repeats the refusal: the
+	// gate cannot be bypassed by calling the automatic path again.
+	refused, err := fixture.acts.PrepareDeployment(context.Background(), LifecycleDeployPrepareInput{ChangeID: fixture.changeID})
+	if err != nil {
+		t.Fatalf("PrepareDeployment: %v", err)
+	}
+	if refused.Outcome != DeployOutcomeAutoDeployRequired {
+		t.Fatalf("automatic prepare outcome = %q, want %q", refused.Outcome, DeployOutcomeAutoDeployRequired)
+	}
+
+	// The audited operator deploy action is the required path and it works.
+	prepared, err := fixture.acts.PrepareDeployment(context.Background(), LifecycleDeployPrepareInput{
+		ChangeID: fixture.changeID, Operator: true,
+	})
+	if err != nil {
+		t.Fatalf("operator PrepareDeployment: %v", err)
+	}
+	if prepared.Outcome != DeployOutcomeDeploy {
+		t.Fatalf("operator prepare outcome = %q, want deploy (detail: %s)", prepared.Outcome, prepared.Reason)
+	}
+	fixture.advanceToDeploying(t)
+	dispatched, err := fixture.acts.DeployMergedChange(context.Background(), LifecycleDeployInput{
+		ChangeID:        fixture.changeID,
+		OperationID:     prepared.OperationID,
+		PriorRevision:   prepared.PriorRevision,
+		PriorGeneration: prepared.PriorGeneration,
+	})
+	if err != nil {
+		t.Fatalf("operator DeployMergedChange: %v", err)
+	}
+	if dispatched.Outcome != DeployOutcomeDeployed {
+		t.Fatalf("operator dispatch = %q (detail: %s)", dispatched.Outcome, dispatched.Reason)
+	}
+	completed, err := fixture.acts.RecordVerifiedDeployment(context.Background(), LifecycleDeployCompletionInput{
+		ChangeID: fixture.changeID, OperationID: prepared.OperationID,
+	})
+	if err != nil {
+		t.Fatalf("RecordVerifiedDeployment: %v", err)
+	}
+	if completed.State != LifecycleDeployed {
+		t.Fatalf("state after the operator deploy = %q, want DEPLOYED", completed.State)
+	}
+	if _, _, _, effects := fake.counts(); effects != 1 {
+		t.Fatalf("operator deploy effects = %d, want exactly one", effects)
 	}
 }
 
@@ -1378,6 +1565,380 @@ func TestDeployConcurrentDuplicatesToOneTargetSerialize(t *testing.T) {
 	records := fixture.deployReceipts(t)
 	if len(records) != 1 {
 		t.Fatalf("deploy receipts = %+v, want one", records)
+	}
+}
+
+// saveVerifiedDeploymentForAnotherChange writes a verified deployment receipt
+// for a different change to the same target and store, as a concurrent deploy
+// would. It lets a test model a second change that completed between the
+// prepare activity and the locked dispatch.
+func saveVerifiedDeploymentForAnotherChange(t *testing.T, fixture *deployFixture, changeID, revision string, generation int64) {
+	t.Helper()
+	now := time.Now().UTC()
+	digest := func(seed string) string { return "sha256:" + strings.Repeat(seed, 64) }
+	request := deploy.DeployRequest{
+		Target: deploy.Target{
+			Name: "staging", Environment: "staging",
+			CompletionClass: deploy.CompletionDeployedAndVerified,
+			RollbackClass:   deploy.RollbackSafe,
+		},
+		Revision:       revision,
+		ArtifactDigest: digest("a"),
+		EvidenceDigest: digest("b"),
+		PolicyDigest:   digest("c"),
+		OperationID:    deploy.DeployOperationID("staging", revision),
+		Prior:          deploy.DeploymentBaseline{Revision: testDeployPriorSHA, Generation: 4},
+		RollbackClass:  deploy.RollbackSafe,
+		RequestedAt:    now,
+	}
+	receipt := deploymentReceiptForRequest(request, now)
+	receipt.Status = deploy.StatusDeployed
+	receipt.Completion = deploy.CompletionDeployedAndVerified
+	receipt.ObservedRevision = revision
+	receipt.ObservedGeneration = generation
+	receipt.ObservedHealth = deploy.HealthHealthy
+	receipt.DispatchedAt = now
+	receipt.ObservedAt = now
+	receipt.FinishedAt = now
+	record := DeploymentOperationRecord{
+		ChangeID:        changeID,
+		Stage:           DeployStage,
+		OperationID:     request.OperationID,
+		State:           DeployOperationVerified,
+		Provider:        deploy.ProviderHTTP,
+		Target:          request.Target,
+		Environment:     "staging",
+		Revision:        revision,
+		ArtifactDigest:  request.ArtifactDigest,
+		EvidenceDigest:  request.EvidenceDigest,
+		PolicyDigest:    request.PolicyDigest,
+		PriorRevision:   request.Prior.Revision,
+		PriorGeneration: request.Prior.Generation,
+		RollbackClass:   request.RollbackClass,
+		Receipt:         &receipt,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if err := fixture.store.SaveDeployment(record); err != nil {
+		t.Fatalf("save the other change's verified deployment: %v", err)
+	}
+}
+
+// TestDeployLockedBaselineRefreshRefusesASupersededOperation proves the
+// per-target lock re-reads the prior baseline: a second change that completes
+// between prepare and dispatch supersedes the prepared operation, which must
+// not overwrite it. The prepared baseline is passed explicitly, so the guard
+// cannot be satisfied by a stale in-activity read.
+func TestDeployLockedBaselineRefreshRefusesASupersededOperation(t *testing.T) {
+	fixture, fake := newMergedDeployFixture(t, "change-deploy-superseded", "run-deploy-superseded")
+	prepared := fixture.preparedDispatch(t)
+	if prepared.PriorRevision != testDeployPriorSHA || prepared.PriorGeneration != 4 {
+		t.Fatalf("prepared baseline = %q/%d", prepared.PriorRevision, prepared.PriorGeneration)
+	}
+	// Another change completes on the same target after this operation was
+	// prepared but before it acquires the lock.
+	saveVerifiedDeploymentForAnotherChange(t, fixture, "change-deploy-other", testDeployAltSHA, 9)
+	// A fresh preparation observes the refreshed baseline under the same
+	// target; only the already-prepared operation is stale.
+	refreshed, err := fixture.acts.PrepareDeployment(context.Background(), LifecycleDeployPrepareInput{
+		ChangeID: fixture.changeID, Operator: true,
+	})
+	if err != nil {
+		t.Fatalf("refreshed PrepareDeployment: %v", err)
+	}
+	if refreshed.PriorRevision != testDeployAltSHA || refreshed.PriorGeneration != 9 {
+		t.Fatalf("refreshed baseline = %q/%d, want the other change's %q/9",
+			refreshed.PriorRevision, refreshed.PriorGeneration, testDeployAltSHA)
+	}
+	fixture.advanceToDeploying(t)
+
+	dispatched, err := fixture.acts.DeployMergedChange(context.Background(), LifecycleDeployInput{
+		ChangeID:        fixture.changeID,
+		OperationID:     prepared.OperationID,
+		PriorRevision:   prepared.PriorRevision,
+		PriorGeneration: prepared.PriorGeneration,
+	})
+	if err != nil {
+		t.Fatalf("DeployMergedChange: %v", err)
+	}
+	if dispatched.Outcome != DeployOutcomeSuperseded {
+		t.Fatalf("outcome = %q, want superseded (detail: %s)", dispatched.Outcome, dispatched.Reason)
+	}
+	if dispatched.FailureClass != DeployBlockSuperseded {
+		t.Fatalf("failure class = %q, want %q", dispatched.FailureClass, DeployBlockSuperseded)
+	}
+	if calls, _, _, effects := fake.counts(); calls != 0 || effects != 0 {
+		t.Fatalf("a superseded operation dispatched %d deploys with %d effects", calls, effects)
+	}
+	if records := fixture.deployReceipts(t); len(records) != 0 {
+		t.Fatalf("a superseded operation wrote a receipt: %+v", records)
+	}
+}
+
+// TestDeployRefusesAnEmptyCurrentStateObservation proves an empty current-state
+// read fails closed: the factory cannot rule out supersession, so it does not
+// dispatch and records the bounded refusal instead of treating absence as "no
+// newer deployment".
+func TestDeployRefusesAnEmptyCurrentStateObservation(t *testing.T) {
+	fixture, fake := newMergedDeployFixture(t, "change-deploy-empty-state", "run-deploy-empty-state")
+	fake.setStatusFn(func(query deploy.StatusQuery, fake *fakeDeployer) (deploy.Observation, error) {
+		if query.OperationID == "" {
+			return deploy.Observation{}, nil
+		}
+		return fake.defaultStatus(query)
+	})
+	prepared := fixture.preparedDispatch(t)
+	fixture.advanceToDeploying(t)
+	dispatched, err := fixture.acts.DeployMergedChange(context.Background(), LifecycleDeployInput{
+		ChangeID:        fixture.changeID,
+		OperationID:     prepared.OperationID,
+		PriorRevision:   prepared.PriorRevision,
+		PriorGeneration: prepared.PriorGeneration,
+	})
+	if err != nil {
+		t.Fatalf("DeployMergedChange: %v", err)
+	}
+	if dispatched.Outcome != DeployOutcomeRefused {
+		t.Fatalf("outcome = %q, want refused (detail: %s)", dispatched.Outcome, dispatched.Reason)
+	}
+	if dispatched.FailureClass != DeployBlockTargetUnavailable {
+		t.Fatalf("failure class = %q, want %q", dispatched.FailureClass, DeployBlockTargetUnavailable)
+	}
+	if calls, _, _, effects := fake.counts(); calls != 0 || effects != 0 {
+		t.Fatalf("an empty current-state observation dispatched %d deploys with %d effects", calls, effects)
+	}
+}
+
+// ── Cancellation during an in-flight rollback (H2) ──────────────────────────
+
+// rollbackCancellationWorkflowInput drives finishRollbackPhaseCancelled from a
+// test workflow, so the cancellation mapping itself is exercised against the
+// real durable stores and activities.
+type rollbackCancellationWorkflowInput struct {
+	Workflow          LifecycleWorkflowInput       `json:"workflow"`
+	Prepared          LifecycleDeployPrepareOutput `json:"prepared"`
+	FailedOperationID string                       `json:"failed_operation_id"`
+	Reason            string                       `json:"reason"`
+}
+
+func rollbackCancellationTestWorkflow(ctx workflow.Context, in rollbackCancellationWorkflowInput) (LifecycleResult, error) {
+	acts := &ChangeLifecycleActivities{}
+	result := LifecycleResult{ChangeID: in.Workflow.ChangeID, RunID: in.Workflow.RunID}
+	return finishRollbackPhaseCancelled(ctx, acts, in.Workflow, result, in.Prepared, in.FailedOperationID, in.Reason)
+}
+
+// runRollbackCancellation executes the cancellation seam against the fixture.
+func (f *deployFixture) runRollbackCancellation(t *testing.T, prepared LifecycleDeployPrepareOutput, failedOperationID string) LifecycleResult {
+	t.Helper()
+	env := f.newWorkflowEnv()
+	env.RegisterWorkflow(rollbackCancellationTestWorkflow)
+	env.ExecuteWorkflow(rollbackCancellationTestWorkflow, rollbackCancellationWorkflowInput{
+		Workflow:          f.input(),
+		Prepared:          prepared,
+		FailedOperationID: failedOperationID,
+		Reason:            "cancelled while rolling the deployment back",
+	})
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("rollback cancellation workflow did not complete")
+	}
+	var result LifecycleResult
+	if err := env.GetWorkflowResult(&result); err != nil {
+		t.Fatalf("rollback cancellation workflow: %v", err)
+	}
+	return result
+}
+
+// stageInFlightRollback drives one failed deploy and then writes the durable
+// rollback receipt an in-flight RollbackDeployment writes before a cancellation
+// interrupts it. The fake target reports the requested rollback operation
+// state, so the test controls whether the external effect was verified.
+func (f *deployFixture) stageInFlightRollback(t *testing.T, targetState deploy.OperationState) (failedOperationID, rollbackOperationID string) {
+	t.Helper()
+	prepared := f.preparedDispatch(t)
+	f.advanceToDeploying(t)
+	f.fake.setDeployFn(func(request deploy.DeployRequest, _ *fakeDeployer) (deploy.DeploymentReceipt, error) {
+		return failedDeploymentReceiptFor(request, deploy.FailureTargetError), deploy.ErrDeploymentFailed
+	})
+	dispatched, err := f.acts.DeployMergedChange(context.Background(), LifecycleDeployInput{
+		ChangeID:        f.changeID,
+		OperationID:     prepared.OperationID,
+		PriorRevision:   prepared.PriorRevision,
+		PriorGeneration: prepared.PriorGeneration,
+	})
+	if err != nil {
+		t.Fatalf("failed deploy: %v", err)
+	}
+	if dispatched.Outcome != DeployOutcomeFailed {
+		t.Fatalf("failed deploy outcome = %q (detail: %s)", dispatched.Outcome, dispatched.Reason)
+	}
+	failed, err := f.store.ReadDeployment(f.changeID, prepared.OperationID)
+	if err != nil {
+		t.Fatalf("read the failed deploy receipt: %v", err)
+	}
+	now := time.Now().UTC()
+	rollbackID := deploy.RollbackOperationID(failed.OperationID)
+	f.fake.mu.Lock()
+	f.fake.operations[rollbackID] = deploy.Observation{
+		OperationID: rollbackID,
+		State:       targetState,
+		Revision:    failed.PriorRevision,
+		Generation:  failed.PriorGeneration + 1,
+		Health:      deploy.HealthHealthy,
+		ObservedAt:  now,
+	}
+	f.fake.mu.Unlock()
+	record := RollbackOperationRecord{
+		ChangeID:          f.changeID,
+		Stage:             DeployStage,
+		OperationID:       rollbackID,
+		State:             RollbackOperationPrepared,
+		Attempts:          1,
+		FailedOperationID: failed.OperationID,
+		Repository:        failed.Repository,
+		Target:            failed.Target,
+		Environment:       failed.Environment,
+		FailedRevision:    failed.Revision,
+		FailedGeneration:  failed.PriorGeneration,
+		Revision:          failed.PriorRevision,
+		ArtifactDigest:    failed.ArtifactDigest,
+		EvidenceDigest:    failed.EvidenceDigest,
+		PolicyDigest:      failed.PolicyDigest,
+		PriorRevision:     failed.PriorRevision,
+		PriorGeneration:   failed.PriorGeneration,
+		RollbackClass:     failed.RollbackClass,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+		DispatchedAt:      timePointer(now),
+	}
+	if err := f.store.SaveRollback(record); err != nil {
+		t.Fatalf("save the in-flight rollback receipt: %v", err)
+	}
+	return failed.OperationID, rollbackID
+}
+
+// TestRollbackCancellationReconcilesAVerifiedRollback proves a cancellation
+// during an in-flight rollback reconciles the rollback by its own operation id.
+// The verified rollback is never stranded in BLOCKED: it waits in rework for
+// the linked revert, and the operator's linked completion records ROLLED_BACK.
+func TestRollbackCancellationReconcilesAVerifiedRollback(t *testing.T) {
+	fixture, _ := newMergedDeployFixture(t, "change-deploy-cancel-ok", "run-deploy-cancel-ok")
+	failedOperationID, rollbackID := fixture.stageInFlightRollback(t, deploy.OperationRolledBack)
+	result := fixture.runRollbackCancellation(t, LifecycleDeployPrepareOutput{
+		ChangeID: fixture.changeID, State: LifecycleDeploying,
+	}, failedOperationID)
+	if result.State != LifecycleReconciling {
+		t.Fatalf("state after the cancellation = %q, want RECONCILING (detail: %s)", result.State, result.Detail)
+	}
+	if !strings.Contains(result.Detail, "linked revert") && !strings.Contains(result.Detail, "deploy block") {
+		t.Fatalf("detail %q does not name the linked completion requirement", result.Detail)
+	}
+	records := fixture.rollbackRecords(t)
+	if len(records) != 1 || records[0].OperationID != rollbackID || records[0].State != RollbackOperationVerified {
+		t.Fatalf("rollback records = %+v, want the in-flight rollback verified by its own id", records)
+	}
+	if state := fixture.state(t); state != LifecycleReconciling {
+		t.Fatalf("durable state = %q, want RECONCILING", state)
+	}
+
+	// The linked revert is an operator attestation; recording it completes the
+	// change as ROLLED_BACK.
+	const revertRevision = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	completed, err := fixture.acts.RecordDeploymentRevert(context.Background(), LifecycleDeploymentRevertInput{
+		ChangeID:       fixture.changeID,
+		RevertRevision: revertRevision,
+		Actor:          "operator@example.org",
+		Reason:         "reverted the merged change on the base branch",
+	})
+	if err != nil {
+		t.Fatalf("RecordDeploymentRevert: %v", err)
+	}
+	if !completed.Completed || completed.State != LifecycleRolledBack {
+		t.Fatalf("linked revert completion = %+v, want ROLLED_BACK", completed)
+	}
+	revert, err := fixture.store.LoadRevert(fixture.changeID)
+	if err != nil {
+		t.Fatalf("LoadRevert: %v", err)
+	}
+	if revert.Attestation != DeploymentRevertAttestationOperator {
+		t.Fatalf("revert attestation = %q, want %q", revert.Attestation, DeploymentRevertAttestationOperator)
+	}
+	audit, err := ReadChangeAudit(fixture.root, fixture.changeID)
+	if err != nil {
+		t.Fatalf("ReadChangeAudit: %v", err)
+	}
+	attested := false
+	for _, entry := range audit {
+		if entry.Action == AuditRollback && entry.Outcome == "COMPLETED" &&
+			entry.Detail["linked_completion_attestation"] == DeploymentRevertAttestationOperator {
+			attested = true
+		}
+	}
+	if !attested {
+		t.Fatalf("the completed rollback audit does not label the linked completion as operator-attested: %+v", audit)
+	}
+}
+
+// TestRollbackCancellationRecordsAFailedRollbackIncident proves a cancellation
+// during a rollback that failed records the ROLLBACK_FAILED incident with its
+// alert, not BLOCKED and not success.
+func TestRollbackCancellationRecordsAFailedRollbackIncident(t *testing.T) {
+	fixture, _ := newMergedDeployFixture(t, "change-deploy-cancel-fail", "run-deploy-cancel-fail")
+	failedOperationID, _ := fixture.stageInFlightRollback(t, deploy.OperationFailed)
+	result := fixture.runRollbackCancellation(t, LifecycleDeployPrepareOutput{
+		ChangeID: fixture.changeID, State: LifecycleDeploying,
+	}, failedOperationID)
+	if result.State != LifecycleRollbackFailed {
+		t.Fatalf("state after the cancellation = %q, want ROLLBACK_FAILED (detail: %s)", result.State, result.Detail)
+	}
+	if state := fixture.state(t); state != LifecycleRollbackFailed {
+		t.Fatalf("durable state = %q, want ROLLBACK_FAILED", state)
+	}
+	audit, err := ReadChangeAudit(fixture.root, fixture.changeID)
+	if err != nil {
+		t.Fatalf("ReadChangeAudit: %v", err)
+	}
+	alerted := false
+	for _, entry := range audit {
+		if entry.Action == AuditRollback && entry.Outcome == "FAILED" {
+			alerted = true
+		}
+	}
+	if !alerted {
+		t.Fatalf("a cancelled failed rollback wrote no alert: %+v", audit)
+	}
+}
+
+// TestRollbackCancellationWithoutARollbackRecordFallsBackToBlocked proves a
+// cancellation before the rollback receipt was written does not claim a
+// rollback: it reconciles the failed deploy operation and records the bounded
+// BLOCKED outcome.
+func TestRollbackCancellationWithoutARollbackRecordFallsBackToBlocked(t *testing.T) {
+	fixture, _ := newMergedDeployFixture(t, "change-deploy-cancel-absent", "run-deploy-cancel-absent")
+	prepared := fixture.preparedDispatch(t)
+	fixture.advanceToDeploying(t)
+	fixture.fake.setDeployFn(func(request deploy.DeployRequest, _ *fakeDeployer) (deploy.DeploymentReceipt, error) {
+		return failedDeploymentReceiptFor(request, deploy.FailureTargetError), deploy.ErrDeploymentFailed
+	})
+	dispatched, err := fixture.acts.DeployMergedChange(context.Background(), LifecycleDeployInput{
+		ChangeID:        fixture.changeID,
+		OperationID:     prepared.OperationID,
+		PriorRevision:   prepared.PriorRevision,
+		PriorGeneration: prepared.PriorGeneration,
+	})
+	if err != nil {
+		t.Fatalf("failed deploy: %v", err)
+	}
+	if dispatched.Outcome != DeployOutcomeFailed {
+		t.Fatalf("failed deploy outcome = %q", dispatched.Outcome)
+	}
+	result := fixture.runRollbackCancellation(t, LifecycleDeployPrepareOutput{
+		ChangeID: fixture.changeID, State: LifecycleDeploying,
+	}, prepared.OperationID)
+	if result.State != LifecycleBlocked {
+		t.Fatalf("state after the cancellation = %q, want BLOCKED (detail: %s)", result.State, result.Detail)
+	}
+	if records := fixture.rollbackRecords(t); len(records) != 0 {
+		t.Fatalf("a cancellation without a rollback receipt wrote %+v", records)
 	}
 }
 

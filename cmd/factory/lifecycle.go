@@ -74,10 +74,11 @@ type lifecycleBackend interface {
 	ReconcileMerge(ctx context.Context, changeID, operationID string) (factory.LifecycleMergeReconcileOutput, error)
 	RecordVerifiedMerge(ctx context.Context, changeID, operationID string) (factory.ChangeState, error)
 
-	PrepareDeployment(ctx context.Context, changeID string) (factory.LifecycleDeployPrepareOutput, error)
+	PrepareDeployment(ctx context.Context, changeID string, operator bool) (factory.LifecycleDeployPrepareOutput, error)
 	Deploy(ctx context.Context, changeID, operationID string) (factory.LifecycleDeployOutput, error)
 	VerifyDeployment(ctx context.Context, changeID, operationID string) (factory.LifecycleDeployOutput, error)
 	ReconcileDeployment(ctx context.Context, changeID, operationID string) (factory.LifecycleDeployOutput, error)
+	ReconcileRollback(ctx context.Context, changeID, operationID string) (factory.LifecycleRollbackOutput, error)
 	RecordVerifiedDeployment(ctx context.Context, changeID, operationID string) (factory.ChangeState, error)
 	RecordMergedNoDeploy(ctx context.Context, changeID string) (factory.ChangeState, error)
 	Rollback(ctx context.Context, changeID, operationID, failureClass, reason string) (factory.LifecycleRollbackOutput, error)
@@ -186,8 +187,8 @@ func (b *runtimeLifecycleBackend) RecordVerifiedMerge(ctx context.Context, chang
 	return result.State, err
 }
 
-func (b *runtimeLifecycleBackend) PrepareDeployment(ctx context.Context, changeID string) (factory.LifecycleDeployPrepareOutput, error) {
-	return b.activities.PrepareDeployment(ctx, factory.LifecycleDeployPrepareInput{ChangeID: changeID})
+func (b *runtimeLifecycleBackend) PrepareDeployment(ctx context.Context, changeID string, operator bool) (factory.LifecycleDeployPrepareOutput, error) {
+	return b.activities.PrepareDeployment(ctx, factory.LifecycleDeployPrepareInput{ChangeID: changeID, Operator: operator})
 }
 
 func (b *runtimeLifecycleBackend) Deploy(ctx context.Context, changeID, operationID string) (factory.LifecycleDeployOutput, error) {
@@ -200,6 +201,10 @@ func (b *runtimeLifecycleBackend) VerifyDeployment(ctx context.Context, changeID
 
 func (b *runtimeLifecycleBackend) ReconcileDeployment(ctx context.Context, changeID, operationID string) (factory.LifecycleDeployOutput, error) {
 	return b.activities.ReconcileDeployment(ctx, factory.LifecycleDeployReconcileInput{ChangeID: changeID, OperationID: operationID})
+}
+
+func (b *runtimeLifecycleBackend) ReconcileRollback(ctx context.Context, changeID, operationID string) (factory.LifecycleRollbackOutput, error) {
+	return b.activities.ReconcileRollback(ctx, factory.LifecycleRollbackReconcileInput{ChangeID: changeID, OperationID: operationID})
 }
 
 func (b *runtimeLifecycleBackend) RecordVerifiedDeployment(ctx context.Context, changeID, operationID string) (factory.ChangeState, error) {
@@ -282,7 +287,7 @@ The lifecycle is disabled by default; these commands refuse to act while
 			return fmt.Errorf("unknown lifecycle command %q: there is no approve or reject command; use reopen, supersede, merge, deploy, retry-deploy, rollback, force-rollback, reconcile, cancel, abandon or verify-evidence", args[0])
 		},
 	}
-	command.PersistentFlags().StringVar(&lifecycleActorFlag, "actor", "", "operator identity recorded on the change audit trail (defaults to $FACTORY_ACTOR or the current OS user)")
+	command.PersistentFlags().StringVar(&lifecycleActorFlag, "actor", "", "local operating-system attribution recorded on the change audit trail (defaults to $FACTORY_ACTOR or the current OS user); this is not a provider-verified identity and is stored as unverified attribution")
 	command.AddCommand(
 		newLifecycleReopenCommand(configPath),
 		newLifecycleSupersedeCommand(configPath),
@@ -645,9 +650,14 @@ func newLifecycleRollbackCommand(configPath *string, force bool) *cobra.Command 
 		action = lifecycleAuditForceRollback
 	}
 	cmd := &cobra.Command{
-		Use:          use + " <change-id> [--operation <deploy-op>] --reason <text> --confirm",
-		Short:        short,
-		Long:         "Rollback uses the recorded deployment receipt and the target's rollback class. A forward-only migration is never restored automatically; the migration outcome is recorded and the change needs a human. Pass --revert or --deploy-block to record the linked completion after a verified rollback.",
+		Use:   use + " <change-id> [--operation <deploy-op>] --reason <text> --confirm",
+		Short: short,
+		Long: "Rollback uses the recorded deployment receipt and the target's rollback class. A forward-only migration is never restored automatically; " +
+			"the migration outcome is recorded and the change needs a human. Pass --revert or --deploy-block to record the linked completion after a " +
+			"verified rollback.\n\nBoth commands require an active deploy state: DEPLOYING, POST_DEPLOY_VERIFY or RECONCILING. A change that is already " +
+			"DEPLOYED is a completed deployment, and a change in ROLLBACK_FAILED is an incident; neither can be rolled back by this command. Restore " +
+			"the prior revision through the deploy target's own procedure and record the result as a new change, or reopen the change as a new audited " +
+			"activation.",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -698,8 +708,8 @@ func newLifecycleReconcileCommand(configPath *string) *cobra.Command {
 				return err
 			}
 			kind = strings.ToLower(strings.TrimSpace(kind))
-			if kind != "merge" && kind != "deploy" {
-				return errors.New(`--kind is required: use "merge" or "deploy"`)
+			if kind != "merge" && kind != "deploy" && kind != "rollback" {
+				return errors.New(`--kind is required: use "merge", "deploy" or "rollback"`)
 			}
 			if strings.TrimSpace(operation) == "" {
 				return errors.New("--operation is required: reconciliation is always by durable operation id")
@@ -716,7 +726,7 @@ func newLifecycleReconcileCommand(configPath *string) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&confirm, "confirm", false, "confirm the operator action")
-	cmd.Flags().StringVar(&kind, "kind", "", `operation kind: "merge" or "deploy" (required)`)
+	cmd.Flags().StringVar(&kind, "kind", "", `operation kind: "merge", "deploy" or "rollback" (required)`)
 	cmd.Flags().StringVar(&operation, "operation", "", "durable operation id to reconcile (required)")
 	return cmd
 }
@@ -726,7 +736,7 @@ func newLifecycleReconcileCommand(configPath *string) *cobra.Command {
 // runDeployPhase runs one operator-driven deploy pass. It never waits on a
 // timer: an unresolved observation remains recorded for a later retry.
 func runDeployPhase(ctx context.Context, backend lifecycleBackend, changeID, actor, operationID, failureClass, revert, deployBlock string) error {
-	prepared, err := backend.PrepareDeployment(ctx, changeID)
+	prepared, err := backend.PrepareDeployment(ctx, changeID, true)
 	if err != nil {
 		return fmt.Errorf("prepare deployment: %w", err)
 	}
@@ -855,6 +865,19 @@ func runRollback(ctx context.Context, backend lifecycleBackend, changeID, actor,
 	if !change.HasLifecycle() {
 		return fmt.Errorf("change %s has no lifecycle record", changeID)
 	}
+	if force {
+		// The rollback activity can only restore a deployment that is still an
+		// active deploy state. Say so before doing any work: a DEPLOYED change
+		// is a completed deployment and a ROLLBACK_FAILED change is already an
+		// incident, and the CLI/docs must not promise otherwise.
+		switch change.Lifecycle.State {
+		case factory.LifecycleDeploying, factory.LifecyclePostDeployVerify, factory.LifecycleReconciling:
+		default:
+			return fmt.Errorf(
+				"force-rollback requires an active deploy state (DEPLOYING, POST_DEPLOY_VERIFY or RECONCILING); change %s is %s: restore the prior revision through the deploy target's own procedure and record the result as a new change, or reopen the change as a new audited activation",
+				changeID, change.Lifecycle.State)
+		}
+	}
 	if operationID == "" {
 		record, ok, err := backend.LatestDeployment(changeID)
 		if err != nil {
@@ -932,7 +955,7 @@ func retryDeploy(ctx context.Context, backend lifecycleBackend, changeID, actor,
 	}
 	if operationID == "" {
 		if !ok {
-			prepared, err := backend.PrepareDeployment(ctx, changeID)
+			prepared, err := backend.PrepareDeployment(ctx, changeID, true)
 			if err != nil {
 				return fmt.Errorf("prepare deployment: %w", err)
 			}
@@ -1024,6 +1047,44 @@ func reconcileOperation(ctx context.Context, backend lifecycleBackend, changeID,
 			return nil
 		default:
 			return applyDeployOutput(ctx, backend, changeID, actor, output, "", "", "")
+		}
+	case "rollback":
+		output, err := backend.ReconcileRollback(ctx, changeID, operationID)
+		if err != nil {
+			return fmt.Errorf("reconcile rollback operation %s: %w", operationID, err)
+		}
+		switch output.Outcome {
+		case factory.RollbackOutcomeRolledBack:
+			completion, err := backend.CompleteRollback(ctx, changeID)
+			if err != nil {
+				return fmt.Errorf("complete rollback operation %s: %w", operationID, err)
+			}
+			if completion.Completed {
+				fmt.Fprintf(cmdOut, "rollback %s is verified and completed: state %s\n", operationID, completion.State)
+				return nil
+			}
+			fmt.Fprintf(cmdOut, "rollback %s is verified; the change stays in rework until a linked revert or deploy block is recorded (%s)\n",
+				operationID, completion.Reason)
+			return nil
+		case factory.RollbackOutcomeFailed:
+			fmt.Fprintf(cmdOut, "rollback %s failed: %s\n", operationID, firstNonEmptyText(output.Detail, output.Reason))
+			// RECONCILING has no direct ROLLBACK_FAILED edge; the failed
+			// rollback incident is recorded through the dispatch state.
+			return advanceLifecyclePath(backend, changeID, actor,
+				[]factory.ChangeState{factory.LifecycleDeploying, factory.LifecycleRollbackFailed},
+				"rollback operation "+operationID+" failed: "+firstNonEmptyText(output.Detail, output.Reason))
+		case factory.RollbackOutcomeNotSafe:
+			return advanceLifecyclePath(backend, changeID, actor, []factory.ChangeState{factory.LifecycleNeedsHuman},
+				"the migration class does not permit an automatic rollback: "+firstNonEmptyText(output.MigrationOutcome, output.Reason))
+		case factory.RollbackOutcomeRefused, factory.RollbackOutcomeSuperseded:
+			return advanceLifecyclePath(backend, changeID, actor, []factory.ChangeState{factory.LifecycleBlocked},
+				"the rollback was refused: "+output.Reason)
+		case factory.RollbackOutcomePending, factory.RollbackOutcomeUnverified, factory.RollbackOutcomeAmbiguous:
+			fmt.Fprintf(cmdOut, "rollback %s is not yet verified (%s); no completion was recorded\n",
+				operationID, firstNonEmptyText(output.Detail, output.Reason))
+			return nil
+		default:
+			return fmt.Errorf("rollback operation %s returned the unclassified outcome %q", operationID, output.Outcome)
 		}
 	default:
 		return fmt.Errorf("unknown reconcile kind %q", kind)
@@ -1120,15 +1181,25 @@ func requireLifecycleConfirm(confirmed bool, verb, changeID string) error {
 // withLifecycleAudit writes the ATTEMPTED entry before the action and the
 // outcome after it. The change audit is the attribution record the console and
 // auditors read; it never carries command output or a credential.
+//
+// The CLI actor is local operating-system attribution, not authentication. It
+// is stored in Actor and labelled unverified in Detail; ActorID (the field a
+// provider-verified identity occupies) stays empty and Verified stays false. No
+// CLI flag can manufacture a verified actor.
 func withLifecycleAudit(backend lifecycleBackend, action factory.AuditAction, actor, changeID string, detail map[string]any, run func() error) error {
+	labelled := make(map[string]any, len(detail)+2)
+	for key, value := range detail {
+		labelled[key] = value
+	}
+	labelled["attribution"] = "local-os"
+	labelled["actor_verified"] = false
 	entry := factory.AuditEntry{
 		Action:      action,
 		Actor:       actor,
-		ActorID:     actor,
 		ActorSource: identity.SourceCLI,
 		Channel:     "cli",
 		Outcome:     factory.AuditOutcomeAttempted,
-		Detail:      detail,
+		Detail:      labelled,
 	}
 	if err := backend.Audit(changeID, entry); err != nil {
 		return fmt.Errorf("record lifecycle action attempt: %w", err)
@@ -1336,13 +1407,16 @@ func lifecycleOperatorCommands(change factory.Change) []string {
 	case factory.LifecycleMerged:
 		commands = append(commands, "factory lifecycle deploy "+change.ChangeID+" --confirm")
 	case factory.LifecycleReconciling:
-		commands = append(commands, "factory lifecycle reconcile "+change.ChangeID+" --kind <merge|deploy> --operation <id> --confirm")
+		commands = append(commands, "factory lifecycle reconcile "+change.ChangeID+" --kind <merge|deploy|rollback> --operation <id> --confirm")
 		commands = append(commands, "factory lifecycle retry-deploy "+change.ChangeID+" --confirm")
 	case factory.LifecycleDeploying, factory.LifecyclePostDeployVerify:
 		commands = append(commands, "factory lifecycle retry-deploy "+change.ChangeID+" --confirm")
 		commands = append(commands, "factory lifecycle rollback "+change.ChangeID+" --operation <deploy-op> --reason <text> --confirm")
 	case factory.LifecycleRollbackFailed:
-		commands = append(commands, "factory lifecycle force-rollback "+change.ChangeID+" --reason <text> --confirm")
+		// A failed rollback is an incident, not a rollback candidate.
+		// force-rollback refuses terminal states, so it must not be suggested:
+		// the supported recovery is the deploy target's own restore plus a new
+		// change, or the reopen action already suggested above.
 	}
 	if change.Lifecycle.Evidence != nil && strings.TrimSpace(change.Lifecycle.Evidence.BundleDigest) != "" {
 		commands = append(commands, "factory lifecycle verify-evidence "+change.ChangeID)

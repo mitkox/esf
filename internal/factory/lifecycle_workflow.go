@@ -818,6 +818,13 @@ func completeLifecycleDeploy(ctx workflow.Context, acts *ChangeLifecycleActiviti
 		result.State = prepared.State
 		result.Detail = joinLifecycleDetail(result.Detail, prepared.Reason)
 		return result, nil
+	case DeployOutcomeAutoDeployRequired:
+		// The enforceable risk tier is not permitted to deploy unattended. The
+		// verified merge remains the last recorded state and the audited
+		// operator deploy action is required (R17/R33).
+		result.State = prepared.State
+		result.Detail = joinLifecycleDetail(result.Detail, prepared.Reason)
+		return result, nil
 	case DeployOutcomeRollback:
 		return runDeploymentRollback(ctx, acts, in, result, prepared, LifecycleDeployOutput{
 			ChangeID:         in.ChangeID,
@@ -852,8 +859,10 @@ func runDeploymentDispatch(ctx workflow.Context, acts *ChangeLifecycleActivities
 		prepared.State = LifecycleDeploying
 		var dispatched LifecycleDeployOutput
 		if err := workflow.ExecuteActivity(lifecycleDeployActivityContext(ctx, in.DeployTimeout), acts.DeployMergedChange, LifecycleDeployInput{
-			ChangeID:    in.ChangeID,
-			OperationID: prepared.OperationID,
+			ChangeID:        in.ChangeID,
+			OperationID:     prepared.OperationID,
+			PriorRevision:   prepared.PriorRevision,
+			PriorGeneration: prepared.PriorGeneration,
 		}).Get(ctx, &dispatched); err != nil {
 			if lifecycleCancelled(ctx) {
 				return finishDeployPhaseCancelled(ctx, acts, in, result, prepared.OperationID, "cancelled while the deploy operation was in flight")
@@ -1029,9 +1038,19 @@ func runDeploymentRollback(ctx workflow.Context, acts *ChangeLifecycleActivities
 		Reason:       failureReason,
 	}).Get(ctx, &rolled); err != nil {
 		if lifecycleCancelled(ctx) {
-			return finishDeployPhaseCancelled(ctx, acts, in, result, prepared.OperationID, "cancelled while rolling the deployment back")
+			return finishRollbackPhaseCancelled(ctx, acts, in, result, prepared,
+				firstNonEmptyTrimmed(failure.OperationID, prepared.OperationID),
+				"cancelled while rolling the deployment back")
 		}
 		return result, fmt.Errorf("roll back deploy operation %s: %w", prepared.OperationID, err)
+	}
+	if lifecycleCancelled(ctx) {
+		// Cancellation was delivered after the activity answered. Reconcile the
+		// rollback record under a disconnected context before recording the
+		// outcome, so a verified or failed rollback is never stranded.
+		return finishRollbackPhaseCancelled(ctx, acts, in, result, prepared,
+			firstNonEmptyTrimmed(failure.OperationID, prepared.OperationID),
+			"cancelled while recording the rollback result")
 	}
 	detail := joinLifecycleDetail("deploy operation "+prepared.OperationID+" failed: "+failureReason, rolled.Reason)
 	switch rolled.Outcome {
@@ -1040,6 +1059,11 @@ func runDeploymentRollback(ctx workflow.Context, acts *ChangeLifecycleActivities
 		if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.CompleteRollback, LifecycleRollbackCompletionInput{
 			ChangeID: in.ChangeID,
 		}).Get(ctx, &completed); err != nil {
+			if lifecycleCancelled(ctx) {
+				return finishRollbackPhaseCancelled(ctx, acts, in, result, prepared,
+					firstNonEmptyTrimmed(failure.OperationID, prepared.OperationID),
+					"cancelled while completing the verified rollback")
+			}
 			return result, fmt.Errorf("complete the verified rollback: %w", err)
 		}
 		if completed.Completed {
@@ -1051,6 +1075,11 @@ func runDeploymentRollback(ctx workflow.Context, acts *ChangeLifecycleActivities
 		// durable linked revert or deploy block is recorded (AE20).
 		if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecycleReconciling,
 			"the rollback is verified and waits for a linked revert or durable deploy block"); err != nil {
+			if lifecycleCancelled(ctx) {
+				return finishRollbackPhaseCancelled(ctx, acts, in, result, prepared,
+					firstNonEmptyTrimmed(failure.OperationID, prepared.OperationID),
+					"cancelled while recording the verified rollback rework")
+			}
 			return result, fmt.Errorf("advance lifecycle to rollback rework: %w", err)
 		}
 		result.State = LifecycleReconciling
@@ -1195,6 +1224,82 @@ func finishDeployPhaseCancelled(ctx workflow.Context, acts *ChangeLifecycleActiv
 	result.State = finished.State
 	result.Detail = joinLifecycleDetail(reason, "the external deploy effect could not be reconciled before cancellation; operator review is required")
 	return result, nil
+}
+
+// finishRollbackPhaseCancelled reconciles a rollback operation that was in
+// flight when the workflow was cancelled. The rollback has its own operation
+// id, so reconciling only the failed deploy operation would strand a verified
+// rollback. What actually happened decides the recorded outcome: a verified
+// rollback completes as ROLLED_BACK only with its linked revert or deploy
+// block, a failed one records the ROLLBACK_FAILED incident, and an unresolved
+// one stays BLOCKED for operator reconciliation.
+func finishRollbackPhaseCancelled(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, prepared LifecycleDeployPrepareOutput, failedOperationID, reason string) (LifecycleResult, error) {
+	dctx, _ := workflow.NewDisconnectedContext(ctx)
+	var reconciled LifecycleRollbackOutput
+	if err := workflow.ExecuteActivity(lifecycleDeployActivityContext(dctx, in.DeployTimeout), acts.ReconcileRollback, LifecycleRollbackReconcileInput{
+		ChangeID:          in.ChangeID,
+		FailedOperationID: failedOperationID,
+	}).Get(dctx, &reconciled); err != nil {
+		// The rollback effect cannot be classified. Fall back to the bounded
+		// deploy reconciliation, which records BLOCKED rather than guessing.
+		return finishDeployPhaseCancelled(ctx, acts, in, result, failedOperationID, reason)
+	}
+	switch reconciled.Outcome {
+	case RollbackOutcomeRolledBack:
+		var completed LifecycleRollbackCompletionOutput
+		if err := workflow.ExecuteActivity(lifecycleActivityContext(dctx), acts.CompleteRollback, LifecycleRollbackCompletionInput{
+			ChangeID: in.ChangeID,
+		}).Get(dctx, &completed); err != nil {
+			return result, fmt.Errorf("complete the verified rollback after cancellation: %w", err)
+		}
+		if completed.Completed {
+			result.State = completed.State
+			result.Detail = joinLifecycleDetail(reason, "the rollback was verified before the cancellation: "+completed.Reason)
+			return result, nil
+		}
+		// A verified rollback without a linked revert or durable deploy block
+		// stays in rework, never BLOCKED: the external effect is known.
+		if _, err := advanceDeployPhase(dctx, acts, in, prepared.State, LifecycleReconciling,
+			"the verified rollback waits for a linked revert or durable deploy block"); err != nil {
+			return result, fmt.Errorf("advance lifecycle to rollback rework after cancellation: %w", err)
+		}
+		result.State = LifecycleReconciling
+		result.Detail = joinLifecycleDetail(reason,
+			"the rollback was verified before the cancellation; a linked revert or durable deploy block is required before completion")
+		return result, nil
+	case RollbackOutcomeFailed:
+		// ROLLBACK_FAILED is not a legal edge from RECONCILING, and a resumed
+		// deploy can still be MERGED when its recorded operation failed. A
+		// failed rollback first re-enters the dispatch state (without
+		// dispatching) so the incident has a legal durable edge.
+		if prepared.State == LifecycleReconciling || prepared.State == LifecycleMerged {
+			if _, err := advanceDeployPhase(dctx, acts, in, prepared.State, LifecycleDeploying,
+				"recording the failed rollback incident after cancellation"); err != nil {
+				return result, fmt.Errorf("advance lifecycle to record the rollback incident after cancellation: %w", err)
+			}
+		}
+		return recordLifecycleTerminalFrom(dctx, acts, in, result, activeDeployStates(), LifecycleRollbackFailed,
+			joinLifecycleDetail(reason, "the rollback failed before the cancellation; completion is blocked and an alert was recorded"))
+	case RollbackOutcomeAbsent:
+		// No rollback operation was prepared: reconcile the failed deploy
+		// operation itself, which records the bounded BLOCKED outcome.
+		return finishDeployPhaseCancelled(ctx, acts, in, result, failedOperationID, reason)
+	case RollbackOutcomeNotSafe:
+		migration := strings.TrimSpace(reconciled.MigrationOutcome)
+		if migration == "" {
+			migration = "the rollback class does not permit an automatic rollback"
+		}
+		return recordLifecycleTerminalFrom(dctx, acts, in, result, activeDeployStates(), LifecycleNeedsHuman,
+			joinLifecycleDetail(reason, migration+"; old code was not restored over the migration state"))
+	case RollbackOutcomeSuperseded, RollbackOutcomeRefused:
+		return recordLifecycleTerminalFrom(dctx, acts, in, result, activeDeployStates(), LifecycleBlocked,
+			joinLifecycleDetail(reason, firstNonEmptyTrimmed(reconciled.Reason,
+				"the rollback was refused; operator review is required")))
+	default:
+		return recordLifecycleTerminalFrom(dctx, acts, in, result, activeDeployStates(), LifecycleBlocked,
+			joinLifecycleDetail(reason,
+				"the rollback result could not be verified before the cancellation; operator reconciliation is required"))
+	}
 }
 
 // mergeDeployPreparation folds an activity result's binding facts into the
@@ -1707,7 +1812,10 @@ func recordLifecycleTerminal(ctx workflow.Context, acts *ChangeLifecycleActiviti
 // finalizeLifecycleEvidence signs and publishes the change evidence bundle
 // after a durable terminal transition. It runs under a disconnected context
 // when the workflow was cancelled: the cancellation already has a durable
-// outcome, and the bundle that records it must still be written.
+// outcome, and the bundle that records it must still be written. A terminal
+// state reached before the post-gate artifact capture (VERIFICATION_FAILED or
+// CANCELLED before review) has no complete bundle; that documented limit is
+// recorded as a durable no-bundle audit reason and never fails the workflow.
 func finalizeLifecycleEvidence(ctx workflow.Context, in LifecycleWorkflowInput, result LifecycleResult) (LifecycleResult, error) {
 	acts := &ChangeLifecycleActivities{}
 	actx := ctx
@@ -1720,12 +1828,18 @@ func finalizeLifecycleEvidence(ctx workflow.Context, in LifecycleWorkflowInput, 
 	}).Get(actx, &written); err != nil {
 		return result, fmt.Errorf("write signed change evidence for %s: %w", in.ChangeID, err)
 	}
-	if written.Configured {
+	if written.Configured && written.BundleDigest != "" {
 		result.EvidenceDigest = written.BundleDigest
 		result.EvidencePath = written.BundlePath
 	}
 	if written.BundleDigest != "" {
 		result.Detail = joinLifecycleDetail(result.Detail, "signed evidence bundle "+written.BundleDigest)
+	}
+	if written.Skipped {
+		result.Detail = joinLifecycleDetail(result.Detail, "signed evidence unavailable: "+written.SkipReason)
+	}
+	if written.Partial {
+		result.Detail = joinLifecycleDetail(result.Detail, written.SkipReason)
 	}
 	return result, nil
 }

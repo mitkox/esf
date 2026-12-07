@@ -59,6 +59,7 @@ spec:
             - {name: credentials-source, mountPath: /credential-source, readOnly: true}
             - {name: credentials, mountPath: /credential-stage}
         {{- end }}
+        {{- if .Values.factory.lifecycle.credentialSecret }}
         - name: lifecycle-credentials
           image: {{ include "esf.image" .Values.factory.image | quote }}
           command: ["/usr/local/bin/factory"]
@@ -73,6 +74,7 @@ spec:
           volumeMounts:
             - {name: lifecycle-credentials-source, mountPath: /credential-source, readOnly: true}
             - {name: lifecycle-credentials, mountPath: /credential-stage}
+        {{- end }}
       {{- end }}
       containers:
         - name: factory
