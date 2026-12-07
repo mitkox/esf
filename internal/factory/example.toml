@@ -70,13 +70,19 @@ data_dir = "/var/lib/esf/factory"
 # `task_queue` must differ from `temporal.task_queue`. The lifecycle worker
 # consumes only its own queue, and implementation activities stay on the
 # factory queue. An approval wait that exceeds `approval_timeout` ends in
-# NEEDS_HUMAN; silence is never treated as approval. This deployment currently
-# stops at MERGE_READY, because merge and deploy adapters are not configured.
+# NEEDS_HUMAN; silence is never treated as approval. After an approval the
+# workflow evaluates the merge gate and, when every condition holds, dispatches
+# one verify-gated merge and stops at MERGED. Deploy is not configured.
 #
 # Events are applied only from durable, actor-attributed action records; a
 # direct Temporal signal without one is ignored. `max_rework_attempts` bounds
-# automated rework once that path exists, and `dry_run` is reserved for the
-# merge and deploy path, which this workflow does not dispatch.
+# automated rework once that path exists.
+#
+# `dry_run = true` records the merge operation the lifecycle intended to
+# dispatch — gate decision, operation receipt and audit entry — and makes no
+# external mutation: no provider merge call, no required-status success and no
+# merge alert. Merging therefore requires both `enabled = true` and
+# `dry_run = false`. The same switch applies to future deploy activations.
 [lifecycle]
 enabled             = false
 task_queue          = "factory-lifecycle"
@@ -209,10 +215,11 @@ enabled = false
 # to be enabled, because the lifecycle is started by connector intake.
 #
 # The GitHub token file is the forge-write authority. It must be absolute,
-# owner-only and distinct from every intake, CI, Teams and scoped-identity
-# credential. The required status context is published as `pending` and is
-# cleared to success only when every merge-gate condition holds, so branch
-# protection can require it.
+# owner-only and distinct from every intake, CI, Teams, merge-executor and
+# scoped-identity credential. The required status context is published as
+# `pending`; the merge gate sets it to success only when every condition holds,
+# before dispatch, so branch protection can require it. A definitive merge
+# refusal turns it red with the recorded reason.
 # [forge.github]
 # enabled               = false
 # api_base_url          = "https://api.github.com"
@@ -247,6 +254,22 @@ enabled = false
 # base_backoff = "1s"
 # max_backoff  = "1m"
 # drain_interval = "30s"
+#
+# The signed merge executor is the optional transport that performs the merge
+# effect. The first-party adapter still publishes and still supplies the
+# pre-merge candidate read the gate verifies; only the merge call is delegated.
+# The executor endpoint is signed with the operator-held key file and must use
+# https unless it is an explicit loopback address. The merge dispatch is never
+# retried: a lost answer is reconciled by the deterministic operation id.
+# Disabled by default: no endpoint is called and no key file is read.
+# [forge.merge_executor]
+# enabled            = false
+# endpoint           = "https://merge-executor.example.com"
+# signing_key_file   = "/run/credentials/factory-worker.service/merge-executor.key"
+# request_timeout    = "30s"
+# max_attempts       = 3
+# retry_base_backoff = "1s"
+# retry_max_backoff  = "30s"
 #
 # Microsoft Teams approval cards. The tenant and the linked GitHub login are
 # verified by the Teams adapter; repository permission is always resolved

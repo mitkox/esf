@@ -230,8 +230,9 @@ for anything: a draft branch and draft pull request (idempotent per change and
 revision), the required status in `pending`, and an evidence comment naming the
 exact artifact digest and the run-evidence digest available at publication.
 When the forge adapter is configured, the pull request body carries the same
-digests. The required status is never cleared by this unit: the merge gate that
-clears it ships with U7. A lifecycle with no forge adapter keeps the
+digests. The merge gate sets the required status to success only when every
+gate condition holds, and it does so before the merge dispatch so branch
+protection can require it. A lifecycle with no forge adapter keeps the
 durable-approval/CLI path and publishes nothing.
 
 When CI ingestion is configured, the workflow then waits for an authenticated
@@ -243,8 +244,8 @@ never read as green. The decision wait then polls the provider surface on
 digest-bound approval record. An approval that reaches `MERGE_READY` promotes
 the draft pull request to ready-for-review and records the promotion, using the
 adapter's `ReadyForReview` capability; a promotion failure ends `NEEDS_HUMAN`
-rather than claiming a merge-ready change whose pull request a future merge
-would refuse.
+rather than claiming a merge-ready change whose pull request the merge would
+refuse.
 
 At `REVIEW` the workflow does not trust a raw signal or the tier recorded
 before implementation. Triage records a provisional tier; after the child
@@ -270,14 +271,52 @@ Temporal signal without a record changes nothing. A cancellation still uses
 the lifecycle action core; a bare action record can never approve or reject a
 change.
 
-An approval stops the change at `MERGE_READY`. Merge, deploy and rollback are
-not performed by this workflow, so an approved change is never reported as
-merged or deployed. An approval wait that exceeds `approval_timeout` is
-recorded as `NEEDS_HUMAN`, never as approval. Cancelling the workflow records
-`CANCELLED` with what was observed: the child run's sandbox cleanup path runs
-under the child workflow, and the child's durable manifest remains the
-authoritative record of the run. `dry_run` is reserved for the merge and deploy
-path; this workflow dispatches no external mutation.
+An approval takes the change to `MERGE_READY`, not to completion. The workflow
+then evaluates the merge gate from durable truth and a fresh provider read: the
+enforceable risk tier and its policy digest, the current provider-verified
+approvals, the captured artifact digest, the published pull request and its
+exact head, the pull request's base branch and base revision, and the
+provider's mergeability answer. A gate that does not hold stops the change in
+the state its outcome names (`MERGE_READY`, `BLOCKED`, `NEEDS_HUMAN` or
+`REVIEW` for rework) and never dispatches a merge. Deploy and rollback remain
+later units, so a verified merge stops at `MERGED`, not `DEPLOYED`.
+
+When every gate condition holds, the required status is set to success through
+the durable outbox and one merge operation is dispatched with a deterministic
+operation id. The receipt is written before the provider call, so a lost or
+ambiguous answer is reconciled by operation id instead of blindly retried. A
+provider-verified merge records the merge commit and moves the change to
+`MERGED`. A merge the lifecycle did not dispatch — including a provider
+`PreExisting` receipt — is recorded as an external merge: deploy is blocked, a
+revert is required, a failing status and audit entry are written, and the
+change stops at `BLOCKED`. A definitive refusal returns the required status to
+failure with the recorded reason rather than leaving the gate green.
+
+An approval wait that exceeds `approval_timeout` is recorded as `NEEDS_HUMAN`,
+never as approval. Cancelling the workflow records `CANCELLED` with what was
+observed. A cancellation during the merge phase is reconciled with a
+disconnected context before it is recorded: a verified merge becomes `MERGED`,
+an observed external merge becomes `BLOCKED`, an unresolved in-flight operation
+stays `RECONCILING`, and a cancellation with no external effect becomes
+`CANCELLED`. The child run's sandbox cleanup path runs under the child
+workflow, and the child's durable manifest remains the authoritative record of
+the run.
+
+`dry_run = true` records the merge operation the lifecycle intended to dispatch
+— the gate decision, the operation receipt and the audit entry — and makes no
+external mutation: no provider merge call, no required-status success and no
+merge alert. The change stays at `MERGE_READY` with a dry-run receipt. Merging
+therefore requires both `enabled = true` and `dry_run = false`. The setting
+applies to future deploy activations as well.
+
+The signed merge executor is optional and disabled by default. When
+`[forge.merge_executor] enabled = true` is configured, the first-party forge
+adapter still publishes and still supplies the pre-merge candidate read the
+gate verifies, while only the merge effect is delegated to the signed executor
+endpoint. The endpoint is authenticated with the operator-held HMAC key file,
+must use https unless it is an explicit loopback address, and is never retried
+blindly: a lost answer is reconciled by the deterministic operation id. A
+disabled section reads no key file and adds no external surface.
 
 Action records live beside the change evidence:
 
@@ -312,7 +351,7 @@ enabled.
 ceiling             = "low"                 # highest tier that may act unattended
 approvals           = { low = 0, human-approval = 1, high = 2 }
 auto_merge          = ["low"]               # tiers permitted to act without a human
-auto_deploy         = []                    # merge/deploy paths are not reachable yet
+auto_deploy         = []                    # no deploy adapter exists yet
 docs_allowlist      = ["docs/", "*.md", "README.md"]
 test_allowlist      = ["*_test.go", "tests/", "testdata/"]
 always_human_paths  = ["handbook/"]         # added to the built-in always-human classes
@@ -659,7 +698,8 @@ CI results enter through the lifecycle's authenticated ingestion activity, not
 through a new command: the operator/CI surface signs a result and calls
 `IngestCIResult`; the lifecycle reads it back with `ReadCIResult` for the exact
 head. An unsigned, unattributable or stale result is refused and stored nowhere.
-The lifecycle stops at `MERGE_READY`; it dispatches no merge or deploy call.
+The lifecycle dispatches one verify-gated merge when the gate holds and stops
+at `MERGED`; it dispatches no deploy call.
 
 **Upgrade note.** The publication, CI-wait and promotion commands use the
 Temporal workflow version gate `change-lifecycle-forge-delivery` (current
@@ -670,6 +710,13 @@ drain before rolling the new binary — a mixed-version worker pool can replay a
 new workflow task on a binary that does not have these commands and fail the
 execution with a nondeterminism error. Do not enable forge delivery for a
 change that started before the upgrade.
+
+The merge-phase cancellation commands (`ReconcileMergeCancellation` and the
+disconnected-context follow-ups) are likewise only emitted by a binary that
+has this change. Drain in-flight lifecycle workflows before a mixed-version
+rollout for the same reason. The dry-run path is selected by
+`LifecycleWorkflowInput.dry_run`, which older executions do not carry, so it
+adds no command to their replay.
 
 ### Operator access to a live sandbox
 

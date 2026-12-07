@@ -128,6 +128,11 @@ type ForgeConnectorConfig struct {
 	CI ForgeCIConfig `toml:"ci"`
 	// Outbox is the durable status-writeback queue.
 	Outbox ForgeOutboxConfig `toml:"outbox"`
+	// MergeExecutor is the optional signed external merge transport. It is
+	// disabled by default; when enabled, the lifecycle keeps the first-party
+	// adapter for publication and the pre-merge candidate read and delegates
+	// only the merge effect to the signed executor.
+	MergeExecutor forge.MergeExecutorConfig `toml:"merge_executor"`
 }
 
 // ForgeCIConfig is the [forge.ci] section. The ingester configuration is
@@ -273,7 +278,11 @@ type LifecycleConfig struct {
 	DeployTimeout tomlx.Duration `toml:"deploy_timeout"`
 	// MaxReworkAttempts bounds automated rework activations.
 	MaxReworkAttempts int `toml:"max_rework_attempts"`
-	// DryRun is reserved for external actions once the shipping path exists.
+	// DryRun records the merge operation the lifecycle intended to dispatch and
+	// performs no external mutation: no provider merge call, no required-status
+	// success and no merge alert. Merging therefore requires both
+	// enabled = true and dry_run = false; dry_run also applies to future deploy
+	// activations.
 	DryRun bool `toml:"dry_run"`
 }
 
@@ -677,6 +686,7 @@ func defaultForgeConnectorConfig(connector forge.Config) ForgeConnectorConfig {
 			MaxBackoff:    tomlx.FromStd(forge.DefaultRetryPolicy().MaxBackoff),
 			DrainInterval: tomlx.FromStd(DefaultForgeOutboxDrainInterval),
 		},
+		MergeExecutor: forge.DefaultMergeExecutorConfig(),
 	}
 }
 
@@ -1090,16 +1100,17 @@ func (c Config) validateForgeDelivery() []string {
 	githubEnabled := c.ForgeConnector.GitHub.Enabled
 	ciEnabled := c.ForgeConnector.CI.Enabled
 	outboxEnabled := c.ForgeConnector.Outbox.Enabled
+	mergeExecutorEnabled := c.ForgeConnector.MergeExecutor.Enabled
 	teamsEnabled := c.Chat.Teams.Enabled
-	anyAdapter := githubEnabled || ciEnabled || outboxEnabled || teamsEnabled
+	anyAdapter := githubEnabled || ciEnabled || outboxEnabled || mergeExecutorEnabled || teamsEnabled
 	if !anyAdapter {
 		return nil
 	}
 	if !c.Lifecycle.Enabled {
-		return []string{"forge.github, forge.ci, forge.outbox and chat.teams require lifecycle.enabled = true"}
+		return []string{"forge.github, forge.ci, forge.outbox, forge.merge_executor and chat.teams require lifecycle.enabled = true"}
 	}
 	if !c.Forge.Enabled {
-		return []string{"forge.github, forge.ci, forge.outbox and chat.teams require forge.enabled = true: the lifecycle is started by connector intake"}
+		return []string{"forge.github, forge.ci, forge.outbox, forge.merge_executor and chat.teams require forge.enabled = true: the lifecycle is started by connector intake"}
 	}
 	artifactRoot, err := filepath.Abs(strings.TrimSpace(c.Storage.DataDir))
 	if err != nil {
@@ -1153,6 +1164,14 @@ func (c Config) validateForgeDelivery() []string {
 			problems = append(problems, fmt.Sprintf("forge.outbox.drain_interval must be between 1s and %s", MaxForgeOutboxDrainInterval))
 		}
 		if err := c.ForgeConnector.Outbox.forgeConfig(forge.ProviderGitHub, artifactRoot).Validate(); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+	if mergeExecutorEnabled {
+		if !githubEnabled {
+			problems = append(problems, "forge.merge_executor requires forge.github: the merge gate reads the candidate state through the first-party adapter and delegates only the merge effect")
+		}
+		if err := c.ForgeConnector.MergeExecutor.Validate(); err != nil {
 			problems = append(problems, err.Error())
 		}
 	}
@@ -1221,6 +1240,9 @@ func (c Config) validateDeliveryCredentialSeparation() []string {
 	}
 	if c.ForgeConnector.CI.Enabled {
 		problems = append(problems, add("forge.ci.signing_key_file", c.ForgeConnector.CI.SigningKeyFile)...)
+	}
+	if c.ForgeConnector.MergeExecutor.Enabled {
+		problems = append(problems, add("forge.merge_executor.signing_key_file", c.ForgeConnector.MergeExecutor.SigningKeyFile)...)
 	}
 	if c.Chat.Teams.Enabled {
 		problems = append(problems, add("chat.teams.credential_file", c.Chat.Teams.CredentialFile)...)

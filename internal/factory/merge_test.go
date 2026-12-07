@@ -2,6 +2,9 @@ package factory
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -49,6 +52,9 @@ type fakeMergeForge struct {
 	concurrent    int
 	maxConcurrent int
 	delay         time.Duration
+	// requireGateStatusSuccess models a branch protection rule that requires
+	// the lifecycle's merge-gate status context before the merge is allowed.
+	requireGateStatusSuccess bool
 }
 
 func newFakeMergeForge(base *fakeLifecycleForge, repository, head string) *fakeMergeForge {
@@ -113,6 +119,13 @@ func (f *fakeMergeForge) Merge(_ context.Context, request forge.MergeRequest) (f
 // as pre-existing and is never merged twice; otherwise the merge happens once
 // and every later dispatch observes the same merge commit.
 func (f *fakeMergeForge) defaultMerge(request forge.MergeRequest, candidate forge.MergeCandidate) (forge.MergeReceipt, error) {
+	if f.requireGateStatusSuccess && !f.hasGateSuccess(request.PullRequest.HeadSHA) {
+		// The provider refuses the merge under its branch protection rules.
+		return forge.MergeReceipt{}, &forge.HTTPStatusError{
+			Method: http.MethodPut, Path: "/merge", StatusCode: http.StatusMethodNotAllowed,
+			Body: "2 of 3 required status checks are expected.",
+		}
+	}
 	if candidate.Merged {
 		return f.receipt(request, true), nil
 	}
@@ -125,6 +138,21 @@ func (f *fakeMergeForge) defaultMerge(request forge.MergeRequest, candidate forg
 	f.effects++
 	f.mu.Unlock()
 	return f.receipt(request, false), nil
+}
+
+// hasGateSuccess reports whether the required merge-gate status for the head is
+// currently success. It reads the base fake's status list.
+func (f *fakeMergeForge) hasGateSuccess(head string) bool {
+	f.fakeLifecycleForge.mu.Lock()
+	defer f.fakeLifecycleForge.mu.Unlock()
+	for index := len(f.fakeLifecycleForge.statuses) - 1; index >= 0; index-- {
+		status := f.fakeLifecycleForge.statuses[index]
+		if status.Context != "esf/change-lifecycle" || status.CommitSHA != head {
+			continue
+		}
+		return status.State == forge.StatusSuccess
+	}
+	return false
 }
 
 func (f *fakeMergeForge) receipt(request forge.MergeRequest, preExisting bool) forge.MergeReceipt {
@@ -591,11 +619,14 @@ func TestMergeProviderErrorIsRecordedWithTheChangeStillMergeReady(t *testing.T) 
 		records[0].FailureClass != MergeFailureProviderError || records[0].Attempts != 1 {
 		t.Fatalf("operation records = %+v", records)
 	}
-	// The required status is still pending: no merge was verified.
-	for _, status := range fake.statusPublishes() {
-		if status.State != forge.StatusPending {
-			t.Fatalf("the merge-gate status was cleared after a failed merge: %+v", status)
-		}
+	// The gate turned the required status green before dispatch; a definitive
+	// provider refusal turns it red with the recorded reason.
+	statuses := fake.statusPublishes()
+	if len(statuses) == 0 || statuses[len(statuses)-1].State != forge.StatusFailure {
+		t.Fatalf("the merge-gate status was not demoted after a refused merge: %+v", statuses)
+	}
+	if !strings.Contains(strings.ToLower(statuses[len(statuses)-1].Description), "provider") {
+		t.Fatalf("the demoted status does not name the refusal: %+v", statuses[len(statuses)-1])
 	}
 }
 
@@ -662,7 +693,11 @@ func TestMergeConflictReturnsToRework(t *testing.T) {
 	}
 }
 
-func TestMergeLostResponseReconcilesToExactlyOneMerge(t *testing.T) {
+// TestMergeLostResponseReconcilesToOneEffectAndAnExternalMerge proves a lost
+// dispatch answer is reconciled to exactly one external effect. The provider's
+// later answer is a pre-existing receipt, which is not this lifecycle's merge:
+// it is recorded as an external merge with a required revert (H4).
+func TestMergeLostResponseReconcilesToOneEffectAndAnExternalMerge(t *testing.T) {
 	fixture, fake := newMergeForgeFixture(t, "change-lost", "run-lost")
 	fixture.reachMergeReady(t)
 	gate := fixture.reachMerging(t)
@@ -704,17 +739,20 @@ func TestMergeLostResponseReconcilesToExactlyOneMerge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReconcileMergeOperation: %v", err)
 	}
-	if reconciled.Outcome != MergeOutcomeMerged || reconciled.MergeCommit != testMergeCommit {
-		t.Fatalf("reconcile = %+v, want the one dispatched merge", reconciled)
+	if reconciled.Outcome != MergeOutcomeExternalMerge || reconciled.State != LifecycleBlocked {
+		t.Fatalf("reconcile = %+v, want the pre-existing merge classified as external at BLOCKED", reconciled)
+	}
+	if !reconciled.RevertRequired || !reconciled.DeployBlocked || reconciled.MergeCommit != testMergeCommit {
+		t.Fatalf("pre-existing merge evidence = %+v, want revert and deploy block", reconciled)
 	}
 	if fake.mergeEffects() != 1 {
 		t.Fatalf("merge effects = %d, want exactly one", fake.mergeEffects())
 	}
 	records := fixture.mergeOperations(t)
-	if len(records) != 1 || records[0].State != MergeOperationMerged || records[0].Receipt == nil {
+	if len(records) != 1 || records[0].State != MergeOperationExternal || !records[0].RevertRequired || !records[0].DeployBlocked {
 		t.Fatalf("operation records after reconcile = %+v", records)
 	}
-	if records[0].Receipt.MergeCommit != testMergeCommit || records[0].Receipt.OperationID != gate.OperationID {
+	if records[0].Receipt == nil || records[0].Receipt.MergeCommit != testMergeCommit || !records[0].Receipt.PreExisting {
 		t.Fatalf("reconciled receipt = %+v", records[0].Receipt)
 	}
 }
@@ -860,23 +898,46 @@ func TestMergeConcurrentDispatchesForOneOperationAreSerialized(t *testing.T) {
 	}
 }
 
-// TestMergeClearsTheRequiredStatusOnlyAfterAVerifiedMerge proves the required
-// merge-gate status stays pending through the gate and the dispatch, and is
-// cleared through the durable outbox only once the merge is verified.
-func TestMergeClearsTheRequiredStatusOnlyAfterAVerifiedMerge(t *testing.T) {
+// TestMergePublishesTheGateStatusBeforeDispatch proves the required merge-gate
+// status is set to success through the durable outbox when every gate condition
+// holds, before the merge is dispatched, so branch protection that requires the
+// context can permit the verified merge (H2).
+func TestMergePublishesTheGateStatusBeforeDispatch(t *testing.T) {
 	fixture, fake := newMergeForgeFixture(t, "change-status-clear", "run-status-clear")
 	fixture.reachMergeReady(t)
-	gate := fixture.reachMerging(t)
 
+	// evaluateOnly: the gate is satisfied, nothing is dispatched yet.
+	gate, err := fixture.acts.EvaluateMergeGate(context.Background(), LifecycleMergeGateInput{ChangeID: fixture.changeID})
+	if err != nil {
+		t.Fatalf("EvaluateMergeGate: %v", err)
+	}
+	if !gate.Satisfied {
+		t.Fatalf("merge gate not satisfied: %+v", gate)
+	}
+	if fake.calls() != 0 {
+		t.Fatal("evaluating the gate dispatched a merge")
+	}
+	statuses := fake.statusPublishes()
+	if len(statuses) == 0 || statuses[len(statuses)-1].State != forge.StatusSuccess {
+		t.Fatalf("the gate did not publish the required success status before dispatch: %+v", statuses)
+	}
+	if statuses[len(statuses)-1].CommitSHA != gate.Revision || statuses[len(statuses)-1].Context != "esf/change-lifecycle" {
+		t.Fatalf("gate success status = %+v, want head %s and context esf/change-lifecycle", statuses[len(statuses)-1], gate.Revision)
+	}
+
+	// Advance exactly as the workflow does and dispatch.
+	if _, err := fixture.acts.AdvanceLifecycle(context.Background(), LifecycleAdvanceInput{
+		ChangeID: fixture.changeID,
+		Path:     []ChangeState{LifecycleMergeReady, LifecycleMerging},
+		Actor:    LifecycleSystemActor,
+		Reason:   "test merge dispatch",
+	}); err != nil {
+		t.Fatalf("advance to merging: %v", err)
+	}
 	if _, err := fixture.acts.MergeApprovedChange(context.Background(), LifecycleMergeDispatchInput{
 		ChangeID: fixture.changeID, OperationID: gate.OperationID,
 	}); err != nil {
 		t.Fatalf("MergeApprovedChange: %v", err)
-	}
-	for _, status := range fake.statusPublishes() {
-		if status.State == forge.StatusSuccess {
-			t.Fatal("the merge-gate status was cleared before the merge was recorded on the change")
-		}
 	}
 
 	recorded, err := fixture.acts.RecordVerifiedMerge(context.Background(), LifecycleMergeRecordInput{
@@ -893,7 +954,7 @@ func TestMergeClearsTheRequiredStatusOnlyAfterAVerifiedMerge(t *testing.T) {
 		change.Lifecycle.Merge.OperationID != gate.OperationID {
 		t.Fatalf("change merge record = %+v", change.Lifecycle.Merge)
 	}
-	statuses := fake.statusPublishes()
+	statuses = fake.statusPublishes()
 	if len(statuses) == 0 || statuses[len(statuses)-1].State != forge.StatusSuccess {
 		t.Fatalf("merge-gate statuses = %+v, want a cleared status after the verified merge", statuses)
 	}
@@ -994,6 +1055,12 @@ func TestLifecycleWorkflowBranchProtectionBlocks(t *testing.T) {
 	if fake.calls() != 1 || fake.mergeEffects() != 0 {
 		t.Fatalf("merge calls = %d effects = %d, want one refused attempt", fake.calls(), fake.mergeEffects())
 	}
+	// The gate published success before dispatch; the definitive refusal turns
+	// the required status red with the reason.
+	statuses := fake.statusPublishes()
+	if len(statuses) == 0 || statuses[len(statuses)-1].State != forge.StatusFailure {
+		t.Fatalf("branch protection left the merge-gate status green: %+v", statuses)
+	}
 }
 
 func TestLifecycleWorkflowProviderErrorStaysMergeReady(t *testing.T) {
@@ -1023,7 +1090,11 @@ func TestLifecycleWorkflowProviderErrorStaysMergeReady(t *testing.T) {
 	}
 }
 
-func TestLifecycleWorkflowLostResponseReconcilesToMerged(t *testing.T) {
+// TestLifecycleWorkflowLostResponseBlocksForRevert proves the dispatch/
+// reconcile race records what the provider can prove: a pre-existing merge is
+// external, deploy is blocked and a revert is required. It is never reported as
+// the lifecycle's own successful merge (H4).
+func TestLifecycleWorkflowLostResponseBlocksForRevert(t *testing.T) {
 	fixture, fake := newMergeForgeFixture(t, "change-wf-lost", "run-wf-lost")
 	var attempts int32
 	fake.setMergeFn(func(request forge.MergeRequest, fake *fakeMergeForge) (forge.MergeReceipt, error) {
@@ -1042,18 +1113,21 @@ func TestLifecycleWorkflowLostResponseReconcilesToMerged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lifecycle workflow: %v", err)
 	}
-	if result.State != LifecycleMerged {
-		t.Fatalf("result state = %q, want MERGED after reconciliation (detail: %s)", result.State, result.Detail)
+	if result.State != LifecycleBlocked {
+		t.Fatalf("result state = %q, want BLOCKED for the pre-existing merge (detail: %s)", result.State, result.Detail)
+	}
+	if !strings.Contains(strings.ToLower(result.Detail), "revert") {
+		t.Fatalf("pre-existing merge was not reported as requiring a revert: %s", result.Detail)
 	}
 	if fake.mergeEffects() != 1 {
 		t.Fatalf("merge effects = %d, want exactly one", fake.mergeEffects())
 	}
 	records := fixture.mergeOperations(t)
-	if len(records) != 1 || records[0].State != MergeOperationMerged || records[0].Receipt == nil {
+	if len(records) != 1 || records[0].State != MergeOperationExternal || !records[0].RevertRequired || !records[0].DeployBlocked {
 		t.Fatalf("operation records = %+v", records)
 	}
-	if got := fixture.state(t); got != LifecycleMerged {
-		t.Fatalf("durable state = %q, want MERGED", got)
+	if got := fixture.state(t); got != LifecycleBlocked {
+		t.Fatalf("durable state = %q, want BLOCKED", got)
 	}
 }
 
@@ -1115,6 +1189,12 @@ type fakeSignedMergeExecutor struct {
 	// response: the receipt is stored and the effect counted before the error.
 	failAfterEffect error
 	effects         int
+	// preExisting marks every receipt as a merge this operation did not
+	// perform.
+	preExisting bool
+	// tamperReceipt mutates the stored receipt, so a reconciling read can be
+	// tested against a receipt that does not bind to the operation.
+	tamperReceipt func(*forge.MergeReceipt)
 }
 
 func newFakeSignedMergeExecutor(key []byte) *fakeSignedMergeExecutor {
@@ -1150,6 +1230,10 @@ func (f *fakeSignedMergeExecutor) RequestMerge(_ context.Context, signed forge.S
 		Verification:   "executor-readback",
 		ArtifactDigest: request.ArtifactDigest,
 		PolicyDigest:   request.PolicyDigest,
+		PreExisting:    f.preExisting,
+	}
+	if f.tamperReceipt != nil {
+		f.tamperReceipt(&receipt)
 	}
 	f.receipts[request.OperationID] = receipt
 	f.effects++
@@ -1184,11 +1268,13 @@ func (f *fakeSignedMergeExecutor) signedRequests() []forge.SignedMergeRequest {
 }
 
 // TestSignedMergeAdapterSignsAndValidatesTheReceipt proves the factory-side
-// adapter signs one request and refuses a receipt that does not bind to it.
+// adapter signs one request and refuses a receipt that does not bind to it. It
+// also checks real credential containment: the signing key is absent from JSON
+// encoding, formatted output and every error the adapter can return (L3).
 func TestSignedMergeAdapterSignsAndValidatesTheReceipt(t *testing.T) {
 	key := []byte(strings.Repeat("k", 40))
 	executor := newFakeSignedMergeExecutor(key)
-	adapter := &SignedMergeAdapter{Executor: executor, SigningKey: key}
+	adapter := NewSignedMergeAdapter(executor, nil, key)
 	request := mergeExecutorTestRequestForFactory("merge-op-signed", testSHA)
 
 	receipt, err := adapter.Merge(context.Background(), request)
@@ -1202,8 +1288,31 @@ func TestSignedMergeAdapterSignsAndValidatesTheReceipt(t *testing.T) {
 	if len(signed) != 1 || signed[0].Request.OperationID != request.OperationID {
 		t.Fatalf("signed requests = %+v", signed)
 	}
-	if strings.Contains(fmt.Sprintf("%+v", adapter), string(key)) {
-		t.Fatal("the signed adapter value contains the signing key")
+	// Real retention/leakage: a JSON encoding of the adapter and every
+	// formatted representation must not carry the key.
+	encoded, err := json.Marshal(adapter)
+	if err != nil {
+		t.Fatalf("encode signed adapter: %v", err)
+	}
+	for _, rendered := range []string{
+		string(encoded),
+		fmt.Sprintf("%v", adapter),
+		fmt.Sprintf("%+v", adapter),
+		fmt.Sprintf("%#v", adapter),
+	} {
+		if strings.Contains(rendered, string(key)) ||
+			strings.Contains(rendered, base64.StdEncoding.EncodeToString(key)) ||
+			strings.Contains(rendered, hex.EncodeToString(key)) {
+			t.Fatalf("the signed adapter rendered credential material: %s", rendered)
+		}
+	}
+	// An adapter whose executor rejects the signature must not echo the key.
+	wrongKeyExecutor := newFakeSignedMergeExecutor([]byte(strings.Repeat("w", 40)))
+	badAdapter := NewSignedMergeAdapter(wrongKeyExecutor, nil, key)
+	if _, err := badAdapter.Merge(context.Background(), request); err == nil {
+		t.Fatal("a signature signed with the wrong key was accepted")
+	} else if strings.Contains(err.Error(), string(key)) {
+		t.Fatalf("the adapter error leaked the signing key: %v", err)
 	}
 }
 
@@ -1234,7 +1343,7 @@ func TestLifecycleWorkflowMergesThroughTheSignedExecutor(t *testing.T) {
 	// delegated to the signed executor.
 	key := []byte(strings.Repeat("k", 40))
 	executor := newFakeSignedMergeExecutor(key)
-	signed := &SignedMergeAdapter{Executor: executor, Candidate: fake, SigningKey: key}
+	signed := NewSignedMergeAdapter(executor, fake, key)
 	fixture.delivery.Forge = WithMergeAdapter(fake, signed)
 	fixture.rebuildActs(t)
 
@@ -1370,7 +1479,7 @@ func TestSignedExecutorLostResponseReconcilesByReceipt(t *testing.T) {
 	key := []byte(strings.Repeat("k", 40))
 	executor := newFakeSignedMergeExecutor(key)
 	executor.failAfterEffect = errors.New("executor: response lost after the merge")
-	signed := &SignedMergeAdapter{Executor: executor, Candidate: fake, SigningKey: key}
+	signed := NewSignedMergeAdapter(executor, fake, key)
 	fixture.delivery.Forge = WithMergeAdapter(fake, signed)
 	fixture.rebuildActs(t)
 
@@ -1419,5 +1528,633 @@ func TestMergeGateRejectsAChangedPolicy(t *testing.T) {
 	}
 	if fake.calls() != 0 {
 		t.Fatalf("a changed policy still dispatched %d merge(s)", fake.calls())
+	}
+}
+
+// ── U7 remediation: dry run, gate status, external merges, cancellation ──────
+
+// runMergeWorkflowWith starts the lifecycle review flow with the merge-capable
+// fake and one extra input mutation, so a test can select dry_run.
+func (f *lifecycleForgeFixture) runMergeWorkflowWith(t *testing.T, mutate func(*LifecycleWorkflowInput)) (LifecycleResult, error) {
+	t.Helper()
+	f.withoutCI(t)
+	f.forge.reviews = []forge.Review{f.reviewFor("bob", forge.ReviewApprove)}
+	env := f.newWorkflowEnv()
+	f.mockChildSucceeds(t, env)
+	in := f.input()
+	if mutate != nil {
+		mutate(&in)
+	}
+	return f.run(env, in)
+}
+
+// TestMergeDryRunRecordsTheIntendedOperationAndDispatchesNothing proves
+// dry_run wires through the merge path: the gate is evaluated and the intended
+// operation and audit are recorded, no provider merge is dispatched, no success
+// status is published, and the change stays MERGE_READY (H1).
+func TestMergeDryRunRecordsTheIntendedOperationAndDispatchesNothing(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-wf-dry-run", "run-wf-dry-run")
+	result, err := fixture.runMergeWorkflowWith(t, func(in *LifecycleWorkflowInput) { in.DryRun = true })
+	if err != nil {
+		t.Fatalf("lifecycle workflow: %v", err)
+	}
+	if result.State != LifecycleMergeReady {
+		t.Fatalf("result state = %q, want MERGE_READY in dry_run (detail: %s)", result.State, result.Detail)
+	}
+	if !strings.Contains(strings.ToLower(result.Detail), "dry_run") {
+		t.Fatalf("dry-run result does not name the mode: %s", result.Detail)
+	}
+	if fake.calls() != 0 || fake.mergeEffects() != 0 {
+		t.Fatalf("dry_run dispatched a merge: calls = %d effects = %d", fake.calls(), fake.mergeEffects())
+	}
+	records := fixture.mergeOperations(t)
+	if len(records) != 1 || records[0].State != MergeOperationDryRun || !records[0].DeployBlocked {
+		t.Fatalf("dry-run operation records = %+v, want one deploy-blocked %q receipt", records, MergeOperationDryRun)
+	}
+	if records[0].Receipt != nil {
+		t.Fatalf("dry-run receipt claims a provider receipt: %+v", records[0].Receipt)
+	}
+	// No status is cleared by a dry run: the required context stays as the
+	// publication left it.
+	for _, status := range fake.statusPublishes() {
+		if status.State == forge.StatusSuccess {
+			t.Fatalf("dry_run published a success status: %+v", status)
+		}
+	}
+	// The dry-run intent is durable audit evidence.
+	audit, err := ReadChangeAudit(fixture.root, fixture.changeID)
+	if err != nil {
+		t.Fatalf("read change audit: %v", err)
+	}
+	var audited bool
+	for _, entry := range audit {
+		if entry.Outcome == mergeAuditOutcomeDryRun && entry.ActionID == records[0].OperationID {
+			audited = true
+		}
+	}
+	if !audited {
+		t.Fatalf("dry-run operation was not audited: %+v", audit)
+	}
+
+	// Defense in depth: a caller that reaches the dispatch activity in dry-run
+	// mode is refused rather than merged.
+	if _, err := fixture.acts.AdvanceLifecycle(context.Background(), LifecycleAdvanceInput{
+		ChangeID: fixture.changeID,
+		Path:     []ChangeState{LifecycleMergeReady, LifecycleMerging},
+		Actor:    LifecycleSystemActor,
+		Reason:   "test dry-run dispatch refusal",
+	}); err != nil {
+		t.Fatalf("advance to merging: %v", err)
+	}
+	refused, err := fixture.acts.MergeApprovedChange(context.Background(), LifecycleMergeDispatchInput{
+		ChangeID: fixture.changeID, OperationID: records[0].OperationID, DryRun: true,
+	})
+	if err != nil {
+		t.Fatalf("MergeApprovedChange: %v", err)
+	}
+	if refused.Outcome == MergeOutcomeMerged || fake.calls() != 0 {
+		t.Fatalf("a dry-run dispatch reached the provider: %+v", refused)
+	}
+}
+
+// TestMergeGateSuccessStatusSatisfiesBranchProtection proves the gate sets the
+// required status to success before dispatch: a branch protection rule that
+// requires the lifecycle context then permits the merge it was configured to
+// require (H2).
+func TestMergeGateSuccessStatusSatisfiesBranchProtection(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-wf-protection-required", "run-wf-protection-required")
+	fake.mu.Lock()
+	fake.requireGateStatusSuccess = true
+	fake.mu.Unlock()
+
+	result, err := fixture.mergeWorkflow(t)
+	if err != nil {
+		t.Fatalf("lifecycle workflow: %v", err)
+	}
+	if result.State != LifecycleMerged {
+		t.Fatalf("result state = %q, want MERGED when the gate status satisfies branch protection (detail: %s) statuses: %+v", result.State, result.Detail, fake.statusPublishes())
+	}
+	if fake.calls() != 1 || fake.mergeEffects() != 1 {
+		t.Fatalf("merge calls = %d effects = %d, want one each", fake.calls(), fake.mergeEffects())
+	}
+}
+
+// TestMergeLostSuccessWriteIsRepairedAfterTheMerge proves a merge whose gate
+// success status was lost is repaired by the verified merge path: the durable
+// outbox re-publishes and delivers the success status (H2).
+func TestMergeLostSuccessWriteIsRepairedAfterTheMerge(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-status-lost", "run-status-lost")
+	fixture.reachMergeReady(t)
+
+	// The provider rejects the status write the first time, so the gate's
+	// success status stays pending in the durable outbox.
+	fake.fakeLifecycleForge.mu.Lock()
+	fake.fakeLifecycleForge.statusErr = errors.New("status provider is unavailable")
+	fake.fakeLifecycleForge.mu.Unlock()
+	gate, err := fixture.acts.EvaluateMergeGate(context.Background(), LifecycleMergeGateInput{ChangeID: fixture.changeID})
+	if err != nil {
+		t.Fatalf("EvaluateMergeGate: %v", err)
+	}
+	if !gate.Satisfied {
+		t.Fatalf("merge gate not satisfied: %+v", gate)
+	}
+	// Model the success write being lost, not merely delayed: remove the
+	// stored outbox entry before it can be retried.
+	entries, err := fixture.outbox.Entries()
+	if err != nil {
+		t.Fatalf("outbox entries: %v", err)
+	}
+	lost := false
+	for _, entry := range entries {
+		if entry.Publication.State != forge.StatusSuccess {
+			continue
+		}
+		path := filepath.Join(fixture.root, forge.ForgeDirName, "outbox", entry.ID+".json")
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("remove lost success entry: %v", err)
+		}
+		lost = true
+	}
+	if !lost {
+		t.Fatal("the gate enqueued no success status write")
+	}
+	fake.fakeLifecycleForge.mu.Lock()
+	fake.fakeLifecycleForge.statusErr = nil
+	fake.fakeLifecycleForge.mu.Unlock()
+
+	if _, err := fixture.acts.AdvanceLifecycle(context.Background(), LifecycleAdvanceInput{
+		ChangeID: fixture.changeID,
+		Path:     []ChangeState{LifecycleMergeReady, LifecycleMerging},
+		Actor:    LifecycleSystemActor,
+		Reason:   "test merge dispatch",
+	}); err != nil {
+		t.Fatalf("advance to merging: %v", err)
+	}
+	dispatched, err := fixture.acts.MergeApprovedChange(context.Background(), LifecycleMergeDispatchInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil {
+		t.Fatalf("MergeApprovedChange: %v", err)
+	}
+	if dispatched.Outcome != MergeOutcomeMerged {
+		t.Fatalf("dispatch = %+v, want merged", dispatched)
+	}
+	// The verified merge re-published the lost success status through the
+	// durable outbox, so the required context is green again.
+	var repaired bool
+	for _, status := range fake.statusPublishes() {
+		if status.State == forge.StatusSuccess && strings.Contains(status.Description, "merge verified") {
+			repaired = true
+		}
+	}
+	if !repaired {
+		t.Fatalf("the lost gate success write was not repaired: %+v", fake.statusPublishes())
+	}
+}
+
+// TestMergeGateRecordsAnExternalMergeWithRevertEvidence proves the gate path
+// records the same durable external-merge evidence as the dispatch path: an
+// operation receipt with revert/deploy-block, a failing provider status and an
+// audit entry (H3).
+func TestMergeGateRecordsAnExternalMergeWithRevertEvidence(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-gate-external", "run-gate-external")
+	fixture.reachMergeReady(t)
+	fake.setCandidate(func(candidate *forge.MergeCandidate) {
+		candidate.Merged = true
+		candidate.State = "merged"
+		candidate.MergeCommit = testMergeCommit
+		candidate.MergedBy = "a-human"
+	})
+
+	gate, err := fixture.acts.EvaluateMergeGate(context.Background(), LifecycleMergeGateInput{ChangeID: fixture.changeID})
+	if err != nil {
+		t.Fatalf("EvaluateMergeGate: %v", err)
+	}
+	if gate.Satisfied || gate.Outcome != MergeGateExternalMerge || gate.State != LifecycleBlocked {
+		t.Fatalf("gate = %+v, want external-merge at BLOCKED", gate)
+	}
+	if fake.calls() != 0 {
+		t.Fatalf("the gate dispatched a merge it did not authorize: %d call(s)", fake.calls())
+	}
+	records := fixture.mergeOperations(t)
+	if len(records) != 1 || records[0].State != MergeOperationExternal ||
+		!records[0].RevertRequired || !records[0].DeployBlocked || records[0].MergedBy != "a-human" {
+		t.Fatalf("gate-path external merge record = %+v, want revert and deploy-block evidence", records)
+	}
+	var alerted bool
+	for _, status := range fake.statusPublishes() {
+		if status.State == forge.StatusFailure {
+			alerted = true
+		}
+	}
+	if !alerted {
+		t.Fatalf("gate-path external merge published no failing status: %+v", fake.statusPublishes())
+	}
+	audit, err := ReadChangeAudit(fixture.root, fixture.changeID)
+	if err != nil {
+		t.Fatalf("read change audit: %v", err)
+	}
+	var audited bool
+	for _, entry := range audit {
+		if entry.Outcome == "FAILED" {
+			if external, _ := entry.Detail["external_merge"].(bool); external {
+				audited = true
+			}
+		}
+	}
+	if !audited {
+		t.Fatalf("gate-path external merge was not audited: %+v", audit)
+	}
+}
+
+// TestMergePreExistingReceiptIsAnExternalMerge proves a provider-verified
+// PreExisting receipt is never recorded as the lifecycle's own merge: deploy is
+// blocked, a revert is required, and no success status is published (H4).
+func TestMergePreExistingReceiptIsAnExternalMerge(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-dispatch-preexisting", "run-dispatch-preexisting")
+	fixture.reachMergeReady(t)
+	gate := fixture.reachMerging(t)
+	fake.setMergeFn(func(request forge.MergeRequest, fake *fakeMergeForge) (forge.MergeReceipt, error) {
+		return fake.receipt(request, true), nil
+	})
+
+	dispatched, err := fixture.acts.MergeApprovedChange(context.Background(), LifecycleMergeDispatchInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil {
+		t.Fatalf("MergeApprovedChange: %v", err)
+	}
+	if dispatched.Outcome != MergeOutcomeExternalMerge || dispatched.State != LifecycleBlocked {
+		t.Fatalf("dispatch = %+v, want external-merge at BLOCKED", dispatched)
+	}
+	if !dispatched.RevertRequired || !dispatched.DeployBlocked {
+		t.Fatalf("pre-existing receipt did not require a revert: %+v", dispatched)
+	}
+	if fake.mergeEffects() != 0 {
+		t.Fatalf("the fake performed %d merge effect(s); the receipt was pre-existing", fake.mergeEffects())
+	}
+	records := fixture.mergeOperations(t)
+	if len(records) != 1 || records[0].State != MergeOperationExternal || !records[0].RevertRequired || !records[0].PreExisting {
+		t.Fatalf("operation record = %+v, want external with a required revert", records)
+	}
+	statuses := fake.statusPublishes()
+	if len(statuses) == 0 || statuses[len(statuses)-1].State != forge.StatusFailure {
+		t.Fatalf("pre-existing merge left the merge-gate status green: %+v", statuses)
+	}
+}
+
+// TestSignedExecutorPreExistingReceiptIsAnExternalMerge proves the reconciling
+// read also treats a PreExisting executor receipt as an external merge (H4).
+func TestSignedExecutorPreExistingReceiptIsAnExternalMerge(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-reconcile-preexisting", "run-reconcile-preexisting")
+	key := []byte(strings.Repeat("k", 40))
+	executor := newFakeSignedMergeExecutor(key)
+	executor.preExisting = true
+	executor.failAfterEffect = errors.New("executor: response lost after the merge")
+	fixture.delivery.Forge = WithMergeAdapter(fake, NewSignedMergeAdapter(executor, fake, key))
+	fixture.rebuildActs(t)
+	fixture.reachMergeReady(t)
+	gate := fixture.reachMerging(t)
+
+	dispatched, err := fixture.acts.MergeApprovedChange(context.Background(), LifecycleMergeDispatchInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil || dispatched.Outcome != MergeOutcomeAmbiguous {
+		t.Fatalf("dispatch = %+v err = %v, want ambiguous", dispatched, err)
+	}
+	reconciled, err := fixture.acts.ReconcileMergeOperation(context.Background(), LifecycleMergeReconcileInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil {
+		t.Fatalf("ReconcileMergeOperation: %v", err)
+	}
+	if reconciled.Outcome != MergeOutcomeExternalMerge || reconciled.State != LifecycleBlocked ||
+		!reconciled.RevertRequired || !reconciled.DeployBlocked {
+		t.Fatalf("reconcile = %+v, want external-merge at BLOCKED with a required revert", reconciled)
+	}
+	records := fixture.mergeOperations(t)
+	if len(records) != 1 || records[0].State != MergeOperationExternal || !records[0].RevertRequired || !records[0].PreExisting {
+		t.Fatalf("operation records = %+v, want external with a required revert", records)
+	}
+	if executor.mergeEffects() != 1 {
+		t.Fatalf("executor effects = %d, want exactly one", executor.mergeEffects())
+	}
+}
+
+// ── Cancellation during the merge phase (H5) ────────────────────────────────
+
+// TestMergeCancellationBeforeDispatchRecordsCancelled proves a cancellation
+// before any dispatch receipt exists records CANCELLED: no external effect can
+// have happened.
+func TestMergeCancellationBeforeDispatchRecordsCancelled(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-cancel-before", "run-cancel-before")
+	fixture.reachMergeReady(t)
+
+	out, err := fixture.acts.ReconcileMergeCancellation(context.Background(), LifecycleMergeCancelInput{
+		ChangeID: fixture.changeID, OperationID: MergeOperationID(fixture.changeID, testSHA),
+	})
+	if err != nil {
+		t.Fatalf("ReconcileMergeCancellation: %v", err)
+	}
+	if out.Outcome != MergeOutcomeCancelled || out.State != LifecycleCancelled {
+		t.Fatalf("cancellation reconcile = %+v, want cancelled at CANCELLED", out)
+	}
+	if fake.calls() != 0 {
+		t.Fatalf("the cancellation reconciliation dispatched %d merge(s)", fake.calls())
+	}
+}
+
+// TestMergeCancellationDuringLostDispatchStaysReconciling proves a lost
+// dispatch is not guessed: the provider reports the approved head merged but no
+// receipt binds the operation, so the change stays RECONCILING and no second
+// merge is dispatched.
+func TestMergeCancellationDuringLostDispatchStaysReconciling(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-cancel-lost", "run-cancel-lost")
+	fixture.reachMergeReady(t)
+	gate := fixture.reachMerging(t)
+	var attempts int32
+	fake.setMergeFn(func(request forge.MergeRequest, fake *fakeMergeForge) (forge.MergeReceipt, error) {
+		if atomic.AddInt32(&attempts, 1) == 1 {
+			fake.mu.Lock()
+			fake.candidate.Merged = true
+			fake.candidate.State = "merged"
+			fake.candidate.MergeCommit = testMergeCommit
+			fake.effects++
+			fake.mu.Unlock()
+			return forge.MergeReceipt{}, errors.New("forge: PUT /pulls/41/merge: transport error: timeout")
+		}
+		return fake.receipt(request, true), nil
+	})
+	dispatched, err := fixture.acts.MergeApprovedChange(context.Background(), LifecycleMergeDispatchInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil || dispatched.Outcome != MergeOutcomeAmbiguous {
+		t.Fatalf("dispatch = %+v err = %v, want ambiguous", dispatched, err)
+	}
+
+	out, err := fixture.acts.ReconcileMergeCancellation(context.Background(), LifecycleMergeCancelInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil {
+		t.Fatalf("ReconcileMergeCancellation: %v", err)
+	}
+	if out.Outcome != MergeOutcomeAmbiguous || out.State != LifecycleReconciling {
+		t.Fatalf("cancellation reconcile = %+v, want ambiguous at RECONCILING", out)
+	}
+	if fake.calls() != 1 || fake.mergeEffects() != 1 {
+		t.Fatalf("cancellation dispatched again: calls = %d effects = %d", fake.calls(), fake.mergeEffects())
+	}
+}
+
+// TestMergeCancellationAfterTheMergeRecordsMerged proves a cancellation after
+// the provider-verified merge was recorded converges on MERGED instead of
+// discarding the external effect.
+func TestMergeCancellationAfterTheMergeRecordsMerged(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-cancel-after", "run-cancel-after")
+	fixture.reachMergeReady(t)
+	gate := fixture.reachMerging(t)
+	if _, err := fixture.acts.MergeApprovedChange(context.Background(), LifecycleMergeDispatchInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	}); err != nil {
+		t.Fatalf("MergeApprovedChange: %v", err)
+	}
+
+	out, err := fixture.acts.ReconcileMergeCancellation(context.Background(), LifecycleMergeCancelInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil {
+		t.Fatalf("ReconcileMergeCancellation: %v", err)
+	}
+	if out.Outcome != MergeOutcomeMerged || out.State != LifecycleMerged || out.MergeCommit != testMergeCommit {
+		t.Fatalf("cancellation reconcile = %+v, want the verified merge at MERGED", out)
+	}
+	if fake.calls() != 1 || fake.mergeEffects() != 1 {
+		t.Fatalf("cancellation dispatched again: calls = %d effects = %d", fake.calls(), fake.mergeEffects())
+	}
+}
+
+// TestMergePhaseCancellationHasADurableEdge proves the failure table accepts
+// MERGING -> CANCELLED, the transition the cancelled merge phase records.
+func TestMergePhaseCancellationHasADurableEdge(t *testing.T) {
+	if !ValidLifecycleTransition(LifecycleMerging, LifecycleCancelled) {
+		t.Fatal("the failure table does not allow MERGING -> CANCELLED")
+	}
+	fixture, _ := newMergeForgeFixture(t, "change-cancel-edge", "run-cancel-edge")
+	fixture.reachMergeReady(t)
+	fixture.reachMerging(t)
+	out, err := fixture.acts.FinishLifecycle(context.Background(), LifecycleFinishInput{
+		ChangeID: fixture.changeID,
+		Target:   LifecycleCancelled,
+		From:     []ChangeState{LifecycleMerging},
+		Actor:    LifecycleSystemActor,
+		Reason:   "test merge-phase cancellation",
+	})
+	if err != nil {
+		t.Fatalf("FinishLifecycle: %v", err)
+	}
+	if out.State != LifecycleCancelled {
+		t.Fatalf("state = %q, want CANCELLED", out.State)
+	}
+}
+
+// ── Base binding (M1), receipt binding (M3), not-mergeable (M4) ─────────────
+
+// TestMergeGateBindsTheVerifiedBase proves the gate records the base revision it
+// verified and the dispatch refuses a candidate whose base moved (M1).
+func TestMergeGateBindsTheVerifiedBase(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-base-moved", "run-base-moved")
+	fixture.reachMergeReady(t)
+	gate, err := fixture.acts.EvaluateMergeGate(context.Background(), LifecycleMergeGateInput{ChangeID: fixture.changeID})
+	if err != nil {
+		t.Fatalf("EvaluateMergeGate: %v", err)
+	}
+	if !gate.Satisfied || gate.BaseSHA != testBaseSHA {
+		t.Fatalf("gate = %+v, want the verified base %s", gate, testBaseSHA)
+	}
+	record := fixture.mergeGateRecord(t)
+	if record.BaseSHA != testBaseSHA {
+		t.Fatalf("gate record base = %q, want %q", record.BaseSHA, testBaseSHA)
+	}
+	if _, err := fixture.acts.AdvanceLifecycle(context.Background(), LifecycleAdvanceInput{
+		ChangeID: fixture.changeID,
+		Path:     []ChangeState{LifecycleMergeReady, LifecycleMerging},
+		Actor:    LifecycleSystemActor,
+		Reason:   "test moved base dispatch",
+	}); err != nil {
+		t.Fatalf("advance to merging: %v", err)
+	}
+	movedBase := strings.Repeat("9", 40)
+	fake.setCandidate(func(candidate *forge.MergeCandidate) { candidate.BaseSHA = movedBase })
+
+	dispatched, err := fixture.acts.MergeApprovedChange(context.Background(), LifecycleMergeDispatchInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil {
+		t.Fatalf("MergeApprovedChange: %v", err)
+	}
+	if dispatched.Outcome != MergeOutcomeBaseMoved || dispatched.State != LifecycleMergeReady {
+		t.Fatalf("dispatch = %+v, want base-moved at MERGE_READY", dispatched)
+	}
+	if fake.calls() != 0 {
+		t.Fatalf("a moved base was merged %d time(s)", fake.calls())
+	}
+	statuses := fake.statusPublishes()
+	if len(statuses) == 0 || statuses[len(statuses)-1].State != forge.StatusFailure {
+		t.Fatalf("the merge-gate status was not demoted after the moved base: %+v", statuses)
+	}
+}
+
+// TestMergeGateRejectsAnUnknownBase proves a candidate that reports no base
+// revision cannot satisfy the gate (M1).
+func TestMergeGateRejectsAnUnknownBase(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-base-unknown", "run-base-unknown")
+	fixture.reachMergeReady(t)
+	fake.setCandidate(func(candidate *forge.MergeCandidate) { candidate.BaseSHA = "" })
+	gate, err := fixture.acts.EvaluateMergeGate(context.Background(), LifecycleMergeGateInput{ChangeID: fixture.changeID})
+	if err != nil {
+		t.Fatalf("EvaluateMergeGate: %v", err)
+	}
+	if gate.Satisfied || gate.Outcome != MergeGateCandidateUnavailable || gate.State != LifecycleMergeReady {
+		t.Fatalf("gate = %+v, want candidate-unavailable at MERGE_READY", gate)
+	}
+	if fake.calls() != 0 {
+		t.Fatal("a gate without a verified base dispatched a merge")
+	}
+}
+
+// TestMergeReconcileRejectsAnUnboundExecutorReceipt proves the reconciling read
+// validates the full receipt binding, not only the operation id (M3).
+func TestMergeReconcileRejectsAnUnboundExecutorReceipt(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-reconcile-binding", "run-reconcile-binding")
+	key := []byte(strings.Repeat("k", 40))
+	executor := newFakeSignedMergeExecutor(key)
+	executor.failAfterEffect = errors.New("executor: response lost after the merge")
+	executor.tamperReceipt = func(receipt *forge.MergeReceipt) {
+		receipt.ArtifactDigest = "sha256:" + strings.Repeat("f", 64)
+	}
+	fixture.delivery.Forge = WithMergeAdapter(fake, NewSignedMergeAdapter(executor, fake, key))
+	fixture.rebuildActs(t)
+	fixture.reachMergeReady(t)
+	gate := fixture.reachMerging(t)
+
+	dispatched, err := fixture.acts.MergeApprovedChange(context.Background(), LifecycleMergeDispatchInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil || dispatched.Outcome != MergeOutcomeAmbiguous {
+		t.Fatalf("dispatch = %+v err = %v, want ambiguous", dispatched, err)
+	}
+	reconciled, err := fixture.acts.ReconcileMergeOperation(context.Background(), LifecycleMergeReconcileInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil {
+		t.Fatalf("ReconcileMergeOperation: %v", err)
+	}
+	if reconciled.Outcome != MergeOutcomeAmbiguous || reconciled.State != LifecycleReconciling {
+		t.Fatalf("reconcile = %+v, want ambiguous at RECONCILING for an unbound receipt", reconciled)
+	}
+	records := fixture.mergeOperations(t)
+	if records[0].State == MergeOperationMerged {
+		t.Fatalf("an unbound executor receipt was recorded as a verified merge: %+v", records[0])
+	}
+}
+
+// TestMergeNotMergeableRefusalIsReconciled proves a 405/422 "not mergeable"
+// answer is not a definitive provider error: the operation is reconciled
+// instead of leaving a merged pull request at MERGE_READY (M4).
+func TestMergeNotMergeableRefusalIsReconciled(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-not-mergeable", "run-not-mergeable")
+	fixture.reachMergeReady(t)
+	gate := fixture.reachMerging(t)
+	var attempts int32
+	fake.setMergeFn(func(request forge.MergeRequest, fake *fakeMergeForge) (forge.MergeReceipt, error) {
+		if atomic.AddInt32(&attempts, 1) == 1 {
+			// The provider performed the merge but answered with the "not
+			// mergeable" refusal a later attempt produces.
+			fake.mu.Lock()
+			fake.candidate.Merged = true
+			fake.candidate.State = "merged"
+			fake.candidate.MergeCommit = testMergeCommit
+			fake.effects++
+			fake.mu.Unlock()
+			return forge.MergeReceipt{}, &forge.HTTPStatusError{
+				Method: http.MethodPut, Path: "/merge", StatusCode: http.StatusMethodNotAllowed,
+				Body: `{"message":"Pull Request is not mergeable","documentation_url":"https://docs.example.org"}`,
+			}
+		}
+		return fake.receipt(request, true), nil
+	})
+
+	dispatched, err := fixture.acts.MergeApprovedChange(context.Background(), LifecycleMergeDispatchInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil {
+		t.Fatalf("MergeApprovedChange: %v", err)
+	}
+	if dispatched.Outcome != MergeOutcomeAmbiguous || dispatched.State != LifecycleReconciling {
+		t.Fatalf("dispatch = %+v, want ambiguous at RECONCILING (not a definitive provider error)", dispatched)
+	}
+	reconciled, err := fixture.acts.ReconcileMergeOperation(context.Background(), LifecycleMergeReconcileInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil {
+		t.Fatalf("ReconcileMergeOperation: %v", err)
+	}
+	if reconciled.Outcome != MergeOutcomeExternalMerge || reconciled.State != LifecycleBlocked {
+		t.Fatalf("reconcile = %+v, want the pre-existing merge classified as external", reconciled)
+	}
+	if fake.mergeEffects() != 1 {
+		t.Fatalf("merge effects = %d, want exactly one", fake.mergeEffects())
+	}
+}
+
+// TestMergeGateAlreadyMergedRefusalNamesTheStoredOperation proves a duplicate
+// workflow run that evaluates the gate after the merge converges on the stored
+// operation receipt instead of passing an empty operation id (L1).
+func TestMergeGateAlreadyMergedRefusalNamesTheStoredOperation(t *testing.T) {
+	fixture, _ := newMergeForgeFixture(t, "change-duplicate-run", "run-duplicate-run")
+	result, err := fixture.mergeWorkflow(t)
+	if err != nil {
+		t.Fatalf("lifecycle workflow: %v", err)
+	}
+	if result.State != LifecycleMerged {
+		t.Fatalf("result state = %q, want MERGED (detail: %s)", result.State, result.Detail)
+	}
+	change := fixture.loadChange(t)
+	if change.Lifecycle.Merge == nil {
+		t.Fatal("the merged change records no merge operation")
+	}
+	gate, err := fixture.acts.EvaluateMergeGate(context.Background(), LifecycleMergeGateInput{ChangeID: fixture.changeID})
+	if err != nil {
+		t.Fatalf("EvaluateMergeGate: %v", err)
+	}
+	if gate.State != LifecycleMerged {
+		t.Fatalf("gate state = %q, want MERGED for a duplicate run", gate.State)
+	}
+	if gate.OperationID != change.Lifecycle.Merge.OperationID {
+		t.Fatalf("gate operation id = %q, want the stored %q", gate.OperationID, change.Lifecycle.Merge.OperationID)
+	}
+}
+
+// TestLifecycleWorkflowPromotionFailureShortCircuitsTheMerge proves a promotion
+// failure never reaches the merge path, records NEEDS_HUMAN and preserves the
+// provider's real reason (L2).
+func TestLifecycleWorkflowPromotionFailureShortCircuitsTheMerge(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-wf-promotion", "run-wf-promotion")
+	fake.fakeLifecycleForge.mu.Lock()
+	fake.fakeLifecycleForge.readyForReviewErr = errors.New("forge: github: ready for review: provider says 403 not permitted")
+	fake.fakeLifecycleForge.mu.Unlock()
+
+	result, err := fixture.mergeWorkflow(t)
+	if err != nil {
+		t.Fatalf("lifecycle workflow: %v", err)
+	}
+	if result.State != LifecycleNeedsHuman {
+		t.Fatalf("result state = %q, want NEEDS_HUMAN (detail: %s)", result.State, result.Detail)
+	}
+	if !strings.Contains(result.Detail, "403 not permitted") {
+		t.Fatalf("the promotion failure reason was lost: %s", result.Detail)
+	}
+	if fake.calls() != 0 || len(fixture.mergeOperations(t)) != 0 {
+		t.Fatalf("a promotion failure still entered the merge path: calls = %d", fake.calls())
 	}
 }

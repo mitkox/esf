@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -1068,6 +1069,147 @@ func samePullRequestIdentity(receipt, request PullRequestIdentity) bool {
 		}
 	}
 	return true
+}
+
+// MergeRefusalKind classifies one provider refusal of a merge dispatch. It
+// exists because the lifecycle must not treat every non-2xx answer as a
+// definitive "nothing happened": an "already merged" or "not mergeable" answer
+// can be the provider's reaction to a merge this lifecycle dispatched whose
+// answer was lost, and only reconciliation can decide.
+type MergeRefusalKind string
+
+const (
+	// MergeRefusalUnknown is a refusal the classifier could not place. The
+	// lifecycle fails closed and reconciles instead of retrying.
+	MergeRefusalUnknown MergeRefusalKind = ""
+	// MergeRefusalBranchProtection is a refusal by the provider's own branch
+	// protection rules, which the lifecycle never bypasses.
+	MergeRefusalBranchProtection MergeRefusalKind = "branch-protection"
+	// MergeRefusalConflict is a merge conflict with the base.
+	MergeRefusalConflict MergeRefusalKind = "conflict"
+	// MergeRefusalAlreadyMerged reports that the pull request is already
+	// merged. It must be reconciled by operation id, not retried.
+	MergeRefusalAlreadyMerged MergeRefusalKind = "already-merged"
+	// MergeRefusalNotMergeable is a transient or unexplained "not mergeable"
+	// answer. It may be the result of a merge whose response was lost, so it is
+	// reconciled rather than recorded as a definitive provider error.
+	MergeRefusalNotMergeable MergeRefusalKind = "not-mergeable"
+)
+
+// mergeRefusalCodes are the provider error codes and messages that identify a
+// structured refusal. They are matched before any free-form English keyword so
+// a provider-localized message cannot change the class.
+var mergeRefusalCodes = map[string]MergeRefusalKind{
+	"protected_branch":              MergeRefusalBranchProtection,
+	"required_status_checks":        MergeRefusalBranchProtection,
+	"required_status_check":         MergeRefusalBranchProtection,
+	"required_pull_request_reviews": MergeRefusalBranchProtection,
+	"branch_protection":             MergeRefusalBranchProtection,
+	"merge_conflict":                MergeRefusalConflict,
+	"conflict":                      MergeRefusalConflict,
+	"already_merged":                MergeRefusalAlreadyMerged,
+	"already_merged_error":          MergeRefusalAlreadyMerged,
+	"not_mergeable":                 MergeRefusalNotMergeable,
+	"pull_request_not_mergeable":    MergeRefusalNotMergeable,
+}
+
+// ClassifyMergeStatusError classifies one provider merge refusal. A structured
+// error code or message is authoritative; the free-form provider text is only
+// a fallback. A 405/422 answer that names no class is treated as "not
+// mergeable" rather than a definitive provider error, because that is exactly
+// the shape a lost or raced merge answer takes.
+func ClassifyMergeStatusError(statusErr *HTTPStatusError) MergeRefusalKind {
+	if statusErr == nil {
+		return MergeRefusalUnknown
+	}
+	kind := classifyMergeRefusalBody(statusErr.Body)
+	if kind != MergeRefusalUnknown {
+		return kind
+	}
+	switch statusErr.StatusCode {
+	case http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
+		return MergeRefusalNotMergeable
+	default:
+		return MergeRefusalUnknown
+	}
+}
+
+// classifyMergeRefusalBody reads the structured error fields of a provider
+// body and falls back to the bounded message text.
+func classifyMergeRefusalBody(body string) MergeRefusalKind {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return MergeRefusalUnknown
+	}
+	type providerError struct {
+		Message string `json:"message"`
+		Code    string `json:"code"`
+		Errors  []struct {
+			Code     string `json:"code"`
+			Message  string `json:"message"`
+			Field    string `json:"field"`
+			Resource string `json:"resource"`
+		} `json:"errors"`
+	}
+	var decoded providerError
+	structured := json.Unmarshal([]byte(trimmed), &decoded) == nil
+	if structured {
+		var codes []string
+		codes = append(codes, decoded.Code)
+		for _, item := range decoded.Errors {
+			codes = append(codes, item.Code)
+		}
+		if kind := matchMergeRefusalCode(codes); kind != MergeRefusalUnknown {
+			return kind
+		}
+		// A structured provider message is still a provider-authored fact; it
+		// is matched after the codes but before the raw-body fallback.
+		if kind := matchMergeRefusalPhrase(strings.ToLower(decoded.Message)); kind != MergeRefusalUnknown {
+			return kind
+		}
+		for _, item := range decoded.Errors {
+			if kind := matchMergeRefusalPhrase(strings.ToLower(item.Message)); kind != MergeRefusalUnknown {
+				return kind
+			}
+		}
+		return MergeRefusalUnknown
+	}
+	return matchMergeRefusalPhrase(strings.ToLower(trimmed))
+}
+
+// matchMergeRefusalCode matches provider-structured error codes.
+func matchMergeRefusalCode(codes []string) MergeRefusalKind {
+	for _, raw := range codes {
+		code := strings.ToLower(strings.TrimSpace(raw))
+		if code == "" {
+			continue
+		}
+		if kind, ok := mergeRefusalCodes[code]; ok {
+			return kind
+		}
+	}
+	return MergeRefusalUnknown
+}
+
+// matchMergeRefusalPhrase is the bounded fallback for a provider that returns
+// only prose. Branch protection is checked first so a body that names both is
+// never mistaken for a plain conflict.
+func matchMergeRefusalPhrase(body string) MergeRefusalKind {
+	switch {
+	case strings.Contains(body, "branch protection"), strings.Contains(body, "protected branch"),
+		strings.Contains(body, "required status check"), strings.Contains(body, "required check"),
+		strings.Contains(body, "protected"):
+		return MergeRefusalBranchProtection
+	case strings.Contains(body, "already merged"), strings.Contains(body, "already been merged"):
+		return MergeRefusalAlreadyMerged
+	case strings.Contains(body, "not mergeable"), strings.Contains(body, "cannot be merged"),
+		strings.Contains(body, "merge is not allowed"):
+		return MergeRefusalNotMergeable
+	case strings.Contains(body, "conflict"):
+		return MergeRefusalConflict
+	default:
+		return MergeRefusalUnknown
+	}
 }
 
 // LoadMergeSigningKey reads the merge-executor signing key through the shared

@@ -17,12 +17,18 @@ package factory
 // proceed independently.
 //
 // The required merge-gate status stays pending while the gate does not hold. It
-// is cleared through the durable outbox only after a provider-verified merge
-// receipt has been recorded on the change; the lifecycle never publishes a
-// success status for an unmerged pull request.
+// is set to success through the durable outbox only when every condition holds,
+// and before the merge is dispatched, so branch protection that requires the
+// context can permit the verified merge. A definitive refusal returns it to
+// failure with the recorded reason. A merge the lifecycle did not dispatch —
+// including a provider PreExisting receipt — is recorded as external: deploy is
+// blocked, a revert is required and a failing alert is published.
 //
-// Merge is not completion: the lifecycle stops at MERGED. Deploy, rollback and
-// the signed evidence bundle are later units.
+// A dry-run lifecycle records the operation it intended to dispatch and makes no
+// provider call. A cancelled merge phase is reconciled with a disconnected
+// context before the outcome is recorded. Merge is not completion: the
+// lifecycle stops at MERGED. Deploy, rollback and the signed evidence bundle are
+// later units.
 
 import (
 	"context"
@@ -82,6 +88,12 @@ const (
 	MergeOutcomeProviderError    = "provider-error"
 	MergeOutcomeGateUnavailable  = "gate-unavailable"
 	MergeOutcomeRefused          = "refused"
+	// MergeOutcomeCancelled reports that a cancelled merge phase was
+	// reconciled and no external effect exists.
+	MergeOutcomeCancelled = "cancelled"
+	// MergeOutcomeDryRun reports that dry_run recorded the intended merge
+	// operation and receipt without dispatching anything.
+	MergeOutcomeDryRun = "dry-run"
 )
 
 // Merge failure classes recorded on the operation receipt.
@@ -96,6 +108,9 @@ const (
 	MergeFailureAmbiguous        = "ambiguous"
 	MergeFailureExternalMerge    = "external-merge"
 	MergeFailureGate             = "gate-refused"
+	// MergeFailureCancelled records that the merge phase was cancelled before
+	// any provider-confirmed merge.
+	MergeFailureCancelled = "cancelled"
 )
 
 // Merge operation states recorded on the durable receipt.
@@ -105,6 +120,9 @@ const (
 	MergeOperationAmbiguous  = "ambiguous"
 	MergeOperationFailed     = "failed"
 	MergeOperationExternal   = "external-merge"
+	// MergeOperationDryRun is the recorded intent of a dry-run merge. It is
+	// never a merge: no provider call was made and no success status exists.
+	MergeOperationDryRun = "dry-run"
 )
 
 // Bounds for merge diagnostics stored as evidence.
@@ -197,15 +215,43 @@ func WithMergeAdapter(base forge.Forge, adapter LifecycleMergeAdapter) forge.For
 // SignedMergeAdapter sends a signed merge request to an external merge executor
 // and reads candidate state from the configured forge adapter. It is the only
 // factory-side type that holds the executor signing key, and it never stores or
-// prints it.
+// prints it: the key is unexported so no JSON encoding, structured log field or
+// error can carry it.
 type SignedMergeAdapter struct {
 	// Executor is the signed external merge executor transport.
 	Executor forge.MergeExecutor
 	// Candidate reads the pre-merge pull-request state. It may be nil, in
 	// which case the gate refuses to merge through this adapter.
 	Candidate forge.MergeCandidateReader
-	// SigningKey is the operator-held HMAC key. It is at least 32 bytes.
-	SigningKey []byte
+	// signingKey is the operator-held HMAC key. It is at least 32 bytes.
+	signingKey []byte
+}
+
+// NewSignedMergeAdapter builds the signed merge adapter around one executor,
+// the first-party candidate reader and the operator-held signing key. The key
+// is never returned by the adapter.
+func NewSignedMergeAdapter(executor forge.MergeExecutor, candidate forge.MergeCandidateReader, signingKey []byte) *SignedMergeAdapter {
+	return &SignedMergeAdapter{Executor: executor, Candidate: candidate, signingKey: signingKey}
+}
+
+// String renders the adapter without its signing key. It keeps the key out of
+// incidental structured logging.
+func (a *SignedMergeAdapter) String() string {
+	if a == nil {
+		return "factory.SignedMergeAdapter(nil)"
+	}
+	return "factory.SignedMergeAdapter{executor: " + a.executorName() + ", signing_key: redacted}"
+}
+
+// GoString keeps the signing key out of %#v formatting.
+func (a *SignedMergeAdapter) GoString() string { return a.String() }
+
+// executorName reports the configured executor name without touching the key.
+func (a *SignedMergeAdapter) executorName() string {
+	if a == nil || a.Executor == nil {
+		return "none"
+	}
+	return a.Executor.Name()
 }
 
 // Merge signs the dispatch and delegates it to the external executor.
@@ -213,7 +259,7 @@ func (a *SignedMergeAdapter) Merge(ctx context.Context, request forge.MergeReque
 	if a == nil || a.Executor == nil {
 		return forge.MergeReceipt{}, fmt.Errorf("%w: no signed merge executor is configured", forge.ErrCapabilityUnavailable)
 	}
-	signed, err := forge.SignMergeRequest(a.SigningKey, request)
+	signed, err := forge.SignMergeRequest(a.signingKey, request)
 	if err != nil {
 		return forge.MergeReceipt{}, err
 	}
@@ -278,6 +324,13 @@ type MergeGateRecord struct {
 	StatusContext string `json:"status_context,omitempty"`
 	StatusState   string `json:"status_state,omitempty"`
 	StatusEntryID string `json:"status_entry_id,omitempty"`
+	// DryRun records that the gate decision was evaluated by a dry-run
+	// lifecycle: no status write was made and no merge may be dispatched.
+	DryRun bool `json:"dry_run,omitempty"`
+	// BaseSHA is the base revision the provider evaluated the candidate head
+	// against. The dispatch re-read must observe the same base, or the gate is
+	// re-evaluated instead of merging onto a moved base.
+	BaseSHA string `json:"base_sha,omitempty"`
 
 	EvaluatedAt time.Time `json:"evaluated_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
@@ -297,8 +350,9 @@ func (r MergeGateRecord) Validate() error {
 	if r.EvaluatedAt.IsZero() {
 		return errors.New("merge gate: evaluated_at is required")
 	}
-	if r.Satisfied && (strings.TrimSpace(r.Revision) == "" || strings.TrimSpace(r.ArtifactDigest) == "" || strings.TrimSpace(r.PolicyDigest) == "") {
-		return errors.New("merge gate: a satisfied gate must bind a revision, artifact digest and policy digest")
+	if r.Satisfied && (strings.TrimSpace(r.Revision) == "" || strings.TrimSpace(r.ArtifactDigest) == "" ||
+		strings.TrimSpace(r.PolicyDigest) == "" || strings.TrimSpace(r.BaseSHA) == "") {
+		return errors.New("merge gate: a satisfied gate must bind a revision, artifact digest, policy digest and base revision")
 	}
 	return nil
 }
@@ -361,7 +415,7 @@ func (r MergeOperationRecord) Validate() error {
 	}
 	switch r.State {
 	case MergeOperationDispatched, MergeOperationMerged, MergeOperationAmbiguous,
-		MergeOperationFailed, MergeOperationExternal:
+		MergeOperationFailed, MergeOperationExternal, MergeOperationDryRun:
 	default:
 		return fmt.Errorf("merge operation: unknown state %q", r.State)
 	}
@@ -603,6 +657,10 @@ func acquireMergeRepoLock(ctx context.Context, artifactRoot, repository string) 
 // LifecycleMergeGateInput asks the activity to evaluate the merge gate.
 type LifecycleMergeGateInput struct {
 	ChangeID string `json:"change_id"`
+	// DryRun records the gate decision and the intended operation without
+	// publishing any status. A dry-run gate can be satisfied, but the workflow
+	// records the intent and never dispatches it.
+	DryRun bool `json:"dry_run,omitempty"`
 }
 
 // LifecycleMergeGateOutput reports the gate decision and, when it is not
@@ -613,11 +671,15 @@ type LifecycleMergeGateOutput struct {
 	State     ChangeState `json:"state,omitempty"`
 	Reason    string      `json:"reason,omitempty"`
 
-	OperationID    string   `json:"operation_id,omitempty"`
-	Revision       string   `json:"revision,omitempty"`
-	ArtifactDigest string   `json:"artifact_digest,omitempty"`
-	PolicyDigest   string   `json:"policy_digest,omitempty"`
-	Tier           RiskTier `json:"tier,omitempty"`
+	OperationID    string `json:"operation_id,omitempty"`
+	Revision       string `json:"revision,omitempty"`
+	ArtifactDigest string `json:"artifact_digest,omitempty"`
+	PolicyDigest   string `json:"policy_digest,omitempty"`
+	// BaseSHA is the base revision the gate verified. Dispatch must observe the
+	// same base or the gate is re-evaluated.
+	BaseSHA string   `json:"base_sha,omitempty"`
+	Tier    RiskTier `json:"tier,omitempty"`
+	DryRun  bool     `json:"dry_run,omitempty"`
 
 	RequiredApprovals int      `json:"required_approvals,omitempty"`
 	RecordedApprovals int      `json:"recorded_approvals,omitempty"`
@@ -704,6 +766,15 @@ func (a *ChangeLifecycleActivities) EvaluateMergeGate(ctx context.Context, in Li
 		output.Outcome = MergeGateRefused
 		output.State = facts.change.Lifecycle.State
 		output.Reason = a.redactReason(fmt.Sprintf("the change is %q, not %q", facts.change.Lifecycle.State, LifecycleMergeReady))
+		// A duplicate workflow run can find the change already merged. Report
+		// the stored operation so the workflow converges on its receipt instead
+		// of addressing an empty operation id.
+		output.OperationID = MergeOperationID(facts.change.ChangeID, facts.triage.Head)
+		output.Revision = facts.triage.Head
+		if facts.change.Lifecycle.Merge != nil {
+			output.OperationID = facts.change.Lifecycle.Merge.OperationID
+			output.Revision = facts.change.Lifecycle.Merge.Revision
+		}
 		return output, nil
 	}
 	adapter := a.mergeAdapter()
@@ -711,13 +782,13 @@ func (a *ChangeLifecycleActivities) EvaluateMergeGate(ctx context.Context, in Li
 		output.Outcome = MergeGateNoAdapter
 		output.State = LifecycleMergeReady
 		output.Reason = "the configured forge adapter cannot verify a merge candidate, so the merge gate cannot be satisfied"
-		return a.recordMergeGate(ctx, &facts, output, nil)
+		return a.recordMergeGate(ctx, &facts, output, nil, in.DryRun)
 	}
-	if a.delivery.Outbox == nil {
+	if a.delivery.Outbox == nil && !in.DryRun {
 		output.Outcome = MergeGateNoAdapter
 		output.State = LifecycleMergeReady
 		output.Reason = "the durable status outbox is not configured, so the required merge-gate status cannot be maintained"
-		return a.recordMergeGate(ctx, &facts, output, nil)
+		return a.recordMergeGate(ctx, &facts, output, nil, in.DryRun)
 	}
 	candidate, readErr := adapter.ReadMergeCandidate(ctx, forge.MergeCandidateQuery{
 		Repository:        facts.publication.Repository,
@@ -731,7 +802,7 @@ func (a *ChangeLifecycleActivities) EvaluateMergeGate(ctx context.Context, in Li
 		output.Outcome = MergeGateCandidateUnavailable
 		output.State = LifecycleMergeReady
 		output.Reason = a.redactReason("the merge candidate state could not be read: " + readErr.Error())
-		return a.recordMergeGate(ctx, &facts, output, nil)
+		return a.recordMergeGate(ctx, &facts, output, nil, in.DryRun)
 	}
 	problem, err := a.checkMergeGate(&facts, candidate)
 	if err != nil {
@@ -744,7 +815,20 @@ func (a *ChangeLifecycleActivities) EvaluateMergeGate(ctx context.Context, in Li
 		output.RequiredApprovals = problem.RequiredApprovals
 		output.RecordedApprovals = problem.RecordedApprovals
 		output.ApprovalIDs = problem.ApprovalIDs
-		return a.recordMergeGate(ctx, &facts, output, &candidate)
+		recorded, err := a.recordMergeGate(ctx, &facts, output, &candidate, in.DryRun)
+		if err != nil {
+			return recorded, err
+		}
+		if problem.ExternalMerge {
+			// The gate found a merge the lifecycle did not dispatch. Record the
+			// same durable external-merge evidence the dispatch path records,
+			// so deploy is blocked and the revert requirement survives even
+			// though the change never entered MERGING.
+			if _, err := a.recordExternalMerge(ctx, facts, candidate, LifecycleMergeDispatchOutput{}, !in.DryRun); err != nil {
+				return recorded, err
+			}
+		}
+		return recorded, nil
 	}
 	output.Satisfied = true
 	output.Outcome = MergeGateSatisfied
@@ -753,6 +837,8 @@ func (a *ChangeLifecycleActivities) EvaluateMergeGate(ctx context.Context, in Li
 	output.Revision = facts.triage.Head
 	output.ArtifactDigest = facts.triage.ArtifactDigest
 	output.PolicyDigest = facts.triage.PolicyDigest
+	output.BaseSHA = strings.TrimSpace(candidate.BaseSHA)
+	output.DryRun = in.DryRun
 	output.Tier = enforcedTier(facts.triage)
 	output.RequiredApprovals = requiredApprovals(facts.triage)
 	output.RecordedApprovals = len(currentApprovalIDs(facts.triage))
@@ -760,7 +846,7 @@ func (a *ChangeLifecycleActivities) EvaluateMergeGate(ctx context.Context, in Li
 	output.Reason = a.redactReason(fmt.Sprintf(
 		"merge gate satisfied for revision %s: policy %q permits the merge and every required approval is current",
 		facts.triage.Head, facts.triage.PolicyName))
-	return a.recordMergeGate(ctx, &facts, output, &candidate)
+	return a.recordMergeGate(ctx, &facts, output, &candidate, in.DryRun)
 }
 
 // enforcedTier returns the enforceable tier of a triage record, if any.
@@ -942,6 +1028,13 @@ func gateCandidateProblem(facts *mergeGateFacts, candidate forge.MergeCandidate)
 		return mergeGateProblem{Outcome: MergeGateBaseMoved, State: LifecycleMergeReady,
 			Reason: fmt.Sprintf("the pull request targets %q, not the published base %q", base, facts.publication.BaseBranch)}
 	}
+	if strings.TrimSpace(candidate.BaseSHA) == "" {
+		// Without the base revision the gate cannot prove the merge acts on the
+		// base it verified. A missing base is a failed verification, not a
+		// reason to guess.
+		return mergeGateProblem{Outcome: MergeGateCandidateUnavailable, State: LifecycleMergeReady,
+			Reason: "the provider did not report the base revision the merge would act on; the candidate cannot be bound to a verified base"}
+	}
 	mergeability := strings.ToLower(strings.TrimSpace(candidate.MergeableState))
 	switch {
 	case mergeCandidateConflictStates[mergeability] || !candidate.Mergeable && mergeability == "":
@@ -966,7 +1059,7 @@ func gateCandidateProblem(facts *mergeGateFacts, candidate forge.MergeCandidate)
 // recordMergeGate persists one gate decision and maintains the required status.
 // A status delivery failure is recorded but does not change the gate decision:
 // the writeback is retried from the durable outbox.
-func (a *ChangeLifecycleActivities) recordMergeGate(ctx context.Context, facts *mergeGateFacts, output LifecycleMergeGateOutput, candidate *forge.MergeCandidate) (LifecycleMergeGateOutput, error) {
+func (a *ChangeLifecycleActivities) recordMergeGate(ctx context.Context, facts *mergeGateFacts, output LifecycleMergeGateOutput, candidate *forge.MergeCandidate, dryRun bool) (LifecycleMergeGateOutput, error) {
 	record := MergeGateRecord{
 		ChangeID:          facts.change.ChangeID,
 		Stage:             MergeStage,
@@ -986,36 +1079,50 @@ func (a *ChangeLifecycleActivities) recordMergeGate(ctx context.Context, facts *
 		ApprovalIDs:       append([]string(nil), output.ApprovalIDs...),
 		AutoApproved:      output.Satisfied && facts.triage.AutoApproved && requiredApprovals(facts.triage) == 0,
 		Candidate:         candidate,
+		BaseSHA:           strings.TrimSpace(output.BaseSHA),
+		DryRun:            dryRun,
 		EvaluatedAt:       facts.now,
 		UpdatedAt:         facts.now,
 	}
 	if candidate != nil {
 		copied := *candidate
 		record.Candidate = &copied
+		if record.BaseSHA == "" {
+			record.BaseSHA = strings.TrimSpace(copied.BaseSHA)
+		}
 	}
-	// The required status stays pending while the gate holds or is still being
-	// waited on. It is never cleared here.
+	// The required status turns green only when every gate condition holds, and
+	// it does so before the merge dispatch: a branch protection rule that
+	// requires this context can then permit the merge it was meant to permit.
+	// A refused gate keeps it pending.
 	statusState := forge.StatusPending
 	description := "ESF merge gate: " + output.Outcome
 	if output.Satisfied {
+		statusState = forge.StatusSuccess
 		description = "ESF merge gate satisfied for " + facts.triage.Head
 	}
 	if output.Reason != "" {
 		description += " - " + output.Reason
 	}
-	if entryID, state, err := a.enqueueMergeGateStatus(ctx, record, statusState, description); err == nil {
-		record.StatusContext = a.statusContext()
-		record.StatusState = string(state)
-		record.StatusEntryID = entryID
-		output.StatusContext = record.StatusContext
-		output.StatusState = record.StatusState
-		output.StatusEntryID = record.StatusEntryID
+	// A dry run performs no external mutation, so it publishes no status at all.
+	if !dryRun {
+		if entryID, state, err := a.enqueueMergeGateStatus(ctx, record, statusState, description); err == nil {
+			record.StatusContext = a.statusContext()
+			record.StatusState = string(state)
+			record.StatusEntryID = entryID
+			output.StatusContext = record.StatusContext
+			output.StatusState = record.StatusState
+			output.StatusEntryID = record.StatusEntryID
+		}
 	}
 	if err := writeMergeGate(a.artifacts.Root(), record); err != nil {
 		return output, err
 	}
 	if !output.Satisfied {
 		detail := map[string]any{"outcome": output.Outcome, "state": string(output.State)}
+		if dryRun {
+			detail["dry_run"] = true
+		}
 		if record.Candidate != nil {
 			detail["mergeability"] = record.Candidate.MergeableState
 			detail["candidate_head"] = record.Candidate.HeadSHA
@@ -1038,7 +1145,7 @@ func (a *ChangeLifecycleActivities) enqueueMergeGateStatus(ctx context.Context, 
 		CommitSHA:   record.Revision,
 		Context:     a.statusContext(),
 		State:       state,
-		Description: truncateForError(a.redactReason(description), mergeStatusDescriptionBytes),
+		Description: mergeStatusDescription(a.redactReason(description)),
 	})
 	if err != nil {
 		return "", "", err
@@ -1050,11 +1157,11 @@ func (a *ChangeLifecycleActivities) enqueueMergeGateStatus(ctx context.Context, 
 	return entry.ID, state, nil
 }
 
-// publishMergeAlert writes a failing required status for a merge the lifecycle
-// did not dispatch. It is the provider-visible alert that deploy is blocked and a
-// revert is required; delivery is retried from the durable outbox and a failed
-// write never changes the recorded fact.
-func (a *ChangeLifecycleActivities) publishMergeAlert(ctx context.Context, record MergeOperationRecord) {
+// publishMergeStatus enqueues one lifecycle status write through the durable
+// outbox and drains it once. It is best effort: the enqueue is durable, so a
+// lost delivery is retried by the scheduled drain and never changes the
+// recorded factory fact.
+func (a *ChangeLifecycleActivities) publishMergeStatus(ctx context.Context, record MergeOperationRecord, state forge.StatusState, description string) {
 	if a == nil || a.delivery.Outbox == nil || a.delivery.Forge == nil {
 		return
 	}
@@ -1065,10 +1172,58 @@ func (a *ChangeLifecycleActivities) publishMergeAlert(ctx context.Context, recor
 		Repository:  record.Repository,
 		CommitSHA:   record.Revision,
 		Context:     a.statusContext(),
-		State:       forge.StatusFailure,
-		Description: truncateForError("ESF lifecycle: a merge was observed without a lifecycle operation; deploy blocked and a revert is required", mergeStatusDescriptionBytes),
+		State:       state,
+		Description: mergeStatusDescription(a.redactReason(description)),
 	})
 	_, _ = a.delivery.Outbox.DeliverDue(ctx, a.delivery.Forge)
+}
+
+// publishMergeAlert writes a failing required status for a merge the lifecycle
+// did not dispatch. It is the provider-visible alert that deploy is blocked and
+// a revert is required.
+func (a *ChangeLifecycleActivities) publishMergeAlert(ctx context.Context, record MergeOperationRecord) {
+	a.publishMergeStatus(ctx, record, forge.StatusFailure,
+		"ESF lifecycle: a merge was observed without a lifecycle operation; deploy blocked and a revert is required")
+}
+
+// demoteMergeGateStatus returns the required merge-gate status to pending or
+// failure after a definitive dispatch refusal. The gate published success
+// before dispatch; leaving it green after a refused merge would let branch
+// protection permit a merge the lifecycle could not perform.
+//
+// The durable outbox keys one entry per repository, commit, context and state,
+// so a later re-satisfied gate on the same head converges on the earlier
+// delivered success entry rather than sending a fresh write. The current
+// lifecycle has no path that re-evaluates the merge gate for an unchanged head
+// (a refusal ends the workflow), so this cannot strand a live change; a future
+// re-drive path (U10) must make the status write attempt-aware before it can.
+func (a *ChangeLifecycleActivities) demoteMergeGateStatus(ctx context.Context, gate MergeGateRecord, state forge.StatusState, reason string) {
+	if gate.DryRun || state == "" {
+		return
+	}
+	a.publishMergeStatus(ctx, MergeOperationRecord{
+		ChangeID:   gate.ChangeID,
+		Repository: gateRepository(gate),
+		Revision:   gate.Revision,
+	}, state, "ESF merge gate: "+reason)
+}
+
+// mergeOutcomeStatusState maps a classified merge outcome onto the required
+// status it should leave behind. An ambiguous answer changes nothing: the
+// operation may have merged, so the status is settled by reconciliation.
+func mergeOutcomeStatusState(outcome string, _ ChangeState) forge.StatusState {
+	switch outcome {
+	case MergeOutcomeAmbiguous, MergeOutcomeExternalMerge:
+		return ""
+	case MergeOutcomeMerged:
+		return forge.StatusSuccess
+	default:
+		// A definitive refusal turns the required context red. Re-using
+		// pending would collide with the publication's already-delivered
+		// pending write for the same head (the outbox keys entries by state),
+		// so the demotion would silently do nothing and leave the gate green.
+		return forge.StatusFailure
+	}
 }
 
 // appendMergeAudit records one merge decision or effect on the change audit
@@ -1093,12 +1248,27 @@ func (a *ChangeLifecycleActivities) appendMergeAudit(changeID, operationID, outc
 	return AppendChangeAudit(a.artifacts.Root(), changeID, entry, a.redactor)
 }
 
+// mergeStatusDescription bounds a required-status description to the provider
+// contract's byte limit. The status write must never be dropped because a
+// diagnostic made the description too long: an over-limit write would silently
+// leave branch protection unable to see the gate decision.
+func mergeStatusDescription(text string) string {
+	text = strings.Join(strings.Fields(strings.TrimSpace(text)), " ")
+	if len(text) <= mergeStatusDescriptionBytes {
+		return text
+	}
+	return strings.TrimSpace(text[:mergeStatusDescriptionBytes-3]) + "..."
+}
+
 // ── Dispatch ────────────────────────────────────────────────────────────────
 
 // LifecycleMergeDispatchInput asks the activity to dispatch one merge operation.
 type LifecycleMergeDispatchInput struct {
 	ChangeID    string `json:"change_id"`
 	OperationID string `json:"operation_id"`
+	// DryRun refuses the dispatch even if a caller mistakenly reaches it. A
+	// dry-run lifecycle records the intended operation instead.
+	DryRun bool `json:"dry_run,omitempty"`
 }
 
 // LifecycleMergeDispatchOutput reports the classified outcome of one merge
@@ -1157,11 +1327,21 @@ func (a *ChangeLifecycleActivities) MergeApprovedChange(ctx context.Context, in 
 		output.Reason = "the recorded merge gate is not satisfied for this operation; refusing to merge"
 		return output, nil
 	}
+	if in.DryRun || gate.DryRun {
+		// A dry-run gate is evidence of intent, never authority to merge. This
+		// is defense in depth: the workflow records the dry-run operation
+		// instead of calling this activity.
+		output.Outcome = MergeOutcomeRefused
+		output.State = LifecycleMerging
+		output.Reason = "dry_run is enabled: the merge operation is recorded as intended but is never dispatched"
+		return output, nil
+	}
 	adapter := a.mergeAdapter()
 	if adapter == nil || a.delivery.Outbox == nil {
 		output.Outcome = MergeOutcomeGateUnavailable
 		output.State = LifecycleMergeReady
 		output.Reason = "no merge adapter is configured; refusing to merge"
+		a.demoteMergeGateStatus(ctx, gate, forge.StatusFailure, "no merge adapter is configured; the merge was not dispatched")
 		return output, nil
 	}
 
@@ -1184,6 +1364,7 @@ func (a *ChangeLifecycleActivities) MergeApprovedChange(ctx context.Context, in 
 		output.Outcome = MergeOutcomeGateUnavailable
 		output.State = LifecycleMergeReady
 		output.Reason = a.redactReason("the captured revision moved after the merge gate was evaluated; the gate must be re-evaluated")
+		a.demoteMergeGateStatus(ctx, gate, forge.StatusFailure, "the captured revision moved after the gate was evaluated; the merge was not dispatched")
 		return output, nil
 	}
 	var previous *MergeOperationRecord
@@ -1220,16 +1401,36 @@ func (a *ChangeLifecycleActivities) MergeApprovedChange(ctx context.Context, in 
 		output.Outcome = MergeOutcomeGateUnavailable
 		output.State = LifecycleMergeReady
 		output.Reason = a.redactReason("the merge candidate state could not be re-read before dispatch: " + readErr.Error())
+		a.demoteMergeGateStatus(ctx, gate, forge.StatusFailure, "the merge candidate could not be re-read; the merge was not dispatched")
 		return output, nil
 	}
 	if candidate.Merged {
 		if previous != nil && previous.Attempts > 0 && candidate.HeadSHA == previous.Revision {
 			// This lifecycle dispatched the operation and the provider now
-			// reports the merge: reconcile it by operation id instead of
-			// treating our own lost response as an external merge.
+			// reports the merge: reconcile it by operation id. The reconciling
+			// read decides whether the provider can bind the merge to this
+			// operation; a pre-existing merge is never recorded as ours.
 			return mergeAmbiguousOutput(*previous), nil
 		}
-		return a.recordExternalMerge(ctx, facts, candidate, output)
+		return a.recordExternalMerge(ctx, facts, candidate, output, true)
+	}
+	if strings.TrimSpace(gate.BaseSHA) == "" {
+		// A gate record written before base binding existed cannot authorize a
+		// merge on a base the lifecycle did not verify.
+		output.Outcome = MergeOutcomeGateUnavailable
+		output.State = LifecycleMergeReady
+		output.Reason = "the recorded merge gate did not bind the base revision; the gate must be re-evaluated"
+		a.demoteMergeGateStatus(ctx, gate, forge.StatusFailure, "the gate did not bind the base revision; the merge was not dispatched")
+		return output, nil
+	}
+	if candidateBase := strings.TrimSpace(candidate.BaseSHA); candidateBase != strings.TrimSpace(gate.BaseSHA) {
+		output.Outcome = MergeOutcomeBaseMoved
+		output.State = LifecycleMergeReady
+		output.Reason = a.redactReason(fmt.Sprintf("the base revision moved from %s to %s after the gate was evaluated; the gate must be re-evaluated",
+			gate.BaseSHA, firstNonEmptyTrimmed(candidateBase, "<unknown>")))
+		output.Mergeability = candidate.MergeableState
+		a.demoteMergeGateStatus(ctx, gate, forge.StatusFailure, "the base revision moved after the gate was evaluated; the merge was not dispatched")
+		return output, nil
 	}
 	problem, err := a.checkMergeGate(&facts, candidate)
 	if err != nil {
@@ -1239,6 +1440,8 @@ func (a *ChangeLifecycleActivities) MergeApprovedChange(ctx context.Context, in 
 		output.Outcome = problem.Outcome
 		output.State = problem.State
 		output.Reason = a.redactReason(problem.Reason)
+		output.Mergeability = candidate.MergeableState
+		a.demoteMergeGateStatus(ctx, gate, mergeOutcomeStatusState(problem.Outcome, problem.State), problem.Reason)
 		return output, nil
 	}
 
@@ -1307,10 +1510,11 @@ func (a *ChangeLifecycleActivities) MergeApprovedChange(ctx context.Context, in 
 		if err := forge.ValidateMergeReceipt(request, receipt); err != nil {
 			dispatchErr = err
 		} else {
-			if err := a.recordMergeSuccess(ctx, record, receipt); err != nil {
+			merged, err := a.recordMergeSuccess(ctx, record, receipt)
+			if err != nil {
 				return output, err
 			}
-			return mergeSuccessOutput(record.OperationID, receipt, record.Attempts), nil
+			return merged, nil
 		}
 	}
 	if ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
@@ -1337,8 +1541,13 @@ func gateRepository(gate MergeGateRecord) string {
 }
 
 // recordMergeSuccess records the provider-verified receipt and appends the
-// success audit entry.
-func (a *ChangeLifecycleActivities) recordMergeSuccess(ctx context.Context, record MergeOperationRecord, receipt forge.MergeReceipt) error {
+// success audit entry. A receipt that reports the pull request was already
+// merged is not this lifecycle's merge: it is recorded as an external merge,
+// deploy is blocked and a revert is required.
+func (a *ChangeLifecycleActivities) recordMergeSuccess(ctx context.Context, record MergeOperationRecord, receipt forge.MergeReceipt) (LifecycleMergeDispatchOutput, error) {
+	if receipt.PreExisting {
+		return a.recordPreExistingMerge(ctx, record, receipt)
+	}
 	now := time.Now().UTC()
 	record.State = MergeOperationMerged
 	record.MergeCommit = receipt.MergeCommit
@@ -1354,9 +1563,9 @@ func (a *ChangeLifecycleActivities) recordMergeSuccess(ctx context.Context, reco
 	copied := receipt
 	record.Receipt = &copied
 	if err := writeMergeOperation(a.artifacts.Root(), record); err != nil {
-		return err
+		return LifecycleMergeDispatchOutput{}, err
 	}
-	return a.appendMergeAudit(record.ChangeID, record.OperationID, "SUCCESS", map[string]any{
+	if err := a.appendMergeAudit(record.ChangeID, record.OperationID, "SUCCESS", map[string]any{
 		"merge_commit":        receipt.MergeCommit,
 		"observed_head":       receipt.ObservedHead,
 		"verification":        receipt.Verification,
@@ -1365,12 +1574,60 @@ func (a *ChangeLifecycleActivities) recordMergeSuccess(ctx context.Context, reco
 		"pull_request_number": record.PullRequestNumber,
 		"artifact_digest":     record.ArtifactDigest,
 		"policy_digest":       record.PolicyDigest,
-	}, "merged the approved head")
+	}, "merged the approved head"); err != nil {
+		return LifecycleMergeDispatchOutput{}, err
+	}
+	// Re-publish the required success status on every verified merge. The gate
+	// publishes it before dispatch; this repairs a success write that was lost
+	// or failed to deliver, so a merged pull request is never left showing a
+	// pending or failed merge gate.
+	a.publishMergeStatus(ctx, record, forge.StatusSuccess,
+		"ESF lifecycle: merge verified for change "+record.ChangeID+", commit "+record.MergeCommit)
+	return mergeSuccessOutput(record.OperationID, receipt, record.Attempts), nil
+}
+
+// recordPreExistingMerge records a provider-verified merge that this lifecycle
+// did not dispatch (or cannot prove it dispatched). It is not success: the
+// operation is external, deploy is blocked, and a revert is required.
+func (a *ChangeLifecycleActivities) recordPreExistingMerge(ctx context.Context, record MergeOperationRecord, receipt forge.MergeReceipt) (LifecycleMergeDispatchOutput, error) {
+	now := time.Now().UTC()
+	record.State = MergeOperationExternal
+	record.MergeCommit = receipt.MergeCommit
+	record.ObservedHead = receipt.ObservedHead
+	record.MergedAt = receipt.MergedAt.UTC()
+	record.MergedBy = receipt.MergedBy
+	record.PreExisting = true
+	record.Verification = receipt.Verification
+	record.FailureClass = MergeFailureExternalMerge
+	record.Detail = a.redactReason("the provider verified that the pull request was already merged; the lifecycle cannot bind that merge to its own operation")
+	record.RevertRequired = true
+	record.DeployBlocked = true
+	record.FinishedAt = timePointer(now)
+	record.UpdatedAt = now
+	copied := receipt
+	record.Receipt = &copied
+	if err := writeMergeOperation(a.artifacts.Root(), record); err != nil {
+		return LifecycleMergeDispatchOutput{}, err
+	}
+	a.publishMergeAlert(ctx, record)
+	if err := a.appendMergeAudit(record.ChangeID, record.OperationID, "FAILED", map[string]any{
+		"external_merge":  true,
+		"pre_existing":    true,
+		"merge_commit":    receipt.MergeCommit,
+		"merged_by":       receipt.MergedBy,
+		"revert_required": true,
+		"deploy_blocked":  true,
+	}, record.Detail); err != nil {
+		return LifecycleMergeDispatchOutput{}, err
+	}
+	return mergeExternalOutput(record), nil
 }
 
 // recordExternalMerge records a merge the lifecycle did not dispatch. Deploy is
-// blocked and a revert is required before the change can complete.
-func (a *ChangeLifecycleActivities) recordExternalMerge(_ context.Context, facts mergeGateFacts, candidate forge.MergeCandidate, output LifecycleMergeDispatchOutput) (LifecycleMergeDispatchOutput, error) {
+// blocked and a revert is required before the change can complete. alert
+// controls the provider-visible failing status; a dry run records the fact
+// without mutating provider state.
+func (a *ChangeLifecycleActivities) recordExternalMerge(ctx context.Context, facts mergeGateFacts, candidate forge.MergeCandidate, output LifecycleMergeDispatchOutput, alert bool) (LifecycleMergeDispatchOutput, error) {
 	operationID := MergeOperationID(facts.change.ChangeID, facts.triage.Head)
 	now := time.Now().UTC()
 	record := MergeOperationRecord{
@@ -1402,7 +1659,9 @@ func (a *ChangeLifecycleActivities) recordExternalMerge(_ context.Context, facts
 	if err := writeMergeOperation(a.artifacts.Root(), record); err != nil {
 		return output, err
 	}
-	a.publishMergeAlert(context.Background(), record)
+	if alert {
+		a.publishMergeAlert(context.Background(), record)
+	}
 	if err := a.appendMergeAudit(record.ChangeID, record.OperationID, "FAILED", map[string]any{
 		"external_merge":  true,
 		"merge_commit":    candidate.MergeCommit,
@@ -1481,6 +1740,12 @@ func (a *ChangeLifecycleActivities) classifyMergeFailure(ctx context.Context, re
 	}, record.Detail); err != nil {
 		return output, err
 	}
+	// A definitive refusal returns the required status from the success the
+	// gate published to pending or failure with the recorded reason. An
+	// ambiguous answer leaves it alone: reconciliation decides.
+	if statusState := mergeOutcomeStatusState(outcome, state); statusState != "" {
+		a.publishMergeStatus(ctx, record, statusState, mergeOutcomeReason(outcome, record.Detail))
+	}
 	output.Outcome = outcome
 	output.State = state
 	output.Reason = mergeOutcomeReason(outcome, record.Detail)
@@ -1517,19 +1782,21 @@ func classifyMergeDispatchError(err error) (class, outcome string, state ChangeS
 	}
 	var statusErr *forge.HTTPStatusError
 	if errors.As(err, &statusErr) {
-		body := strings.ToLower(statusErr.Body)
 		switch {
 		case statusErr.StatusCode == http.StatusConflict:
 			return MergeFailureConflict, MergeOutcomeConflict, LifecycleReview
 		case statusErr.StatusCode == http.StatusMethodNotAllowed || statusErr.StatusCode == http.StatusUnprocessableEntity:
-			switch {
-			case strings.Contains(body, "protected"), strings.Contains(body, "branch protection"),
-				strings.Contains(body, "required status check"), strings.Contains(body, "required check"):
+			// A 405/422 "not mergeable" or "already merged" answer is not a
+			// definitive provider error: it is exactly the answer a merge whose
+			// response was lost produces. Only a refusal the provider actually
+			// names is classified here; everything else reconciles.
+			switch forge.ClassifyMergeStatusError(statusErr) {
+			case forge.MergeRefusalBranchProtection:
 				return MergeFailureBranchProtection, MergeOutcomeBranchProtection, LifecycleBlocked
-			case strings.Contains(body, "conflict"):
+			case forge.MergeRefusalConflict:
 				return MergeFailureConflict, MergeOutcomeConflict, LifecycleReview
 			default:
-				return MergeFailureProviderError, MergeOutcomeProviderError, LifecycleMergeReady
+				return MergeFailureAmbiguous, MergeOutcomeAmbiguous, LifecycleReconciling
 			}
 		case statusErr.StatusCode == http.StatusTooManyRequests || statusErr.StatusCode >= 500:
 			return MergeFailureAmbiguous, MergeOutcomeAmbiguous, LifecycleReconciling
@@ -1745,24 +2012,25 @@ func (a *ChangeLifecycleActivities) ReconcileMergeOperation(ctx context.Context,
 	// answer is authoritative for the operation id and does not require a
 	// second dispatch.
 	if reader, ok := adapter.(mergeReceiptReader); ok {
-		query := forge.MergeReceiptQuery{
-			OperationID: record.OperationID,
-			PullRequest: forge.PullRequestIdentity{
-				Provider:   record.Provider,
-				Repository: record.Repository,
-				Number:     record.PullRequestNumber,
-				Branch:     strings.TrimSpace(facts.publication.Branch),
-				BaseBranch: strings.TrimSpace(facts.publication.BaseBranch),
-				HeadSHA:    record.Revision,
-			},
-		}
+		query := mergeReceiptQueryFor(record, facts)
 		receipt, readErr := reader.ReadMergeReceipt(ctx, query)
 		switch {
 		case readErr == nil:
-			if err := a.recordMergeSuccess(ctx, record, receipt); err != nil {
+			// The receipt read by operation id is not authority by itself: it
+			// must bind the change, artifact, policy, pull request, head and
+			// operation the lifecycle dispatched, exactly like a dispatch
+			// answer. The original dispatch time is the binding timestamp.
+			if err := forge.ValidateMergeReceipt(mergeRequestForRecord(record, facts, record.CreatedAt), receipt); err != nil {
+				output.Outcome = MergeOutcomeAmbiguous
+				output.State = LifecycleReconciling
+				output.Reason = a.redactReason("the executor receipt does not bind to the dispatched merge operation: " + err.Error())
+				return output, nil
+			}
+			reconciled, err := a.recordMergeSuccess(ctx, record, receipt)
+			if err != nil {
 				return output, err
 			}
-			return mergeSuccessOutput(record.OperationID, receipt, record.Attempts), nil
+			return reconciled, nil
 		case !errors.Is(readErr, forge.ErrMergeReceiptNotFound):
 			if ctx.Err() != nil {
 				return output, ctx.Err()
@@ -1795,23 +2063,7 @@ func (a *ChangeLifecycleActivities) ReconcileMergeOperation(ctx context.Context,
 		// The provider merged the dispatched operation. A re-dispatch of the
 		// same operation id converges on the provider's existing merge and
 		// returns the receipt; the provider never merges twice.
-		request := forge.MergeRequest{
-			ChangeID:       record.ChangeID,
-			ArtifactDigest: record.ArtifactDigest,
-			ApprovedHead:   record.Revision,
-			PolicyDigest:   record.PolicyDigest,
-			OperationID:    record.OperationID,
-			PullRequest: forge.PullRequestIdentity{
-				Provider:   strings.TrimSpace(record.Provider),
-				Repository: record.Repository,
-				Number:     record.PullRequestNumber,
-				Branch:     strings.TrimSpace(facts.publication.Branch),
-				BaseBranch: strings.TrimSpace(facts.publication.BaseBranch),
-				HeadSHA:    record.Revision,
-			},
-			Nonce:    mergeDispatchNonce(record.OperationID, record.Attempts),
-			IssuedAt: time.Now().UTC(),
-		}
+		request := mergeRequestForRecord(record, facts, time.Now().UTC())
 		receipt, dispatchErr := adapter.Merge(ctx, request)
 		if dispatchErr != nil {
 			if err := forge.ValidateMergeReceipt(request, receipt); err == nil {
@@ -1825,10 +2077,11 @@ func (a *ChangeLifecycleActivities) ReconcileMergeOperation(ctx context.Context,
 			return output, nil
 		}
 		record.Attempts++
-		if err := a.recordMergeSuccess(ctx, record, receipt); err != nil {
+		reconciled, err := a.recordMergeSuccess(ctx, record, receipt)
+		if err != nil {
 			return output, err
 		}
-		return mergeSuccessOutput(record.OperationID, receipt, record.Attempts), nil
+		return reconciled, nil
 	}
 	if strings.EqualFold(strings.TrimSpace(candidate.State), "closed") {
 		record.State = MergeOperationFailed
@@ -1854,7 +2107,45 @@ func (a *ChangeLifecycleActivities) ReconcileMergeOperation(ctx context.Context,
 	if err := writeMergeOperation(a.artifacts.Root(), record); err != nil {
 		return output, err
 	}
-	request := forge.MergeRequest{
+	request := mergeRequestForRecord(record, facts, now)
+	receipt, dispatchErr := adapter.Merge(ctx, request)
+	if dispatchErr == nil {
+		if err := forge.ValidateMergeReceipt(request, receipt); err != nil {
+			dispatchErr = err
+		} else {
+			reconciled, err := a.recordMergeSuccess(ctx, record, receipt)
+			if err != nil {
+				return output, err
+			}
+			return reconciled, nil
+		}
+	}
+	if ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return output, ctx.Err()
+	}
+	return a.classifyMergeFailure(ctx, record, dispatchErr, output)
+}
+
+// mergeReceiptQueryFor addresses the executor's receipt by operation id.
+func mergeReceiptQueryFor(record MergeOperationRecord, facts mergeGateFacts) forge.MergeReceiptQuery {
+	return forge.MergeReceiptQuery{
+		OperationID: record.OperationID,
+		PullRequest: forge.PullRequestIdentity{
+			Provider:   strings.TrimSpace(record.Provider),
+			Repository: record.Repository,
+			Number:     record.PullRequestNumber,
+			Branch:     strings.TrimSpace(facts.publication.Branch),
+			BaseBranch: strings.TrimSpace(facts.publication.BaseBranch),
+			HeadSHA:    record.Revision,
+		},
+	}
+}
+
+// mergeRequestForRecord rebuilds the dispatch request a stored operation
+// record describes. The reconciling read uses the original dispatch time as its
+// binding timestamp so a receipt remains verifiable after the merge.
+func mergeRequestForRecord(record MergeOperationRecord, facts mergeGateFacts, issuedAt time.Time) forge.MergeRequest {
+	return forge.MergeRequest{
 		ChangeID:       record.ChangeID,
 		ArtifactDigest: record.ArtifactDigest,
 		ApprovedHead:   record.Revision,
@@ -1869,23 +2160,307 @@ func (a *ChangeLifecycleActivities) ReconcileMergeOperation(ctx context.Context,
 			HeadSHA:    record.Revision,
 		},
 		Nonce:    mergeDispatchNonce(record.OperationID, record.Attempts),
-		IssuedAt: now,
+		IssuedAt: issuedAt,
 	}
-	receipt, dispatchErr := adapter.Merge(ctx, request)
-	if dispatchErr == nil {
-		if err := forge.ValidateMergeReceipt(request, receipt); err != nil {
-			dispatchErr = err
-		} else {
-			if err := a.recordMergeSuccess(ctx, record, receipt); err != nil {
-				return output, err
-			}
-			return mergeSuccessOutput(record.OperationID, receipt, record.Attempts), nil
+}
+
+// ── Dry run and cancellation ────────────────────────────────────────────────
+
+// LifecycleMergeDryRunInput asks the activity to record the merge operation a
+// dry-run lifecycle would have dispatched.
+type LifecycleMergeDryRunInput struct {
+	ChangeID    string `json:"change_id"`
+	OperationID string `json:"operation_id"`
+}
+
+// LifecycleMergeDryRunOutput reports the recorded dry-run intent.
+type LifecycleMergeDryRunOutput struct {
+	State       ChangeState `json:"state"`
+	OperationID string      `json:"operation_id"`
+	Reason      string      `json:"reason,omitempty"`
+}
+
+// mergeAuditOutcomeDryRun is the audit outcome of an operation that was
+// recorded but deliberately not dispatched.
+const mergeAuditOutcomeDryRun = "DRY-RUN"
+
+// RecordDryRunMerge records the operation and receipt a dry-run lifecycle
+// intended to dispatch. It writes the same dispatch binding a real operation
+// would carry, then stops: no provider call, no required-status write and no
+// alert is made, and the change stays at MERGE_READY.
+func (a *ChangeLifecycleActivities) RecordDryRunMerge(_ context.Context, in LifecycleMergeDryRunInput) (LifecycleMergeDryRunOutput, error) {
+	output := LifecycleMergeDryRunOutput{OperationID: in.OperationID}
+	if !mergeOperationIDPattern.MatchString(strings.TrimSpace(in.OperationID)) {
+		return output, fmt.Errorf("merge dry run: invalid operation id %q", in.OperationID)
+	}
+	gate, err := ReadMergeGate(a.artifacts.Root(), in.ChangeID)
+	if err != nil {
+		return output, err
+	}
+	if !gate.Satisfied || gate.OperationID != in.OperationID || !gate.DryRun {
+		return output, fmt.Errorf("merge dry run: the recorded gate does not authorize a dry-run operation %s", in.OperationID)
+	}
+	facts, err := a.loadMergeGateFacts(in.ChangeID)
+	if err != nil {
+		return output, err
+	}
+	if facts.change.Lifecycle.State != LifecycleMergeReady {
+		return output, fmt.Errorf("merge dry run: the change is %q, not %q", facts.change.Lifecycle.State, LifecycleMergeReady)
+	}
+	if facts.triage.Head != gate.Revision || MergeOperationID(in.ChangeID, facts.triage.Head) != in.OperationID {
+		return output, fmt.Errorf("merge dry run: the captured revision no longer matches the gate binding")
+	}
+	if existing, loadErr := ReadMergeOperation(a.artifacts.Root(), in.ChangeID, in.OperationID); loadErr == nil {
+		if existing.State == MergeOperationDryRun {
+			output.State = facts.change.Lifecycle.State
+			output.Reason = "the dry-run merge operation was already recorded"
+			return output, nil
+		}
+		return output, fmt.Errorf("merge dry run: operation %s is %q, not a dry-run record", in.OperationID, existing.State)
+	} else if !errors.Is(loadErr, ErrMergeOperationNotFound) {
+		return output, loadErr
+	}
+	now := time.Now().UTC()
+	record := MergeOperationRecord{
+		ChangeID:    in.ChangeID,
+		Stage:       MergeStage,
+		OperationID: in.OperationID,
+		State:       MergeOperationDryRun,
+		Attempts:    0,
+
+		Provider:          facts.publication.Provider,
+		Repository:        facts.publication.Repository,
+		PullRequestNumber: facts.publication.PullRequestNumber,
+		Revision:          facts.triage.Head,
+		ArtifactDigest:    facts.triage.ArtifactDigest,
+		PolicyDigest:      facts.triage.PolicyDigest,
+		Tier:              enforcedTier(facts.triage),
+		Verification:      "dry-run",
+		Detail:            "dry_run is enabled: the merge operation was recorded and was never dispatched",
+		DeployBlocked:     true,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := writeMergeOperation(a.artifacts.Root(), record); err != nil {
+		return output, err
+	}
+	if err := a.appendMergeAudit(in.ChangeID, in.OperationID, mergeAuditOutcomeDryRun, map[string]any{
+		"dry_run":             true,
+		"revision":            record.Revision,
+		"artifact_digest":     record.ArtifactDigest,
+		"policy_digest":       record.PolicyDigest,
+		"base_sha":            gate.BaseSHA,
+		"pull_request_number": record.PullRequestNumber,
+		"deploy_blocked":      true,
+	}, "dry_run is enabled; the merge operation was recorded and not dispatched"); err != nil {
+		return output, err
+	}
+	output.State = facts.change.Lifecycle.State
+	output.Reason = "dry_run is enabled: the merge operation was recorded as intended and no external merge was dispatched"
+	return output, nil
+}
+
+// LifecycleMergeCancelInput asks the activity to reconcile the merge phase
+// after the workflow was cancelled.
+type LifecycleMergeCancelInput struct {
+	ChangeID    string `json:"change_id"`
+	OperationID string `json:"operation_id"`
+}
+
+// LifecycleMergeCancelOutput reports what the cancellation reconciliation
+// observed. The workflow applies the reported state with a disconnected
+// context; the activity itself re-dispatches nothing.
+type LifecycleMergeCancelOutput struct {
+	Outcome     string      `json:"outcome"`
+	State       ChangeState `json:"state,omitempty"`
+	Reason      string      `json:"reason,omitempty"`
+	OperationID string      `json:"operation_id,omitempty"`
+	MergeCommit string      `json:"merge_commit,omitempty"`
+}
+
+// ReconcileMergeCancellation resolves a merge phase cancelled while an
+// operation may have been in flight. It only reads: it never re-dispatches a
+// merge for a cancelled workflow. The outcome records what actually happened:
+// a verified merge, an observed external merge, an unresolved operation that
+// must stay RECONCILING, or a cancellation with no external effect.
+func (a *ChangeLifecycleActivities) ReconcileMergeCancellation(ctx context.Context, in LifecycleMergeCancelInput) (LifecycleMergeCancelOutput, error) {
+	output := LifecycleMergeCancelOutput{OperationID: in.OperationID}
+	change, err := a.loadChange(in.ChangeID)
+	if err != nil {
+		return output, err
+	}
+	if change.Lifecycle.State == LifecycleMerged {
+		output.Outcome = MergeOutcomeMerged
+		output.State = LifecycleMerged
+		if change.Lifecycle.Merge != nil {
+			output.OperationID = change.Lifecycle.Merge.OperationID
+			output.MergeCommit = change.Lifecycle.Merge.Commit
+		}
+		output.Reason = "the verified merge was already recorded on the change"
+		return output, nil
+	}
+	operationID := strings.TrimSpace(in.OperationID)
+	if operationID == "" {
+		// Cancellation may arrive before the gate reported an operation id.
+		// At most one operation can exist for the change; otherwise the state
+		// is unresolved.
+		records, readErr := ReadMergeOperations(a.artifacts.Root(), in.ChangeID)
+		if readErr != nil {
+			return output, readErr
+		}
+		if len(records) == 1 {
+			operationID = records[0].OperationID
 		}
 	}
-	if ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
-		return output, ctx.Err()
+	if operationID == "" {
+		output.Outcome = MergeOutcomeCancelled
+		output.State = LifecycleCancelled
+		output.Reason = "the merge phase was cancelled before any merge operation was recorded; no external effect exists"
+		return output, nil
 	}
-	return a.classifyMergeFailure(ctx, record, dispatchErr, output)
+	if !mergeOperationIDPattern.MatchString(operationID) {
+		return output, fmt.Errorf("merge cancellation: invalid operation id %q", operationID)
+	}
+	output.OperationID = operationID
+	record, loadErr := ReadMergeOperation(a.artifacts.Root(), in.ChangeID, operationID)
+	if loadErr != nil {
+		if errors.Is(loadErr, ErrMergeOperationNotFound) {
+			// The receipt is written before the provider call. No receipt means
+			// no dispatch could have reached the provider.
+			output.Outcome = MergeOutcomeCancelled
+			output.State = LifecycleCancelled
+			output.Reason = "the merge phase was cancelled before the operation receipt was written; no external effect exists"
+			return output, nil
+		}
+		return output, loadErr
+	}
+	switch record.State {
+	case MergeOperationMerged:
+		if record.PreExisting {
+			return mergeExternalOutput(record).toCancelOutput(output), nil
+		}
+		output.Outcome = MergeOutcomeMerged
+		output.State = LifecycleMerged
+		output.MergeCommit = record.MergeCommit
+		output.Reason = "the provider-verified merge was recorded before cancellation"
+		return output, nil
+	case MergeOperationExternal:
+		return mergeExternalOutput(record).toCancelOutput(output), nil
+	case MergeOperationDryRun:
+		output.Outcome = MergeOutcomeCancelled
+		output.State = LifecycleCancelled
+		output.Reason = "the cancelled change only recorded a dry-run merge intent; no external effect exists"
+		return output, nil
+	case MergeOperationFailed:
+		// A definitive refusal recorded before cancellation means no merge
+		// happened under this operation.
+		output.Outcome = MergeOutcomeCancelled
+		output.State = LifecycleCancelled
+		output.Reason = firstNonEmptyTrimmed(record.Detail, "the recorded merge operation did not merge before cancellation")
+		return output, nil
+	}
+	// The operation is dispatched or ambiguous. Read the provider without
+	// re-dispatching: the cancelled workflow must not start a new external
+	// mutation.
+	adapter := a.mergeAdapter()
+	if adapter == nil {
+		output.Outcome = MergeOutcomeAmbiguous
+		output.State = LifecycleReconciling
+		output.Reason = "a merge operation was in flight when the change was cancelled and no adapter can read its state; operator reconciliation is required"
+		return output, nil
+	}
+	facts, err := a.loadMergeGateFacts(in.ChangeID)
+	if err != nil {
+		return output, err
+	}
+	if reader, ok := adapter.(mergeReceiptReader); ok {
+		receipt, readErr := reader.ReadMergeReceipt(ctx, mergeReceiptQueryFor(record, facts))
+		switch {
+		case readErr == nil:
+			if err := forge.ValidateMergeReceipt(mergeRequestForRecord(record, facts, record.CreatedAt), receipt); err != nil {
+				output.Outcome = MergeOutcomeAmbiguous
+				output.State = LifecycleReconciling
+				output.Reason = a.redactReason("the executor receipt does not bind to the cancelled merge operation: " + err.Error())
+				return output, nil
+			}
+			reconciled, err := a.recordMergeSuccess(ctx, record, receipt)
+			if err != nil {
+				return output, err
+			}
+			return reconciled.toCancelOutput(output), nil
+		case !errors.Is(readErr, forge.ErrMergeReceiptNotFound):
+			output.Outcome = MergeOutcomeAmbiguous
+			output.State = LifecycleReconciling
+			output.Reason = a.redactReason("the merge receipt could not be read after cancellation: " + readErr.Error())
+			return output, nil
+		}
+	}
+	candidate, readErr := adapter.ReadMergeCandidate(ctx, forge.MergeCandidateQuery{
+		Repository:        record.Repository,
+		PullRequestNumber: record.PullRequestNumber,
+		ApprovedHead:      record.Revision,
+	})
+	if readErr != nil {
+		output.Outcome = MergeOutcomeAmbiguous
+		output.State = LifecycleReconciling
+		output.Reason = a.redactReason("the merge candidate state could not be read after cancellation: " + readErr.Error())
+		return output, nil
+	}
+	if candidate.Merged {
+		if candidate.HeadSHA != "" && candidate.HeadSHA != record.Revision {
+			external, err := a.recordReconciledExternalMerge(ctx, record, candidate, LifecycleMergeDispatchOutput{})
+			if err != nil {
+				return output, err
+			}
+			return external.toCancelOutput(output), nil
+		}
+		// The provider merged the dispatched head, but no receipt binds the
+		// operation. Record the unresolved effect instead of claiming either a
+		// verified merge or a plain cancellation.
+		output.Outcome = MergeOutcomeAmbiguous
+		output.State = LifecycleReconciling
+		output.MergeCommit = candidate.MergeCommit
+		output.Reason = "the provider reports the approved head merged but no provider receipt binds the operation; operator reconciliation is required"
+		return output, nil
+	}
+	// The provider reports no merge. Record the observed cancellation on the
+	// operation receipt as evidence, then report the cancellation.
+	if strings.EqualFold(strings.TrimSpace(candidate.State), "closed") {
+		record.FailureClass = MergeFailureClosed
+		record.Detail = a.redactReason("the pull request was closed without a merge while the change was being cancelled")
+		record.CloseReason = record.Detail
+	} else {
+		record.FailureClass = MergeFailureCancelled
+		record.Detail = a.redactReason("the change was cancelled while the merge operation was in flight; the provider reported no merge")
+	}
+	record.State = MergeOperationFailed
+	record.Mergeability = candidate.MergeableState
+	record.FinishedAt = timePointer(time.Now().UTC())
+	record.UpdatedAt = *record.FinishedAt
+	if err := writeMergeOperation(a.artifacts.Root(), record); err != nil {
+		return output, err
+	}
+	if err := a.appendMergeAudit(record.ChangeID, record.OperationID, "CANCELLED", map[string]any{
+		"failure_class":       record.FailureClass,
+		"mergeability":        record.Mergeability,
+		"pull_request_number": record.PullRequestNumber,
+	}, record.Detail); err != nil {
+		return output, err
+	}
+	output.Outcome = MergeOutcomeCancelled
+	output.State = LifecycleCancelled
+	output.Reason = "the change was cancelled; the provider reported no merge for the in-flight operation"
+	return output, nil
+}
+
+// toCancelOutput maps one dispatch output onto the cancellation report.
+func (o LifecycleMergeDispatchOutput) toCancelOutput(output LifecycleMergeCancelOutput) LifecycleMergeCancelOutput {
+	output.Outcome = o.Outcome
+	output.State = o.State
+	output.Reason = o.Reason
+	output.OperationID = firstNonEmptyTrimmed(o.OperationID, output.OperationID)
+	output.MergeCommit = o.MergeCommit
+	return output
 }
 
 // recordReconciledExternalMerge records a merge the lifecycle observed at a head
@@ -1990,7 +2565,7 @@ func (a *ChangeLifecycleActivities) RecordVerifiedMerge(ctx context.Context, in 
 			CommitSHA:   record.Revision,
 			Context:     a.statusContext(),
 			State:       forge.StatusSuccess,
-			Description: truncateForError(a.redactReason("ESF lifecycle: merge verified for change "+in.ChangeID+", commit "+record.MergeCommit), mergeStatusDescriptionBytes),
+			Description: mergeStatusDescription(a.redactReason("ESF lifecycle: merge verified for change " + in.ChangeID + ", commit " + record.MergeCommit)),
 		})
 		if enqueueErr == nil {
 			_, deliverErr := a.delivery.Outbox.DeliverDue(ctx, a.delivery.Forge)

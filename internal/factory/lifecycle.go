@@ -168,7 +168,8 @@ var allowedLifecycleTransitions = map[ChangeState]map[ChangeState]bool{
 	},
 	LifecycleMerging: {
 		LifecycleMerged: true, LifecycleMergeReady: true, LifecycleReconciling: true,
-		LifecycleNeedsHuman: true, LifecycleBlocked: true, LifecycleFailed: true,
+		LifecycleNeedsHuman: true, LifecycleBlocked: true, LifecycleCancelled: true,
+		LifecycleFailed: true,
 	},
 	LifecycleMerged: {
 		LifecycleDeploying: true, LifecycleMergedNoDeploy: true, LifecycleReconciling: true,

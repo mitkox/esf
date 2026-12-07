@@ -149,11 +149,12 @@ of a successful start.
 
 The lifecycle's outbound half is wired through capability-declaring adapters
 that live below `internal/factory`: the GitHub forge adapter, the authenticated
-CI ingester, the durable status-writeback outbox and the Microsoft Teams
-chat-approval adapter. Every adapter is configured in its own disabled-by-default
-section (`[forge.github]`, `[forge.ci]`, `[forge.outbox]`, `[chat.teams]`). A
-disabled section reads no credential or key file; an enabled one requires both
-the lifecycle and intake to be enabled.
+CI ingester, the durable status-writeback outbox, the signed merge executor and
+the Microsoft Teams chat-approval adapter. Every adapter is configured in its
+own disabled-by-default section (`[forge.github]`, `[forge.ci]`,
+`[forge.outbox]`, `[forge.merge_executor]`, `[chat.teams]`). A disabled section
+reads no credential or key file; an enabled one requires both the lifecycle and
+intake to be enabled.
 
 The lifecycle publishes its review surface before any wait: a draft branch and
 pull request idempotent per change and revision, the required status in
@@ -176,9 +177,26 @@ approval record until the forge adapter resolves the linked login's permission.
 Status writeback is a durable outbox: a write is enqueued before it is sent,
 delivered in order per repository, commit and context, and bounded by retry
 policy. A failed writeback never changes factory truth. The required status
-stays `pending` in this unit: the merge gate that clears it, and every merge or
-deploy dispatch, belongs to U7/U8. The final signed-bundle digest is written
+stays `pending` while the gate does not hold. The merge gate (U7) sets it to
+success through the same outbox only when every gate condition holds, and it
+does so before the merge dispatch, so a branch protection rule that requires
+the context can permit the verified merge instead of blocking it forever. A
+definitive merge refusal returns the context to failure with the recorded
+reason; a merge observed without a lifecycle operation publishes a failing
+alert. Deploy dispatch remains U8. The final signed-bundle digest is written
 back through an activity seam that U9 calls.
+
+The merge effect itself is pluggable. A first-party adapter merges directly;
+otherwise `[forge.merge_executor]` selects the generic signed HTTP executor.
+The first-party adapter still publishes the review surface and still supplies
+the pre-merge candidate read the gate verifies, so the executor is only the
+merge transport. Its operator-held HMAC key is read from an owner-only file,
+the endpoint must be https unless it is an explicit loopback address, and a
+dispatch is never retried blindly: a lost answer is reconciled by the
+deterministic operation id. Reconcile validates the full receipt binding
+(change, artifact, policy, pull request, head and operation) before it records
+a merge. `[lifecycle] dry_run = true` records the operation, receipt and audit
+entry the lifecycle would have dispatched and makes no external mutation.
 
 CI ingestion is an activity seam, not a new command: the operator/CI surface
 signs a result and calls `IngestCIResult`, and the lifecycle reads it back with
@@ -248,6 +266,14 @@ workflow task to an old binary that has no such command, which Temporal treats
 as a nondeterminism failure. Do not enable forge delivery for a change that
 started before the upgrade.
 
+The merge phase has no separate version marker: its gate, dispatch and
+reconcile commands existed in the reviewed U7 history, and the remediation only
+changes activity behavior and activity inputs on the normal path. New commands
+are emitted only for dry-run executions (selected by
+`LifecycleWorkflowInput.dry_run`, absent from older histories) and for a merge
+phase cancelled after this change. Drain in-flight lifecycle workflows before a
+mixed-version rollout for the same reason.
+
 ## Consequences
 
 - The connector contract is testable without a provider: the webhook, schedule,
@@ -288,13 +314,22 @@ state without printing a secret.
 `go test ./internal/factory/...` additionally covers the U6c delivery wiring:
 idempotent publication with the exact artifact and run-evidence digests in the
 pull-request body and evidence comment, the pending required status, promotion
-of a draft pull request before a future merge, provider reviews mapped to
-durable approvals only with a forge-resolved permission, bot/read-only/
-unverified/stale-head/superseded/comment refusals, Teams decisions refused until
-the forge resolves the linked login's permission, binding mismatches refused,
-CI current/stale/unsigned/pending-timeout behavior, a failed writeback leaving
+of a draft pull request before a merge, provider reviews mapped to durable
+approvals only with a forge-resolved permission, bot/read-only/unverified/
+stale-head/superseded/comment refusals, Teams decisions refused until the forge
+resolves the linked login's permission, binding mismatches refused, CI
+current/stale/unsigned/pending-timeout behavior, a failed writeback leaving
 factory truth unchanged, the disabled-by-default configuration and credential
-separation, and the absence of any merge or deploy dispatch.
+separation, and the absence of any deploy dispatch.
+
+U7 merge coverage includes the full gate (policy, current approvals, artifact,
+published head, base branch and base revision, mergeability), success-before-
+dispatch status maintenance, a branch protection rule that requires the
+context, the durable operation receipt written before the provider call,
+operation-id reconciliation, the external-merge and `PreExisting` paths with
+deploy block/revert evidence, dry-run recording with no provider call, and
+cancellation reconciliation for a merge phase cancelled before dispatch, with a
+lost answer, or after a verified merge.
 
 It also covers the U6c remediation: clone-URL-to-slug normalization through a
 real intake URL value, the host-side apply/commit/push flow against a local

@@ -494,3 +494,71 @@ func TestGitHubReadMergeCandidate(t *testing.T) {
 		t.Fatalf("unknown mergeability read = %+v, want mergeable=false/unknown", candidate)
 	}
 }
+
+// TestClassifyMergeStatusErrorPrefersStructuredProviderFacts proves the merge
+// refusal classifier reads a provider's structured error code before its prose,
+// and that an unexplained 405/422 answer is "not mergeable" (reconcile), not a
+// definitive provider error (L4).
+func TestClassifyMergeStatusErrorPrefersStructuredProviderFacts(t *testing.T) {
+	cases := []struct {
+		name string
+		err  *HTTPStatusError
+		want MergeRefusalKind
+	}{
+		{
+			name: "structured protected branch code",
+			err: &HTTPStatusError{StatusCode: http.StatusUnprocessableEntity,
+				Body: `{"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"protected_branch","field":"merge"}]}`},
+			want: MergeRefusalBranchProtection,
+		},
+		{
+			name: "structured required status checks code",
+			err: &HTTPStatusError{StatusCode: http.StatusMethodNotAllowed,
+				Body: `{"message":"not allowed","errors":[{"code":"required_status_checks"}]}`},
+			want: MergeRefusalBranchProtection,
+		},
+		{
+			name: "structured merge conflict code",
+			err: &HTTPStatusError{StatusCode: http.StatusUnprocessableEntity,
+				Body: `{"message":"Validation Failed","errors":[{"code":"merge_conflict"}]}`},
+			want: MergeRefusalConflict,
+		},
+		{
+			name: "structured already merged code",
+			err: &HTTPStatusError{StatusCode: http.StatusUnprocessableEntity,
+				Body: `{"errors":[{"code":"already_merged"}]}`},
+			want: MergeRefusalAlreadyMerged,
+		},
+		{
+			name: "provider message not mergeable",
+			err: &HTTPStatusError{StatusCode: http.StatusMethodNotAllowed,
+				Body: `{"message":"Pull Request is not mergeable"}`},
+			want: MergeRefusalNotMergeable,
+		},
+		{
+			name: "unknown 405 reconciles rather than failing definitively",
+			err:  &HTTPStatusError{StatusCode: http.StatusMethodNotAllowed, Body: "unexpected provider text"},
+			want: MergeRefusalNotMergeable,
+		},
+		{
+			name: "forbidden token is not a merge refusal",
+			err:  &HTTPStatusError{StatusCode: http.StatusForbidden, Body: "the token may not merge"},
+			want: MergeRefusalUnknown,
+		},
+		{
+			name: "english prose fallback names branch protection",
+			err:  &HTTPStatusError{StatusCode: http.StatusUnprocessableEntity, Body: "2 of 3 required status checks are expected."},
+			want: MergeRefusalBranchProtection,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := ClassifyMergeStatusError(testCase.err); got != testCase.want {
+				t.Fatalf("ClassifyMergeStatusError(%+v) = %q, want %q", testCase.err, got, testCase.want)
+			}
+		})
+	}
+	if got := ClassifyMergeStatusError(nil); got != MergeRefusalUnknown {
+		t.Fatalf("ClassifyMergeStatusError(nil) = %q", got)
+	}
+}

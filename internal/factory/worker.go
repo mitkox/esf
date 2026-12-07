@@ -3,6 +3,7 @@ package factory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -222,6 +223,28 @@ func lifecycleDeliveryFromConfig(cfg Config, artifactRoot string) (LifecycleDeli
 		delivery.CI = ingester
 		delivery.CIReader = ingester
 		delivery.CheckContext = strings.TrimSpace(cfg.ForgeConnector.CI.CheckContext)
+	}
+	if cfg.ForgeConnector.MergeExecutor.Enabled {
+		// The signed executor replaces only the merge effect. The first-party
+		// adapter still publishes and still supplies the pre-merge candidate
+		// read the gate verifies, so a merge executor without it is refused by
+		// configuration validation.
+		if delivery.Forge == nil {
+			return delivery, errors.New("build lifecycle merge executor: forge.github is required for the merge candidate read")
+		}
+		candidateReader, ok := delivery.Forge.(forge.MergeCandidateReader)
+		if !ok {
+			return delivery, errors.New("build lifecycle merge executor: the configured forge adapter cannot report a merge candidate")
+		}
+		executor, err := forge.NewHTTPMergeExecutor(cfg.ForgeConnector.MergeExecutor)
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle merge executor: %w", err)
+		}
+		signingKey, err := forge.LoadMergeSigningKey(cfg.ForgeConnector.MergeExecutor.SigningKeyFile)
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle signed merge adapter: %w", err)
+		}
+		delivery.Forge = WithMergeAdapter(delivery.Forge, NewSignedMergeAdapter(executor, candidateReader, signingKey))
 	}
 	if cfg.ForgeConnector.Outbox.Enabled {
 		outbox, err := forge.NewOutbox(cfg.ForgeConnector.Outbox.forgeConfig(forge.ProviderGitHub, artifactRoot))
@@ -556,6 +579,9 @@ func collectSecrets(cfg Config, harnesses *agentharness.Registry) []string {
 	}
 	if cfg.ForgeConnector.CI.Enabled {
 		deliverySecrets["ci signing key"] = cfg.ForgeConnector.CI.SigningKeyFile
+	}
+	if cfg.ForgeConnector.MergeExecutor.Enabled {
+		deliverySecrets["merge executor signing key"] = cfg.ForgeConnector.MergeExecutor.SigningKeyFile
 	}
 	if cfg.Chat.Teams.Enabled {
 		deliverySecrets["teams credential"] = cfg.Chat.Teams.CredentialFile

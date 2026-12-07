@@ -194,8 +194,8 @@ type RiskPolicy struct {
 	// approval. A listed tier above the ceiling is a configuration error.
 	AutoMerge []string `toml:"auto_merge" json:"auto_merge,omitempty"`
 	// AutoDeploy lists the tiers the policy permits to deploy without a human
-	// approval. The merge and deploy paths are not reachable in this unit; the
-	// declaration is recorded so a later path cannot widen itself.
+	// approval. The deploy path is a later unit; the declaration is recorded so
+	// the deploy path cannot widen itself when it lands.
 	AutoDeploy []string `toml:"auto_deploy" json:"auto_deploy,omitempty"`
 	// DocsAllowlist and TestAllowlist declare the only paths that may take the
 	// unattended path. An empty list makes every changed path human.

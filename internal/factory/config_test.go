@@ -2,8 +2,11 @@ package factory
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1729,5 +1732,180 @@ func TestForgeDeliveryCredentialsMustStaySeparated(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "must not reuse") {
 		t.Fatalf("credential reuse error = %v", err)
+	}
+}
+
+// ── Signed merge executor configuration (U7 M2) ─────────────────────────────
+
+// TestForgeMergeExecutorIsDisabledByDefaultAndReadsNoKey proves the new
+// [forge.merge_executor] section ships off and that a disabled section is
+// validated without reading a signing key.
+func TestForgeMergeExecutorIsDisabledByDefaultAndReadsNoKey(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+	cfg := Default()
+	if cfg.ForgeConnector.MergeExecutor.Enabled {
+		t.Fatal("forge.merge_executor must be disabled by default")
+	}
+	cfg.ForgeConnector.MergeExecutor.Endpoint = "not-an-absolute-url"
+	cfg.ForgeConnector.MergeExecutor.SigningKeyFile = "/nonexistent/merge-executor.key"
+	if err := cfg.ForgeConnector.MergeExecutor.Validate(); err != nil {
+		t.Fatalf("a disabled merge executor validated or read its settings: %v", err)
+	}
+}
+
+// TestForgeMergeExecutorConfigDecodes proves the operator fields decode from
+// the [forge.merge_executor] table.
+func TestForgeMergeExecutorConfigDecodes(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+	path := filepath.Join(t.TempDir(), "factory.toml")
+	body := `schema_version = 1
+
+[hardening]
+acknowledge_open_egress = true
+
+[forge.merge_executor]
+enabled          = true
+endpoint         = "https://executor.example.com"
+signing_key_file = "/run/credentials/factory-worker.service/merge-executor.key"
+request_timeout  = "45s"
+max_attempts     = 4
+retry_base_backoff = "2s"
+retry_max_backoff  = "30s"
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	executor := cfg.ForgeConnector.MergeExecutor
+	if !executor.Enabled ||
+		executor.Endpoint != "https://executor.example.com" ||
+		executor.SigningKeyFile != "/run/credentials/factory-worker.service/merge-executor.key" ||
+		executor.RequestTimeout.Std() != 45*time.Second ||
+		executor.MaxAttempts != 4 ||
+		executor.RetryBaseBackoff.Std() != 2*time.Second ||
+		executor.RetryMaxBackoff.Std() != 30*time.Second {
+		t.Fatalf("forge.merge_executor decoded incorrectly: %+v", executor)
+	}
+}
+
+// TestForgeMergeExecutorRequiresLifecycleForgeAndGitHub proves an enabled
+// executor is gated exactly like the other delivery adapters.
+func TestForgeMergeExecutorRequiresLifecycleForgeAndGitHub(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+	cfg.ForgeConnector.MergeExecutor = forge.MergeExecutorConfig{
+		Enabled:        true,
+		Endpoint:       "https://executor.example.com",
+		SigningKeyFile: writeDeliveryTestFile(t, "merge-executor.key", strings.Repeat("m", 40)),
+	}
+
+	// The lifecycle is required because intake starts the workflow.
+	cfg.Lifecycle.Enabled = false
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "lifecycle.enabled") {
+		t.Fatalf("merge executor enabled with the lifecycle off was accepted: %v", err)
+	}
+
+	// The first-party adapter is required for the gate's candidate read.
+	cfg.Lifecycle.Enabled = true
+	cfg.ForgeConnector.GitHub.Enabled = false
+	err = cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "forge.merge_executor requires forge.github") {
+		t.Fatalf("merge executor without the first-party adapter was accepted: %v", err)
+	}
+}
+
+// TestMergeExecutorConfigBuildsTheSignedWorkerPath proves the worker
+// construction wraps the first-party forge with SignedMergeAdapter and the
+// signed HTTP executor: dispatch signs the request and validates the receipt.
+func TestMergeExecutorConfigBuildsTheSignedWorkerPath(t *testing.T) {
+	key := []byte(strings.Repeat("k", 40))
+	keyPath := writeDeliveryTestFile(t, "merge-executor.key", string(key))
+	head := strings.Repeat("a", 40)
+
+	received := make(chan forge.SignedMergeRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/merge" {
+			http.Error(writer, "unexpected path", http.StatusNotFound)
+			return
+		}
+		var signed forge.SignedMergeRequest
+		if err := json.NewDecoder(request.Body).Decode(&signed); err != nil {
+			http.Error(writer, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if err := forge.VerifySignedMergeRequest(key, signed); err != nil {
+			http.Error(writer, "signature", http.StatusUnauthorized)
+			return
+		}
+		received <- signed
+		_ = json.NewEncoder(writer).Encode(forge.MergeReceipt{
+			Provider:       signed.Request.PullRequest.Provider,
+			OperationID:    signed.Request.OperationID,
+			ChangeID:       signed.Request.ChangeID,
+			PullRequest:    signed.Request.PullRequest,
+			MergeCommit:    strings.Repeat("c", 40),
+			ObservedHead:   signed.Request.ApprovedHead,
+			MergedAt:       time.Now().UTC(),
+			Verified:       true,
+			Verification:   "executor-readback",
+			ArtifactDigest: signed.Request.ArtifactDigest,
+			PolicyDigest:   signed.Request.PolicyDigest,
+		})
+	}))
+	defer server.Close()
+
+	cfg := forgeTestConfig(t)
+	cfg.ForgeConnector = defaultForgeConnectorConfig(cfg.Forge)
+	cfg.ForgeConnector.GitHub.Enabled = true
+	cfg.ForgeConnector.GitHub.TokenFile = writeDeliveryTestFile(t, "github.token", strings.Repeat("t", 40))
+	cfg.ForgeConnector.Outbox.Enabled = true
+	cfg.ForgeConnector.MergeExecutor = forge.MergeExecutorConfig{
+		Enabled:        true,
+		Endpoint:       server.URL,
+		SigningKeyFile: keyPath,
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid merge executor configuration was rejected: %v", err)
+	}
+	delivery, err := lifecycleDeliveryFromConfig(cfg, t.TempDir())
+	if err != nil {
+		t.Fatalf("lifecycleDeliveryFromConfig: %v", err)
+	}
+	if delivery.Forge == nil {
+		t.Fatal("the merge executor did not build a forge")
+	}
+	request := forge.MergeRequest{
+		ChangeID:       "change-merge-executor",
+		ArtifactDigest: "sha256:" + strings.Repeat("a", 64),
+		ApprovedHead:   head,
+		PolicyDigest:   "sha256:" + strings.Repeat("b", 64),
+		OperationID:    "merge-0123456789abcdef",
+		PullRequest: forge.PullRequestIdentity{
+			Provider: forge.ProviderGitHub, Repository: "acme/service", Number: 41,
+			Branch: "esf/change-merge-executor", BaseBranch: "main", HeadSHA: head,
+		},
+		Nonce:    "nonce-1",
+		IssuedAt: time.Now().UTC(),
+	}
+	receipt, err := delivery.Forge.Merge(context.Background(), request)
+	if err != nil {
+		t.Fatalf("merge through the constructed signed path: %v", err)
+	}
+	if receipt.OperationID != request.OperationID || !receipt.Verified {
+		t.Fatalf("constructed-path receipt = %+v", receipt)
+	}
+	select {
+	case signed := <-received:
+		if signed.Request.OperationID != request.OperationID {
+			t.Fatalf("signed request = %+v", signed.Request)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the constructed signed merge path never reached the executor")
 	}
 }
