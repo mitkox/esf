@@ -12,6 +12,14 @@
 // The package is deliberately below the factory: it imports identity, transport
 // and repository validation, but not internal/factory. The lifecycle intake
 // entry converts a ChangeRequest into a durable change there.
+//
+// The package also owns the provider-agnostic delivery contract of the
+// forge-native lifecycle: capability-declaring Forge, CI and MergeExecutor
+// adapters, the GitHub reference forge adapter, authenticated CI result
+// ingestion, the signed merge-executor transport and a durable status-writeback
+// outbox. A delivery adapter publishes and reads provider facts only; approval
+// authority, merge gating and factory truth stay in internal/factory, which
+// imports this package.
 package forge
 
 import (
