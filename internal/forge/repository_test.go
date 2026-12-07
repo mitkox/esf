@@ -126,6 +126,47 @@ func TestResolveRepositoryIdentityRefusesAnUnderivableValueWithoutOverride(t *te
 	}
 }
 
+func TestRepositoryIdentityRejectsDotAndEncodedPathSegments(t *testing.T) {
+	// A clone URL whose decoded path contains a dot segment or an encoded
+	// separator does not name provider owner/name, even when the decoded value
+	// looks like two segments.
+	for _, value := range []string{
+		"https://github.com/acme/..",
+		"https://github.com/../service",
+		"https://github.com/./service",
+		"https://github.com/acme%2F..",
+		"https://github.com/acme%2fservice",
+		"https://github.com/acme%5Cservice",
+		"https://github.com/acme\\service",
+		"ssh://git@github.com/acme/..",
+		"git@github.com:acme/..",
+		"git@github.com:acme/.",
+	} {
+		if _, _, ok := ParseProviderCloneURL(value); ok {
+			t.Fatalf("ParseProviderCloneURL(%q) accepted a path-escaping identity", value)
+		}
+		if _, err := ResolveRepositoryIdentity(value, "", "github.com"); err == nil {
+			t.Fatalf("ResolveRepositoryIdentity(%q) accepted a path-escaping identity", value)
+		}
+	}
+
+	// An explicit override is an identity too, so it gets the same refusals.
+	for _, override := range []string{"..", "acme/..", "../service", "acme/.", "acme%2Fservice", "acme\\service"} {
+		if _, err := NewGitHubRepositoryResolver("", override); err == nil {
+			t.Fatalf("NewGitHubRepositoryResolver accepted the dot/encoded slug %q", override)
+		}
+		if _, err := ResolveRepositoryIdentity("/srv/mirrors/service", override, "github.com"); err == nil {
+			t.Fatalf("ResolveRepositoryIdentity accepted the dot/encoded override %q", override)
+		}
+	}
+	identity := RepositoryIdentity{
+		CloneURL: "https://github.com/acme/service", Host: "github.com", Repository: "acme/..",
+	}
+	if err := identity.Validate(); err == nil {
+		t.Fatal("a repository identity with a dot segment was accepted")
+	}
+}
+
 func TestGitHubRepositoryResolverHonorsTheEndpointAndOverride(t *testing.T) {
 	resolver, err := NewGitHubRepositoryResolver("https://ghe.example.com/api/v3", "")
 	if err != nil {

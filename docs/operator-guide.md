@@ -607,6 +607,7 @@ max_attempts   = 5
 base_backoff   = "1s"
 max_backoff    = "1m"
 drain_interval = "30s"       # scheduled retry of a failed status write
+#                             zero selects the 30s default; negative is invalid
 
 [chat.teams]
 enabled                 = false
@@ -649,18 +650,32 @@ repository_slug = "acme/service"
 
 Publication builds the review commit on the host. The sandbox commit recorded
 in the run manifest exists only inside the disposable clone, so the factory
-fetches the captured baseline from the mapped remote, applies the captured
-`changes.patch` in a temporary workspace, proves the regenerated diff digest
-equals the captured artifact digest, creates a deterministic factory-authored
-commit, pushes the deterministic review branch with `forge.github.token_file`
-as the forge-write credential, and records the published head. The sandbox head
-is kept as `captured_head` evidence. Approval, provider CI, status and merge
-bind to the published head; a tree/digest mismatch, an unappliable patch, a
-moved review target or a refused push fails closed into `NEEDS_HUMAN`.
+fetches the captured baseline from the mapped remote and applies the stored
+`changes.patch` in a temporary workspace. The run manifest records the patch
+digest and the git tree object id at capture, before the patch is written
+through the redactor; publication requires the applied tree object id to equal
+the captured tree and the stored patch to hash to the capture-time digest. The
+tree proof is by content-addressed object id, so a tree-identical change
+publishes even when diff text would differ between hosts (index abbreviation,
+binary encoding). A stored patch that contains a redaction marker, a capture
+that redaction altered, a run without the capture-time proof, a tree or digest
+mismatch, an unappliable patch, a moved review target or a refused push fails
+closed into `NEEDS_HUMAN`; the redacted refusal reason is recorded on the
+durable review target and no unredacted patch is stored. Publication then
+creates a deterministic factory-authored commit, pushes the deterministic
+review branch with `forge.github.token_file` as the forge-write credential, and
+records the published head. The sandbox head is kept as `captured_head`
+evidence, and approval, provider CI, status and merge bind to the published
+head.
 Publication is idempotent per change and revision: the same change and operator
 revision converge on the same deterministic branch and commit, while a later
 revision publishes a new review target and record. The worker host must have
 `git` on `PATH`; publication runs git on the host, never in a sandbox.
+The publication git child is isolated from the host configuration: inherited
+`GIT_*` variables are dropped and `GIT_CONFIG_NOSYSTEM`,
+`GIT_CONFIG_GLOBAL=/dev/null`, `HOME` and `XDG_CONFIG_HOME` are pinned into the
+temporary workspace, so a global `url.insteadOf`, filter, diff driver or
+credential helper cannot redirect the push or run a host command.
 
 The draft pull request body and the evidence comment name the exact artifact
 digest and the run-evidence digest available at publication; the final
@@ -759,6 +774,7 @@ Artifact layout:
   baseline.json             source, requested revision, resolved SHA, branch, status
   git-before.txt            what the agent started from
   changes.patch             THE DELIVERABLE
+  patch-capture.json        captured patch digest + tree object id (pre-redaction proof)
   git-after.txt             post-run sha and status
   run.json                  the manifest
   cleanup.json              destroy outcome, verification, remaining sandboxes

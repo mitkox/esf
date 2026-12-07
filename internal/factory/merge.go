@@ -962,7 +962,7 @@ func (a *ChangeLifecycleActivities) checkMergeGate(facts *mergeGateFacts, candid
 	}
 	if facts.publication.HeadSHA != facts.triage.Head {
 		return mergeGateProblem{Outcome: MergeGateHeadMoved, State: LifecycleMergeReady,
-			Reason: fmt.Sprintf("the published head %s is not the captured head %s", facts.publication.HeadSHA, facts.triage.Head)}, nil
+			Reason: fmt.Sprintf("the published head %s is not the approved review head %s", facts.publication.HeadSHA, facts.triage.Head)}, nil
 	}
 	if facts.publication.ArtifactDigest != "" && facts.publication.ArtifactDigest != facts.triage.ArtifactDigest {
 		return mergeGateProblem{Outcome: MergeGatePublicationMismatch, State: LifecycleNeedsHuman,
@@ -1022,7 +1022,7 @@ func gateCandidateProblem(facts *mergeGateFacts, candidate forge.MergeCandidate)
 	}
 	if candidate.HeadSHA != facts.triage.Head {
 		return mergeGateProblem{Outcome: MergeGateHeadMoved, State: LifecycleMergeReady,
-			Reason: fmt.Sprintf("the pull-request head %s is not the captured head %s", candidate.HeadSHA, facts.triage.Head)}
+			Reason: fmt.Sprintf("the pull-request head %s is not the approved review head %s", candidate.HeadSHA, facts.triage.Head)}
 	}
 	if base := strings.TrimSpace(candidate.BaseBranch); base != "" && base != facts.publication.BaseBranch {
 		return mergeGateProblem{Outcome: MergeGateBaseMoved, State: LifecycleMergeReady,

@@ -10,8 +10,9 @@ package factory
 //
 //  1. fetch the captured baseline revision from the mapped remote,
 //  2. apply the captured changes.patch in a temporary workspace,
-//  3. prove the regenerated diff is byte-identical to the captured artifact
-//     (any mismatch fails closed),
+//  3. prove the resulting tree object id and the stored patch digest are the
+//     capture-time facts the deterministic gates verified (any mismatch fails
+//     closed), and
 //  4. create one deterministic, factory-authored commit, and
 //  5. push the deterministic review branch with the forge-write credential.
 //
@@ -65,6 +66,12 @@ type LifecycleCommitPublisher interface {
 	PublishChangeCommit(ctx context.Context, request PublicationCommitRequest) (PublicationCommitResult, error)
 }
 
+// ErrPublicationIntegrity reports a captured change that cannot be proven to be
+// the tree the deterministic gates verified. Publication fails closed instead
+// of pushing a tree that only approximates what was approved; the caller
+// records the redacted reason and ends the change in NEEDS_HUMAN.
+var ErrPublicationIntegrity = errors.New("lifecycle publication: the captured patch cannot be published as the gate-verified tree")
+
 // PublicationCommitRequest is one host-side publication of a captured change.
 //
 // BaseRevision is the exact revision the captured patch was generated against
@@ -87,6 +94,17 @@ type PublicationCommitRequest struct {
 	// Patch is the captured patch content. It is supplied by the activity and
 	// never becomes part of workflow history.
 	Patch []byte `json:"-"`
+	// ExpectedPatchDigest is the sha256 of the patch as the sandbox captured
+	// it, before storage redaction. The stored artifact must hash to it; a
+	// capture whose stored form was altered cannot be published.
+	ExpectedPatchDigest string `json:"expected_patch_digest"`
+	// ExpectedTree is the git tree object id recorded at capture. The tree the
+	// applied patch produces must be this object; comparing object ids proves
+	// tree identity independently of diff text formatting.
+	ExpectedTree string `json:"expected_tree"`
+	// PatchRedacted reports that storage redaction changed the captured patch.
+	// Such a capture can never be proven identical to what the gates verified.
+	PatchRedacted bool `json:"patch_redacted,omitempty"`
 }
 
 // Validate rejects a publication request that cannot produce one deterministic
@@ -119,11 +137,35 @@ func (r PublicationCommitRequest) Validate() error {
 	if !lifecycleDigestPattern.MatchString(strings.TrimSpace(r.ArtifactDigest)) {
 		problems = append(problems, "artifact digest must be a sha256:<hex> digest")
 	}
+	if !lifecycleDigestPattern.MatchString(strings.TrimSpace(r.ExpectedPatchDigest)) {
+		problems = append(problems, "the gate-verified patch digest must be a sha256:<hex> digest")
+	}
+	if !commitSHARPPattern.MatchString(strings.TrimSpace(r.ExpectedTree)) {
+		problems = append(problems, "the gate-verified tree must be a git object id")
+	}
 	if len(bytes.TrimSpace(r.Patch)) == 0 {
 		problems = append(problems, "the captured patch is empty; there is no change to publish")
 	}
 	if len(problems) > 0 {
 		return fmt.Errorf("lifecycle publication: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// validateCaptureProof rejects a request that cannot be proven to be the
+// capture the deterministic gates verified. It runs before the general request
+// validation so the failure is classified as an integrity refusal, which the
+// lifecycle records durably before ending the change in NEEDS_HUMAN.
+func (r PublicationCommitRequest) validateCaptureProof() error {
+	switch {
+	case r.PatchRedacted:
+		return fmt.Errorf("%w: storage redaction changed the captured patch", ErrPublicationIntegrity)
+	case bytes.Contains(r.Patch, []byte(RedactionMask)):
+		return fmt.Errorf("%w: the stored patch contains a redaction marker", ErrPublicationIntegrity)
+	case strings.TrimSpace(r.ExpectedPatchDigest) == "":
+		return fmt.Errorf("%w: the run records no gate-verified patch digest", ErrPublicationIntegrity)
+	case strings.TrimSpace(r.ExpectedTree) == "":
+		return fmt.Errorf("%w: the run records no gate-verified tree", ErrPublicationIntegrity)
 	}
 	return nil
 }
@@ -167,8 +209,8 @@ type PublicationCommitResult struct {
 	HeadSHA string `json:"head_sha"`
 	// BaseSHA is the commit the captured patch was applied to.
 	BaseSHA string `json:"base_sha"`
-	// TreeDigest is the digest of the regenerated diff and must equal the
-	// captured artifact digest.
+	// TreeDigest is the captured artifact digest, returned only after the
+	// published tree object id and the stored patch were proven against it.
 	TreeDigest string `json:"tree_digest"`
 }
 
@@ -241,15 +283,22 @@ func NewGitPublicationCommitter(cfg PublicationCommitConfig) (*GitPublicationCom
 }
 
 // PublishChangeCommit fetches the captured baseline, applies the captured
-// patch, verifies the regenerated diff digest, commits deterministically and
-// pushes the deterministic review branch.
+// patch, verifies the applied tree object id against the capture-time tree,
+// commits deterministically and pushes the deterministic review branch.
 func (c *GitPublicationCommitter) PublishChangeCommit(ctx context.Context, request PublicationCommitRequest) (PublicationCommitResult, error) {
+	if err := request.validateCaptureProof(); err != nil {
+		return PublicationCommitResult{}, err
+	}
 	if err := request.Validate(); err != nil {
 		return PublicationCommitResult{}, err
 	}
 	if got := digestOfBytes(request.Patch); got != request.ArtifactDigest {
 		return PublicationCommitResult{}, fmt.Errorf(
 			"lifecycle publication: the captured patch is %s, not the recorded artifact %s", got, request.ArtifactDigest)
+	}
+	if got := digestOfBytes(request.Patch); got != strings.TrimSpace(request.ExpectedPatchDigest) {
+		return PublicationCommitResult{}, fmt.Errorf(
+			"%w: the stored patch is %s, not the capture %s", ErrPublicationIntegrity, got, request.ExpectedPatchDigest)
 	}
 	if c == nil || c.run == nil {
 		return PublicationCommitResult{}, errors.New("lifecycle publication: the commit publisher is not configured")
@@ -335,16 +384,24 @@ func (c *GitPublicationCommitter) PublishChangeCommit(ctx context.Context, reque
 	if _, err := git(nil, "add", "-A"); err != nil {
 		return PublicationCommitResult{}, err
 	}
-	diff, err := git(nil, "diff", "--cached", "--no-color", "--no-ext-diff", "--binary", baseSHA)
+	// Prove tree identity by object id, not by regenerated diff text: the index
+	// abbreviation and binary encoding depend on the environment, while a tree
+	// object id is content-addressed. A tree-identical change therefore
+	// publishes on any host, and an altered tree can never publish.
+	treeOutput, err := git(nil, "write-tree")
 	if err != nil {
 		return PublicationCommitResult{}, err
 	}
-	treeDigest := digestOfBytes([]byte(diff))
-	if treeDigest != request.ArtifactDigest {
-		return PublicationCommitResult{}, fmt.Errorf(
-			"lifecycle publication: the applied change is %s, not the captured artifact %s; refusing to publish a different tree",
-			treeDigest, request.ArtifactDigest)
+	treeOID := strings.TrimSpace(treeOutput)
+	if !commitSHARPPattern.MatchString(treeOID) {
+		return PublicationCommitResult{}, errors.New("lifecycle publication: git returned no tree object id")
 	}
+	if treeOID != strings.TrimSpace(request.ExpectedTree) {
+		return PublicationCommitResult{}, fmt.Errorf(
+			"%w: the applied change is tree %s, not the gate-verified tree %s; refusing to publish a different tree",
+			ErrPublicationIntegrity, treeOID, request.ExpectedTree)
+	}
+	treeDigest := request.ArtifactDigest
 
 	commitTime := publicationCommitTime(request.ArtifactDigest)
 	date := fmt.Sprintf("@%d +0000", commitTime.Unix())
@@ -443,20 +500,31 @@ func (c *GitPublicationCommitter) loadToken() (string, error) {
 // credential reaches the child only through its environment, used by an
 // askpass helper.
 func (c *GitPublicationCommitter) gitEnvironment(workDir, token string) (env []string, askpass string, err error) {
-	env = make([]string, 0, len(os.Environ())+10)
+	env = make([]string, 0, len(os.Environ())+12)
 	for _, entry := range os.Environ() {
 		name := entry
 		if index := strings.IndexByte(entry, '='); index >= 0 {
 			name = entry[:index]
 		}
-		if strings.HasPrefix(name, "GIT_") || name == "HOME" {
+		if strings.HasPrefix(name, "GIT_") || name == "HOME" || name == "XDG_CONFIG_HOME" {
 			continue
 		}
 		env = append(env, entry)
 	}
+	// Isolate every configuration source: the system config is disabled, the
+	// global config is pinned to /dev/null, and XDG_CONFIG_HOME points at a
+	// fresh directory. An inherited global url.insteadOf, filter, diff driver
+	// or credential helper can therefore neither redirect the credentialed
+	// push nor run a host command.
+	configHome := filepath.Join(workDir, "xdg-config")
+	if err := os.MkdirAll(configHome, 0o700); err != nil {
+		return nil, "", fmt.Errorf("lifecycle publication: create config home: %w", err)
+	}
 	env = append(env,
 		"HOME="+workDir,
 		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"XDG_CONFIG_HOME="+configHome,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME="+publicationCommitName,
 		"GIT_AUTHOR_EMAIL="+publicationCommitEmail,

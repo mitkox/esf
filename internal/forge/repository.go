@@ -44,13 +44,41 @@ func (i RepositoryIdentity) Validate() error {
 	if _, err := ValidateSelectorValue("repository host", i.Host); err != nil {
 		problems = append(problems, err.Error())
 	}
-	if _, err := validateRepository(i.Repository); err != nil {
+	if _, err := validateRepositoryIdentitySlug(i.Repository); err != nil {
 		problems = append(problems, err.Error())
 	}
 	if len(problems) > 0 {
 		return errors.New("forge: repository identity: " + strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+// validateRepositoryIdentitySlug applies the provider slug shape and the
+// refusals a path-like identifier needs. A provider repository identifier is
+// used as a path component and a contract selector, so a dot segment or an
+// encoded separator would let a value address something other than the
+// repository it names.
+func validateRepositoryIdentitySlug(value string) (string, error) {
+	trimmed, err := validateRepository(value)
+	if err != nil {
+		return "", err
+	}
+	for _, segment := range strings.Split(trimmed, "/") {
+		switch segment {
+		case ".", "..":
+			return "", fmt.Errorf("repository %q must not contain dot path segments", value)
+		}
+	}
+	return trimmed, nil
+}
+
+// hasEncodedPathSeparator reports whether a URL path carries a percent-encoded
+// path separator. The decoded path can look like a normal owner/name slug while
+// the provider reads a different path, so such a URL is not a repository
+// identity.
+func hasEncodedPathSeparator(rawPath string) bool {
+	lower := strings.ToLower(rawPath)
+	return strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c")
 }
 
 // ErrRepositoryIdentity reports a mapped repository that cannot be resolved to
@@ -106,6 +134,9 @@ func ParseProviderCloneURL(raw string) (host, slug string, ok bool) {
 	if err != nil || parsed.Host == "" {
 		return "", "", false
 	}
+	if hasEncodedPathSeparator(parsed.RawPath) || strings.ContainsAny(parsed.Path, "\\") {
+		return "", "", false
+	}
 	switch parsed.Scheme {
 	case "https", "http":
 		// An http(s) URL never carries user info: that would embed a
@@ -141,7 +172,7 @@ func cleanRepositorySlug(rawPath string) string {
 		return ""
 	}
 	slug := segments[0] + "/" + segments[1]
-	if _, err := validateRepository(slug); err != nil {
+	if _, err := validateRepositoryIdentitySlug(slug); err != nil {
 		return ""
 	}
 	return slug
@@ -162,7 +193,7 @@ func ResolveRepositoryIdentity(cloneURL, override, providerHost string) (Reposit
 	urlHost, derived, hasProviderURL := ParseProviderCloneURL(cloneURL)
 	override = strings.TrimSpace(override)
 	if override != "" {
-		if _, err := validateRepository(override); err != nil {
+		if _, err := validateRepositoryIdentitySlug(override); err != nil {
 			return RepositoryIdentity{}, fmt.Errorf("%w: repository_slug: %v", ErrRepositoryIdentity, err)
 		}
 		if hasProviderURL {
@@ -224,7 +255,7 @@ func NewGitHubRepositoryResolver(apiBaseURL, repositorySlug string) (*GitHubRepo
 	}
 	override := strings.TrimSpace(repositorySlug)
 	if override != "" {
-		if _, err := validateRepository(override); err != nil {
+		if _, err := validateRepositoryIdentitySlug(override); err != nil {
 			return nil, fmt.Errorf("forge: repository_slug: %w", err)
 		}
 	}

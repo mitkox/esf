@@ -14,6 +14,7 @@ package factory
 // is exposed for U9's signed evidence bundle.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -191,6 +192,11 @@ type LifecyclePublicationRecord struct {
 	CapturedHead      string `json:"captured_head,omitempty"`
 	ArtifactDigest    string `json:"artifact_digest"`
 	RunEvidenceDigest string `json:"run_evidence_digest"`
+	// RefusalReason is the redacted reason automatic publication last refused
+	// this review target. It is durable evidence for the eventual NEEDS_HUMAN
+	// outcome; a later successful publication clears it.
+	RefusalReason string    `json:"refusal_reason,omitempty"`
+	RefusedAt     time.Time `json:"refused_at,omitempty"`
 
 	PullRequestNumber int       `json:"pull_request_number"`
 	PullRequestURL    string    `json:"pull_request_url,omitempty"`
@@ -359,6 +365,48 @@ func writeLifecyclePublication(artifactRoot string, record LifecyclePublicationR
 		return fmt.Errorf("lifecycle publication: encode %s: %w", record.ChangeID, err)
 	}
 	return writeOwnerOnlyAtomic(path, data)
+}
+
+// verifyPublicationPatchIntegrity proves that the stored patch is the capture
+// the deterministic gates verified. The stored artifact is written through the
+// redactor, so a diff line matching a credential-shape rule is altered before
+// publication; pushing that tree would publish code the gates never saw while
+// approvals bind the altered digest. Such a capture fails closed here instead.
+// A manifest without capture-time facts is left to the commit publisher, which
+// refuses a capture it cannot prove.
+func verifyPublicationPatchIntegrity(manifest RunManifest, patch []byte) error {
+	if bytes.Contains(patch, []byte(RedactionMask)) {
+		return fmt.Errorf("%w: the stored patch contains a redaction marker", ErrPublicationIntegrity)
+	}
+	if manifest.PatchRedacted {
+		return fmt.Errorf("%w: storage redaction altered the captured patch after the deterministic gates ran", ErrPublicationIntegrity)
+	}
+	if digest := strings.TrimSpace(manifest.PatchDigest); digest != "" {
+		if got := digestOfBytes(patch); got != digest {
+			return fmt.Errorf("%w: the stored patch is %s, not the captured %s", ErrPublicationIntegrity, got, digest)
+		}
+	}
+	return nil
+}
+
+// recordPublicationRefusal writes the redacted reason automatic publication
+// refused into the durable review-target record. It is overwritten by the next
+// successful publication of the same revision and by a later attempt that
+// refuses for another reason, so the record always states the current truth.
+func (a *ChangeLifecycleActivities) recordPublicationRefusal(record LifecyclePublicationRecord, reason string) error {
+	record.RefusalReason = a.redactReason(strings.TrimSpace(reason))
+	record.RefusedAt = time.Now().UTC()
+	record.UpdatedAt = record.RefusedAt
+	if record.CreatedAt.IsZero() {
+		record.CreatedAt = record.RefusedAt
+	}
+	if strings.TrimSpace(record.Revision) == "" {
+		return errors.New("lifecycle publication: record refusal: revision is required")
+	}
+	if err := writeLifecyclePublication(a.artifacts.Root(), record); err != nil {
+		return fmt.Errorf("lifecycle publication: record publication refusal: %w", err)
+	}
+	return nil
 }
 
 // ciReader returns the configured CI read surface, if any.
@@ -576,25 +624,44 @@ func (a *ChangeLifecycleActivities) PublishReviewSurface(ctx context.Context, in
 	default:
 		return output, recordErr
 	}
+	// Refuse a capture that cannot be proven identical to what the gates
+	// verified. The stored patch has been through the redactor, so it may be a
+	// different tree than the one approvals and CI would be judging.
+	if err := verifyPublicationPatchIntegrity(manifest, patch); err != nil {
+		reason := a.redactReason(err.Error())
+		if recordErr := a.recordPublicationRefusal(record, reason); recordErr != nil {
+			return output, errors.Join(fmt.Errorf("lifecycle publication: %s", reason), recordErr)
+		}
+		return output, fmt.Errorf("lifecycle publication: %s", reason)
+	}
 
 	// Publish the captured change as a commit the provider can see before any
 	// provider surface names it. The publisher applies the captured patch to
-	// the captured baseline and verifies the regenerated diff matches the
-	// artifact; a mismatch fails closed.
+	// the captured baseline and verifies the resulting tree object id matches
+	// the capture; a mismatch fails closed.
 	commit, err := a.delivery.CommitPublisher.PublishChangeCommit(ctx, PublicationCommitRequest{
-		ChangeID:       in.ChangeID,
-		RunID:          in.RunID,
-		CloneURL:       identity.CloneURL,
-		BaseRevision:   firstNonEmptyTrimmed(manifest.BaselineSHA, manifest.RequestedRevision, revision),
-		Revision:       revision,
-		BaseBranch:     baseBranch,
-		CapturedHead:   capturedHead,
-		ArtifactDigest: artifactDigest,
-		PatchArtifact:  patchArtifact,
-		Patch:          patch,
+		ChangeID:            in.ChangeID,
+		RunID:               in.RunID,
+		CloneURL:            identity.CloneURL,
+		BaseRevision:        firstNonEmptyTrimmed(manifest.BaselineSHA, manifest.RequestedRevision, revision),
+		Revision:            revision,
+		BaseBranch:          baseBranch,
+		CapturedHead:        capturedHead,
+		ArtifactDigest:      artifactDigest,
+		PatchArtifact:       patchArtifact,
+		Patch:               patch,
+		ExpectedPatchDigest: manifest.PatchDigest,
+		ExpectedTree:        manifest.PatchTree,
+		PatchRedacted:       manifest.PatchRedacted,
 	})
 	if err != nil {
-		return output, fmt.Errorf("lifecycle publication: %s", a.redactReason(err.Error()))
+		reason := a.redactReason(err.Error())
+		if errors.Is(err, ErrPublicationIntegrity) {
+			if recordErr := a.recordPublicationRefusal(record, reason); recordErr != nil {
+				return output, errors.Join(fmt.Errorf("lifecycle publication: %s", reason), recordErr)
+			}
+		}
+		return output, fmt.Errorf("lifecycle publication: %s", reason)
 	}
 	if err := commit.Validate(); err != nil {
 		return output, fmt.Errorf("lifecycle publication: %w", err)
@@ -672,6 +739,10 @@ func (a *ChangeLifecycleActivities) PublishReviewSurface(ctx context.Context, in
 	record.PullRequestURL = pull.URL
 	record.Draft = pull.Draft
 	record.UpdatedAt = time.Now().UTC()
+	// A publication that succeeds clears an earlier refusal on the same
+	// review-target record.
+	record.RefusalReason = ""
+	record.RefusedAt = time.Time{}
 
 	// A required merge-gate status stays pending until U7's merge gate clears
 	// it. The write is durable: it is enqueued before it is sent, and a failed
@@ -1075,7 +1146,7 @@ func (a *ChangeLifecycleActivities) PollReviewDecisions(ctx context.Context, in 
 	}
 	if strings.TrimSpace(publication.HeadSHA) != strings.TrimSpace(triage.Head) {
 		output.Refusals = append(output.Refusals,
-			fmt.Sprintf("the published review head %q is not the captured head %q; no provider decision is read", publication.HeadSHA, triage.Head))
+			fmt.Sprintf("the review-surface head %q is not the published head %q; no provider decision is read", publication.HeadSHA, triage.Head))
 		return output, nil
 	}
 	requiredPermission := a.requiredPermission()
@@ -1169,7 +1240,7 @@ func (a *ChangeLifecycleActivities) forgeReviewRefusal(ctx context.Context, revi
 		return fmt.Sprintf("review %s by %q is not verified: %s", review.ReviewID, review.Actor, reason), forge.PermissionFact{}
 	}
 	if review.HeadSHA != triage.Head {
-		return fmt.Sprintf("review %s by %q is for head %q, not the captured head %q", review.ReviewID, review.Actor, review.HeadSHA, triage.Head), forge.PermissionFact{}
+		return fmt.Sprintf("review %s by %q is for head %q, not the published head %q", review.ReviewID, review.Actor, review.HeadSHA, triage.Head), forge.PermissionFact{}
 	}
 	if strings.TrimSpace(review.Actor) == "" {
 		return fmt.Sprintf("review %s has no attributable actor", review.ReviewID), forge.PermissionFact{}

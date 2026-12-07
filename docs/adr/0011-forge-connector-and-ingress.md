@@ -224,24 +224,45 @@ fails publication closed instead of guessing.
 The run's `ResultingSHA` names a commit inside the disposable sandbox clone,
 and the agent may not have committed at all, so it is evidence rather than a
 review target. Publication builds the review commit on the host: it fetches the
-run manifest's captured baseline from the mapped remote, applies the captured
-`changes.patch` in a temporary workspace, regenerates the diff with the same
-command the sandbox capture used, and requires its digest to equal the captured
-artifact digest. Only then does it create a factory-authored commit with a
-fixed identity and a timestamp and message derived from the change, run and
-artifact digest, push the deterministic review branch, and return the published
-head. The published head is persisted on the triage record (the sandbox head is
-kept as `captured_head` evidence) before any provider fact is recorded, so
-provider review, CI, approval and merge all bind to a commit the provider can
-see. A tree/digest mismatch, an unappliable patch, a moved review target or a
-provider push refusal fails closed and ends the change in a human state.
+run manifest's captured baseline from the mapped remote and applies the stored
+`changes.patch` in a temporary workspace.
+
+The manifest carries a capture-time integrity record: the sha256 of the patch as
+the sandbox produced it, before storage redaction, and the git tree object id of
+the captured working tree. Publication writes the applied index tree and
+requires its object id to equal the captured tree. Object ids are
+content-addressed, so the check is independent of diff text: index
+abbreviation, binary encoding and `core.abbrev` cannot make a tree-identical
+change look different, and an altered tree can never publish. The stored patch
+must also hash to the capture-time raw digest, because `changes.patch` is
+written through the redactor: a diff line matching a credential shape would
+otherwise publish code the deterministic gates never saw while approvals, CI
+and merge bound the altered digest. A patch containing a redaction marker, a
+manifest recording that redaction altered the capture, a capture without the
+proof fields, a tree or digest mismatch, an unappliable patch, a moved review
+target or a provider push refusal fails closed: the redacted refusal reason is
+recorded on the durable review target and the change ends in `NEEDS_HUMAN`. No
+unredacted patch is stored.
+
+Only then does publication create a factory-authored commit with a fixed
+identity and a timestamp and message derived from the change, run and artifact
+digest, push the deterministic review branch, and return the published head.
+The published head is persisted on the triage record (the sandbox head is kept
+as `captured_head` evidence) before any provider fact is recorded, so provider
+review, CI, approval and merge all bind to a commit the provider can see.
 
 The forge-write credential is read per publication from its absolute
 owner-only file. It reaches the git child process only through an askpass
 helper in the child environment: never as an argv element, a clone-URL
 component, a workflow payload, an activity result, evidence or a log line, and
 publication errors are scrubbed of it before they can be persisted. A local
-temporary workspace is created 0700 and removed after publication.
+temporary workspace is created 0700 and removed after publication. The child
+git process is isolated from the host's git configuration: system and global
+config are disabled (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`),
+`HOME` and `XDG_CONFIG_HOME` point into the temporary workspace, and inherited
+`GIT_*` variables are dropped. A global `url.insteadOf`, filter, diff driver or
+credential helper can therefore neither redirect the credentialed push nor run
+a host command.
 
 ### 10. Status writeback is drained on a schedule
 
@@ -333,9 +354,14 @@ lost answer, or after a verified merge.
 
 It also covers the U6c remediation: clone-URL-to-slug normalization through a
 real intake URL value, the host-side apply/commit/push flow against a local
-bare repository with byte-identical diff verification and a credential that never
-enters argv or an error, published-head binding for review, status, approval and
-CI, revision-keyed publication records, the scheduled outbox drain, the
-configured Teams card expiry, Teams decision re-signaling, idempotent refusal
-evidence, durable provider-review refusal records, and the `GetVersion` gate
-for pre-U6c histories.
+bare repository with capture-tree object-id verification and a credential that
+never enters argv or an error, refusal of a redacted or unprovable capture with
+the redacted reason recorded on the review target, a tree-identical
+full-index capture being accepted, binary/mode/rename fixtures, convergence on
+an existing deterministic branch and refusal to move a published one, git
+diagnostic scrubbing, XDG global-config isolation, legacy review-target record
+reads, drain-loop cancellation and disabled-start, published-head binding for
+review, status, approval and CI, revision-keyed publication records, the
+scheduled outbox drain, the configured Teams card expiry, Teams decision
+re-signaling, idempotent refusal evidence, durable provider-review refusal
+records, and the `GetVersion` gate for pre-U6c histories.

@@ -1693,6 +1693,20 @@ func TestForgeOutboxDrainIntervalDefaultsAndValidation(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "drain_interval") {
 		t.Fatalf("an out-of-range drain interval was accepted: %v", err)
 	}
+	// Zero/unset means the default; a negative value is a configuration error,
+	// not a request for the default.
+	cfg.ForgeConnector.Outbox.DrainInterval = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("an unset drain interval was rejected: %v", err)
+	}
+	if interval := cfg.ForgeConnector.Outbox.drainInterval(); interval != DefaultForgeOutboxDrainInterval {
+		t.Fatalf("unset drain interval = %s, want the default %s", interval, DefaultForgeOutboxDrainInterval)
+	}
+	cfg.ForgeConnector.Outbox.DrainInterval = tomlx.FromStd(-5 * time.Second)
+	err = cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "drain_interval must not be negative") {
+		t.Fatalf("a negative drain interval was silently defaulted: %v", err)
+	}
 }
 
 func TestForgeDeliveryCredentialsMustStaySeparated(t *testing.T) {

@@ -168,12 +168,31 @@ const DefaultForgeOutboxDrainInterval = 30 * time.Second
 // interval.
 const MaxForgeOutboxDrainInterval = time.Hour
 
-// drainInterval returns the configured scheduled-drain interval.
+// drainInterval returns the configured scheduled-drain interval. It is the
+// runtime accessor; Validate rejects a negative value instead of letting this
+// method silently replace a misconfiguration with the default.
 func (c ForgeOutboxConfig) drainInterval() time.Duration {
 	if interval := c.DrainInterval.Std(); interval > 0 {
 		return interval
 	}
 	return DefaultForgeOutboxDrainInterval
+}
+
+// validateDrainInterval distinguishes an unset/zero interval (the default)
+// from a negative one, which is a configuration error rather than a request for
+// the default.
+func (c ForgeOutboxConfig) validateDrainInterval() (time.Duration, error) {
+	interval := c.DrainInterval.Std()
+	if interval < 0 {
+		return 0, errors.New("drain_interval must not be negative")
+	}
+	if interval == 0 {
+		return DefaultForgeOutboxDrainInterval, nil
+	}
+	if interval < time.Second || interval > MaxForgeOutboxDrainInterval {
+		return 0, fmt.Errorf("drain_interval must be between 1s and %s", MaxForgeOutboxDrainInterval)
+	}
+	return interval, nil
 }
 
 // retryPolicy returns the configured bounds with operator defaults.
@@ -1159,9 +1178,8 @@ func (c Config) validateForgeDelivery() []string {
 		if err := policy.Validate(); err != nil {
 			problems = append(problems, err.Error())
 		}
-		interval := c.ForgeConnector.Outbox.drainInterval()
-		if interval < time.Second || interval > MaxForgeOutboxDrainInterval {
-			problems = append(problems, fmt.Sprintf("forge.outbox.drain_interval must be between 1s and %s", MaxForgeOutboxDrainInterval))
+		if _, err := c.ForgeConnector.Outbox.validateDrainInterval(); err != nil {
+			problems = append(problems, "forge.outbox."+err.Error())
 		}
 		if err := c.ForgeConnector.Outbox.forgeConfig(forge.ProviderGitHub, artifactRoot).Validate(); err != nil {
 			problems = append(problems, err.Error())

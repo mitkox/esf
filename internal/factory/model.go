@@ -249,6 +249,17 @@ type RunManifest struct {
 	Artifacts string `json:"artifacts"`
 	Patch     string `json:"patch,omitempty"`
 	Error     string `json:"error,omitempty"`
+	// PatchDigest is the sha256 of the captured patch as the sandbox produced
+	// it, before storage redaction. PatchTree is the git tree object id of the
+	// captured working tree. Together they let publication prove that the
+	// stored (possibly redacted) artifact and the tree it produces are the
+	// exact capture the deterministic gates verified; a capture that cannot be
+	// proven is refused rather than published. PatchRedacted records that
+	// storage redaction changed the captured bytes, which makes the proof
+	// impossible and the publication fail closed.
+	PatchDigest   string `json:"patch_digest,omitempty"`
+	PatchTree     string `json:"patch_tree,omitempty"`
+	PatchRedacted bool   `json:"patch_redacted,omitempty"`
 
 	// VerificationMutatedTree reports that a verification gate changed the
 	// working tree. The deliverable patch is captured BEFORE verification, so
@@ -276,13 +287,18 @@ type RunManifest struct {
 //
 // They are constants so the CLI, the operator guide and the tests cannot drift.
 const (
-	ArtifactTask               = "task.json"
-	ArtifactRun                = "run.json"
-	ArtifactEnvironment        = "environment.json"
-	ArtifactInventory          = "inventory.json"
-	ArtifactGitBefore          = "git-before.txt"
-	ArtifactGitAfter           = "git-after.txt"
-	ArtifactPatch              = "changes.patch"
+	ArtifactTask        = "task.json"
+	ArtifactRun         = "run.json"
+	ArtifactEnvironment = "environment.json"
+	ArtifactInventory   = "inventory.json"
+	ArtifactGitBefore   = "git-before.txt"
+	ArtifactGitAfter    = "git-after.txt"
+	ArtifactPatch       = "changes.patch"
+	// ArtifactPatchCapture records the integrity facts of the captured patch
+	// (raw digest, tree object id, whether storage redaction changed it) at the
+	// moment of capture. FinalizeResult copies them into the run manifest; a
+	// publication refuses a capture that does not carry them.
+	ArtifactPatchCapture       = "patch-capture.json"
 	ArtifactCleanup            = "cleanup.json"
 	ArtifactAgentStdout        = "agent/stdout.log"
 	ArtifactAgentStderr        = "agent/stderr.log"

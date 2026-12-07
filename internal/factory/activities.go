@@ -394,6 +394,20 @@ type CollectArtifactsOutput struct {
 	ResultingSHA  string `json:"resulting_sha"`
 }
 
+// patchCaptureRecord is the integrity record written beside the captured
+// patch. RawDigest is the digest of the patch bytes the sandbox produced,
+// before storage redaction; TreeOID is the git tree object id of the working
+// tree those bytes describe. The raw patch is never stored, only these facts,
+// so a publication can prove that the stored (redacted) artifact is the
+// gate-verified capture instead of assuming it.
+type patchCaptureRecord struct {
+	PatchArtifact string    `json:"patch_artifact"`
+	RawDigest     string    `json:"raw_digest"`
+	TreeOID       string    `json:"tree_oid,omitempty"`
+	Redacted      bool      `json:"redacted,omitempty"`
+	CapturedAt    time.Time `json:"captured_at"`
+}
+
 // VerificationPhase is the CollectArtifacts phase run after verification.
 const VerificationPhase = "post-verification"
 
@@ -1162,10 +1176,35 @@ func (a *Activities) CollectArtifacts(ctx context.Context, in CollectArtifactsIn
 		return CollectArtifactsOutput{}, fmt.Errorf("extract patch: %w", err)
 	}
 	out.Patch = patch
-	if err := store.Write(patchArtifact, a.redactBytesString(patch)); err != nil {
+	redactedPatch := a.redactBytesString(patch)
+	if err := store.Write(patchArtifact, redactedPatch); err != nil {
 		return CollectArtifactsOutput{}, err
 	}
 	out.PatchArtifact = patchArtifact
+	if in.Phase != VerificationPhase {
+		// Record the capture's integrity facts while the sandbox still exists.
+		// Patch staging above already ran `git add -A`, so write-tree reports
+		// the tree the patch describes without touching the index again.
+		treeOID, treeErr := capturedTreeOID(ctx, sb, in.RepositoryDir)
+		if treeErr != nil {
+			// Without the tree object id the capture cannot be proven at
+			// publication time, which then fails closed. The run itself keeps
+			// its existing evidence semantics.
+			a.log.WarnContext(ctx, "captured tree object could not be recorded; publication will refuse the capture",
+				slog.String("run.id", in.RunID))
+		} else {
+			capture := patchCaptureRecord{
+				PatchArtifact: patchArtifact,
+				RawDigest:     digestOfBytes([]byte(patch)),
+				TreeOID:       treeOID,
+				Redacted:      string(redactedPatch) != patch,
+				CapturedAt:    time.Now().UTC(),
+			}
+			if err := a.writeJSON(store, ArtifactPatchCapture, capture); err != nil {
+				return CollectArtifactsOutput{}, err
+			}
+		}
+	}
 
 	out.ResultingSHA, err = a.repos.HeadSHA(ctx, sb, in.RepositoryDir)
 	if err != nil {
@@ -1185,6 +1224,47 @@ func (a *Activities) CollectArtifacts(ctx context.Context, in CollectArtifactsIn
 		slog.Int("patch_bytes", len(out.Patch)),
 		slog.String("resulting_sha", out.ResultingSHA))
 	return out, nil
+}
+
+// capturedTreeOID records the git tree object id of the captured working tree.
+// The repository's patch capture staged every change first, so write-tree
+// reports the complete tree without a second staging pass and without touching
+// the index the verification gates will see.
+func capturedTreeOID(ctx context.Context, sb sandbox.Sandbox, repositoryDir string) (string, error) {
+	exec, err := sb.Execute(ctx, sandbox.Command{
+		Argv:        []string{"git", "-C", repositoryDir, "write-tree"},
+		Timeout:     2 * time.Minute,
+		Description: "record captured tree object",
+	})
+	if err != nil {
+		return "", fmt.Errorf("record captured tree: %w", err)
+	}
+	if !exec.Succeeded() {
+		return "", fmt.Errorf("record captured tree failed (exit %d): %s",
+			exec.ExitCode, truncateForError(exec.Stderr, 400))
+	}
+	tree := strings.TrimSpace(exec.Stdout)
+	if !commitSHARPPattern.MatchString(tree) {
+		return "", errors.New("record captured tree: git returned no tree object id")
+	}
+	return tree, nil
+}
+
+// readPatchCapture loads a run's capture-time patch integrity record.
+func readPatchCapture(store artifacts.Store) (patchCaptureRecord, error) {
+	data, err := store.Read(ArtifactPatchCapture)
+	if err != nil {
+		return patchCaptureRecord{}, err
+	}
+	var capture patchCaptureRecord
+	if err := json.Unmarshal(data, &capture); err != nil {
+		return patchCaptureRecord{}, fmt.Errorf("decode captured patch integrity record: %w", err)
+	}
+	if !lifecycleDigestPattern.MatchString(strings.TrimSpace(capture.RawDigest)) ||
+		!commitSHARPPattern.MatchString(strings.TrimSpace(capture.TreeOID)) {
+		return patchCaptureRecord{}, errors.New("captured patch integrity record is incomplete")
+	}
+	return capture, nil
 }
 
 // DestroySandbox tears the sandbox down and verifies that it is gone.
@@ -1347,6 +1427,19 @@ func (a *Activities) FinalizeResult(ctx context.Context, in FinalizeInput) (Fina
 			return FinalizeOutput{}, err
 		}
 		manifest.Patch = ArtifactPatch
+	}
+	// Carry the capture-time integrity facts into the manifest. A run whose
+	// capture record is absent (a legacy run or a failed capture) keeps empty
+	// fields, and publication refuses the unprovable capture.
+	if capture, captureErr := readPatchCapture(store); captureErr == nil {
+		if capture.PatchArtifact == firstNonEmptyTrimmed(manifest.Patch, ArtifactPatch) {
+			manifest.PatchDigest = capture.RawDigest
+			manifest.PatchTree = capture.TreeOID
+			manifest.PatchRedacted = capture.Redacted
+		}
+	} else if !errors.Is(captureErr, os.ErrNotExist) {
+		a.log.WarnContext(ctx, "captured patch integrity record is unreadable",
+			slog.String("run.id", in.Request.RunID))
 	}
 
 	if err := a.writeJSON(store, ArtifactRun, manifest); err != nil {
