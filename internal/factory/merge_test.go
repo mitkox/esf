@@ -337,6 +337,35 @@ func TestMergeGateRequiresACurrentApproval(t *testing.T) {
 	}
 }
 
+func TestMergeGateRejectsACurrentChangesRequested(t *testing.T) {
+	fixture, fake := newMergeForgeFixture(t, "change-gate-reject", "run-gate-reject")
+	fixture.reachMergeReady(t)
+	// One human approved; a second current decision asks for changes. The
+	// rejection must block the merge even though the approval requirement is
+	// met, because a changes-requested review has not accepted the artifact.
+	reject := fixture.approvalRecord(t)
+	reject.ApprovalID = "approval-carol-reject"
+	reject.Actor.ID = "carol@example.org"
+	reject.Decision = ApprovalDecisionReject
+	reject.Nonce = "nonce-carol"
+	reject.Reason = "please rework the retry policy"
+	fixture.appendApproval(t, reject)
+
+	gate, err := fixture.acts.EvaluateMergeGate(context.Background(), LifecycleMergeGateInput{ChangeID: fixture.changeID})
+	if err != nil {
+		t.Fatalf("EvaluateMergeGate: %v", err)
+	}
+	if gate.Satisfied {
+		t.Fatal("the merge gate accepted a change with a current changes-requested decision")
+	}
+	if gate.Outcome != MergeGatePolicyRefused || gate.State != LifecycleNeedsHuman {
+		t.Fatalf("gate = %+v, want a rejected gate at NEEDS_HUMAN", gate)
+	}
+	if fake.calls() != 0 {
+		t.Fatalf("the gate dispatched %d merge(s) despite a rejection", fake.calls())
+	}
+}
+
 func TestMergeGateRejectsAStaleApproval(t *testing.T) {
 	fixture, fake := newMergeForgeFixture(t, "change-gate-stale", "run-gate-stale")
 	approval := fixture.reachMergeReady(t)

@@ -954,6 +954,9 @@ func runDeploymentVerification(ctx workflow.Context, acts *ChangeLifecycleActivi
 				wait = remaining
 			}
 			if err := workflow.NewTimer(ctx, wait).Get(ctx, nil); err != nil {
+				if lifecycleCancelled(ctx) {
+					return finishDeployPhaseCancelled(ctx, acts, in, result, prepared.OperationID, "cancelled while waiting for the deployment to verify")
+				}
 				return result, err
 			}
 		case DeployOutcomeAmbiguous:

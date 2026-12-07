@@ -804,7 +804,7 @@ func (a *ChangeLifecycleActivities) EvaluateMergeGate(ctx context.Context, in Li
 		output.Reason = a.redactReason("the merge candidate state could not be read: " + readErr.Error())
 		return a.recordMergeGate(ctx, &facts, output, nil, in.DryRun)
 	}
-	problem, err := a.checkMergeGate(&facts, candidate)
+	problem, err := a.checkMergeGate(ctx, &facts, candidate)
 	if err != nil {
 		return output, err
 	}
@@ -879,7 +879,7 @@ func currentApprovalIDs(triage RiskTriageRecord) []string {
 
 // checkMergeGate evaluates every gate condition except the container state. It
 // returns a zero problem when the gate holds.
-func (a *ChangeLifecycleActivities) checkMergeGate(facts *mergeGateFacts, candidate forge.MergeCandidate) (mergeGateProblem, error) {
+func (a *ChangeLifecycleActivities) checkMergeGate(ctx context.Context, facts *mergeGateFacts, candidate forge.MergeCandidate) (mergeGateProblem, error) {
 	enforced := facts.triage.Enforced
 	if enforced == nil {
 		return mergeGateProblem{Outcome: MergeGateNoPolicy, State: LifecycleNeedsHuman,
@@ -955,6 +955,45 @@ func (a *ChangeLifecycleActivities) checkMergeGate(facts *mergeGateFacts, candid
 	if facts.publication.PullRequestNumber <= 0 {
 		return mergeGateProblem{Outcome: MergeGatePublicationMismatch, State: LifecycleNeedsHuman,
 			Reason: "the published review surface records no pull request"}, nil
+	}
+
+	// A current rejection is authority against the merge even when enough
+	// approvals also exist: a reviewer who asked for changes has not accepted
+	// the artifact. Check the durable approval records first, then re-read the
+	// provider so a rejection that arrived after the last poll is not missed.
+	views, err := ReadApprovalViews(a.artifacts.Root(), facts.change.ChangeID)
+	if err != nil {
+		return mergeGateProblem{}, err
+	}
+	for _, view := range views {
+		if view.State != ApprovalStateCurrent || view.Record.Decision != ApprovalDecisionReject {
+			continue
+		}
+		if view.Record.ChangeID != facts.change.ChangeID {
+			continue
+		}
+		if digest := strings.TrimSpace(view.Record.ArtifactDigest); digest != "" && digest != facts.triage.ArtifactDigest {
+			continue
+		}
+		return mergeGateProblem{Outcome: MergeGatePolicyRefused, State: LifecycleNeedsHuman,
+			Reason: fmt.Sprintf("approval %q requested changes on the current artifact; a merge is blocked", view.Record.ApprovalID)}, nil
+	}
+	if a.delivery.Forge != nil && a.delivery.Forge.Capabilities().ReadReviews {
+		reviews, err := a.delivery.Forge.ReadReviews(ctx, forge.ReviewQuery{
+			Repository:        facts.publication.Repository,
+			PullRequestNumber: facts.publication.PullRequestNumber,
+			ExpectedHead:      facts.publication.HeadSHA,
+			MinimumPermission: a.requiredPermission(),
+		})
+		if err != nil {
+			return mergeGateProblem{}, fmt.Errorf("merge gate: re-read provider reviews: %s", a.redactReason(err.Error()))
+		}
+		for _, review := range reviews {
+			if review.Verified && !review.Superseded && review.Decision == forge.ReviewReject {
+				return mergeGateProblem{Outcome: MergeGatePolicyRefused, State: LifecycleNeedsHuman,
+					Reason: fmt.Sprintf("the provider review by %q requests changes on the published head; a merge is blocked", review.Actor)}, nil
+			}
+		}
 	}
 	if provider := strings.TrimSpace(facts.publication.Provider); provider != "" && a.delivery.Forge != nil && provider != a.delivery.Forge.Name() {
 		return mergeGateProblem{Outcome: MergeGatePublicationMismatch, State: LifecycleNeedsHuman,
@@ -1432,7 +1471,7 @@ func (a *ChangeLifecycleActivities) MergeApprovedChange(ctx context.Context, in 
 		a.demoteMergeGateStatus(ctx, gate, forge.StatusFailure, "the base revision moved after the gate was evaluated; the merge was not dispatched")
 		return output, nil
 	}
-	problem, err := a.checkMergeGate(&facts, candidate)
+	problem, err := a.checkMergeGate(ctx, &facts, candidate)
 	if err != nil {
 		return output, err
 	}

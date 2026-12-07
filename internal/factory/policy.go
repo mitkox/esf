@@ -1198,7 +1198,12 @@ func normalizePatchPath(raw string, side patchPathSide) (string, error) {
 		}
 		value = unquoted
 	}
-	value = strings.ReplaceAll(value, "\\", "/")
+	// Git patch paths are slash-separated. A backslash is not a separator in a
+	// repository path, so a token carrying one is malformed input rather than a
+	// different spelling of an allowlisted path.
+	if strings.Contains(value, "\\") {
+		return "", fmt.Errorf("malformed patch: path %q contains a backslash", value)
+	}
 	value = strings.TrimPrefix(value, "./")
 	switch side {
 	case patchPathOld:

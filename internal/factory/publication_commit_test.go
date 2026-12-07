@@ -209,7 +209,7 @@ func publicationRequest(changeID, runID, barePath, baseSHA string, capture publi
 func TestPublicationCommitAppliesAndPushesTheCapturedPatch(t *testing.T) {
 	barePath, baseSHA := publicationTestRepository(t)
 	capture := capturePublicationPatch(t, barePath, baseSHA)
-	const token = "ghp_publicationcredential0123456789abcdef"
+	const token = "ghp_publicationcredential0123456789abcdef" //gitleaks:allow (fixed test credential)
 	tokenPath := writePublicationToken(t, token)
 
 	committer, err := NewGitPublicationCommitter(PublicationCommitConfig{TokenFile: tokenPath})
@@ -595,8 +595,8 @@ func TestPublicationCommitRefusesAPatchThatDoesNotApply(t *testing.T) {
 func TestPublicationCommitScrubsGitDiagnostics(t *testing.T) {
 	barePath, baseSHA := publicationTestRepository(t)
 	capture := capturePublicationPatch(t, barePath, baseSHA)
-	const token = "ghp_publicationDiagnostic0123456789ab"
-	const secret = "sk-diagnosticsecret0123456789"
+	const token = "ghp_publicationDiagnostic0123456789ab" //gitleaks:allow (fixed test credential)
+	const secret = "sk-diagnosticsecret0123456789"        //gitleaks:allow (fixed test credential)
 	tokenPath := writePublicationToken(t, token)
 	committer, err := NewGitPublicationCommitter(PublicationCommitConfig{TokenFile: tokenPath})
 	if err != nil {

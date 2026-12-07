@@ -383,6 +383,31 @@ func TestApplyLifecycleDecisionAcceptsACurrentVerifiedApproval(t *testing.T) {
 	}
 }
 
+func TestApplyLifecycleDecisionRecoversAConsumedApprovalWithoutAcceptance(t *testing.T) {
+	t.Parallel()
+
+	fixture := newApprovalFixture(t)
+	record := testApprovalRecord(fixture.changeID)
+	if err := fixture.approvals.Append(record); err != nil {
+		t.Fatalf("append approval: %v", err)
+	}
+	// The consumed marker can land while the accepted-approval record did not.
+	// A retry of the same bound decision must recover it rather than burn it.
+	if err := fixture.approvals.Consume(fixture.changeID, record.ApprovalID); err != nil {
+		t.Fatalf("consume approval: %v", err)
+	}
+	result := applyApproval(t, fixture)
+	if !result.Applied || result.AlreadyApplied {
+		t.Fatalf("result = %+v, want the consumed approval recovered", result)
+	}
+	if got := len(fixture.change(t).Lifecycle.Approvals); got != 1 {
+		t.Fatalf("recovered approvals = %d, want 1", got)
+	}
+	if got := fixture.change(t).EffectiveState(); got != LifecycleMergeReady {
+		t.Fatalf("state = %q, want MERGE_READY", got)
+	}
+}
+
 func TestApplyLifecycleDecisionRefusesStaleOrUnusableApprovals(t *testing.T) {
 	t.Parallel()
 

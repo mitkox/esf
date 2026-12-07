@@ -113,6 +113,14 @@ Binary files /dev/null and b/assets/logo.png differ
 			want: []string{"docs/release notes.md"},
 		},
 		{
+			name: "quoted backslash path is malformed",
+			patch: `diff --git "a/docs\\x.go" "b/docs\\x.go"
+--- "a/docs\\x.go"
++++ "b/docs\\x.go"
+`,
+			wantErr: true,
+		},
+		{
 			name:    "empty patch fails closed",
 			patch:   "  \n",
 			wantErr: true,

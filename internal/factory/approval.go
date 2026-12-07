@@ -893,16 +893,22 @@ func (a *ChangeLifecycleActivities) applyApproval(_ context.Context, approvals *
 		}
 		return result, nil
 	case ApprovalStateConsumed:
-		result.Consumed = true
-		result.Reason = nonEmptyDetail(detail, "the approval was already consumed")
-		if triage.Enforced != nil {
-			target, ok := lifecycleDecisionTarget(record.Decision)
-			if ok && change.Lifecycle.State == target {
-				result.Applied = true
-				result.AlreadyApplied = true
+		// A consumed marker without an accepted record is the crash window
+		// between the two durable writes. The same bound decision is still
+		// recoverable, so fall through to the acceptance path below instead of
+		// burning a valid human decision.
+		if containsAcceptedApproval(triage.AcceptedApprovals, record.ApprovalID) {
+			result.Consumed = true
+			result.Reason = nonEmptyDetail(detail, "the approval was already consumed")
+			if triage.Enforced != nil {
+				target, ok := lifecycleDecisionTarget(record.Decision)
+				if ok && change.Lifecycle.State == target {
+					result.Applied = true
+					result.AlreadyApplied = true
+				}
 			}
+			return result, nil
 		}
-		return result, nil
 	default:
 		result.Refused = true
 		result.Reason = nonEmptyDetail(detail, "the approval is "+state)
@@ -954,13 +960,22 @@ func (a *ChangeLifecycleActivities) applyApproval(_ context.Context, approvals *
 		}
 		return result, nil
 	}
-	if err := approvals.Consume(in.ChangeID, record.ApprovalID); err != nil {
-		if errors.Is(err, ErrApprovalConsumed) {
+	consumeErr := approvals.Consume(in.ChangeID, record.ApprovalID)
+	if consumeErr != nil && !errors.Is(consumeErr, ErrApprovalConsumed) {
+		return result, consumeErr
+	}
+	// A consumed marker can be durable while the accepted-approval record was
+	// not written yet (a crash or store failure between the two). The record is
+	// still the same bound decision, so recover it into the triage record rather
+	// than burning a valid human decision.
+	recovered := false
+	if errors.Is(consumeErr, ErrApprovalConsumed) {
+		if containsAcceptedApproval(triage.AcceptedApprovals, record.ApprovalID) {
 			result.Consumed = true
 			result.Reason = "the approval was already consumed"
 			return result, nil
 		}
-		return result, err
+		recovered = true
 	}
 
 	accepted := AcceptedApproval{
@@ -977,6 +992,9 @@ func (a *ChangeLifecycleActivities) applyApproval(_ context.Context, approvals *
 	}
 	triage.AcceptedApprovals = append(triage.AcceptedApprovals, accepted)
 	triage.UpdatedAt = now
+	if recovered {
+		result.Reason = "recovered a consumed approval whose acceptance record was not yet durable"
+	}
 	if record.Decision == ApprovalDecisionApprove && countApprovals(triage.AcceptedApprovals, ApprovalDecisionApprove) < required {
 		if err := triageStore.Save(triage); err != nil {
 			return result, err
