@@ -23,11 +23,34 @@ type lifecycleFixture struct {
 	root      string
 	changes   *ChangeStore
 	actions   *LifecycleActionStore
+	approvals *ApprovalStore
+	triage    *RiskTriageStore
 	artifacts artifacts.Factory
 	acts      *ChangeLifecycleActivities
 	changeID  string
 	runID     string
+	policy    RiskPolicySnapshot
 }
+
+// lifecycleSourcePatch touches a source path outside the docs and test
+// allowlist, so the enforceable tier is human-approval.
+const lifecycleSourcePatch = `diff --git a/internal/factory/workflow.go b/internal/factory/workflow.go
+--- a/internal/factory/workflow.go
++++ b/internal/factory/workflow.go
+@@ -1 +1 @@
+-old
++new
+`
+
+// lifecycleDocsPatch touches only the docs allowlist, so policy may take the
+// unattended path.
+const lifecycleDocsPatch = `diff --git a/docs/guide.md b/docs/guide.md
+--- a/docs/guide.md
++++ b/docs/guide.md
+@@ -1 +1 @@
+-old
++new
+`
 
 func newLifecycleFixture(t *testing.T, changeID, runID string) *lifecycleFixture {
 	t.Helper()
@@ -40,6 +63,14 @@ func newLifecycleFixture(t *testing.T, changeID, runID string) *lifecycleFixture
 	actions, err := NewLifecycleActionStore(root)
 	if err != nil {
 		t.Fatalf("NewLifecycleActionStore: %v", err)
+	}
+	approvals, err := NewApprovalStore(root)
+	if err != nil {
+		t.Fatalf("NewApprovalStore: %v", err)
+	}
+	triageStore, err := NewRiskTriageStore(root)
+	if err != nil {
+		t.Fatalf("NewRiskTriageStore: %v", err)
 	}
 	artifactFactory, err := artifacts.NewLocal(root)
 	if err != nil {
@@ -62,6 +93,10 @@ func newLifecycleFixture(t *testing.T, changeID, runID string) *lifecycleFixture
 			t.Fatalf("fixture transition to %s: %v", state, err)
 		}
 	}
+	lifecycle.WorkType = "maintenance"
+	lifecycle.RiskTier = string(RiskTierLow)
+	lifecycle.Source = &ChangeSource{Kind: "github", ID: "WI-1", Requester: "alice"}
+	lifecycle.Sponsor = "owner@example.org"
 	if err := changes.Save(Change{
 		ChangeID:          changeID,
 		Repository:        "local",
@@ -76,15 +111,38 @@ func newLifecycleFixture(t *testing.T, changeID, runID string) *lifecycleFixture
 		t.Fatalf("save fixture change: %v", err)
 	}
 
-	return &lifecycleFixture{
+	fixture := &lifecycleFixture{
 		root:      root,
 		changes:   changes,
 		actions:   actions,
+		approvals: approvals,
+		triage:    triageStore,
 		artifacts: artifactFactory,
 		acts:      acts,
 		changeID:  changeID,
 		runID:     runID,
+		policy:    riskTestConfig().RiskPolicySnapshot("standard"),
 	}
+	if fixture.policy.FailClosedReason != "" {
+		t.Fatalf("fixture policy is unusable: %s", fixture.policy.FailClosedReason)
+	}
+	triage := RiskTriageRecord{
+		ChangeID:     changeID,
+		WorkType:     "maintenance",
+		Scope:        DefaultScope,
+		Environment:  "staging",
+		PolicyName:   fixture.policy.Name,
+		PolicyDigest: fixture.policy.Digest,
+		Policy:       fixture.policy.Policy,
+		Provisional:  fixture.policy.Provisional("maintenance", DefaultScope, "staging"),
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := triageStore.Save(triage); err != nil {
+		t.Fatalf("save fixture triage: %v", err)
+	}
+	fixture.writePatch(t, lifecycleSourcePatch)
+	return fixture
 }
 
 func (f *lifecycleFixture) input() LifecycleWorkflowInput {
@@ -207,6 +265,95 @@ func writeLifecycleVerificationResult(t *testing.T, factory artifacts.Factory, r
 	}
 }
 
+// writePatch stores the captured patch the post-gate evaluation reads.
+func (f *lifecycleFixture) writePatch(t *testing.T, patch string) {
+	t.Helper()
+	store, err := f.artifacts.ForRun(f.runID)
+	if err != nil {
+		t.Fatalf("artifact store for run: %v", err)
+	}
+	if err := store.Write(ArtifactPatch, []byte(patch)); err != nil {
+		t.Fatalf("write captured patch: %v", err)
+	}
+}
+
+// patchDigest returns the content digest the approval must bind.
+func (f *lifecycleFixture) patchDigest(t *testing.T) string {
+	t.Helper()
+	data, err := ReadArtifact(f.artifacts, f.runID, ArtifactPatch)
+	if err != nil {
+		t.Fatalf("read captured patch: %v", err)
+	}
+	return digestOfBytes(data)
+}
+
+// writeTriage mutates the fixture's durable triage record.
+func (f *lifecycleFixture) writeTriage(t *testing.T, mutate func(*RiskTriageRecord)) {
+	t.Helper()
+	record, err := f.triage.Load(f.changeID)
+	if err != nil {
+		t.Fatalf("load fixture triage: %v", err)
+	}
+	mutate(&record)
+	record.UpdatedAt = time.Now().UTC()
+	if err := f.triage.Save(record); err != nil {
+		t.Fatalf("save fixture triage: %v", err)
+	}
+}
+
+// approvalRecord builds one approval bound to the fixture's current patch,
+// head and policy. The caller may mutate it before appending.
+func (f *lifecycleFixture) approvalRecord(t *testing.T) ApprovalRecord {
+	t.Helper()
+	now := time.Now().UTC()
+	return ApprovalRecord{
+		ApprovalID:         "approval-wf",
+		ChangeID:           f.changeID,
+		Decision:           ApprovalDecisionApprove,
+		Actor:              identity.Actor{ID: "bob@example.org", Source: identity.SourceForge, Verified: true},
+		AccountType:        ApprovalAccountUser,
+		Permission:         PermissionWrite,
+		PermissionVerified: true,
+		Channel:            "forge",
+		ArtifactDigest:     f.patchDigest(t),
+		ApprovedHead:       testSHA,
+		PolicyDigest:       f.policy.Digest,
+		Tier:               RiskTierHumanApproval,
+		Nonce:              "nonce-wf",
+		CreatedAt:          now,
+		ApprovedAt:         now,
+		ExpiresAt:          now.Add(time.Hour),
+	}
+}
+
+func (f *lifecycleFixture) appendApproval(t *testing.T, record ApprovalRecord) {
+	t.Helper()
+	if err := f.approvals.Append(record); err != nil {
+		t.Fatalf("append fixture approval: %v", err)
+	}
+}
+
+// successManifest is the child result a passed implementation run produces.
+func (f *lifecycleFixture) successManifest() RunManifest {
+	return RunManifest{
+		RunID:              f.runID,
+		ChangeID:           f.changeID,
+		FactoryResult:      StateSucceeded,
+		VerificationResult: OutcomeSuccess,
+		ResultingSHA:       testSHA,
+		Patch:              ArtifactPatch,
+	}
+}
+
+// mockChildSucceeds stubs the child workflow and writes the durable manifest the
+// post-gate evaluation reads, exactly as a real child run would.
+func (f *lifecycleFixture) mockChildSucceeds(t *testing.T, env *testsuite.TestWorkflowEnvironment) {
+	t.Helper()
+	manifest := f.successManifest()
+	writeLifecycleRunManifest(t, f.artifacts, f.runID, manifest)
+	env.OnWorkflow(SoftwareChangeWorkflow, mock.Anything, mock.Anything).Return(manifest, nil)
+}
+
 func TestLifecycleWorkflowIDRoundTrip(t *testing.T) {
 	t.Parallel()
 
@@ -284,20 +431,18 @@ func TestLifecycleChildInvocationOptions(t *testing.T) {
 
 func TestLifecycleApprovalMovesChangeToMergeReady(t *testing.T) {
 	fixture := newLifecycleFixture(t, "change-happy", "run-happy")
-	action := fixture.appendAction(t, LifecycleActionApprove, "action-approve-happy", LifecycleReview)
+	approval := fixture.approvalRecord(t)
+	fixture.appendApproval(t, approval)
 
 	env := fixture.newWorkflowEnv()
+	writeLifecycleRunManifest(t, fixture.artifacts, fixture.runID, fixture.successManifest())
 	env.OnWorkflow(SoftwareChangeWorkflow, mock.Anything, mock.MatchedBy(func(req RunRequest) bool {
 		return req.ChangeID == fixture.changeID &&
 			req.RunID == fixture.runID &&
 			req.Review != nil && !*req.Review
-	})).Return(RunManifest{
-		RunID:         fixture.runID,
-		ChangeID:      fixture.changeID,
-		FactoryResult: StateSucceeded,
-	}, nil)
+	})).Return(fixture.successManifest(), nil)
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(LifecycleSignalName, LifecycleActionSignal{ActionID: action.ActionID})
+		env.SignalWorkflow(LifecycleSignalName, LifecycleActionSignal{ActionID: approval.ApprovalID})
 	}, time.Minute)
 
 	result, err := fixture.run(env, fixture.input())
@@ -307,15 +452,15 @@ func TestLifecycleApprovalMovesChangeToMergeReady(t *testing.T) {
 	if result.State != LifecycleMergeReady {
 		t.Fatalf("result state = %q, want MERGE_READY (detail: %s)", result.State, result.Detail)
 	}
-	if result.ActionID != action.ActionID {
+	if result.ActionID != approval.ApprovalID {
 		t.Fatalf("result action id = %q", result.ActionID)
 	}
 	if state := fixture.state(t); state != LifecycleMergeReady {
 		t.Fatalf("change state = %q, want MERGE_READY", state)
 	}
-	consumed, err := fixture.actions.Consumed(fixture.changeID, action.ActionID)
+	consumed, err := fixture.approvals.Consumed(fixture.changeID, approval.ApprovalID)
 	if err != nil {
-		t.Fatalf("action consumed check: %v", err)
+		t.Fatalf("approval consumed check: %v", err)
 	}
 	if !consumed {
 		t.Fatal("applied approval was not marked consumed")
@@ -324,10 +469,10 @@ func TestLifecycleApprovalMovesChangeToMergeReady(t *testing.T) {
 	if len(transitions) != 1 {
 		t.Fatalf("REVIEW -> MERGE_READY transitions = %d, want 1", len(transitions))
 	}
-	if transitions[0].Actor != "alice@example.org" {
+	if transitions[0].Actor != approval.Actor.ID {
 		t.Fatalf("approval actor = %q, want the verified human", transitions[0].Actor)
 	}
-	if !strings.Contains(transitions[0].Reason, "reviewed in the forge") {
+	if !strings.Contains(transitions[0].Reason, "forge") || !strings.Contains(transitions[0].Reason, "policy") {
 		t.Fatalf("approval reason = %q", transitions[0].Reason)
 	}
 
@@ -339,6 +484,17 @@ func TestLifecycleApprovalMovesChangeToMergeReady(t *testing.T) {
 	}
 	if change.Lifecycle.State == LifecycleLegacyInReview || change.Lifecycle.State == LifecycleLegacyDone {
 		t.Fatalf("lifecycle record was overwritten with legacy %q", change.Lifecycle.State)
+	}
+	if change.Lifecycle.RiskTier != string(RiskTierHumanApproval) {
+		t.Fatalf("recorded risk tier = %q, want %q after re-evaluation from the patch", change.Lifecycle.RiskTier, RiskTierHumanApproval)
+	}
+	if len(change.Lifecycle.Approvals) != 1 {
+		t.Fatalf("recorded approvals = %d, want 1", len(change.Lifecycle.Approvals))
+	}
+	recorded := change.Lifecycle.Approvals[0]
+	if recorded.ArtifactDigest != approval.ArtifactDigest || recorded.PolicyDigest != approval.PolicyDigest ||
+		recorded.ApprovedHead != approval.ApprovedHead || recorded.Actor != "bob@example.org" {
+		t.Fatalf("recorded approval bindings = %+v", recorded)
 	}
 }
 
@@ -442,9 +598,7 @@ func TestLifecycleDirectSignalWithoutActionRecordIsIgnored(t *testing.T) {
 	fixture := newLifecycleFixture(t, "change-direct", "run-direct")
 
 	env := fixture.newWorkflowEnv()
-	env.OnWorkflow(SoftwareChangeWorkflow, mock.Anything, mock.Anything).Return(RunManifest{
-		RunID: fixture.runID, ChangeID: fixture.changeID, FactoryResult: StateSucceeded,
-	}, nil)
+	fixture.mockChildSucceeds(t, env)
 	env.RegisterDelayedCallback(func() {
 		env.SignalWorkflow(LifecycleSignalName, LifecycleActionSignal{ActionID: "no-such-action"})
 	}, time.Minute)
@@ -484,7 +638,7 @@ func TestLifecycleActionIsSingleUse(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AdvanceLifecycle: %v", err)
 	}
-	action := fixture.appendAction(t, LifecycleActionApprove, "action-single-use", LifecycleReview)
+	action := fixture.appendAction(t, LifecycleActionCancel, "action-single-use", LifecycleReview)
 
 	first, err := fixture.acts.ApplyAction(ctx, LifecycleActionInput{
 		ChangeID:      fixture.changeID,
@@ -508,11 +662,11 @@ func TestLifecycleActionIsSingleUse(t *testing.T) {
 	if !second.AlreadyApplied {
 		t.Fatalf("second ApplyAction = %+v, want an idempotent replay", second)
 	}
-	if state := fixture.state(t); state != LifecycleMergeReady {
-		t.Fatalf("change state = %q, want MERGE_READY", state)
+	if state := fixture.state(t); state != LifecycleCancelled {
+		t.Fatalf("change state = %q, want CANCELLED", state)
 	}
-	if got := fixture.historyHas(t, LifecycleReview, LifecycleMergeReady); len(got) != 1 {
-		t.Fatalf("REVIEW -> MERGE_READY transitions = %d, want exactly one", len(got))
+	if got := fixture.historyHas(t, LifecycleReview, LifecycleCancelled); len(got) != 1 {
+		t.Fatalf("REVIEW -> CANCELLED transitions = %d, want exactly one", len(got))
 	}
 }
 
@@ -520,9 +674,7 @@ func TestLifecycleApprovalTimeoutEndsNeedsHuman(t *testing.T) {
 	fixture := newLifecycleFixture(t, "change-timeout", "run-timeout")
 
 	env := fixture.newWorkflowEnv()
-	env.OnWorkflow(SoftwareChangeWorkflow, mock.Anything, mock.Anything).Return(RunManifest{
-		RunID: fixture.runID, ChangeID: fixture.changeID, FactoryResult: StateSucceeded,
-	}, nil)
+	fixture.mockChildSucceeds(t, env)
 
 	in := fixture.input()
 	in.ApprovalTimeout = 30 * time.Minute
@@ -542,6 +694,192 @@ func TestLifecycleApprovalTimeoutEndsNeedsHuman(t *testing.T) {
 	}
 	if !strings.Contains(transitions[0].Reason, "timeout") {
 		t.Fatalf("timeout reason %q does not record the timeout", transitions[0].Reason)
+	}
+}
+
+func TestLifecycleAutoApprovesADocsOnlyPatchUnderPolicy(t *testing.T) {
+	fixture := newLifecycleFixture(t, "change-auto", "run-auto")
+	fixture.writePatch(t, lifecycleDocsPatch)
+
+	env := fixture.newWorkflowEnv()
+	fixture.mockChildSucceeds(t, env)
+
+	result, err := fixture.run(env, fixture.input())
+	if err != nil {
+		t.Fatalf("lifecycle workflow: %v", err)
+	}
+	if result.State != LifecycleMergeReady {
+		t.Fatalf("result state = %q, want MERGE_READY (detail: %s)", result.State, result.Detail)
+	}
+	transitions := fixture.historyHas(t, LifecycleReview, LifecycleMergeReady)
+	if len(transitions) != 1 {
+		t.Fatalf("REVIEW -> MERGE_READY transitions = %d, want 1", len(transitions))
+	}
+	if transitions[0].Actor != LifecyclePolicyActor {
+		t.Fatalf("auto-approval actor = %q, want %q: an auto-approval is never a human", transitions[0].Actor, LifecyclePolicyActor)
+	}
+	if !strings.Contains(transitions[0].Reason, fixture.policy.Digest) {
+		t.Fatalf("auto-approval reason %q does not record the policy digest", transitions[0].Reason)
+	}
+	change := fixture.loadChange(t)
+	if change.Lifecycle.RiskTier != string(RiskTierLow) {
+		t.Fatalf("recorded risk tier = %q, want low", change.Lifecycle.RiskTier)
+	}
+	if len(change.Lifecycle.Approvals) != 1 || change.Lifecycle.Approvals[0].Decision != "auto-approve" {
+		t.Fatalf("auto-approval not recorded with the policy digest: %+v", change.Lifecycle.Approvals)
+	}
+	if change.Lifecycle.Approvals[0].PolicyDigest != fixture.policy.Digest {
+		t.Fatalf("auto-approval policy digest = %q", change.Lifecycle.Approvals[0].PolicyDigest)
+	}
+	views, err := ReadApprovalViews(fixture.root, fixture.changeID)
+	if err != nil {
+		t.Fatalf("ReadApprovalViews: %v", err)
+	}
+	if len(views) != 0 {
+		t.Fatalf("an auto-approval minted a human approval record: %+v", views)
+	}
+	triage, err := fixture.triage.Load(fixture.changeID)
+	if err != nil {
+		t.Fatalf("load triage: %v", err)
+	}
+	if !triage.AutoApproved || triage.Enforced == nil || !triage.Enforced.AutoApprove {
+		t.Fatalf("triage record does not show the policy path: %+v", triage)
+	}
+}
+
+func TestLifecycleStaleApprovalDoesNotAuthorizeANewCommit(t *testing.T) {
+	fixture := newLifecycleFixture(t, "change-stale", "run-stale")
+	approval := fixture.approvalRecord(t)
+	approval.ApprovedHead = "head-after-a-new-commit"
+	fixture.appendApproval(t, approval)
+
+	env := fixture.newWorkflowEnv()
+	fixture.mockChildSucceeds(t, env)
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(LifecycleSignalName, LifecycleActionSignal{ActionID: approval.ApprovalID})
+	}, time.Minute)
+
+	in := fixture.input()
+	in.ApprovalTimeout = 30 * time.Minute
+	result, err := fixture.run(env, in)
+	if err != nil {
+		t.Fatalf("lifecycle workflow: %v", err)
+	}
+	if result.State != LifecycleNeedsHuman {
+		t.Fatalf("result state = %q, want NEEDS_HUMAN for a stale approval (detail: %s)", result.State, result.Detail)
+	}
+	if state := fixture.state(t); state != LifecycleNeedsHuman {
+		t.Fatalf("change state = %q, want NEEDS_HUMAN", state)
+	}
+	if got := fixture.historyHas(t, LifecycleReview, LifecycleMergeReady); len(got) != 0 {
+		t.Fatal("a stale approval moved the change to MERGE_READY")
+	}
+	consumed, err := fixture.approvals.Consumed(fixture.changeID, approval.ApprovalID)
+	if err != nil {
+		t.Fatalf("consumed check: %v", err)
+	}
+	if consumed {
+		t.Fatal("a stale approval was consumed instead of being invalidated")
+	}
+	state, _, err := fixture.approvals.State(fixture.changeID, approval.ApprovalID, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("approval state: %v", err)
+	}
+	if state != ApprovalStateStale {
+		t.Fatalf("approval state = %q, want stale", state)
+	}
+}
+
+func TestLifecycleExpiredApprovalRecordsApprovalExpired(t *testing.T) {
+	fixture := newLifecycleFixture(t, "change-expired", "run-expired")
+	approval := fixture.approvalRecord(t)
+	approval.ExpiresAt = time.Now().UTC().Add(-time.Minute)
+	fixture.appendApproval(t, approval)
+
+	env := fixture.newWorkflowEnv()
+	fixture.mockChildSucceeds(t, env)
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(LifecycleSignalName, LifecycleActionSignal{ActionID: approval.ApprovalID})
+	}, time.Minute)
+
+	result, err := fixture.run(env, fixture.input())
+	if err != nil {
+		t.Fatalf("lifecycle workflow: %v", err)
+	}
+	if result.State != LifecycleApprovalExpired {
+		t.Fatalf("result state = %q, want APPROVAL_EXPIRED (detail: %s)", result.State, result.Detail)
+	}
+	if state := fixture.state(t); state != LifecycleApprovalExpired {
+		t.Fatalf("change state = %q, want APPROVAL_EXPIRED", state)
+	}
+	if got := fixture.historyHas(t, LifecycleReview, LifecycleMergeReady); len(got) != 0 {
+		t.Fatal("an expired approval moved the change to MERGE_READY")
+	}
+}
+
+func TestLifecycleRejectionRoutesToRejected(t *testing.T) {
+	fixture := newLifecycleFixture(t, "change-reject", "run-reject")
+	approval := fixture.approvalRecord(t)
+	approval.Decision = ApprovalDecisionReject
+	fixture.appendApproval(t, approval)
+
+	env := fixture.newWorkflowEnv()
+	fixture.mockChildSucceeds(t, env)
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(LifecycleSignalName, LifecycleActionSignal{ActionID: approval.ApprovalID})
+	}, time.Minute)
+
+	result, err := fixture.run(env, fixture.input())
+	if err != nil {
+		t.Fatalf("lifecycle workflow: %v", err)
+	}
+	if result.State != LifecycleRejected {
+		t.Fatalf("result state = %q, want REJECTED (detail: %s)", result.State, result.Detail)
+	}
+	if state := fixture.state(t); state != LifecycleRejected {
+		t.Fatalf("change state = %q, want REJECTED", state)
+	}
+	change := fixture.loadChange(t)
+	if len(change.Lifecycle.Approvals) != 1 || change.Lifecycle.Approvals[0].Decision != "reject" {
+		t.Fatalf("rejection not recorded: %+v", change.Lifecycle.Approvals)
+	}
+}
+
+func TestLifecycleFeatureWithoutASpecApprovalStaysInReview(t *testing.T) {
+	fixture := newLifecycleFixture(t, "change-nospec", "run-nospec")
+	fixture.writeTriage(t, func(triage *RiskTriageRecord) {
+		triage.WorkType = "feature"
+	})
+	fixture.writePatch(t, lifecycleDocsPatch)
+	approval := fixture.approvalRecord(t)
+	// The feature tier needs a spec-bound approval; this record names none.
+	approval.SpecHash = ""
+	fixture.appendApproval(t, approval)
+
+	env := fixture.newWorkflowEnv()
+	fixture.mockChildSucceeds(t, env)
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(LifecycleSignalName, LifecycleActionSignal{ActionID: approval.ApprovalID})
+	}, time.Minute)
+
+	in := fixture.input()
+	in.ApprovalTimeout = 30 * time.Minute
+	result, err := fixture.run(env, in)
+	if err != nil {
+		t.Fatalf("lifecycle workflow: %v", err)
+	}
+	if result.State != LifecycleNeedsHuman {
+		t.Fatalf("result state = %q, want NEEDS_HUMAN (detail: %s)", result.State, result.Detail)
+	}
+	if got := fixture.historyHas(t, LifecycleReview, LifecycleMergeReady); len(got) != 0 {
+		t.Fatal("a feature change without its required spec approval reached MERGE_READY")
+	}
+	triage, err := fixture.triage.Load(fixture.changeID)
+	if err != nil {
+		t.Fatalf("load triage: %v", err)
+	}
+	if triage.Enforced == nil || !triage.Enforced.FailClosed || triage.Enforced.RequiredApprovals == 0 {
+		t.Fatalf("enforced decision = %+v, want a fail-closed human decision", triage.Enforced)
 	}
 }
 

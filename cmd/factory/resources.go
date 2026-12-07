@@ -238,10 +238,11 @@ func getChanges(runtime *factory.Runtime, scope, name string, asJSON bool) error
 		fmt.Println("no changes")
 		return nil
 	}
-	fmt.Printf("%-28s %-10s %-6s %-10s %-8s %s\n", "CHANGE", "STATUS", "TRIES", "LAST", "COST", "REPO")
+	fmt.Printf("%-28s %-10s %-6s %-14s %-12s %-10s %-8s %s\n", "CHANGE", "STATUS", "TRIES", "WORK TYPE", "TIER", "LAST", "COST", "REPO")
 	for _, c := range filtered {
-		fmt.Printf("%-28s %-10s %-6d %-10s %-8.4f %s\n",
-			truncate(c.ChangeID, 28), c.EffectiveState(), c.Attempts, orDash(string(c.LastResult)),
+		fmt.Printf("%-28s %-10s %-6d %-14s %-12s %-10s %-8.4f %s\n",
+			truncate(c.ChangeID, 28), c.EffectiveState(), c.Attempts,
+			truncate(changeWorkType(c), 14), truncate(changeRiskTier(c), 12), orDash(string(c.LastResult)),
 			c.TotalCostUSD, truncate(c.Repository, 40))
 	}
 	return nil
@@ -502,6 +503,11 @@ func describeChange(runtime *factory.Runtime, changeID string, asJSON bool) erro
 	fmt.Printf("Scope:       %s\n", orDash(change.Scope))
 	fmt.Printf("Repository:  %s @ %s\n", change.Repository, change.RequestedRevision)
 	fmt.Printf("Task hash:   %s\n", orDash(change.TaskHash))
+	if change.HasLifecycle() {
+		fmt.Printf("Work type:   %s\n", orDash(change.Lifecycle.WorkType))
+		fmt.Printf("Sponsor:     %s\n", orDash(change.Lifecycle.Sponsor))
+	}
+	describeChangeRisk(runtime, change)
 	fmt.Printf("Attempts:    %d\n", change.Attempts)
 	fmt.Printf("Spend:       %.4f USD, %d tokens (recorded)\n", change.TotalCostUSD, change.TotalTokens)
 	if change.ReworkNote != "" {
@@ -517,6 +523,70 @@ func describeChange(runtime *factory.Runtime, changeID string, asJSON bool) erro
 		fmt.Printf("  %-28s %-10s %-10s %s\n", truncate(a.RunID, 28), a.Reason, orDash(result), orDash(a.ParentRunID))
 	}
 	return nil
+}
+
+// describeChangeRisk prints the recorded risk and approval state. Every value
+// comes from the durable triage and approval records; nothing is recomputed and
+// nothing is mutated.
+func describeChangeRisk(runtime *factory.Runtime, change factory.Change) {
+	if !change.HasLifecycle() {
+		fmt.Printf("Risk:        legacy change (no lifecycle triage)\n")
+		return
+	}
+	triage, err := factory.ReadRiskTriage(runtime.Artifacts.Root(), change.ChangeID)
+	if err != nil {
+		fmt.Printf("Risk:        untriaged (%v)\n", err)
+		return
+	}
+	fmt.Printf("Risk policy: %s (%s)\n", orDash(triage.PolicyName), orDash(triage.PolicyDigest))
+	fmt.Printf("Provisional: %s\n", orDash(string(triage.Provisional.Tier)))
+	if triage.Enforced != nil {
+		fmt.Printf("Enforced:    %s\n", orDash(string(triage.Enforced.Tier)))
+		if len(triage.ChangedPaths) > 0 {
+			fmt.Printf("Patch paths: %d\n", len(triage.ChangedPaths))
+		}
+	} else {
+		fmt.Printf("Enforced:    not yet computed\n")
+	}
+	if triage.SpecVersion > 0 {
+		fmt.Printf("Spec:        v%d %s\n", triage.SpecVersion, orDash(triage.SpecDigest))
+	} else {
+		fmt.Printf("Spec:        not required\n")
+	}
+	if triage.AutoApproved {
+		fmt.Printf("Approval:    auto-approved by policy\n")
+	}
+	views, err := factory.ReadApprovalViews(runtime.Artifacts.Root(), change.ChangeID)
+	if err != nil {
+		fmt.Printf("Approvals:   unreadable (%v)\n", err)
+		return
+	}
+	if len(views) == 0 {
+		return
+	}
+	fmt.Println("Approvals:")
+	for _, view := range views {
+		fmt.Printf("  %-14s %-8s %-28s %-20s %s\n",
+			view.State, view.Record.Decision, truncate(view.Record.Actor.ID, 28),
+			truncate(view.Record.Channel, 20), orDash(view.Record.ApprovedHead))
+		if view.Detail != "" {
+			fmt.Printf("  %-14s %s\n", "", view.Detail)
+		}
+	}
+}
+
+func changeWorkType(change factory.Change) string {
+	if change.HasLifecycle() {
+		return orDash(change.Lifecycle.WorkType)
+	}
+	return "-"
+}
+
+func changeRiskTier(change factory.Change) string {
+	if change.HasLifecycle() {
+		return orDash(change.Lifecycle.RiskTier)
+	}
+	return "-"
 }
 
 func describeSandbox(ctx context.Context, runtime *factory.Runtime, sandboxID string, asJSON bool) error {

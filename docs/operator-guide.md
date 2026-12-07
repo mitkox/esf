@@ -224,16 +224,25 @@ gate. A child whose mandatory gates fail ends `VERIFICATION_FAILED`; an
 unavailable or inconsistent child record ends `NEEDS_HUMAN`. A passing child
 moves through `VERIFYING` to `REVIEW`.
 
-At `REVIEW` the workflow waits for a durable action, not for a raw signal. An
-approval, rejection or cancellation must be recorded by the lifecycle action
-core before its signal is sent; the action record names the verified actor,
-source, role, channel, artifact and policy digests, expected stage and
-revision, and timestamp. The workflow applies an action only through an
-activity that re-checks the record against the change, then consumes it. A
-record authorizes exactly one transition, and a direct Temporal signal without
-a record changes nothing. An approval for a human-required tier needs a
-provider-verified human actor; no service token, including the operator token,
-can satisfy it.
+At `REVIEW` the workflow does not trust a raw signal or the tier recorded
+before implementation. Triage records a provisional tier; after the child
+passes every gate the enforceable tier is recomputed from the captured patch.
+A tier the policy permits to act unattended is approved by a
+`system:risk-policy` transition that records the policy digest. Every other
+tier waits for a current approval bound to the exact artifact digest, approved
+head, spec hash and policy digest, or the approval timer.
+
+An approval or rejection is a durable, single-use record made by a
+provider-verified human with the policy's required repository permission. The
+approval core writes it before the signal is sent, and the workflow applies it
+only through an activity that re-checks it against the durable change and
+triage records. The requester and the sponsor cannot approve their own change;
+a CLI actor, a service token, a bot account or an unverified actor cannot
+satisfy a human-required tier. A later commit, spec or policy change, an
+expiry, a withdrawal or a permission loss invalidates the record. A direct
+Temporal signal without a record changes nothing. A cancellation still uses
+the lifecycle action core; a bare action record can never approve or reject a
+change.
 
 An approval stops the change at `MERGE_READY`. Merge, deploy and rollback are
 not performed by this workflow, so an approved change is never reported as
@@ -250,6 +259,96 @@ Action records live beside the change evidence:
 .factory/changes/actions/<change-id>/<action-id>.json       durable action record
 .factory/changes/actions/<change-id>/<action-id>.consumed   single-use marker
 ```
+
+Approval and triage records live beside the change and its evidence:
+
+```
+.factory/changes/triage/<change-id>.json                    provisional/enforced tier, policy and spec digests
+.factory/changes/specs/<change-id>/spec-v<N>-<digest>.json  versioned, deterministic spec artifact
+.factory/changes/approvals/<change-id>/<approval-id>.json    durable approval record
+.factory/changes/approvals/<change-id>/<approval-id>.consumed     single-use marker
+.factory/changes/approvals/<change-id>/<approval-id>.invalidated  withdrawal/expiry/staleness marker
+```
+
+#### Risk policy and approvals
+
+Risk is computed by the factory from operator configuration and the captured
+patch. A forge label, a pull-request title, a payload field or the author is
+never an input: the tier cannot be lowered from outside this policy.
+
+```toml
+[policies.standard]
+ceiling             = "low"                 # highest tier that may act unattended
+approvals           = { low = 0, human-approval = 1, high = 2 }
+auto_merge          = ["low"]               # tiers permitted to act without a human
+auto_deploy         = []                    # merge/deploy paths are not reachable yet
+docs_allowlist      = ["docs/", "*.md", "README.md"]
+test_allowlist      = ["*_test.go", "tests/", "testdata/"]
+always_human_paths  = ["handbook/"]         # added to the built-in always-human classes
+required_permission = "write"
+approval_lifetime   = "24h"
+
+[policies.standard.work_types.docs]
+tier = "low"
+
+[policies.standard.work_types.feature]
+tier          = "human-approval"
+requires_spec = true
+
+[policies.standard.scopes.default]
+ceiling = "low"
+```
+
+The change selects a policy by name from its operator mapping
+(`[forge.mapping].risk_policy`). Tiers are ordered `low`, `human-approval`,
+`high`. `low` may take the unattended path only when the policy also lists it
+and the tier is at or below the scope's ceiling. A per-scope ceiling may only
+narrow the policy ceiling. An undeclared work type, a missing or invalid policy,
+a path outside the docs/test allowlist, an unreadable or empty captured patch,
+or a run whose verification did not pass all fail closed to a human decision.
+
+CI and deploy configuration, authentication and identity, payments and billing,
+migrations, the policy/approval code, the verification gates and the evidence
+helpers are always `high`: they need a human even when every deterministic gate
+passes. The list is built in; `always_human_paths` can add to it, never remove
+from it.
+
+Feature and high-risk work get a versioned spec artifact under the durable
+artifact root. Its content is deterministic from the work item identity, work
+type, verification profile, policy name and policy digest, with acceptance
+criteria derived from the configured gate ids and the policy rules. The spec
+digest is recorded at triage; an approval for a tier that requires a spec must
+bind that hash, so a changed spec invalidates the approval.
+
+An approval record binds the verified human actor and account type, the
+provider-verified repository permission, the decision, the artifact digest, the
+approved head, the spec hash, the policy digest, the tier, the channel, the
+decision time, the expiry, the deployment target and a nonce. It is single use:
+the workflow consumes it once, and a replay applies nothing. A decision recorded
+before its artifact exists is held as `early` and is never applied to a
+different artifact.
+
+At `REVIEW` the timer records `NEEDS_HUMAN`, never approval. An expired or
+invalidated decision presented to the workflow records `APPROVAL_EXPIRED`; a
+rejection records `REJECTED` with the decision in the change history. An
+approval, rejection, expiry or invalidation is recorded in the change audit
+trail with its actor, digests, channel and outcome.
+
+The CLI is read-only for approvals:
+
+```bash
+./bin/factory describe change <change-id>
+# Change, status, work type, risk policy (with digest), provisional and
+# enforced tier, spec version/digest, patch path count, and every approval
+# with its current/stale/expired/withdrawn state.
+
+./bin/factory get changes
+# One row per change with its work type and tier.
+```
+
+There is deliberately no `factory lifecycle approve` or `reject` command. A
+human decision comes from the provider-verified forge or chat surface; the
+console and the CLI can only read it.
 
 ### Forge intake (signed webhook, schedule, CLI)
 

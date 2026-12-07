@@ -194,14 +194,31 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 			fmt.Sprintf("implementation run %s completed as %s; operator review is required", in.RunID, manifest.FactoryResult))
 	}
 
-	// 3. The gates passed in the child. The lifecycle record moves through
-	// VERIFYING to REVIEW; only the review gate can move it further.
+	// 3. The gates passed in the child. The enforceable tier is recomputed from
+	// the captured patch, never from the work item or the provisional tier: a
+	// low-risk work item can still produce a sensitive patch.
+	var risk LifecycleRiskOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.EvaluateChangeRisk, LifecycleRiskInput{
+		ChangeID: in.ChangeID,
+		RunID:    in.RunID,
+	}).Get(ctx, &risk); err != nil {
+		if lifecycleCancelled(ctx) {
+			return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while computing the enforceable risk tier")
+		}
+		return result, fmt.Errorf("evaluate risk for run %s: %w", in.RunID, err)
+	}
+	reviewReason := fmt.Sprintf("implementation run %s passed deterministic gates; enforced risk tier %s under risk policy %q (%s)",
+		in.RunID, risk.Decision.Tier, risk.PolicyName, risk.PolicyDigest)
+
+	// 4. The lifecycle record moves through VERIFYING to REVIEW. Only the
+	// policy's own path or a verified, digest-bound approval can move it
+	// further.
 	var reviewed LifecycleStateOutput
 	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.AdvanceLifecycle, LifecycleAdvanceInput{
 		ChangeID: in.ChangeID,
 		Path:     []ChangeState{LifecycleImplementing, LifecycleVerifying, LifecycleReview},
 		Actor:    LifecycleSystemActor,
-		Reason:   "implementation run " + in.RunID + " passed deterministic gates",
+		Reason:   reviewReason,
 	}).Get(ctx, &reviewed); err != nil {
 		if lifecycleCancelled(ctx) {
 			return finishLifecycleCancelled(ctx, acts, in, result, "cancelled before the review gate opened")
@@ -209,13 +226,35 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 		return result, fmt.Errorf("advance lifecycle to review: %w", err)
 	}
 
-	// 4. Wait for one verified action or the approval timer.
-	return awaitLifecycleAction(ctx, acts, in, result)
+	// 5. A tier the policy permits to act unattended is approved by the policy
+	// with a system attribution, never by a fake human. Everything else waits
+	// for a current, digest-bound approval or the approval timer.
+	if risk.Decision.AutoApprove {
+		var auto LifecycleDecisionResult
+		if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.RecordPolicyApproval, LifecyclePolicyApprovalInput{
+			ChangeID: in.ChangeID,
+		}).Get(ctx, &auto); err != nil {
+			if lifecycleCancelled(ctx) {
+				return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while recording the policy auto-approval")
+			}
+			return result, fmt.Errorf("record policy auto-approval: %w", err)
+		}
+		if auto.Applied {
+			result.State = auto.State
+			result.Detail = auto.Reason
+			return result, nil
+		}
+		workflow.GetLogger(ctx).Warn("policy auto-approval was refused; waiting for a verified human decision",
+			"change_id", in.ChangeID, "reason", auto.Reason)
+	}
+	return awaitLifecycleDecision(ctx, acts, in, result)
 }
 
-// awaitLifecycleAction waits at REVIEW for a durable approval, rejection or
-// cancellation action. Every wait has a timer: expiry records NEEDS_HUMAN.
-func awaitLifecycleAction(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult) (LifecycleResult, error) {
+// awaitLifecycleDecision waits at REVIEW for a durable, digest-bound approval
+// or rejection. Every wait has a timer: expiry records NEEDS_HUMAN, never
+// approval. A pending approval keeps the same timer; the workflow does not
+// reset it on every signal.
+func awaitLifecycleDecision(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult) (LifecycleResult, error) {
 	signal := workflow.GetSignalChannel(ctx, LifecycleSignalName)
 	timer := workflow.NewTimer(ctx, in.ApprovalTimeout)
 	for {
@@ -236,38 +275,44 @@ func awaitLifecycleAction(ctx workflow.Context, acts *ChangeLifecycleActivities,
 			return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while waiting for review")
 		}
 		if received {
-			var applied LifecycleActionResult
-			if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.ApplyAction, LifecycleActionInput{
+			var decision LifecycleDecisionResult
+			if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.ApplyLifecycleDecision, LifecycleDecisionInput{
 				ChangeID:      in.ChangeID,
 				ActionID:      payload.ActionID,
 				ExpectedState: LifecycleReview,
-			}).Get(ctx, &applied); err != nil {
+			}).Get(ctx, &decision); err != nil {
 				if lifecycleCancelled(ctx) {
 					return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while applying a review action")
 				}
 				return result, fmt.Errorf("apply lifecycle action %q: %w", payload.ActionID, err)
 			}
 			switch {
-			case applied.Applied:
-				result.State = applied.State
+			case decision.Applied:
+				result.State = decision.State
 				result.ActionID = payload.ActionID
-				result.Detail = applied.Reason
+				result.Detail = decision.Reason
 				return result, nil
-			case applied.Unknown:
-				workflow.GetLogger(ctx).Warn("lifecycle signal without a durable action record ignored",
+			case decision.Pending:
+				workflow.GetLogger(ctx).Info("a required approval was recorded; waiting for the remaining approvals",
+					"action_id", payload.ActionID, "recorded", decision.Recorded, "required", decision.Required)
+			case decision.Expired:
+				return recordLifecycleTerminal(ctx, acts, in, result, LifecycleApprovalExpired,
+					fmt.Sprintf("approval %q is expired or no longer current: %s", payload.ActionID, decision.Reason))
+			case decision.Unknown:
+				workflow.GetLogger(ctx).Warn("lifecycle signal without a durable decision record ignored",
 					"action_id", payload.ActionID)
-			case applied.Consumed:
+			case decision.Consumed:
 				workflow.GetLogger(ctx).Warn("lifecycle action already consumed",
 					"action_id", payload.ActionID)
 			default:
-				workflow.GetLogger(ctx).Warn("lifecycle action refused",
-					"action_id", payload.ActionID, "reason", applied.Reason)
+				workflow.GetLogger(ctx).Warn("lifecycle decision refused",
+					"action_id", payload.ActionID, "reason", decision.Reason)
 			}
 			continue
 		}
 		if timedOut {
 			return recordLifecycleTerminal(ctx, acts, in, result, LifecycleNeedsHuman,
-				fmt.Sprintf("approval timeout after %s: no verified lifecycle action was received", in.ApprovalTimeout))
+				fmt.Sprintf("approval timeout after %s: no current verified approval was recorded", in.ApprovalTimeout))
 		}
 	}
 }
@@ -515,6 +560,20 @@ func SubmitLifecycleIntake(ctx context.Context, cfg Config, changes *ChangeStore
 			// duplicate and must not start a second lifecycle workflow.
 			return change, nil
 		}
+	}
+
+	// Triage runs before the workflow starts: it resolves the operator policy,
+	// records the provisional tier and writes the versioned spec artifact when
+	// policy requires one. A missing or invalid policy is recorded as
+	// fail-closed rather than refused, so the change still reaches a human
+	// decision instead of silently disappearing.
+	triage, err := PrepareRiskTriage(cfg, in, now)
+	if err != nil {
+		return change, fmt.Errorf("lifecycle intake: risk triage: %w", err)
+	}
+	change, err = changes.RecordTriage(change.ChangeID, triage.WorkType, triage.Provisional.Tier, now)
+	if err != nil {
+		return change, fmt.Errorf("lifecycle intake: record risk triage: %w", err)
 	}
 
 	input := LifecycleWorkflowInput{

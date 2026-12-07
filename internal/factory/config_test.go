@@ -1242,3 +1242,185 @@ unexpected_setting = true
 		t.Fatalf("error %q does not report the strict decode failure", err)
 	}
 }
+
+// ── Risk policy configuration ───────────────────────────────────────────────
+
+func riskPolicyValidPolicy() RiskPolicy {
+	return RiskPolicy{
+		Ceiling:       "low",
+		Approvals:     map[string]int{"low": 0, "human-approval": 1, "high": 2},
+		AutoMerge:     []string{"low"},
+		DocsAllowlist: []string{"docs/"},
+		TestAllowlist: []string{"*_test.go"},
+		WorkTypes: map[string]WorkTypeRisk{
+			"docs":        {Tier: "low"},
+			"feature":     {Tier: "human-approval", RequiresSpec: true},
+			"high-risk":   {Tier: "high", RequiresSpec: true},
+			"maintenance": {Tier: "low"},
+		},
+		Scopes: map[string]ScopeRisk{DefaultScope: {Ceiling: "low"}},
+	}
+}
+
+func riskPolicyEnabledConfig() Config {
+	return Config{
+		Cube:     cube.Config{APIURL: "http://127.0.0.1:4000", TemplateID: "tpl", IdleTimeout: tomlx.FromStd(time.Minute), RequestTimeout: tomlx.FromStd(time.Minute)},
+		Temporal: TemporalConfig{HostPort: "127.0.0.1:7233", TaskQueue: "factory"},
+		Storage:  StorageConfig{DataDir: ".factory"},
+		Harnesses: map[string]HarnessConfig{
+			"a": {Type: "generic", Executable: "a", Timeout: tomlx.FromStd(time.Minute)},
+		},
+		Verification: defaultVerificationProfiles(),
+		Limits:       LimitsConfig{AgentTimeout: tomlx.FromStd(time.Minute), TotalTimeout: tomlx.FromStd(time.Hour)},
+		Hardening:    HardeningConfig{AcknowledgeOpenEgress: true},
+		Scopes:       map[string]ScopeConfig{DefaultScope: {}},
+		Policies:     map[string]RiskPolicy{"standard": riskPolicyValidPolicy()},
+		Lifecycle: LifecycleConfig{
+			Enabled:           true,
+			TaskQueue:         DefaultLifecycleTaskQueue,
+			ApprovalTimeout:   tomlx.FromStd(DefaultLifecycleApprovalTimeout),
+			CITimeout:         tomlx.FromStd(DefaultLifecycleCITimeout),
+			DeployTimeout:     tomlx.FromStd(DefaultLifecycleDeployTimeout),
+			MaxReworkAttempts: DefaultLifecycleMaxReworkAttempts,
+		},
+	}
+}
+
+func TestRiskPolicyIsValidatedOnlyWhileTheLifecycleIsEnabled(t *testing.T) {
+	t.Parallel()
+
+	cfg := riskPolicyEnabledConfig()
+	cfg.Policies["standard"] = RiskPolicy{Ceiling: "critical"}
+	cfg.Lifecycle = LifecycleConfig{Enabled: false}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a disabled lifecycle validated risk policy configuration: %v", err)
+	}
+	cfg = riskPolicyEnabledConfig()
+	cfg.Policies["standard"] = RiskPolicy{Ceiling: "critical"}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("an invalid policy was accepted while the lifecycle is enabled")
+	}
+	if !strings.Contains(err.Error(), "unknown risk tier") {
+		t.Fatalf("error %q does not name the invalid policy tier", err)
+	}
+
+	if err := riskPolicyEnabledConfig().Validate(); err != nil {
+		t.Fatalf("a valid risk policy configuration was rejected: %v", err)
+	}
+}
+
+func TestRiskPolicyScopeOverridesMustNameAConfiguredScope(t *testing.T) {
+	t.Parallel()
+
+	cfg := riskPolicyEnabledConfig()
+	policy := riskPolicyValidPolicy()
+	policy.Scopes = map[string]ScopeRisk{"payments": {Ceiling: "low"}}
+	cfg.Policies["standard"] = policy
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("a policy scope override for an undeclared scope was accepted")
+	}
+	if !strings.Contains(err.Error(), "scope is not configured") {
+		t.Fatalf("error %q does not name the undeclared scope", err)
+	}
+}
+
+func TestLoadConfigPoliciesSection(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	path := filepath.Join(t.TempDir(), "factory.toml")
+	body := `schema_version = 1
+
+[hardening]
+acknowledge_open_egress = true
+
+[lifecycle]
+enabled             = true
+task_queue          = "factory-lifecycle"
+approval_timeout    = "12h"
+ci_timeout          = "20m"
+deploy_timeout      = "45m"
+max_rework_attempts = 2
+
+[policies.standard]
+ceiling             = "low"
+approvals           = { low = 0, human-approval = 1, high = 2 }
+auto_merge          = ["low"]
+auto_deploy         = []
+docs_allowlist      = ["docs/"]
+test_allowlist      = ["*_test.go"]
+required_permission = "maintain"
+approval_lifetime   = "8h"
+
+[policies.standard.work_types.docs]
+tier = "low"
+
+[policies.standard.work_types.feature]
+tier          = "human-approval"
+requires_spec = true
+
+[policies.standard.scopes.default]
+ceiling = "low"
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	policy, ok := cfg.Policies["standard"]
+	if !ok {
+		t.Fatalf("policies section did not decode: %+v", cfg.Policies)
+	}
+	if policy.Ceiling != "low" || policy.Approvals["high"] != 2 || policy.RequiredPermission != "maintain" {
+		t.Fatalf("decoded policy = %+v", policy)
+	}
+	if policy.ApprovalLifetime.Std() != 8*time.Hour {
+		t.Fatalf("approval lifetime = %s", policy.ApprovalLifetime)
+	}
+	if len(policy.AutoMerge) != 1 || policy.AutoMerge[0] != "low" {
+		t.Fatalf("auto_merge = %v", policy.AutoMerge)
+	}
+	if policy.WorkTypes["feature"].Tier != "human-approval" || !policy.WorkTypes["feature"].RequiresSpec {
+		t.Fatalf("work types = %+v", policy.WorkTypes)
+	}
+	if policy.Scopes[DefaultScope].Ceiling != "low" {
+		t.Fatalf("scope overrides = %+v", policy.Scopes)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("loaded risk policy configuration is invalid: %v", err)
+	}
+}
+
+func TestExampleConfigCarriesAUsableRiskPolicy(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	path := filepath.Join(t.TempDir(), "factory.toml")
+	if err := os.WriteFile(path, []byte(ExampleConfig()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	policy, ok := cfg.Policies["standard"]
+	if !ok {
+		t.Fatalf("the example carries no standard policy: %+v", cfg.Policies)
+	}
+	if policy.Ceiling != "low" || len(policy.WorkTypes) == 0 {
+		t.Fatalf("example policy = %+v", policy)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("the example configuration is invalid: %v", err)
+	}
+	// The example policy must also be valid when the operator enables the
+	// lifecycle, which is when it is actually read.
+	cfg.Lifecycle.Enabled = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("the example policy is invalid with the lifecycle enabled: %v", err)
+	}
+}

@@ -84,6 +84,53 @@ deploy_timeout      = "30m"
 max_rework_attempts = 3
 dry_run             = false
 
+# ── Risk policy (operator-owned) ────────────────────────────────────────────
+# The factory computes the risk tier; a forge label, a pull-request title or
+# the author can never lower it. Triage records a provisional tier, the tier is
+# recomputed from the captured patch after the deterministic gates, and any
+# changed path outside the docs and test allowlists is at least the
+# human-approval tier. CI and deploy configuration, authentication and payment
+# code, migrations, this policy and the evidence helpers are always high risk.
+# Work types must be declared: an undeclared work type, a missing policy or an
+# invalid policy fails closed to a human decision.
+#
+# A change selects one policy by name from its operator mapping
+# ([forge.mapping].risk_policy). `ceiling` is the highest tier that may follow
+# an unattended path, and a per-scope ceiling may only narrow it. `auto_merge`
+# and `auto_deploy` list the tiers permitted to act without a human; listing a
+# tier above the ceiling is a configuration error. `approvals` is how many
+# provider-verified human approvals each tier needs.
+#
+# Disabled by default with [lifecycle]: a disabled lifecycle validates and
+# reads no policy.
+[policies.standard]
+ceiling             = "low"
+approvals           = { low = 0, human-approval = 1, high = 2 }
+auto_merge          = ["low"]
+auto_deploy         = []
+docs_allowlist      = ["docs/", "*.md", "README.md"]
+test_allowlist      = ["*_test.go", "tests/", "testdata/"]
+always_human_paths  = ["handbook/"]
+required_permission = "write"
+approval_lifetime   = "24h"
+
+[policies.standard.work_types.docs]
+tier = "low"
+
+[policies.standard.work_types.maintenance]
+tier = "low"
+
+[policies.standard.work_types.feature]
+tier          = "human-approval"
+requires_spec = true
+
+[policies.standard.work_types.high-risk]
+tier          = "high"
+requires_spec = true
+
+[policies.standard.scopes.default]
+ceiling = "low"
+
 # ── Forge intake (signed webhook, schedule, CLI) ────────────────────────────
 # One normalization path accepts work items from a signed webhook, a schedule
 # and the CLI. The payload never selects execution resources: the `mapping`

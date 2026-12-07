@@ -85,6 +85,13 @@ type Config struct {
 	// no ingress surface.
 	Forge forge.Config `toml:"forge"`
 
+	// Policies are the named, operator-owned risk policies a change selects by
+	// name from its operator mapping. A missing or unknown policy fails closed
+	// to the human-approval tier. The section is validated only while the
+	// lifecycle is enabled, so a disabled lifecycle changes no direct-run
+	// behavior.
+	Policies map[string]RiskPolicy `toml:"policies"`
+
 	// Verification holds the deterministic gate profiles.
 	Verification map[string]verification.Profile `toml:"verification"`
 
@@ -497,7 +504,8 @@ func Default() Config {
 			DeployTimeout:     tomlx.FromStd(DefaultLifecycleDeployTimeout),
 			MaxReworkAttempts: DefaultLifecycleMaxReworkAttempts,
 		},
-		Forge: forge.DefaultConfig(),
+		Forge:    forge.DefaultConfig(),
+		Policies: map[string]RiskPolicy{},
 		Hardening: HardeningConfig{
 			// Deliberately fail-closed: a deployment whose egress policy does
 			// not deny public internet must acknowledge that explicitly. Nil
@@ -588,6 +596,9 @@ func (c Config) Validate() error {
 	}
 	if c.Lifecycle.Enabled && strings.TrimSpace(c.Lifecycle.TaskQueue) == strings.TrimSpace(c.Temporal.TaskQueue) {
 		problems = append(problems, "lifecycle: task_queue must differ from temporal.task_queue")
+	}
+	if c.Lifecycle.Enabled {
+		problems = append(problems, c.validateRiskPolicies()...)
 	}
 	if err := c.Forge.Validate(); err != nil {
 		problems = append(problems, err.Error())
