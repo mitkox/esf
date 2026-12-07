@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -265,9 +266,9 @@ func TestHTTPMergeExecutorRejectsUnverifiedOrMismatchedReceipts(t *testing.T) {
 func TestHTTPMergeExecutorDoesNotBlindRetryAmbiguousResponse(t *testing.T) {
 	keyPath, key := writeMergeExecutorKey(t)
 	server := newMergeExecutorTestServer(t, key)
-	var handlerCalls int
+	var handlerCalls atomic.Int64
 	server.handler = func(w http.ResponseWriter, r *http.Request) bool {
-		handlerCalls++
+		handlerCalls.Add(1)
 		// Drop the connection after reading the request: the effect may or may
 		// not have happened, and the transport cannot know.
 		hijacker, ok := w.(http.Hijacker)
@@ -289,15 +290,15 @@ func TestHTTPMergeExecutorDoesNotBlindRetryAmbiguousResponse(t *testing.T) {
 	if _, err := executor.RequestMerge(context.Background(), signed); err == nil {
 		t.Fatal("a lost response was reported as a merge")
 	}
-	if handlerCalls != 1 {
-		t.Fatalf("handler calls = %d, want exactly 1 (no blind retry)", handlerCalls)
+	if got := handlerCalls.Load(); got != 1 {
+		t.Fatalf("handler calls = %d, want exactly 1 (no blind retry)", got)
 	}
 
 	// A provider 5xx is not retried either: the request may have been applied.
 	server = newMergeExecutorTestServer(t, key)
-	handlerCalls = 0
+	handlerCalls.Store(0)
 	server.handler = func(w http.ResponseWriter, _ *http.Request) bool {
-		handlerCalls++
+		handlerCalls.Add(1)
 		writeTestJSON(w, http.StatusBadGateway, map[string]any{"message": "upstream failed"})
 		return true
 	}
@@ -309,8 +310,8 @@ func TestHTTPMergeExecutorDoesNotBlindRetryAmbiguousResponse(t *testing.T) {
 	if _, err := executor.RequestMerge(context.Background(), signed); err == nil {
 		t.Fatal("a 5xx response was reported as a merge")
 	}
-	if handlerCalls != 1 {
-		t.Fatalf("handler calls after 5xx = %d, want exactly 1 (no blind retry)", handlerCalls)
+	if got := handlerCalls.Load(); got != 1 {
+		t.Fatalf("handler calls after 5xx = %d, want exactly 1 (no blind retry)", got)
 	}
 }
 
