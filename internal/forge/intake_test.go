@@ -301,3 +301,147 @@ func TestWebhookFailureForgetsTheDeliveryForRetry(t *testing.T) {
 		t.Fatalf("retry after failure: %v", err)
 	}
 }
+
+// TestWebhookRetryAfterACrashRecoversTheDeliveryClaim is the service-level
+// crash-window case: a delivery id with no intake record is a stale claim, not
+// a replay, so it is released and the submission retried.
+func TestWebhookRetryAfterACrashRecoversTheDeliveryClaim(t *testing.T) {
+	f := newServiceFixture(t)
+	if err := f.dedupe.RecordDelivery(Delivery{
+		Source: "github", DeliveryID: "d-1", ChangeID: "forge-crashed", At: f.now,
+	}); err != nil {
+		t.Fatalf("RecordDelivery: %v", err)
+	}
+	raw := RawWorkItem{
+		WorkItemID: "WI-1", WorkItemRevision: "rev-1", DeliveryID: "d-1",
+		Requester: "alice", Title: "Fix",
+	}
+	outcome, err := f.service.SubmitWebhook(context.Background(), raw)
+	if err != nil {
+		t.Fatalf("webhook retry after a crash: %v", err)
+	}
+	if outcome.Duplicate {
+		t.Fatalf("a crash-window retry was reported as a duplicate: %+v", outcome)
+	}
+	if len(f.intake.calls) != 1 {
+		t.Fatalf("intake calls = %d, want 1", len(f.intake.calls))
+	}
+}
+
+// flakyAuditor fails a configured number of audit writes.
+type flakyAuditor struct {
+	err      error
+	failures int
+}
+
+func (a *flakyAuditor) Record(Entry) error {
+	if a.failures > 0 {
+		a.failures--
+		return a.err
+	}
+	return nil
+}
+
+// TestAcceptedIntakeAuditFailureIsSurfacedAndRetried makes the accepted path
+// report an ingress audit write failure: the change is durable, so the retry
+// converges (and writes the audit) instead of the failure being dropped.
+func TestAcceptedIntakeAuditFailureIsSurfacedAndRetried(t *testing.T) {
+	f := newServiceFixture(t)
+	source := OperatorSource("cli", "operator", identity.Actor{ID: "operator", Source: identity.SourceCLI})
+	auditor := &flakyAuditor{err: errors.New("audit disk full"), failures: 1}
+	service := &Service{
+		Source: source, Mapping: f.mapping, Dedupe: f.dedupe, Intake: f.intake, Auditor: auditor,
+		Now: func() time.Time { return f.now },
+	}
+	raw := RawWorkItem{WorkItemID: "WI-1", WorkItemRevision: "rev-1", Requester: "operator", Title: "Fix"}
+	if _, err := service.SubmitCLI(context.Background(), raw); err == nil || !strings.Contains(err.Error(), "audit write failed") {
+		t.Fatalf("error = %v, want a surfaced ingress audit failure", err)
+	}
+	// The accepted intake is durable despite the missing audit line.
+	deliveryID := DeliveryIDFor("cli", "WI-1", "rev-1")
+	if seen, err := f.dedupe.DeliverySeen("cli", deliveryID); err != nil || !seen {
+		t.Fatalf("delivery claim lost: seen=%v err=%v", seen, err)
+	}
+	if _, ok, err := f.dedupe.LookupIntake("cli", "WI-1", "rev-1"); err != nil || !ok {
+		t.Fatalf("intake record lost: ok=%v err=%v", ok, err)
+	}
+	outcome, err := service.SubmitCLI(context.Background(), raw)
+	if err != nil {
+		t.Fatalf("retry after the audit failure: %v", err)
+	}
+	if !outcome.Duplicate {
+		t.Fatalf("retry outcome = %+v, want the converged duplicate", outcome)
+	}
+}
+
+// TestSweepAdvancesPastPermanentRefusals proves one permanent refusal no longer
+// stalls reconciliation: it is counted and recorded, and the cursor advances.
+func TestSweepAdvancesPastPermanentRefusals(t *testing.T) {
+	base := RawWorkItem{WorkItemID: "WI-1", WorkItemRevision: "rev-1", Requester: "alice", Title: "Fix"}
+	cases := []struct {
+		name    string
+		item    RawWorkItem
+		prepare func(*fixture)
+	}{
+		{
+			name: "invalid payload",
+			item: RawWorkItem{WorkItemID: "WI-1", WorkItemRevision: "rev-1", Requester: "alice"},
+		},
+		{
+			name: "authority selector",
+			item: func() RawWorkItem {
+				item := base
+				item.BaseBranch = "attacker-branch"
+				return item
+			}(),
+		},
+		{
+			name: "read-only actor",
+			item: base,
+			prepare: func(f *fixture) {
+				f.source.authority = ActorAuthority{
+					Actor:    identity.Actor{ID: "reader", Source: identity.SourceForge, Verified: true},
+					CanWrite: false, Detail: "read permission only",
+				}
+			},
+		},
+		{
+			name: "unverified provider actor",
+			item: base,
+			prepare: func(f *fixture) {
+				f.source.authority = ActorAuthority{
+					Actor:    identity.Actor{ID: "mallory", Source: identity.SourceForge},
+					CanWrite: true,
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			f := newServiceFixture(t)
+			if tc.prepare != nil {
+				tc.prepare(f)
+			}
+			f.source.items = []RawWorkItem{tc.item}
+			sweeper := &Sweeper{
+				Source: f.source, Service: f.service, Dedupe: f.dedupe, Auditor: f.auditor,
+				Now: func() time.Time { return f.now },
+			}
+			result, err := sweeper.Sweep(context.Background())
+			if err == nil {
+				t.Fatal("sweep reported success after a permanent refusal")
+			}
+			if result.Refused != 1 || result.Failed != 0 {
+				t.Fatalf("sweep result = %+v, want one refusal and no transient failure", result)
+			}
+			cursor, ok, err := f.dedupe.SweepCursor("github")
+			if err != nil {
+				t.Fatalf("SweepCursor: %v", err)
+			}
+			if !ok || !cursor.Equal(f.now) {
+				t.Fatalf("sweep cursor = %v ok=%v, want it advanced past the refusal", cursor, ok)
+			}
+		})
+	}
+}

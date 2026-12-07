@@ -1,6 +1,13 @@
 package forge
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +24,47 @@ func writeSecretFile(t *testing.T, dir, name, value string) string {
 		t.Fatalf("write secret: %v", err)
 	}
 	return path
+}
+
+// writeTLSKeyPairAt writes a self-signed certificate and its owner-only key
+// valid for the given window.
+func writeTLSKeyPairAt(t *testing.T, dir string, notBefore, notAfter time.Time) (certPath, keyPath string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "forge-webhook-test"},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	certPath = filepath.Join(dir, "tls.crt")
+	keyPath = filepath.Join(dir, "tls.key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certPath, keyPath
+}
+
+func writeTLSKeyPair(t *testing.T, dir string) (certPath, keyPath string) {
+	t.Helper()
+	return writeTLSKeyPairAt(t, dir, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
 }
 
 func validForgeConfig(t *testing.T) Config {
@@ -70,8 +118,7 @@ func TestForgeConfigValidation(t *testing.T) {
 		{"non-loopback plaintext refused", func(c *Config, _ string) { c.Webhook.Bind = "0.0.0.0:8090" }, "TLS"},
 		{"non-loopback TLS allowed", func(c *Config, dir string) {
 			c.Webhook.TLS = true
-			c.Webhook.TLSCertFile = writeSecretFile(t, dir, "tls.crt", "cert")
-			c.Webhook.TLSKeyFile = writeSecretFile(t, dir, "tls.key", "key")
+			c.Webhook.TLSCertFile, c.Webhook.TLSKeyFile = writeTLSKeyPair(t, dir)
 		}, ""},
 		{"tls files without tls", func(c *Config, dir string) {
 			c.Webhook.TLSCertFile = writeSecretFile(t, dir, "tls.crt", "cert")
@@ -130,6 +177,88 @@ func TestWebhookSecretStatusNeverReturnsTheValue(t *testing.T) {
 	}
 	if strings.Contains(status.Problem, strings.TrimSpace(string(secret))) {
 		t.Fatal("secret status leaked the secret value")
+	}
+}
+
+// TestForgeConfigValidatesTLSMaterialThroughSharedLoader proves the webhook TLS
+// settings go through httpsecurity.LoadTLSConfig rather than a bare os.Stat:
+// the private key is an owner-only non-symlink file, the pair must parse
+// together, and the certificate must be current.
+func TestForgeConfigValidatesTLSMaterialThroughSharedLoader(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, dir string, cfg *Config)
+		want   string
+	}{
+		{
+			name: "pair must parse",
+			mutate: func(t *testing.T, dir string, cfg *Config) {
+				cfg.Webhook.TLSCertFile = writeSecretFile(t, dir, "bad.crt", "not a certificate")
+				cfg.Webhook.TLSKeyFile = writeSecretFile(t, dir, "bad.key", "not a key")
+			},
+			want: "TLS",
+		},
+		{
+			name: "private key must be owner-only",
+			mutate: func(t *testing.T, dir string, cfg *Config) {
+				certPath, keyPath := writeTLSKeyPair(t, dir)
+				if err := os.Chmod(keyPath, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				cfg.Webhook.TLSCertFile = certPath
+				cfg.Webhook.TLSKeyFile = keyPath
+			},
+			want: "private key",
+		},
+		{
+			name: "private key must not be a symlink",
+			mutate: func(t *testing.T, dir string, cfg *Config) {
+				certPath, keyPath := writeTLSKeyPair(t, dir)
+				linkPath := filepath.Join(dir, "tls-link.key")
+				if err := os.Symlink(keyPath, linkPath); err != nil {
+					t.Fatal(err)
+				}
+				cfg.Webhook.TLSCertFile = certPath
+				cfg.Webhook.TLSKeyFile = linkPath
+			},
+			want: "symlink",
+		},
+		{
+			name: "certificate and key must match",
+			mutate: func(t *testing.T, _ string, cfg *Config) {
+				certPath, _ := writeTLSKeyPair(t, t.TempDir())
+				_, otherKey := writeTLSKeyPair(t, t.TempDir())
+				cfg.Webhook.TLSCertFile = certPath
+				cfg.Webhook.TLSKeyFile = otherKey
+			},
+			want: "TLS",
+		},
+		{
+			name: "certificate must be current",
+			mutate: func(t *testing.T, dir string, cfg *Config) {
+				certPath, keyPath := writeTLSKeyPairAt(t, dir,
+					time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour))
+				cfg.Webhook.TLSCertFile = certPath
+				cfg.Webhook.TLSKeyFile = keyPath
+			},
+			want: "expired",
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validForgeConfig(t)
+			cfg.Webhook.Bind = "0.0.0.0:8090"
+			cfg.Webhook.TLS = true
+			tc.mutate(t, t.TempDir(), &cfg)
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("%s was accepted", tc.name)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.want)) {
+				t.Fatalf("error %q does not mention %q", err, tc.want)
+			}
+		})
 	}
 }
 

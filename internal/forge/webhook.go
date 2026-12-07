@@ -33,11 +33,16 @@ const (
 )
 
 // SignWebhook returns the signature header value for a canonical
-// "<timestamp>.<raw body>" string. The timestamp is covered by the MAC, so a
-// refreshed timestamp on an old body does not verify.
-func SignWebhook(secret []byte, timestamp string, body []byte) string {
+// "<timestamp>.<delivery id>.<raw body>" string.
+//
+// Both the timestamp and the delivery id are covered by the MAC: a refreshed
+// timestamp on an old body does not verify, and neither does a rewritten
+// delivery-id header on a genuine body.
+func SignWebhook(secret []byte, timestamp, deliveryID string, body []byte) string {
 	mac := hmac.New(sha256.New, secret)
 	mac.Write([]byte(timestamp))
+	mac.Write([]byte("."))
+	mac.Write([]byte(deliveryID))
 	mac.Write([]byte("."))
 	mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
@@ -45,13 +50,13 @@ func SignWebhook(secret []byte, timestamp string, body []byte) string {
 
 // VerifyWebhook reports whether signature is a valid MAC for the canonical
 // string. The comparison is constant time and an empty secret never verifies.
-func VerifyWebhook(secret []byte, timestamp string, body []byte, signature string) bool {
+func VerifyWebhook(secret []byte, timestamp, deliveryID string, body []byte, signature string) bool {
 	if len(secret) == 0 {
 		return false
 	}
 	provided := strings.TrimSpace(signature)
 	provided = strings.TrimPrefix(strings.ToLower(provided), "sha256=")
-	expected := strings.TrimPrefix(SignWebhook(secret, timestamp, body), "sha256=")
+	expected := strings.TrimPrefix(SignWebhook(secret, timestamp, deliveryID, body), "sha256=")
 	return hmac.Equal([]byte(expected), []byte(provided))
 }
 
@@ -144,11 +149,21 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	now := h.now().UTC()
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
+		// A method rejection is still a request: consume the rate budget first
+		// so an unauthenticated flood cannot write one audit line per request.
+		if !h.limiter.allow(now) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "request rate bound exceeded"})
+			return
+		}
 		h.reject(w, Entry{At: now, Action: ActionWebhook, Channel: "webhook", Outcome: OutcomeFailed, Error: "method not allowed"}, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	if !h.limiter.allow(now) {
-		h.reject(w, Entry{At: now, Action: ActionWebhook, Source: h.source.Name(), Channel: "webhook", Outcome: OutcomeFailed, Error: "request rate bound exceeded"}, http.StatusTooManyRequests, "request rate bound exceeded")
+		// Rate-limit refusals are deliberately not audited: the rate bound is
+		// the only thing that caps an unauthenticated rejection flood, and an
+		// audit write per refused request would turn that bound into a disk
+		// write bound instead.
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "request rate bound exceeded"})
 		return
 	}
 
@@ -184,9 +199,10 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.reject(w, entry.withError("timestamp is outside the replay window"), http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	// The canonical string includes the timestamp, so this one check rejects a
-	// body replayed with a refreshed timestamp.
-	if !VerifyWebhook(h.secret, timestamp, body, signature) {
+	// The canonical string includes the timestamp and the delivery id, so this
+	// one check rejects a body replayed with a refreshed timestamp and a body
+	// presented under a different delivery id.
+	if !VerifyWebhook(h.secret, timestamp, deliveryID, body, signature) {
 		h.reject(w, entry.withError("HMAC signature verification failed"), http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -245,10 +261,15 @@ func (e Entry) withError(message string) Entry {
 // requester's; an operator misconfiguration is the listener's.
 func webhookErrorStatus(err error) int {
 	var selector *SelectorError
+	var validation *ValidationError
 	switch {
 	case errors.As(err, &selector):
 		return http.StatusBadRequest
+	case errors.As(err, &validation):
+		return http.StatusBadRequest
 	case errors.Is(err, ErrActorNotWritable):
+		return http.StatusForbidden
+	case errors.Is(err, ErrActorUnverified):
 		return http.StatusForbidden
 	case errors.Is(err, ErrDuplicateDelivery), errors.Is(err, ErrDeliveryReplay):
 		return http.StatusConflict
@@ -265,11 +286,18 @@ func webhookErrorStatus(err error) int {
 // provider. A selector error names only field names.
 func webhookErrorMessage(err error) string {
 	var selector *SelectorError
+	var validation *ValidationError
 	switch {
 	case errors.As(err, &selector):
 		return selector.Error()
+	case errors.As(err, &validation):
+		// The typed validation text names the field and rule only; it never
+		// echoes a payload value.
+		return validation.Error()
 	case errors.Is(err, ErrActorNotWritable):
 		return "requester has no write permission on the mapped repository"
+	case errors.Is(err, ErrActorUnverified):
+		return "requester is not a provider-verified account"
 	case errors.Is(err, ErrDuplicateDelivery), errors.Is(err, ErrDeliveryReplay):
 		return "delivery was already accepted"
 	case errors.Is(err, ErrSponsorRequired):

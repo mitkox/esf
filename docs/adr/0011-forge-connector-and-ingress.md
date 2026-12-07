@@ -42,7 +42,7 @@ title, body and work type. Execution resources come exclusively from
 
 | Payload field | Behavior |
 | --- | --- |
-| `repository`, `revision`, `harness`, `executable` | Ignored and recorded in the change audit; the operator mapping wins |
+| `repository`, `revision`, `harness`, `executable` | Ignored and recorded in the change audit detail and the forge ingress audit; the operator mapping wins |
 | `base_branch`, `environment`, `scope`, `risk_tier`, `gate_profile`, `verification_profile`, `deploy_target`, `host_path` | The whole delivery is refused with a `SelectorError` naming the fields |
 
 The distinction is deliberate. A payload commonly *mentions* a repository or a
@@ -57,18 +57,34 @@ fails closed when no sponsor is configured.
 ### 3. The signed ingress is narrow and transport-first
 
 The webhook verifies `HMAC-SHA256` over the canonical string
-`<timestamp>.<raw body>` (the timestamp is Unix seconds) with a constant-time
-comparison, a bounded replay
-window (past and future), a body cap enforced before decode, and a per-listener
-request-rate bound. The timestamp is covered by the MAC, so replaying an old
-body with a refreshed timestamp does not verify.
+`<timestamp>.<delivery id>.<raw body>` (the timestamp is Unix seconds and the
+delivery id is the `X-ESF-Delivery-ID` header value) with a constant-time
+comparison, a bounded replay window (past and future), a body cap enforced
+before decode, and a per-listener request-rate bound. The timestamp and the
+delivery id are covered by the MAC, so replaying an old body with a refreshed
+timestamp or presenting a genuine body under a rewritten delivery id does not
+verify.
 
 A non-loopback bind without TLS is refused by the shared
 `internal/httpsecurity` rule. The HMAC key is read through
 `internal/secretfile`; the listener reports its bind and signature state
-without printing the key. Every accepted, refused or duplicated delivery is
-recorded in a forge-scoped audit trail, because a refused request has no change
-to attach an audit entry to.
+without printing the key. The listener's certificate and key are loaded through
+`internal/httpsecurity.LoadTLSConfig` (the same loader that serves the shared TLS
+listeners): the private key must be an owner-only file and not a symlink, the
+pair must parse together, and the certificate must be current. Every accepted,
+duplicated or post-rate-gate refused delivery (oversize body, missing header,
+bad timestamp or signature, invalid payload, replay, actor refusal) is recorded
+in a forge-scoped audit trail, because a refused request has no change to attach
+an audit entry to. Two refusals are deliberately bounded: a rate-limit refusal
+costs no audit line, and a method refusal is written only while the
+request-rate budget allows. The trail is size-bounded: when an entry would push
+the current generation past 4 MiB, the trail rotates to
+`audit.jsonl.1` (replacing the previous generation), so an unauthenticated
+rejection flood cannot exhaust the disk and the most recent evidence is
+retained. An accepted submission whose ingress audit write fails is reported as
+retryable rather than silently dropping the evidence; a CLI or schedule retry
+then converges as a duplicate, and a webhook retry is answered with the
+documented replay status.
 
 Deduplication has two independent indexes:
 
@@ -76,18 +92,31 @@ Deduplication has two independent indexes:
 - a work-item revision index, so two distinct deliveries of the same revision
   converge on one change instead of starting two lifecycles.
 
+A delivery index entry with no matching work-item revision index is a crash
+between the delivery claim and the durable change. Every channel releases that
+stale claim and retries the submission; a replay refusal (409 for the webhook)
+is produced only when the intake record exists.
+
 A reconciliation sweep lists work items modified since a durable cursor minus a
-lookback and runs them through the same path. The cursor advances only when
-every item in the window succeeded, so a failed item is retried rather than
-skipped; successful items converge through the revision index.
+lookback and runs them through the same path. Permanent refusals (an invalid
+payload, a selector attempt, a read-only or unverified actor, a missing sponsor)
+are classified and recorded in the sweep result and audit entry but do not hold
+the cursor, so one permanently refused work item cannot stall reconciliation
+forever. A transient failure (a store, dedupe or Temporal error) keeps the
+window open so the next sweep retries it. Successful items converge through the
+revision index.
 
 ### 4. Actor permission is resolved by the provider
 
 The requester is resolved through the source adapter, and the provider's write
-permission on the mapped repository decides whether intake proceeds. A
-read-only collaborator, an unverified account or an unresolved requester starts
-no change and leaves a failed audit entry. The payload's account-type claim is
-evidence for that resolution, never authority.
+permission on the mapped repository decides whether intake proceeds. A provider
+channel additionally requires a provider-verified actor: a read-only
+collaborator, an unverified account or an unresolved requester starts no change
+and leaves a failed audit entry. The operator channel (CLI and schedule) is the
+explicit exception — the operator already holds the host configuration and
+credential files, so the provider cannot verify them and the channel never
+claims a provider-verified human. The payload's account-type claim is evidence
+for that resolution, never authority.
 
 ### 5. Credentials are separated by authority
 
@@ -109,7 +138,12 @@ contract is unchanged.
 
 A workflow-start failure is recorded on the change as a `FAILED` lifecycle
 transition with the redacted reason and a failed audit entry. Intake never
-reports a workflow it did not start.
+reports a workflow it did not start. The deterministic lifecycle workflow id
+makes a duplicate delivery idempotent while the prior execution is running, but
+the Temporal client also returns the existing handle for an already-closed
+execution; intake observes the execution status, and a closed prior run while
+the change is `READY` is recorded as `FAILED` and reported as a failure instead
+of a successful start.
 
 ## Consequences
 
@@ -127,12 +161,17 @@ reports a workflow it did not start.
 ## Verification
 
 `go test ./internal/forge/... ./internal/factory/... ./cmd/factory/...` covers
-the negative ingress tests (bad signature, stale timestamp, refreshed timestamp
-on an old body, replayed delivery, oversize body before decode, rate bound
-before decode), payload authority refusal and execution-selector ignoring,
-read-only actor refusal, duplicate convergence, scheduled sponsor recording and
-fail-closed behavior, sweep recovery, non-loopback plaintext refusal, lifecycle
-gating, start-failure recording and credential separation.
+the negative ingress tests (bad signature, stale and future-dated timestamps,
+refreshed timestamp on an old body, rewritten delivery id, replayed delivery,
+stale-claim crash-window retry, oversize body before decode including a chunked
+unknown-length body, rate bound before decode, method and rate refusal audit
+bounding and rotation), payload authority refusal and execution-selector
+ignoring with durable evidence, invalid-payload 400 mapping versus retryable
+503, read-only and unverified actor refusal, duplicate convergence, scheduled
+sponsor recording and fail-closed behavior, sweep recovery with transient
+retry and permanent-refusal cursor advance, non-loopback plaintext refusal,
+TLS material validation through the shared loader, lifecycle and forge gating,
+start-failure and closed-prior-run recording, and credential separation.
 
 `factory intake status` reports the bind, TLS mode, source adapter registration,
 signature-secret validity, clone-credential validity, mapping and lifecycle

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -163,7 +165,7 @@ func (f *fixture) post(h *WebhookHandler, body []byte, deliveryID string) *httpt
 	ts := f.now.Unix()
 	req := httptest.NewRequest(http.MethodPost, "/forge/webhook", bytes.NewReader(body))
 	req.Header.Set(WebhookTimestampHeader, itoa(ts))
-	req.Header.Set(WebhookSignatureHeader, SignWebhook(f.secret, itoa(ts), body))
+	req.Header.Set(WebhookSignatureHeader, SignWebhook(f.secret, itoa(ts), deliveryID, body))
 	req.Header.Set(WebhookDeliveryHeader, deliveryID)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -226,7 +228,7 @@ func TestWebhookRejectsStaleTimestampAndAudits(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/forge/webhook", bytes.NewReader(body))
 	req.Header.Set(WebhookTimestampHeader, ts)
-	req.Header.Set(WebhookSignatureHeader, SignWebhook(f.secret, ts, body))
+	req.Header.Set(WebhookSignatureHeader, SignWebhook(f.secret, ts, "delivery-1", body))
 	req.Header.Set(WebhookDeliveryHeader, "delivery-1")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -254,7 +256,7 @@ func TestWebhookRejectsRefreshedTimestampOnOldBody(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/forge/webhook", bytes.NewReader(body))
 	req.Header.Set(WebhookTimestampHeader, itoa(f.now.Unix())) // refreshed
-	req.Header.Set(WebhookSignatureHeader, SignWebhook(f.secret, oldTS, body))
+	req.Header.Set(WebhookSignatureHeader, SignWebhook(f.secret, oldTS, "delivery-1", body))
 	req.Header.Set(WebhookDeliveryHeader, "delivery-1")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -334,9 +336,48 @@ func TestWebhookRateBoundRejectsBeforeDecode(t *testing.T) {
 	if len(f.intake.calls) != 1 {
 		t.Fatalf("intake calls = %d, want 1", len(f.intake.calls))
 	}
-	entry := lastAudit(t, f.auditEntries(t))
-	if entry.Outcome != OutcomeFailed || !strings.Contains(strings.ToLower(entry.Error), "rate") {
-		t.Fatalf("audit entry = %+v, want a failed rate-limit record", entry)
+	// A rate-limit refusal is deliberately not persisted: the rate bound, not
+	// the disk, must cap an unauthenticated rejection flood.
+	entries := f.auditEntries(t)
+	if len(entries) != 1 {
+		t.Fatalf("audit entries = %d, want only the accepted delivery", len(entries))
+	}
+	if entries[0].Outcome != OutcomeSuccess {
+		t.Fatalf("audit entry = %+v, want the accepted delivery", entries[0])
+	}
+}
+
+// TestWebhookMethodRejectionIsRateGatedAndAudited covers the method path: a
+// method refusal consumes the rate budget and is audited only while budget
+// remains, so a GET/DELETE flood cannot write unbounded audit lines.
+func TestWebhookMethodRejectionIsRateGatedAndAudited(t *testing.T) {
+	f := newFixture(t)
+	h := f.handler(1<<20, 2)
+
+	get := httptest.NewRequest(http.MethodGet, "/forge/webhook", nil)
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, get)
+	if getRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("method rejection status = %d, want %d", getRec.Code, http.StatusMethodNotAllowed)
+	}
+	if entry := lastAudit(t, f.auditEntries(t)); !strings.Contains(entry.Error, "method") {
+		t.Fatalf("audit entry = %+v, want a failed method record", entry)
+	}
+
+	// Exhaust the remaining budget, then the same method rejection is refused
+	// by the rate bound and writes nothing.
+	if rec := f.post(h, encodePayload(t, validPayload()), "delivery-1"); rec.Code != http.StatusAccepted {
+		t.Fatalf("delivery status = %d: %s", rec.Code, rec.Body.String())
+	}
+	before := len(f.auditEntries(t))
+	flood := httptest.NewRequest(http.MethodDelete, "/forge/webhook", nil)
+	floodRec := httptest.NewRecorder()
+	h.ServeHTTP(floodRec, flood)
+	if floodRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-budget method status = %d, want %d", floodRec.Code, http.StatusTooManyRequests)
+	}
+	if after := len(f.auditEntries(t)); after != before {
+		t.Fatalf("rate-limited method rejection wrote %d audit entries", after-before)
 	}
 }
 
@@ -365,6 +406,12 @@ func TestWebhookIgnoresPayloadExecutionSelectors(t *testing.T) {
 	for _, field := range []string{"repository", "revision", "harness", "executable"} {
 		if !containsString(got.IgnoredSelectors, field) {
 			t.Fatalf("ignored selectors = %v, want %q recorded", got.IgnoredSelectors, field)
+		}
+	}
+	entry := lastAudit(t, f.auditEntries(t))
+	for _, field := range []string{"repository", "revision", "harness", "executable"} {
+		if !containsString(entry.IgnoredSelectors, field) {
+			t.Fatalf("ingress audit ignored selectors = %v, want %q recorded", entry.IgnoredSelectors, field)
 		}
 	}
 }
@@ -486,6 +533,193 @@ func TestNewWebhookHandlerRefusesMissingSecret(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("webhook handler was built without a secret")
+	}
+}
+
+// TestWebhookRejectsFutureTimestampAndAudits covers the future half of the
+// bounded replay window: a timestamp beyond the window in the future is
+// refused exactly like a stale one.
+func TestWebhookRejectsFutureTimestampAndAudits(t *testing.T) {
+	f := newFixture(t)
+	h := f.handler(1<<20, 60)
+	body := encodePayload(t, validPayload())
+	future := f.now.Add(10 * time.Minute)
+	ts := itoa(future.Unix())
+
+	req := httptest.NewRequest(http.MethodPost, "/forge/webhook", bytes.NewReader(body))
+	req.Header.Set(WebhookTimestampHeader, ts)
+	req.Header.Set(WebhookSignatureHeader, SignWebhook(f.secret, ts, "delivery-1", body))
+	req.Header.Set(WebhookDeliveryHeader, "delivery-1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+	if len(f.intake.calls) != 0 {
+		t.Fatalf("intake was called %d times for a future timestamp", len(f.intake.calls))
+	}
+	entry := lastAudit(t, f.auditEntries(t))
+	if entry.Outcome != OutcomeFailed || !strings.Contains(strings.ToLower(entry.Error), "replay window") {
+		t.Fatalf("audit entry = %+v, want a future-timestamp record", entry)
+	}
+}
+
+// TestWebhookRejectsDeliveryIDNotBoundBySignature proves the delivery-id header
+// is covered by the MAC: a genuine body presented under a different delivery id
+// does not verify.
+func TestWebhookRejectsDeliveryIDNotBoundBySignature(t *testing.T) {
+	f := newFixture(t)
+	h := f.handler(1<<20, 60)
+	body := encodePayload(t, validPayload())
+	ts := itoa(f.now.Unix())
+
+	req := httptest.NewRequest(http.MethodPost, "/forge/webhook", bytes.NewReader(body))
+	req.Header.Set(WebhookTimestampHeader, ts)
+	req.Header.Set(WebhookSignatureHeader, SignWebhook(f.secret, ts, "delivery-1", body))
+	req.Header.Set(WebhookDeliveryHeader, "delivery-2")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d for a rewritten delivery id", rec.Code, http.StatusUnauthorized)
+	}
+	if len(f.intake.calls) != 0 {
+		t.Fatalf("intake was called %d times for a rewritten delivery id", len(f.intake.calls))
+	}
+}
+
+// opaqueReader hides the concrete body type so httptest reports
+// ContentLength = -1, as a chunked provider request does.
+type opaqueReader struct{ io.Reader }
+
+// TestWebhookRejectsChunkedOversizeBodyThroughReadBounded covers the
+// unknown-length path: the body cap must be enforced by readBounded even when
+// ContentLength cannot be trusted.
+func TestWebhookRejectsChunkedOversizeBodyThroughReadBounded(t *testing.T) {
+	f := newFixture(t)
+	h := f.handler(256, 60)
+	body := bytes.Repeat([]byte("x"), 4096)
+	req := httptest.NewRequest(http.MethodPost, "/forge/webhook", opaqueReader{bytes.NewReader(body)})
+	if req.ContentLength != -1 {
+		t.Fatalf("test request content length = %d, want a chunked -1 body", req.ContentLength)
+	}
+	req.Header.Set(WebhookTimestampHeader, itoa(f.now.Unix()))
+	req.Header.Set(WebhookSignatureHeader, "sha256=deadbeef")
+	req.Header.Set(WebhookDeliveryHeader, "delivery-1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusRequestEntityTooLarge)
+	}
+	if len(f.intake.calls) != 0 {
+		t.Fatalf("intake was called %d times for an oversize chunked body", len(f.intake.calls))
+	}
+	if entry := lastAudit(t, f.auditEntries(t)); !strings.Contains(strings.ToLower(entry.Error), "body") {
+		t.Fatalf("audit entry = %+v, want a failed body-limit record", entry)
+	}
+}
+
+// TestWebhookInvalidPayloadReturns400 maps signed-but-invalid payloads to the
+// provider's error class (400) rather than the retryable 503, with bounded
+// non-secret text.
+func TestWebhookInvalidPayloadReturns400(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"missing title", func(payload map[string]any) { delete(payload, "title") }},
+		{"oversize title", func(payload map[string]any) {
+			payload["title"] = strings.Repeat("t", maxTitleBytes+1)
+		}},
+		{"oversize body text", func(payload map[string]any) {
+			payload["body"] = strings.Repeat("b", maxBodyTextBytes+1)
+		}},
+		{"invalid work item id", func(payload map[string]any) { payload["work_item_id"] = "a/b" }},
+		{"missing requester", func(payload map[string]any) { delete(payload, "requester") }},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			h := f.handler(1<<20, 60)
+			payload := validPayload()
+			tc.mutate(payload)
+			rec := f.post(h, encodePayload(t, payload), "delivery-1")
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusBadRequest, rec.Body.String())
+			}
+			if len(f.intake.calls) != 0 {
+				t.Fatalf("intake was called %d times for an invalid payload", len(f.intake.calls))
+			}
+			if rec.Body.Len() > 512 {
+				t.Fatalf("error text is not bounded: %d bytes", rec.Body.Len())
+			}
+			entry := lastAudit(t, f.auditEntries(t))
+			if entry.Outcome != OutcomeFailed || strings.TrimSpace(entry.Error) == "" {
+				t.Fatalf("audit entry = %+v, want a failed validation record", entry)
+			}
+		})
+	}
+}
+
+// TestWebhookRetryableIntakeFailureReturns503 keeps store and Temporal failures
+// on the retryable path and releases the delivery claim for the retry.
+func TestWebhookRetryableIntakeFailureReturns503(t *testing.T) {
+	f := newFixture(t)
+	f.intake.fail = errors.New("temporal unavailable")
+	h := f.handler(1<<20, 60)
+	body := encodePayload(t, validPayload())
+	if rec := f.post(h, body, "delivery-1"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusServiceUnavailable, rec.Body.String())
+	}
+	f.intake.fail = nil
+	if rec := f.post(h, body, "delivery-1"); rec.Code != http.StatusAccepted {
+		t.Fatalf("retry after a transient failure = %d, want %d: %s", rec.Code, http.StatusAccepted, rec.Body.String())
+	}
+}
+
+// TestWebhookUnverifiedProviderActorStartsNoChange covers the ADR claim: a
+// provider channel requires a provider-verified actor even when the provider
+// reports write permission.
+func TestWebhookUnverifiedProviderActorStartsNoChange(t *testing.T) {
+	f := newFixture(t)
+	f.source.authority = ActorAuthority{
+		Actor:    identity.Actor{ID: "mallory", Source: identity.SourceForge},
+		CanWrite: true,
+	}
+	h := f.handler(1<<20, 60)
+	rec := f.post(h, encodePayload(t, validPayload()), "delivery-1")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
+	}
+	if len(f.intake.calls) != 0 {
+		t.Fatalf("intake was called %d times for an unverified actor", len(f.intake.calls))
+	}
+	entry := lastAudit(t, f.auditEntries(t))
+	if entry.Outcome != OutcomeFailed || !strings.Contains(strings.ToLower(entry.Error), "verified") {
+		t.Fatalf("audit entry = %+v, want an unverified-actor record", entry)
+	}
+}
+
+// TestWebhookRetriesAStaleDeliveryClaim is the crash-window retry: a delivery
+// claimed before the durable intake, then a crash, must not turn every provider
+// retry into a 409 replay.
+func TestWebhookRetriesAStaleDeliveryClaim(t *testing.T) {
+	f := newFixture(t)
+	if err := f.dedupe.RecordDelivery(Delivery{
+		Source: "github", DeliveryID: "delivery-1", ChangeID: "forge-crashed", At: f.now,
+	}); err != nil {
+		t.Fatalf("RecordDelivery: %v", err)
+	}
+	h := f.handler(1<<20, 60)
+	rec := f.post(h, encodePayload(t, validPayload()), "delivery-1")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("stale delivery claim retry = %d, want %d: %s", rec.Code, http.StatusAccepted, rec.Body.String())
+	}
+	if len(f.intake.calls) != 1 {
+		t.Fatalf("intake calls = %d, want 1", len(f.intake.calls))
 	}
 }
 

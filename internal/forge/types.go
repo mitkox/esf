@@ -185,12 +185,42 @@ func (e *SelectorError) Error() string {
 	return "payload attempts to select operator authority: " + strings.Join(e.Fields, ", ")
 }
 
+// ErrInvalidPayload marks a well-formed request whose work-item payload
+// violates the intake contract. It is the provider's error: the delivery is
+// refused with HTTP 400 and retrying it unchanged cannot succeed. Store,
+// dedupe and Temporal failures are not payload errors and stay retryable.
+var ErrInvalidPayload = errors.New("forge: invalid work item payload")
+
+// ValidationError reports one untrusted payload field that fails the intake
+// contract. Detail names the field and the rule but never echoes a payload
+// value, so the message is bounded and safe to return to the provider.
+type ValidationError struct {
+	Detail string
+}
+
+func (e *ValidationError) Error() string {
+	return ErrInvalidPayload.Error() + ": " + strings.TrimSpace(e.Detail)
+}
+
+// Unwrap lets errors.Is(err, ErrInvalidPayload) match a validation refusal.
+func (e *ValidationError) Unwrap() error { return ErrInvalidPayload }
+
+// invalidPayload builds one typed payload refusal.
+func invalidPayload(detail string) error {
+	return &ValidationError{Detail: detail}
+}
+
 // ErrDuplicateDelivery reports a provider delivery that already completed.
 var ErrDuplicateDelivery = errors.New("forge: webhook delivery was already accepted")
 
 // ErrActorNotWritable reports a requester whose provider permission does not
 // include write access to the mapped repository.
 var ErrActorNotWritable = errors.New("forge: requester has no write permission on the mapped repository")
+
+// ErrActorUnverified reports a requester the provider did not verify. A
+// provider channel may not start a change for an unverified account; the
+// operator channel is the explicit exception.
+var ErrActorUnverified = errors.New("forge: requester is not a provider-verified account")
 
 // ErrSponsorRequired reports an intake path with no resolvable human sponsor.
 var ErrSponsorRequired = errors.New("forge: no human sponsor is configured for intake")
@@ -279,22 +309,22 @@ func Normalize(raw RawWorkItem, sourceName string, mapping Mapping) (ChangeReque
 	}
 	workItemRevision, err := ValidateSelectorValue("work_item_revision", raw.WorkItemRevision)
 	if err != nil {
-		return ChangeRequest{}, err
+		return ChangeRequest{}, invalidPayload(err.Error())
 	}
 	requester, err := ValidateSelectorValue("requester", raw.Requester)
 	if err != nil {
-		return ChangeRequest{}, err
+		return ChangeRequest{}, invalidPayload(err.Error())
 	}
 	title := strings.TrimSpace(raw.Title)
 	if title == "" {
-		return ChangeRequest{}, errors.New("forge: work item title is required")
+		return ChangeRequest{}, invalidPayload("work item title is required")
 	}
 	if len(title) > maxTitleBytes {
-		return ChangeRequest{}, fmt.Errorf("forge: work item title exceeds %d bytes", maxTitleBytes)
+		return ChangeRequest{}, invalidPayload(fmt.Sprintf("work item title exceeds %d bytes", maxTitleBytes))
 	}
 	body := strings.TrimSpace(raw.Body)
 	if len(body) > maxBodyTextBytes {
-		return ChangeRequest{}, fmt.Errorf("forge: work item body exceeds %d bytes", maxBodyTextBytes)
+		return ChangeRequest{}, invalidPayload(fmt.Sprintf("work item body exceeds %d bytes", maxBodyTextBytes))
 	}
 
 	var rejected []string
@@ -314,6 +344,7 @@ func Normalize(raw RawWorkItem, sourceName string, mapping Mapping) (ChangeReque
 	}
 
 	workType := strings.TrimSpace(mapping.WorkType)
+	workTypeFromMapping := workType != ""
 	if workType == "" {
 		workType = strings.TrimSpace(raw.WorkType)
 	}
@@ -321,7 +352,11 @@ func Normalize(raw RawWorkItem, sourceName string, mapping Mapping) (ChangeReque
 		workType = "unspecified"
 	}
 	if _, err := ValidateSelectorValue("work_type", workType); err != nil {
-		return ChangeRequest{}, err
+		if workTypeFromMapping {
+			// An invalid operator mapping is not the provider's mistake.
+			return ChangeRequest{}, err
+		}
+		return ChangeRequest{}, invalidPayload(err.Error())
 	}
 
 	task := title
@@ -363,17 +398,17 @@ const (
 func normalizeWorkItemID(value string) (string, error) {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
-		return "", errors.New("forge: work_item_id is required")
+		return "", invalidPayload("work_item_id is required")
 	}
 	if strings.ContainsAny(trimmed, "\x00\n\r\t") {
-		return "", errors.New("forge: work_item_id contains control characters")
+		return "", invalidPayload("work_item_id contains control characters")
 	}
 	if len(trimmed) > maxWorkItemIDBytes {
-		return "", errors.New("forge: work_item_id is unreasonably long")
+		return "", invalidPayload("work_item_id is unreasonably long")
 	}
 	// The id is evidence and input to a digest, never a path segment.
 	if strings.ContainsAny(trimmed, `/\`) {
-		return "", errors.New("forge: work_item_id must not contain path separators")
+		return "", invalidPayload("work_item_id must not contain path separators")
 	}
 	return trimmed, nil
 }

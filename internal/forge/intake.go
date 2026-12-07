@@ -69,6 +69,23 @@ func (s *Service) validate() error {
 	return nil
 }
 
+// Intake channels. The webhook and the reconciliation sweep are provider
+// channels; the CLI and the schedule are the operator channel.
+const (
+	channelWebhook  = "webhook"
+	channelCLI      = "cli"
+	channelSchedule = "schedule"
+	channelSweep    = "sweep"
+)
+
+// requiresProviderVerifiedActor reports whether a channel may only start a
+// change for an account the provider verified. The operator channel (CLI and
+// schedule) is the explicit exception: the operator already holds the host
+// configuration and credential files, so the provider cannot verify them.
+func requiresProviderVerifiedActor(channel string) bool {
+	return channel != channelCLI && channel != channelSchedule
+}
+
 // SubmitWebhook accepts one provider delivery. A delivery id that was already
 // accepted is a replay and is refused; a second distinct delivery of the same
 // work-item revision converges on the existing change.
@@ -76,19 +93,19 @@ func (s *Service) SubmitWebhook(ctx context.Context, raw RawWorkItem) (Outcome, 
 	if strings.TrimSpace(raw.DeliveryID) == "" {
 		return Outcome{}, errors.New("forge: webhook delivery_id is required")
 	}
-	return s.submit(ctx, raw, "webhook", ActionWebhook, true)
+	return s.submit(ctx, raw, channelWebhook, ActionWebhook, true)
 }
 
 // SubmitCLI accepts one operator CLI submission. The derived delivery id makes
 // a repeated invocation an idempotent retry rather than a replay.
 func (s *Service) SubmitCLI(ctx context.Context, raw RawWorkItem) (Outcome, error) {
-	return s.submit(ctx, raw, "cli", ActionSubmit, false)
+	return s.submit(ctx, raw, channelCLI, ActionSubmit, false)
 }
 
 // SubmitScheduled accepts one scheduled or automation submission. It uses the
 // same path as the CLI and requires the operator-configured owner as sponsor.
 func (s *Service) SubmitScheduled(ctx context.Context, raw RawWorkItem) (Outcome, error) {
-	return s.submit(ctx, raw, "schedule", ActionSchedule, false)
+	return s.submit(ctx, raw, channelSchedule, ActionSchedule, false)
 }
 
 func (s *Service) submit(ctx context.Context, raw RawWorkItem, channel, action string, replayIsError bool) (Outcome, error) {
@@ -107,13 +124,13 @@ func (s *Service) submit(ctx context.Context, raw RawWorkItem, channel, action s
 		return Outcome{}, err
 	}
 	now := s.now()
-	if channel != "webhook" && strings.TrimSpace(raw.DeliveryID) == "" {
+	if channel != channelWebhook && strings.TrimSpace(raw.DeliveryID) == "" {
 		if strings.TrimSpace(raw.WorkItemID) == "" || strings.TrimSpace(raw.WorkItemRevision) == "" {
 			return Outcome{}, errors.New("forge: work_item_id and work_item_revision are required")
 		}
 		raw.DeliveryID = DeliveryIDFor(s.Source.Name(), strings.TrimSpace(raw.WorkItemID), strings.TrimSpace(raw.WorkItemRevision))
 	}
-	if channel == "schedule" && strings.TrimSpace(raw.Requester) == "" {
+	if channel == channelSchedule && strings.TrimSpace(raw.Requester) == "" {
 		raw.Requester = "schedule"
 	}
 
@@ -135,6 +152,7 @@ func (s *Service) submit(ctx context.Context, raw RawWorkItem, channel, action s
 	entry.WorkItemID = strings.TrimSpace(raw.WorkItemID)
 	entry.Revision = strings.TrimSpace(raw.WorkItemRevision)
 	entry.ChangeID = request.ChangeID
+	entry.IgnoredSelectors = append([]string(nil), request.IgnoredSelectors...)
 
 	authority, err := s.Source.ResolveActor(ctx, request.Requester)
 	if err != nil {
@@ -144,6 +162,9 @@ func (s *Service) submit(ctx context.Context, raw RawWorkItem, channel, action s
 	entry.ActorID = authority.Actor.ID
 	entry.ActorSource = string(authority.Actor.Source)
 	entry.Verified = authority.Actor.Verified
+	if requiresProviderVerifiedActor(channel) && !authority.Actor.Verified {
+		return fail(fmt.Errorf("%w for requester %q", ErrActorUnverified, request.Requester))
+	}
 	if !authority.CanWrite {
 		detail := strings.TrimSpace(authority.Detail)
 		if detail == "" {
@@ -160,18 +181,23 @@ func (s *Service) submit(ctx context.Context, raw RawWorkItem, channel, action s
 		return fail(err)
 	}
 	if seen {
-		// A webhook delivery id is single-use, so replaying it is refused.
-		if replayIsError {
-			return fail(fmt.Errorf("replayed delivery: %w", ErrDuplicateDelivery))
-		}
-		// A CLI or schedule retry with a derived delivery id is idempotent. A
-		// claim with no intake record is a crash between the delivery claim and
-		// the durable change, so release it and retry rather than refusing.
-		if record, ok, err := s.Dedupe.LookupIntake(request.Source, entry.WorkItemID, entry.Revision); err != nil {
+		record, ok, err := s.Dedupe.LookupIntake(request.Source, entry.WorkItemID, entry.Revision)
+		if err != nil {
 			return fail(err)
-		} else if ok {
+		}
+		if ok {
+			// The delivery record exists only after the durable intake record
+			// exists, so a webhook replay is refused and a CLI or schedule
+			// retry converges on the existing change.
+			if replayIsError {
+				return fail(fmt.Errorf("replayed delivery: %w", ErrDuplicateDelivery))
+			}
 			return s.duplicate(entry, record, "repeated delivery id converged on the existing change")
 		}
+		// A delivery claim with no intake record is a crash between the claim
+		// and the durable change. Release the stale claim and retry the
+		// submission; refusing it would make every provider retry a permanent
+		// replay even though no change exists.
 		if err := s.Dedupe.ForgetDelivery(request.Source, request.DeliveryID); err != nil {
 			return fail(err)
 		}
@@ -218,11 +244,17 @@ func (s *Service) submit(ctx context.Context, raw RawWorkItem, channel, action s
 	entry.ChangeID = changeID
 	entry.Outcome = OutcomeSuccess
 	entry.Detail = "change submitted"
-	_ = audit(s.Auditor, entry)
-	return Outcome{
+	outcome := Outcome{
 		ChangeID: changeID, Source: request.Source, WorkItemID: entry.WorkItemID,
 		Revision: entry.Revision, DeliveryID: request.DeliveryID,
-	}, nil
+	}
+	if err := audit(s.Auditor, entry); err != nil {
+		// The change and intake record are durable, so a provider retry
+		// converges; report the lost ingress evidence so the delivery is
+		// retried instead of silently dropping it.
+		return outcome, fmt.Errorf("forge: accepted delivery but the ingress audit write failed: %w", err)
+	}
+	return outcome, nil
 }
 
 // duplicate records and reports a converged duplicate.
@@ -230,11 +262,14 @@ func (s *Service) duplicate(entry Entry, record IntakeRecord, detail string) (Ou
 	entry.ChangeID = record.ChangeID
 	entry.Outcome = OutcomeSuccess
 	entry.Detail = "duplicate: " + detail
-	_ = audit(s.Auditor, entry)
-	return Outcome{
+	outcome := Outcome{
 		ChangeID: record.ChangeID, Source: record.Source, WorkItemID: record.WorkItemID,
 		Revision: record.WorkItemRevision, DeliveryID: record.DeliveryID, Duplicate: true,
-	}, nil
+	}
+	if err := audit(s.Auditor, entry); err != nil {
+		return outcome, fmt.Errorf("forge: duplicate delivery but the ingress audit write failed: %w", err)
+	}
+	return outcome, nil
 }
 
 // DefaultSweepLookback is how far before the stored cursor (or before now, on
@@ -245,9 +280,13 @@ const DefaultSweepLookback = 24 * time.Hour
 //
 // It lists work items modified since the durable cursor minus a lookback, runs
 // each through the same normalization, permission and deduplication path, and
-// advances the cursor only after every item succeeded. A failed item keeps the
-// window open, so the next sweep retries it; successful items converge through
-// the dedupe index.
+// advances the cursor when no item failed transiently. A transient failure (a
+// store, dedupe or Temporal error) keeps the window open so the next sweep
+// retries it. A permanent refusal (invalid payload, selector attempt,
+// unverified or read-only actor, missing sponsor) is recorded in the result and
+// the audit trail and does not hold the cursor: one refused work item can never
+// stall reconciliation forever. Successful items converge through the dedupe
+// index.
 type Sweeper struct {
 	Source   Source
 	Service  *Service
@@ -259,13 +298,29 @@ type Sweeper struct {
 
 // SweepResult reports one reconciliation pass.
 type SweepResult struct {
-	Source     string        `json:"source"`
-	Since      time.Time     `json:"since"`
-	Scanned    int           `json:"scanned"`
-	Submitted  int           `json:"submitted"`
-	Duplicates int           `json:"duplicates"`
-	Failed     int           `json:"failed"`
-	Duration   time.Duration `json:"duration"`
+	Source     string    `json:"source"`
+	Since      time.Time `json:"since"`
+	Scanned    int       `json:"scanned"`
+	Submitted  int       `json:"submitted"`
+	Duplicates int       `json:"duplicates"`
+	// Refused counts permanent, non-retryable refusals.
+	Refused int `json:"refused"`
+	// Failed counts transient failures that keep the window open.
+	Failed   int           `json:"failed"`
+	Duration time.Duration `json:"duration"`
+}
+
+// IsPermanentIntakeRefusal reports whether an intake error cannot succeed by
+// retrying the same work item: the payload violates the contract or the
+// provider reports an authority the requester does not have. Store, dedupe and
+// Temporal failures are transient and are not classified as permanent.
+func IsPermanentIntakeRefusal(err error) bool {
+	var selector *SelectorError
+	var validation *ValidationError
+	return errors.As(err, &selector) || errors.As(err, &validation) ||
+		errors.Is(err, ErrInvalidPayload) ||
+		errors.Is(err, ErrActorNotWritable) || errors.Is(err, ErrActorUnverified) ||
+		errors.Is(err, ErrSponsorRequired)
 }
 
 func (s *Sweeper) now() time.Time {
@@ -308,16 +363,21 @@ func (s *Sweeper) Sweep(ctx context.Context) (SweepResult, error) {
 	}
 
 	started := now
-	var failures []string
+	var refusals, failures []string
 	for _, raw := range items {
 		result.Scanned++
 		if strings.TrimSpace(raw.DeliveryID) == "" {
 			raw.DeliveryID = DeliveryIDFor(s.Source.Name(), strings.TrimSpace(raw.WorkItemID), strings.TrimSpace(raw.WorkItemRevision))
 		}
-		outcome, err := s.Service.submit(ctx, raw, "sweep", ActionSweep, false)
+		outcome, err := s.Service.submit(ctx, raw, channelSweep, ActionSweep, false)
 		if err != nil {
-			result.Failed++
-			failures = append(failures, fmt.Sprintf("%s@%s: %v", raw.WorkItemID, raw.WorkItemRevision, err))
+			if IsPermanentIntakeRefusal(err) {
+				result.Refused++
+				refusals = append(refusals, fmt.Sprintf("%s@%s: %v", raw.WorkItemID, raw.WorkItemRevision, err))
+			} else {
+				result.Failed++
+				failures = append(failures, fmt.Sprintf("%s@%s: %v", raw.WorkItemID, raw.WorkItemRevision, err))
+			}
 			continue
 		}
 		if outcome.Duplicate {
@@ -327,18 +387,28 @@ func (s *Sweeper) Sweep(ctx context.Context) (SweepResult, error) {
 		}
 	}
 	result.Duration = s.now().Sub(started)
+	errorText := strings.Join(append(append([]string(nil), refusals...), failures...), "; ")
 	_ = audit(s.Auditor, Entry{
 		At: s.now(), Action: ActionSweep, Source: s.Source.Name(),
-		Outcome: map[bool]string{true: OutcomeFailed, false: OutcomeSuccess}[result.Failed > 0],
-		Detail:  fmt.Sprintf("scanned=%d submitted=%d duplicates=%d failed=%d", result.Scanned, result.Submitted, result.Duplicates, result.Failed),
-		Error:   strings.Join(failures, "; "),
+		Outcome: map[bool]string{true: OutcomeFailed, false: OutcomeSuccess}[result.Failed > 0 || result.Refused > 0],
+		Detail: fmt.Sprintf("scanned=%d submitted=%d duplicates=%d refused=%d failed=%d",
+			result.Scanned, result.Submitted, result.Duplicates, result.Refused, result.Failed),
+		Error: errorText,
 	})
-	if len(failures) > 0 {
-		// Keep the cursor unchanged: the failed window must be retried.
-		return result, fmt.Errorf("forge sweep: %d of %d work items failed: %s", result.Failed, result.Scanned, strings.Join(failures, "; "))
+	if result.Failed > 0 {
+		// Keep the cursor unchanged: the transiently failed window must be
+		// retried.
+		return result, fmt.Errorf("forge sweep: %d of %d work items failed transiently: %s",
+			result.Failed, result.Scanned, strings.Join(failures, "; "))
 	}
 	if err := s.Dedupe.SetSweepCursor(s.Source.Name(), now); err != nil {
 		return result, err
+	}
+	if result.Refused > 0 {
+		// The cursor advanced past permanently refused items; report them
+		// without making the next sweep retry the same refusal.
+		return result, fmt.Errorf("forge sweep: %d of %d work items were permanently refused: %s",
+			result.Refused, result.Scanned, strings.Join(refusals, "; "))
 	}
 	return result, nil
 }

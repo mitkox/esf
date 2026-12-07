@@ -3,7 +3,6 @@ package forge
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -118,20 +117,28 @@ func (w WebhookConfig) validate() error {
 		problems = append(problems, "webhook.secret_file: "+err.Error())
 	}
 	if w.TLS {
-		for _, pair := range [][2]string{{"webhook.tls_cert_file", w.TLSCertFile}, {"webhook.tls_key_file", w.TLSKeyFile}} {
+		// The certificate pair is loaded through the same shared loader used to
+		// serve TLS: the private key must be an owner-only file (no symlink),
+		// the pair must parse together, and the certificate must be current.
+		certFile := strings.TrimSpace(w.TLSCertFile)
+		keyFile := strings.TrimSpace(w.TLSKeyFile)
+		var pairProblems []string
+		for _, pair := range [][2]string{{"webhook.tls_cert_file", certFile}, {"webhook.tls_key_file", keyFile}} {
 			field, path := pair[0], pair[1]
-			if strings.TrimSpace(path) == "" {
-				problems = append(problems, field+" is required when tls = true")
+			if path == "" {
+				pairProblems = append(pairProblems, field+" is required when tls = true")
 				continue
 			}
 			if !filepath.IsAbs(path) {
-				problems = append(problems, field+" must be an absolute path")
-				continue
-			}
-			if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-				problems = append(problems, field+" must be an existing regular file")
+				pairProblems = append(pairProblems, field+" must be an absolute path")
 			}
 		}
+		if len(pairProblems) == 0 {
+			if _, err := httpsecurity.LoadTLSConfig(certFile, keyFile); err != nil {
+				pairProblems = append(pairProblems, "webhook.tls_cert_file/webhook.tls_key_file: "+err.Error())
+			}
+		}
+		problems = append(problems, pairProblems...)
 	} else if strings.TrimSpace(w.TLSCertFile) != "" || strings.TrimSpace(w.TLSKeyFile) != "" {
 		problems = append(problems, "webhook.tls_cert_file and webhook.tls_key_file require tls = true")
 	}

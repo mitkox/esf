@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/mitkox/esf/internal/factory"
 	"github.com/mitkox/esf/internal/forge"
+	"github.com/mitkox/esf/internal/httpsecurity"
 	"github.com/mitkox/esf/internal/identity"
 )
 
@@ -240,6 +243,7 @@ func (a *forgeLifecycleIntake) Submit(ctx context.Context, req forge.ChangeReque
 		Environment:         req.Environment,
 		RiskPolicy:          req.RiskPolicy,
 		Task:                req.Task,
+		IgnoredSelectors:    req.IgnoredSelectors,
 	}, now)
 	if err != nil {
 		return "", err
@@ -279,6 +283,10 @@ func runIntakeWebhook(ctx context.Context, cfg factory.Config) error {
 	defer closeHandler()
 
 	webhook := cfg.Forge.Webhook
+	tlsConfig, err := webhookTLSConfig(webhook)
+	if err != nil {
+		return err
+	}
 	server := &http.Server{
 		Addr:              webhook.Bind,
 		Handler:           handler,
@@ -292,7 +300,15 @@ func runIntakeWebhook(ctx context.Context, cfg factory.Config) error {
 	if webhook.TLS {
 		tlsState = "on"
 	}
-	fmt.Printf("Forge webhook listening on %s (TLS %s), source %q\n", webhook.Bind, tlsState, webhook.Source)
+
+	listener, err := net.Listen("tcp", webhook.Bind)
+	if err != nil {
+		return err
+	}
+	if tlsConfig != nil {
+		listener = tls.NewListener(listener, tlsConfig)
+	}
+	fmt.Printf("Forge webhook listening on %s (TLS %s), source %q\n", listener.Addr(), tlsState, webhook.Source)
 
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -303,16 +319,32 @@ func runIntakeWebhook(ctx context.Context, cfg factory.Config) error {
 		_ = server.Shutdown(shutdownCtx)
 	}()
 
-	if webhook.TLS {
-		err = server.ListenAndServeTLS(webhook.TLSCertFile, webhook.TLSKeyFile)
-	} else {
-		err = server.ListenAndServe()
-	}
+	err = server.Serve(listener)
 	if errors.Is(err, http.ErrServerClosed) {
 		<-shutdownDone
 		return nil
 	}
 	return err
+}
+
+// webhookTLSConfig loads the webhook listener's TLS material through the shared
+// private-file loader. The private key must be an owner-only file (no symlink),
+// the certificate/key pair must parse together, and the certificate must be
+// current; the same config is used for the listener the server serves.
+func webhookTLSConfig(webhook forge.WebhookConfig) (*tls.Config, error) {
+	if !webhook.TLS {
+		return nil, nil
+	}
+	config, err := httpsecurity.LoadTLSConfig(webhook.TLSCertFile, webhook.TLSKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("forge webhook TLS: %w", err)
+	}
+	// The shared config advertises h2 for servers that call
+	// http.Server.ServeTLS. This listener serves a tls.NewListener through
+	// http.Server.Serve, which does not wire an HTTP/2 handler, so advertise
+	// only the protocol it actually serves.
+	config.NextProtos = []string{"http/1.1"}
+	return config, nil
 }
 
 // newIntakeWebhookHandler wires the signed ingress onto the lifecycle intake
@@ -447,4 +479,54 @@ func runIntakeStatus(out io.Writer, cfg factory.Config) error {
 		return fmt.Errorf("forge intake configuration is invalid: %w", err)
 	}
 	return nil
+}
+
+// printForgeDoctorReport writes the forge intake block of `factory doctor` and
+// returns the number of problems found. It reports the bind, TLS mode, HMAC
+// secret and clone-credential state without ever printing a secret value; the
+// TLS certificate/key pair itself is validated by cfg.Validate through the
+// shared private-file loader.
+func printForgeDoctorReport(out io.Writer, cfg factory.Config) int {
+	fmt.Fprintln(out, "Forge intake:")
+	if !cfg.Forge.Enabled {
+		fmt.Fprintln(out, "  [skip] forge intake disabled")
+		return 0
+	}
+	problems := 0
+	webhook := cfg.Forge.Webhook
+	tlsState := "off"
+	if webhook.TLS {
+		tlsState = "on"
+	}
+	fmt.Fprintf(out, "  webhook bind:    %s (TLS %s)\n", webhook.Bind, tlsState)
+	fmt.Fprintf(out, "  webhook source:  %s\n", webhook.Source)
+	secret := cfg.Forge.WebhookSecretStatus()
+	switch {
+	case !secret.Configured:
+		fmt.Fprintln(out, "  HMAC secret:     [FAIL] no webhook secret file is configured")
+		problems++
+	case secret.Valid:
+		fmt.Fprintln(out, "  HMAC secret:     [ok] owner-only file, value not printed")
+	default:
+		fmt.Fprintf(out, "  HMAC secret:     [FAIL] %s\n", secret.Problem)
+		problems++
+	}
+	clone := cfg.Forge.CloneCredentialStatus()
+	switch {
+	case !clone.Configured:
+		fmt.Fprintln(out, "  clone credential:[not configured] public repositories only")
+	case clone.Valid:
+		fmt.Fprintln(out, "  clone credential:[ok] read-only, separate from merge and deploy")
+	default:
+		fmt.Fprintf(out, "  clone credential:[FAIL] %s\n", clone.Problem)
+		problems++
+	}
+	if kind := cfg.Forge.Sources[webhook.Source].Kind; kind != "" {
+		state := "not implemented by this binary"
+		if forge.SourceKindRegistered(kind) {
+			state = "adapter registered"
+		}
+		fmt.Fprintf(out, "  source adapter:  %s (%s)\n", kind, state)
+	}
+	return problems
 }

@@ -7,17 +7,24 @@ import (
 	"testing"
 	"time"
 
+	enumspb "go.temporal.io/api/enums/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
+	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 
+	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/identity"
 	"github.com/mitkox/esf/internal/tomlx"
 )
 
 type fakeLifecycleStarter struct {
-	calls    []client.StartWorkflowOptions
-	inputs   []LifecycleWorkflowInput
-	workflow interface{}
-	err      error
+	calls     []client.StartWorkflowOptions
+	inputs    []LifecycleWorkflowInput
+	workflow  interface{}
+	err       error
+	status    enumspb.WorkflowExecutionStatus
+	describe  error
+	described []string
 }
 
 func (f *fakeLifecycleStarter) ExecuteWorkflow(_ context.Context, options client.StartWorkflowOptions, workflow interface{}, args ...interface{}) (client.WorkflowRun, error) {
@@ -32,6 +39,16 @@ func (f *fakeLifecycleStarter) ExecuteWorkflow(_ context.Context, options client
 		return nil, f.err
 	}
 	return nil, nil
+}
+
+func (f *fakeLifecycleStarter) DescribeWorkflowExecution(_ context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+	f.described = append(f.described, workflowID+"/"+runID)
+	if f.describe != nil {
+		return nil, f.describe
+	}
+	return &workflowservice.DescribeWorkflowExecutionResponse{
+		WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{Status: f.status},
+	}, nil
 }
 
 func lifecycleIntakeTestConfig(t *testing.T) Config {
@@ -49,6 +66,7 @@ func lifecycleIntakeTestConfig(t *testing.T) Config {
 			TaskQueue:       DefaultLifecycleTaskQueue,
 			ApprovalTimeout: tomlx.FromStd(time.Hour),
 		},
+		Forge: forge.Config{Enabled: true},
 	}
 	cfg.Cube.TemplateID = "tpl-test"
 	return cfg
@@ -61,7 +79,7 @@ func lifecycleIntakeFixture(t *testing.T) (Config, *ChangeStore, *fakeLifecycleS
 	if err != nil {
 		t.Fatalf("NewChangeStore: %v", err)
 	}
-	starter := &fakeLifecycleStarter{}
+	starter := &fakeLifecycleStarter{status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}
 	now := time.Now().UTC()
 	intake := LifecycleIntakeRequest{
 		ChangeID:            "forge-0123456789abcdef0123456789abcdef",
@@ -231,5 +249,117 @@ func TestSubmitLifecycleIntakeRequiresSponsor(t *testing.T) {
 	}
 	if _, err := changes.Load(intake.ChangeID); !errors.Is(err, ErrChangeNotFound) {
 		t.Fatalf("a change was written for an intake with no sponsor: %v", err)
+	}
+}
+
+func TestSubmitLifecycleIntakeRequiresForgeIntakeEnabled(t *testing.T) {
+	cfg, changes, starter, intake := lifecycleIntakeFixture(t)
+	cfg.Forge.Enabled = false
+	_, err := SubmitLifecycleIntake(context.Background(), cfg, changes, starter, intake, time.Now().UTC())
+	if !errors.Is(err, ErrForgeIntakeDisabled) {
+		t.Fatalf("error = %v, want ErrForgeIntakeDisabled", err)
+	}
+	if len(starter.calls) != 0 {
+		t.Fatalf("workflow starts = %d while forge intake is disabled", len(starter.calls))
+	}
+	if _, err := changes.Load(intake.ChangeID); !errors.Is(err, ErrChangeNotFound) {
+		t.Fatalf("a change was written while forge intake is disabled: %v", err)
+	}
+}
+
+// TestSubmitLifecycleIntakeFailsAClosedPriorWorkflow covers the masked-start
+// window: the Temporal client returns the existing execution handle (no error)
+// for a deterministic workflow id whose prior run is closed, so intake must
+// observe the status instead of claiming a successful start.
+func TestSubmitLifecycleIntakeFailsAClosedPriorWorkflow(t *testing.T) {
+	cfg, changes, starter, intake := lifecycleIntakeFixture(t)
+	starter.status = enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+	change, err := SubmitLifecycleIntake(context.Background(), cfg, changes, starter, intake, time.Now().UTC())
+	if err == nil {
+		t.Fatal("a closed prior lifecycle workflow was reported as a successful start")
+	}
+	if !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("error = %v, want a closed-workflow failure", err)
+	}
+	if change.Lifecycle.State != LifecycleFailed {
+		t.Fatalf("state = %q, want %q", change.Lifecycle.State, LifecycleFailed)
+	}
+	wantID := LifecycleWorkflowIDForChange(intake.ChangeID) + "/"
+	if len(starter.described) != 1 || starter.described[0] != wantID {
+		t.Fatalf("described executions = %v, want [%s]", starter.described, wantID)
+	}
+	entries, err := ReadChangeAudit(cfg.Storage.DataDir, intake.ChangeID)
+	if err != nil {
+		t.Fatalf("ReadChangeAudit: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.Outcome == "SUCCESS" {
+			t.Fatalf("a closed prior run left a success audit entry: %+v", entry)
+		}
+	}
+	last := entries[len(entries)-1]
+	if last.Outcome != "FAILED" || !strings.Contains(last.Error, "closed") {
+		t.Fatalf("audit entry = %+v, want a failed closed-workflow record", last)
+	}
+}
+
+// TestSubmitLifecycleIntakeKeepsARunningDuplicateIdempotent proves the status
+// observation does not turn a duplicate delivery against a running execution
+// into a failure.
+func TestSubmitLifecycleIntakeKeepsARunningDuplicateIdempotent(t *testing.T) {
+	cfg, changes, starter, intake := lifecycleIntakeFixture(t)
+	starter.status = enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+	first, err := SubmitLifecycleIntake(context.Background(), cfg, changes, starter, intake, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("first intake: %v", err)
+	}
+	second, err := SubmitLifecycleIntake(context.Background(), cfg, changes, starter, intake, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("duplicate intake against a running workflow: %v", err)
+	}
+	if first.ChangeID != second.ChangeID {
+		t.Fatalf("change ids = %q and %q", first.ChangeID, second.ChangeID)
+	}
+	if second.Lifecycle.State == LifecycleFailed {
+		t.Fatalf("a running prior workflow was recorded as %q", second.Lifecycle.State)
+	}
+	if len(starter.calls) != 2 || len(starter.described) != 2 {
+		t.Fatalf("starts = %d, describes = %d; want both duplicate attempts observed", len(starter.calls), len(starter.described))
+	}
+}
+
+// TestSubmitLifecycleIntakeRecordsIgnoredSelectorsInChangeAudit asserts the
+// ignored-selector evidence is durable, not just computed.
+func TestSubmitLifecycleIntakeRecordsIgnoredSelectorsInChangeAudit(t *testing.T) {
+	cfg, changes, starter, intake := lifecycleIntakeFixture(t)
+	intake.IgnoredSelectors = []string{"repository", "revision"}
+	if _, err := SubmitLifecycleIntake(context.Background(), cfg, changes, starter, intake, time.Now().UTC()); err != nil {
+		t.Fatalf("SubmitLifecycleIntake: %v", err)
+	}
+	entries, err := ReadChangeAudit(cfg.Storage.DataDir, intake.ChangeID)
+	if err != nil {
+		t.Fatalf("ReadChangeAudit: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("audit entries = %d, want 1", len(entries))
+	}
+	raw, ok := entries[0].Detail["ignored_selectors"]
+	if !ok {
+		t.Fatalf("audit detail has no ignored_selectors: %+v", entries[0].Detail)
+	}
+	values, ok := raw.([]any)
+	if !ok {
+		t.Fatalf("ignored_selectors = %#v, want a JSON array", raw)
+	}
+	got := make([]string, 0, len(values))
+	for _, value := range values {
+		text, ok := value.(string)
+		if !ok {
+			t.Fatalf("ignored selector %#v is not a string", value)
+		}
+		got = append(got, text)
+	}
+	if len(got) != 2 || got[0] != "repository" || got[1] != "revision" {
+		t.Fatalf("ignored_selectors = %v, want [repository revision]", got)
 	}
 }

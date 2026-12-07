@@ -392,27 +392,49 @@ api_key_file = "/etc/factory/forge/api.token"
 
 The payload describes a work item and never selects execution. A payload that
 names a repository, revision, harness or executable is ignored and the operator
-mapping wins, with the attempt recorded in the change audit. A payload that
-names a base branch, environment, scope, risk tier, gate or verification
-profile, deploy target or host path is refused as a whole; the field names are
-recorded in the ingress audit. The sponsor is the operator-configured owner
-recorded at intake — an accountability record, never an approval. A scheduled
-or automation submission with no configured sponsor fails closed.
+mapping wins, with the attempt recorded in the change audit detail and in the
+forge ingress audit. A payload that names a base branch, environment, scope,
+risk tier, gate or verification profile, deploy target or host path is refused
+as a whole; the field names are recorded in the ingress audit. The sponsor is
+the operator-configured owner recorded at intake — an accountability record,
+never an approval. A scheduled or automation submission with no configured
+sponsor fails closed. A provider channel also requires a provider-verified
+requester: an unverified account starts no change even when the provider
+reports write permission. The CLI and schedule channels are the explicit
+operator exception.
 
-The listener verifies `HMAC-SHA256` over `<timestamp>.<raw body>` with a
-bounded replay window in both directions, a body cap enforced before decode, a
-per-source request rate and a constant-time comparison. The timestamp is inside
-the MAC, so replaying an old body with a refreshed timestamp fails. A replayed
+The listener verifies `HMAC-SHA256` over
+`<timestamp>.<delivery id>.<raw body>` with a bounded replay window in both
+directions, a body cap enforced before decode, a per-source request rate and a
+constant-time comparison. The timestamp and the `X-ESF-Delivery-ID` header are
+inside the MAC, so replaying an old body with a refreshed timestamp or
+presenting a genuine body under a rewritten delivery id fails. A replayed
 provider delivery id is refused; a second distinct delivery of the same
-work-item revision converges on the existing change. Every accepted, refused or
-duplicated delivery is written to `.factory/forge/audit.jsonl`, and an accepted
-submission is also written to the change's own audit trail.
+work-item revision converges on the existing change. A delivery id recorded
+without its intake record is a crash between the claim and the durable change:
+the claim is released and the submission retried, so a provider retry is not
+refused forever as a replay.
+
+Every accepted or duplicated delivery and every refusal after the request-rate
+gate (oversize body, missing header, bad timestamp or signature, invalid
+payload, replay, actor refusal) is written to `.factory/forge/audit.jsonl`, and
+an accepted submission is also written to the change's own audit trail. An
+accepted submission whose ingress audit write fails is reported as retryable
+rather than silently losing the entry. Two refusals are deliberately bounded:
+a rate-limit refusal writes no audit line, and a method refusal writes one only
+while the request-rate budget allows. The trail is size-bounded: when an entry
+would push the current generation past 4 MiB, it rotates to `audit.jsonl.1`
+(replacing the previous generation), so an unauthenticated rejection flood
+cannot exhaust the disk while recent evidence is retained.
 
 The HMAC key, the source API key and the read-only clone credential are read
 through the shared owner-only secret reader. The clone credential is for private
 repository preparation only; merge and deploy credentials are a different
 authority, are not part of the connector's credential set, and are never staged
-into a sandbox.
+into a sandbox. The webhook TLS certificate and key are validated at startup
+through the same shared loader the listener serves: the private key must be an
+owner-only file and not a symlink, the pair must parse together, and the
+certificate must be current.
 
 Inspect the configuration without revealing a secret:
 
@@ -438,9 +460,18 @@ explicit "not implemented by this binary" error until the forge adapter unit
 registers its source kind; the ingress, deduplication, actor-permission and
 sweep contracts are already enforced by the connector. The reconciliation sweep
 (`internal/forge.Sweeper`) lists work items modified since a durable cursor
-minus a lookback and advances the cursor only when every item in the window
-succeeded; it is invoked by the provider adapter/scheduler surface, not by a
-separate command.
+minus a lookback. A transient failure keeps the window open for the next sweep;
+a permanent refusal (invalid payload, selector attempt, read-only or unverified
+actor, missing sponsor) is recorded in the sweep result and audit entry but does
+not hold the cursor, so one refused work item cannot stall reconciliation
+forever. The sweep is invoked by the provider adapter/scheduler surface, not by
+a separate command.
+
+Intake never reports a workflow it did not start. A duplicate delivery to a
+running lifecycle workflow stays idempotent; if the deterministic lifecycle
+workflow id already belongs to a closed execution while the change is `READY`,
+intake records `FAILED` on the change and reports the failure instead of a
+successful start.
 
 ### Operator access to a live sandbox
 

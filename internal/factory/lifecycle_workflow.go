@@ -8,6 +8,7 @@ import (
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
+	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
@@ -460,11 +461,22 @@ func lifecycleCancelled(ctx workflow.Context) bool {
 // `factory run` path stays the only execution path.
 var ErrLifecycleDisabled = errors.New("lifecycle: disabled")
 
+// ErrForgeIntakeDisabled reports lifecycle intake attempted while the forge
+// connector is disabled. Intake exists only as the lifecycle's connector
+// surface; the direct `factory run` path is unchanged.
+var ErrForgeIntakeDisabled = errors.New("forge intake: disabled")
+
 // LifecycleWorkflowStarter is the narrow Temporal surface the intake entry
 // needs. *client.Client satisfies it; a test can supply a fake without
 // reimplementing the whole client interface.
 type LifecycleWorkflowStarter interface {
 	ExecuteWorkflow(ctx context.Context, options client.StartWorkflowOptions, workflow interface{}, args ...interface{}) (client.WorkflowRun, error)
+	// DescribeWorkflowExecution observes an already-addressable execution. The
+	// Temporal client returns the existing execution instead of an error when
+	// the deterministic workflow id is already started, including when that
+	// execution is already closed, so intake must observe its status rather than
+	// infer a fresh start from a nil error.
+	DescribeWorkflowExecution(ctx context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
 }
 
 // LifecycleIntakeRequest is one operator-normalized intake, ready to become a durable
@@ -492,6 +504,10 @@ type LifecycleIntakeRequest struct {
 	InputDigest string
 	// DeliveryID is the provider delivery id, retained in the audit entry.
 	DeliveryID string
+	// IgnoredSelectors names payload fields that attempted to select execution
+	// resources and were ignored in favor of the operator mapping. It is
+	// evidence only and is recorded in the change audit detail.
+	IgnoredSelectors []string
 
 	// Execution mapping, resolved by operator configuration.
 	Repository          string
@@ -516,13 +532,18 @@ func LifecycleRunIDForChange(changeID string) string {
 // SubmitLifecycleIntake creates one change at INTAKE, advances it to TRIAGED
 // and READY, and starts ChangeLifecycleWorkflow on the lifecycle task queue.
 //
-// It is idempotent by change id: a repeated delivery of the same work-item
-// revision returns the existing change and does not start a second lifecycle
-// workflow (the deterministic workflow id plus the duplicate-reject policy
-// makes the start itself idempotent). A start failure is recorded on the change
-// as FAILED with the redacted reason; the entry never reports a workflow that
-// was not started.
+// It requires both the lifecycle and the forge connector to be enabled: intake
+// exists only as the connector's entry. It is idempotent by change id: a
+// repeated delivery of the same work-item revision returns the existing change
+// and does not start a second lifecycle workflow (the deterministic workflow id
+// plus the duplicate-reject policy makes the start itself idempotent). A start
+// failure, or a deterministic workflow id whose prior execution is already
+// closed, is recorded on the change as FAILED with the redacted reason; the
+// entry never reports a workflow that was not started.
 func SubmitLifecycleIntake(ctx context.Context, cfg Config, changes *ChangeStore, starter LifecycleWorkflowStarter, in LifecycleIntakeRequest, now time.Time) (Change, error) {
+	if !cfg.Forge.Enabled {
+		return Change{}, ErrForgeIntakeDisabled
+	}
 	if !cfg.Lifecycle.Enabled {
 		return Change{}, ErrLifecycleDisabled
 	}
@@ -603,8 +624,9 @@ func SubmitLifecycleIntake(ctx context.Context, cfg Config, changes *ChangeStore
 		input.ApprovalTimeout = DefaultLifecycleApprovalTimeout
 	}
 
+	workflowID := LifecycleWorkflowIDForChange(change.ChangeID)
 	_, err = starter.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID:        LifecycleWorkflowIDForChange(change.ChangeID),
+		ID:        workflowID,
 		TaskQueue: cfg.Lifecycle.TaskQueue,
 		// The lifecycle workflow id is deterministic per change, so a retried
 		// intake cannot start a second workflow. Returning the running handle
@@ -630,12 +652,67 @@ func SubmitLifecycleIntake(ctx context.Context, cfg Config, changes *ChangeStore
 		return updated, fmt.Errorf("lifecycle intake: start workflow: %s", reason)
 	}
 
+	// The client returns the existing execution handle for a duplicate delivery
+	// (the running case, which stays idempotent) and also for a workflow id
+	// whose prior execution is already closed. Observe the status so a closed
+	// prior run is recorded as FAILED instead of being reported as a start.
+	status, err := describeLifecycleStatus(ctx, starter, workflowID)
+	if err != nil {
+		// The start request succeeded but its durable status could not be
+		// observed. Do not claim FAILED: the execution may be running. Report the
+		// failure so the provider retries and the observation is repeated.
+		return change, fmt.Errorf("lifecycle intake: workflow start could not be verified: %w", err)
+	}
+	if lifecycleExecutionClosed(status) {
+		reason := "the lifecycle workflow for this change is already closed"
+		updated, recordErr := changes.AdvanceLifecycle(change.ChangeID, LifecycleFailed, LifecycleSystemActor,
+			"lifecycle workflow start refused: "+reason, now)
+		auditErr := AppendChangeAudit(cfg.Storage.DataDir, change.ChangeID, intakeAuditEntry(in, "FAILED", reason, nil))
+		if recordErr != nil {
+			return change, fmt.Errorf("lifecycle intake: %s; record failure on change: %w", reason, recordErr)
+		}
+		if auditErr != nil {
+			return updated, fmt.Errorf("lifecycle intake: %s; record failure audit: %w", reason, auditErr)
+		}
+		return updated, fmt.Errorf("lifecycle intake: %s; the change is marked FAILED", reason)
+	}
+
 	if err := AppendChangeAudit(cfg.Storage.DataDir, change.ChangeID, intakeAuditEntry(in, "SUCCESS", "", nil)); err != nil {
 		// The change and workflow are durable; the audit write is reported but
 		// does not undo the authoritative intake.
 		return change, fmt.Errorf("lifecycle intake: workflow started but the change audit write failed: %w", err)
 	}
 	return change, nil
+}
+
+// describeLifecycleStatus reads the status of the execution addressable by the
+// change's deterministic lifecycle workflow id. An empty run id asks the server
+// for the current (or most recent) execution with that id.
+func describeLifecycleStatus(ctx context.Context, starter LifecycleWorkflowStarter, workflowID string) (enumspb.WorkflowExecutionStatus, error) {
+	description, err := starter.DescribeWorkflowExecution(ctx, workflowID, "")
+	if err != nil {
+		return enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED, err
+	}
+	if description == nil || description.WorkflowExecutionInfo == nil {
+		return enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED, errors.New("temporal returned no workflow execution description")
+	}
+	return description.WorkflowExecutionInfo.Status, nil
+}
+
+// lifecycleExecutionClosed reports whether an observed lifecycle execution is
+// terminal. RUNNING (and CONTINUED_AS_NEW, whose successor is live) is not
+// closed.
+func lifecycleExecutionClosed(status enumspb.WorkflowExecutionStatus) bool {
+	switch status {
+	case enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+		enumspb.WORKFLOW_EXECUTION_STATUS_FAILED,
+		enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED,
+		enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED,
+		enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT:
+		return true
+	default:
+		return false
+	}
 }
 
 // validateLifecycleIntake checks every field the change and workflow need. It
@@ -766,6 +843,9 @@ func intakeAuditEntry(in LifecycleIntakeRequest, outcome, reason string, cause e
 		"deploy_target":        strings.TrimSpace(in.DeployTarget),
 		"risk_policy":          strings.TrimSpace(in.RiskPolicy),
 		"delivery_id":          strings.TrimSpace(in.DeliveryID),
+	}
+	if len(in.IgnoredSelectors) > 0 {
+		detail["ignored_selectors"] = append([]string(nil), in.IgnoredSelectors...)
 	}
 	entry := AuditEntry{
 		Action:      AuditSubmit,
