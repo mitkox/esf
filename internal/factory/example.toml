@@ -84,6 +84,57 @@ deploy_timeout      = "30m"
 max_rework_attempts = 3
 dry_run             = false
 
+# ── Forge intake (signed webhook, schedule, CLI) ────────────────────────────
+# One normalization path accepts work items from a signed webhook, a schedule
+# and the CLI. The payload never selects execution resources: the `mapping`
+# below resolves the repository, base branch, revision, harness, verification
+# profile, scope, deploy target, environment, risk policy and human sponsor.
+# A payload naming an authority field (base branch, environment, scope, risk
+# tier, gate or verification profile, deploy target, host path) is refused; a
+# payload naming a repository, revision, harness or executable is ignored and
+# recorded, and the mapping wins. Sponsor is an accountability record, never an
+# approval.
+#
+# The listener verifies `<timestamp>.<raw body>` with HMAC-SHA256, a replay
+# window, a body cap and a request rate, and refuses a non-loopback bind
+# without TLS. The HMAC key, the source API key and the read-only clone
+# credential are read through the shared owner-only reader and are never
+# printed. The clone credential is for private repository preparation only and
+# is separate from the merge and deploy credentials.
+#
+# Disabled by default: no secret file is read and no listener is opened.
+# Intake requires the lifecycle workflow, so enable `[lifecycle]` first.
+[forge]
+enabled = false
+# [forge.webhook]
+# source                          = "github"
+# bind                            = "127.0.0.1:8090"
+# secret_file                     = "/run/credentials/factory-worker.service/forge-webhook.secret"
+# tls                             = false
+# tls_cert_file                   = ""
+# tls_key_file                    = ""
+# replay_window                   = "5m"
+# max_body_bytes                  = 1048576
+# requests_per_minute             = 60
+# read_only_clone_credential_file = "/run/credentials/factory-worker.service/git-clone.token"
+#
+# [forge.mapping]
+# repository           = "https://github.com/acme/service"
+# base_branch          = "main"
+# revision             = "0123456789abcdef0123456789abcdef01234567"
+# harness              = "opencode2"
+# verification_profile = "default"
+# scope                = "default"
+# deploy_target        = "staging"
+# environment          = "staging"
+# risk_policy          = "default"
+# work_type            = "maintenance"
+# sponsor              = "platform-owner@example.org"
+#
+# [forge.sources.github]
+# kind         = "github"
+# api_key_file = "/run/credentials/factory-worker.service/forge-api.token"
+
 [sandbox]
 # Use a versioned Cube template with pinned Git, CA certificates, sha256sum,
 # head, mkfifo, and the configured agent binaries. Empty avoids network package

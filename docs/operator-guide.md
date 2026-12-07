@@ -251,6 +251,98 @@ Action records live beside the change evidence:
 .factory/changes/actions/<change-id>/<action-id>.consumed   single-use marker
 ```
 
+### Forge intake (signed webhook, schedule, CLI)
+
+Work items enter through one connector contract. The signed webhook, a
+scheduled trigger and the CLI all normalize the work item the same way, then
+create the change at `INTAKE`, advance it through `TRIAGED` and `READY`, and
+start `ChangeLifecycleWorkflow` on the lifecycle task queue. Intake is
+**disabled by default**, and enabling it requires the lifecycle workflow, so the
+direct `factory run` path is unchanged while either section is off.
+
+```toml
+[forge]
+enabled = false
+
+[forge.webhook]
+source                          = "github"
+bind                            = "127.0.0.1:8090"   # non-loopback requires tls = true
+secret_file                     = "/etc/factory/forge/webhook.secret"
+tls                             = false
+replay_window                   = "5m"
+max_body_bytes                  = 1048576
+requests_per_minute             = 60
+read_only_clone_credential_file = "/etc/factory/forge/git-clone.token"
+
+[forge.mapping]
+repository           = "https://github.com/acme/service"
+base_branch          = "main"
+revision             = "0123456789abcdef0123456789abcdef01234567"
+harness              = "opencode2"
+verification_profile = "default"
+scope                = "default"
+deploy_target        = "staging"
+environment          = "staging"
+risk_policy          = "default"
+sponsor              = "platform-owner@example.org"
+
+[forge.sources.github]
+kind         = "github"
+api_key_file = "/etc/factory/forge/api.token"
+```
+
+The payload describes a work item and never selects execution. A payload that
+names a repository, revision, harness or executable is ignored and the operator
+mapping wins, with the attempt recorded in the change audit. A payload that
+names a base branch, environment, scope, risk tier, gate or verification
+profile, deploy target or host path is refused as a whole; the field names are
+recorded in the ingress audit. The sponsor is the operator-configured owner
+recorded at intake — an accountability record, never an approval. A scheduled
+or automation submission with no configured sponsor fails closed.
+
+The listener verifies `HMAC-SHA256` over `<timestamp>.<raw body>` with a
+bounded replay window in both directions, a body cap enforced before decode, a
+per-source request rate and a constant-time comparison. The timestamp is inside
+the MAC, so replaying an old body with a refreshed timestamp fails. A replayed
+provider delivery id is refused; a second distinct delivery of the same
+work-item revision converges on the existing change. Every accepted, refused or
+duplicated delivery is written to `.factory/forge/audit.jsonl`, and an accepted
+submission is also written to the change's own audit trail.
+
+The HMAC key, the source API key and the read-only clone credential are read
+through the shared owner-only secret reader. The clone credential is for private
+repository preparation only; merge and deploy credentials are a different
+authority, are not part of the connector's credential set, and are never staged
+into a sandbox.
+
+Inspect the configuration without revealing a secret:
+
+```bash
+./bin/factory intake status
+```
+
+Submit from the CLI (there is deliberately no repository, revision, harness or
+gate flag):
+
+```bash
+./bin/factory intake submit --work-item WI-42 --work-item-revision rev-7 \
+  --title "Fix the flaky retry test" --body "The helper loops forever."
+
+# Scheduled/automation intake records [forge.mapping].sponsor as the owner.
+./bin/factory intake submit --scheduled --work-item nightly-deps \
+  --work-item-revision 2026-12-07 --title "Nightly dependency refresh"
+```
+
+Serve the signed webhook with `factory intake webhook`. This binary does not yet
+register a provider adapter kind, so the listener refuses to start with an
+explicit "not implemented by this binary" error until the forge adapter unit
+registers its source kind; the ingress, deduplication, actor-permission and
+sweep contracts are already enforced by the connector. The reconciliation sweep
+(`internal/forge.Sweeper`) lists work items modified since a durable cursor
+minus a lookback and advances the cursor only when every item in the window
+succeeded; it is invoked by the provider adapter/scheduler surface, not by a
+separate command.
+
 ### Operator access to a live sandbox
 
 `factory attach` and `factory preview` are **default closed**. Enable them with

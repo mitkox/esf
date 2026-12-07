@@ -12,6 +12,7 @@ import (
 
 	"github.com/mitkox/esf/internal/agentharness"
 	artifacts "github.com/mitkox/esf/internal/factoryartifacts"
+	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/identity"
 	"github.com/mitkox/esf/internal/repository"
 	"github.com/mitkox/esf/internal/sandbox/cube"
@@ -78,6 +79,11 @@ type Config struct {
 	// worker. It is disabled by default; enabling it starts a second Temporal
 	// worker on its own task queue.
 	Lifecycle LifecycleConfig `toml:"lifecycle"`
+
+	// Forge configures the signed work-item intake and its operator mapping. It
+	// is disabled by default; a disabled section reads no secret file and adds
+	// no ingress surface.
+	Forge forge.Config `toml:"forge"`
 
 	// Verification holds the deterministic gate profiles.
 	Verification map[string]verification.Profile `toml:"verification"`
@@ -491,6 +497,7 @@ func Default() Config {
 			DeployTimeout:     tomlx.FromStd(DefaultLifecycleDeployTimeout),
 			MaxReworkAttempts: DefaultLifecycleMaxReworkAttempts,
 		},
+		Forge: forge.DefaultConfig(),
 		Hardening: HardeningConfig{
 			// Deliberately fail-closed: a deployment whose egress policy does
 			// not deny public internet must acknowledge that explicitly. Nil
@@ -581,6 +588,12 @@ func (c Config) Validate() error {
 	}
 	if c.Lifecycle.Enabled && strings.TrimSpace(c.Lifecycle.TaskQueue) == strings.TrimSpace(c.Temporal.TaskQueue) {
 		problems = append(problems, "lifecycle: task_queue must differ from temporal.task_queue")
+	}
+	if err := c.Forge.Validate(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if c.Forge.Enabled {
+		problems = append(problems, c.validateForgeResources()...)
 	}
 	if err := c.validateHardening(); err != nil {
 		problems = append(problems, err.Error())
@@ -758,13 +771,12 @@ func (c Config) Validate() error {
 // of any file the harness may stage into a sandbox. The identity loader already
 // rejects duplicate identity paths; this check covers the cross-surface case.
 func (c Config) validateIdentityCredentialIsolation() error {
-	if !c.Identity.Enabled {
-		return nil
-	}
 	identityPaths := map[string]string{}
-	for _, entry := range c.Identity.CredentialFiles() {
-		if strings.TrimSpace(entry.Path) != "" {
-			identityPaths[filepath.Clean(entry.Path)] = string(entry.Role)
+	if c.Identity.Enabled {
+		for _, entry := range c.Identity.CredentialFiles() {
+			if strings.TrimSpace(entry.Path) != "" {
+				identityPaths[filepath.Clean(entry.Path)] = string(entry.Role)
+			}
 		}
 	}
 	check := func(surface, path string) error {
@@ -790,7 +802,69 @@ func (c Config) validateIdentityCredentialIsolation() error {
 	if err := check("hardening.alert_webhook_token_file", c.Hardening.AlertWebhookTokenFile); err != nil {
 		return err
 	}
+	// Forge intake secrets are a different authority surface: a control-plane
+	// identity token must not be reused as the webhook HMAC key, and the
+	// read-only clone credential must not be a merge or deploy credential.
+	if c.Forge.Enabled {
+		forgeSecrets := map[string]string{
+			"webhook secret":             c.Forge.Webhook.SecretFile,
+			"read-only clone credential": c.Forge.Webhook.ReadOnlyCloneCredentialFile,
+		}
+		for _, entry := range c.Identity.CredentialFiles() {
+			if strings.TrimSpace(entry.Path) == "" {
+				continue
+			}
+			for surface, path := range forgeSecrets {
+				if strings.TrimSpace(path) == "" {
+					continue
+				}
+				if filepath.Clean(entry.Path) == filepath.Clean(path) {
+					return fmt.Errorf("identity.%s_token_file must not reuse the forge %s file %s", entry.Role, surface, path)
+				}
+			}
+		}
+	}
 	return nil
+}
+
+// validateForgeResources checks the forge operator mapping against the
+// resources this configuration actually declares. A mapping that names an
+// unknown harness, verification profile or scope would fail after intake has
+// already recorded a change, so it is refused at startup.
+func (c Config) validateForgeResources() []string {
+	var problems []string
+	if !c.Lifecycle.Enabled {
+		problems = append(problems, "forge: lifecycle.enabled must be true when forge intake is enabled")
+	}
+	mapping := c.Forge.Mapping
+	if strings.TrimSpace(mapping.Repository) != "" {
+		approved := false
+		for _, prefix := range c.Repositories.Allowed {
+			if repository.URLMatchesPrefix(mapping.Repository, prefix) {
+				approved = true
+				break
+			}
+		}
+		if !approved {
+			problems = append(problems, fmt.Sprintf("forge.mapping.repository %q is not in repositories.allowed", mapping.Repository))
+		}
+	}
+	if strings.TrimSpace(mapping.Harness) != "" {
+		if _, ok := c.Harnesses[mapping.Harness]; !ok {
+			problems = append(problems, fmt.Sprintf("forge.mapping.harness %q is not configured", mapping.Harness))
+		}
+	}
+	if strings.TrimSpace(mapping.VerificationProfile) != "" {
+		if _, ok := c.Verification[mapping.VerificationProfile]; !ok {
+			problems = append(problems, fmt.Sprintf("forge.mapping.verification_profile %q is not configured", mapping.VerificationProfile))
+		}
+	}
+	if strings.TrimSpace(mapping.Scope) != "" {
+		if _, ok := c.Scopes[mapping.Scope]; !ok {
+			problems = append(problems, fmt.Sprintf("forge.mapping.scope %q is not configured", mapping.Scope))
+		}
+	}
+	return problems
 }
 
 // VerificationProfiles returns the configured profiles as a resolved set.

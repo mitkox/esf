@@ -1,13 +1,19 @@
 package factory
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
+
+	"github.com/mitkox/esf/internal/identity"
+	"github.com/mitkox/esf/internal/repository"
 )
 
 // The change lifecycle is a top-level workflow above the existing verified run.
@@ -400,4 +406,320 @@ func validateLifecycleWorkflowInput(in LifecycleWorkflowInput) error {
 // deterministic function of workflow state, so it replays identically.
 func lifecycleCancelled(ctx workflow.Context) bool {
 	return ctx.Err() != nil
+}
+
+// ── Intake entry ────────────────────────────────────────────────────────────
+
+// ErrLifecycleDisabled reports intake attempted while the lifecycle section is
+// disabled. No change is created and no workflow is started: the direct
+// `factory run` path stays the only execution path.
+var ErrLifecycleDisabled = errors.New("lifecycle: disabled")
+
+// LifecycleWorkflowStarter is the narrow Temporal surface the intake entry
+// needs. *client.Client satisfies it; a test can supply a fake without
+// reimplementing the whole client interface.
+type LifecycleWorkflowStarter interface {
+	ExecuteWorkflow(ctx context.Context, options client.StartWorkflowOptions, workflow interface{}, args ...interface{}) (client.WorkflowRun, error)
+}
+
+// LifecycleIntakeRequest is one operator-normalized intake, ready to become a durable
+// change and start one lifecycle workflow.
+//
+// Every execution field is resolved by operator configuration before this
+// struct is built; the connector contract in internal/forge refuses or ignores
+// payload attempts to select them. Source and Actor are provenance only.
+type LifecycleIntakeRequest struct {
+	// ChangeID is deterministic from the source work-item revision.
+	ChangeID string
+	// RunID is the first implementation activation. Empty derives a
+	// deterministic id from the change.
+	RunID string
+	// Source records where the work item came from.
+	Source ChangeSource
+	// Actor is the identity the intake channel resolved. It is recorded for
+	// attribution and never supplies approval authority.
+	Actor identity.Actor
+	// Sponsor is the operator-configured human owner recorded at intake. It is
+	// an accountability record, never an approval.
+	Sponsor string
+	// WorkType and InputDigest are the triage inputs recorded on the change.
+	WorkType    string
+	InputDigest string
+	// DeliveryID is the provider delivery id, retained in the audit entry.
+	DeliveryID string
+
+	// Execution mapping, resolved by operator configuration.
+	Repository          string
+	BaseBranch          string
+	Revision            string
+	Harness             string
+	VerificationProfile string
+	Scope               string
+	DeployTarget        string
+	Environment         string
+	RiskPolicy          string
+	Task                string
+}
+
+// LifecycleRunIDForChange derives the deterministic first-activation run id for
+// a change. A duplicate delivery therefore addresses the same child run rather
+// than creating a second one.
+func LifecycleRunIDForChange(changeID string) string {
+	return "run-" + changeID
+}
+
+// SubmitLifecycleIntake creates one change at INTAKE, advances it to TRIAGED
+// and READY, and starts ChangeLifecycleWorkflow on the lifecycle task queue.
+//
+// It is idempotent by change id: a repeated delivery of the same work-item
+// revision returns the existing change and does not start a second lifecycle
+// workflow (the deterministic workflow id plus the duplicate-reject policy
+// makes the start itself idempotent). A start failure is recorded on the change
+// as FAILED with the redacted reason; the entry never reports a workflow that
+// was not started.
+func SubmitLifecycleIntake(ctx context.Context, cfg Config, changes *ChangeStore, starter LifecycleWorkflowStarter, in LifecycleIntakeRequest, now time.Time) (Change, error) {
+	if !cfg.Lifecycle.Enabled {
+		return Change{}, ErrLifecycleDisabled
+	}
+	if changes == nil {
+		return Change{}, errors.New("lifecycle intake: change store is required")
+	}
+	if starter == nil {
+		return Change{}, errors.New("lifecycle intake: workflow starter is required")
+	}
+	if err := validateLifecycleIntake(cfg, in); err != nil {
+		return Change{}, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	runID := strings.TrimSpace(in.RunID)
+	if runID == "" {
+		runID = LifecycleRunIDForChange(in.ChangeID)
+	}
+
+	change, created, err := openIntakeChange(changes, in, now)
+	if err != nil {
+		return Change{}, err
+	}
+	if !created {
+		switch {
+		case !change.HasLifecycle():
+			return change, fmt.Errorf("lifecycle intake: change %s exists without a lifecycle record", in.ChangeID)
+		case change.Lifecycle.State == LifecycleFailed:
+			return change, fmt.Errorf("lifecycle intake: change %s previously failed to start; reopen it before resubmitting", in.ChangeID)
+		case change.Lifecycle.State != LifecycleReady:
+			// Already active, reconciling or terminal: the delivery is a
+			// duplicate and must not start a second lifecycle workflow.
+			return change, nil
+		}
+	}
+
+	input := LifecycleWorkflowInput{
+		ChangeID: change.ChangeID,
+		RunID:    runID,
+		Request: RunRequest{
+			ChangeID:            change.ChangeID,
+			RunID:               runID,
+			Scope:               in.Scope,
+			Repository:          in.Repository,
+			Revision:            in.Revision,
+			Task:                in.Task,
+			SandboxTemplate:     cfg.Cube.TemplateID,
+			AgentHarness:        in.Harness,
+			VerificationProfile: in.VerificationProfile,
+			AgentTimeout:        cfg.Limits.AgentTimeout.Std(),
+			VerificationTimeout: cfg.Limits.VerificationTimeout.Std(),
+			TotalTimeout:        cfg.Limits.TotalTimeout.Std(),
+		},
+		FactoryTaskQueue:    cfg.Temporal.TaskQueue,
+		AgentTimeout:        cfg.Limits.AgentTimeout.Std(),
+		VerificationTimeout: cfg.Limits.VerificationTimeout.Std(),
+		TotalTimeout:        cfg.Limits.TotalTimeout.Std(),
+		ApprovalTimeout:     cfg.Lifecycle.ApprovalTimeout.Std(),
+	}
+	if input.ApprovalTimeout <= 0 {
+		input.ApprovalTimeout = DefaultLifecycleApprovalTimeout
+	}
+
+	_, err = starter.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID:        LifecycleWorkflowIDForChange(change.ChangeID),
+		TaskQueue: cfg.Lifecycle.TaskQueue,
+		// The lifecycle workflow id is deterministic per change, so a retried
+		// intake cannot start a second workflow. Returning the running handle
+		// instead of an AlreadyStarted error keeps the retry idempotent.
+		WorkflowIDReusePolicy:                    enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
+		WorkflowExecutionErrorWhenAlreadyStarted: false,
+	}, ChangeLifecycleWorkflow, input)
+	if err != nil {
+		reason := NewRedactor().Redact(strings.TrimSpace(err.Error()))
+		if reason == "" {
+			reason = "workflow start failed"
+		}
+		// Record the failure on the change; never claim a started workflow.
+		updated, recordErr := changes.AdvanceLifecycle(change.ChangeID, LifecycleFailed, LifecycleSystemActor,
+			"lifecycle workflow start failed: "+reason, now)
+		auditErr := AppendChangeAudit(cfg.Storage.DataDir, change.ChangeID, intakeAuditEntry(in, "FAILED", reason, err))
+		if recordErr != nil {
+			return change, fmt.Errorf("lifecycle intake: start workflow: %s; record failure on change: %w", reason, recordErr)
+		}
+		if auditErr != nil {
+			return updated, fmt.Errorf("lifecycle intake: start workflow: %s; record failure audit: %w", reason, auditErr)
+		}
+		return updated, fmt.Errorf("lifecycle intake: start workflow: %s", reason)
+	}
+
+	if err := AppendChangeAudit(cfg.Storage.DataDir, change.ChangeID, intakeAuditEntry(in, "SUCCESS", "", nil)); err != nil {
+		// The change and workflow are durable; the audit write is reported but
+		// does not undo the authoritative intake.
+		return change, fmt.Errorf("lifecycle intake: workflow started but the change audit write failed: %w", err)
+	}
+	return change, nil
+}
+
+// validateLifecycleIntake checks every field the change and workflow need. It
+// runs before any durable write, so a refused intake leaves no partial change.
+func validateLifecycleIntake(cfg Config, in LifecycleIntakeRequest) error {
+	var problems []string
+	if err := validateLifecyclePathSegment("change id", in.ChangeID); err != nil {
+		problems = append(problems, strings.TrimPrefix(err.Error(), "lifecycle action: "))
+	}
+	if strings.TrimSpace(in.Source.Kind) == "" {
+		problems = append(problems, "source kind is required")
+	}
+	if strings.TrimSpace(in.Source.Requester) == "" {
+		problems = append(problems, "requester is required")
+	}
+	if err := in.Actor.Validate(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if strings.TrimSpace(in.Sponsor) == "" {
+		problems = append(problems, "sponsor is required")
+	}
+	if strings.TrimSpace(in.Repository) == "" {
+		problems = append(problems, "repository is required")
+	}
+	if err := repository.ValidateRevision(in.Revision); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if strings.TrimSpace(in.Task) == "" {
+		problems = append(problems, "task is required")
+	}
+	if strings.TrimSpace(in.Harness) == "" {
+		problems = append(problems, "harness is required")
+	}
+	if strings.TrimSpace(in.VerificationProfile) == "" {
+		problems = append(problems, "verification_profile is required")
+	}
+	if strings.TrimSpace(cfg.Lifecycle.TaskQueue) == "" {
+		problems = append(problems, "lifecycle task_queue is required")
+	}
+	if strings.TrimSpace(cfg.Temporal.TaskQueue) == "" {
+		problems = append(problems, "factory task_queue is required")
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("lifecycle intake: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// openIntakeChange creates the change at INTAKE and advances it to READY, or
+// resumes an existing pre-activation change to READY.
+func openIntakeChange(changes *ChangeStore, in LifecycleIntakeRequest, now time.Time) (Change, bool, error) {
+	lifecycle := NewChangeLifecycle(now)
+	lifecycle.Source = &ChangeSource{
+		Kind:      strings.TrimSpace(in.Source.Kind),
+		ID:        strings.TrimSpace(in.Source.ID),
+		Requester: strings.TrimSpace(in.Source.Requester),
+	}
+	lifecycle.Sponsor = strings.TrimSpace(in.Sponsor)
+	lifecycle.WorkType = strings.TrimSpace(in.WorkType)
+	for _, state := range []ChangeState{LifecycleTriaged, LifecycleReady} {
+		if err := lifecycle.Advance(state, LifecycleSystemActor, "intake normalized from "+strings.TrimSpace(in.Source.Kind), now); err != nil {
+			return Change{}, false, fmt.Errorf("lifecycle intake: %w", err)
+		}
+	}
+	change := Change{
+		ChangeID:          in.ChangeID,
+		Scope:             strings.TrimSpace(in.Scope),
+		Repository:        strings.TrimSpace(in.Repository),
+		RequestedRevision: strings.TrimSpace(in.Revision),
+		Task:              in.Task,
+		TaskHash:          repository.HashTask(in.Task),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+		Status:            ChangeOpen,
+		Lifecycle:         &lifecycle,
+	}
+	opened, created, err := changes.OpenChange(change)
+	if err != nil {
+		return Change{}, false, fmt.Errorf("lifecycle intake: open change: %w", err)
+	}
+	if created {
+		return opened, true, nil
+	}
+	if !opened.HasLifecycle() {
+		return opened, false, nil
+	}
+	// Resume a crash between the durable change and the workflow start. Only
+	// pre-activation states are advanced; an active or terminal change is
+	// returned untouched, and FAILED is handled by the caller.
+	current := opened.Lifecycle.State
+	path := []ChangeState{LifecycleIntake, LifecycleTriaged, LifecycleReady}
+	start := -1
+	for i, state := range path {
+		if state == current {
+			start = i
+			break
+		}
+	}
+	if start < 0 || current == LifecycleReady {
+		return opened, false, nil
+	}
+	for _, next := range path[start+1:] {
+		opened, err = changes.AdvanceLifecycle(opened.ChangeID, next, LifecycleSystemActor,
+			"intake resumed from "+string(in.Source.Kind), now)
+		if err != nil {
+			return Change{}, false, fmt.Errorf("lifecycle intake: resume change to READY: %w", err)
+		}
+	}
+	return opened, false, nil
+}
+
+// intakeAuditEntry builds the change-scoped intake audit record.
+func intakeAuditEntry(in LifecycleIntakeRequest, outcome, reason string, cause error) AuditEntry {
+	detail := map[string]any{
+		"source":               strings.TrimSpace(in.Source.Kind),
+		"source_id":            strings.TrimSpace(in.Source.ID),
+		"requester":            strings.TrimSpace(in.Source.Requester),
+		"sponsor":              strings.TrimSpace(in.Sponsor),
+		"work_type":            strings.TrimSpace(in.WorkType),
+		"input_digest":         strings.TrimSpace(in.InputDigest),
+		"repository":           strings.TrimSpace(in.Repository),
+		"revision":             strings.TrimSpace(in.Revision),
+		"base_branch":          strings.TrimSpace(in.BaseBranch),
+		"harness":              strings.TrimSpace(in.Harness),
+		"verification_profile": strings.TrimSpace(in.VerificationProfile),
+		"scope":                strings.TrimSpace(in.Scope),
+		"environment":          strings.TrimSpace(in.Environment),
+		"deploy_target":        strings.TrimSpace(in.DeployTarget),
+		"risk_policy":          strings.TrimSpace(in.RiskPolicy),
+		"delivery_id":          strings.TrimSpace(in.DeliveryID),
+	}
+	entry := AuditEntry{
+		Action:      AuditSubmit,
+		ActorID:     in.Actor.ID,
+		ActorSource: in.Actor.Source,
+		Verified:    in.Actor.Verified,
+		Channel:     strings.TrimSpace(in.Source.Kind),
+		Outcome:     outcome,
+		Detail:      detail,
+		Error:       reason,
+	}
+	if cause != nil {
+		entry.Error = NewRedactor().Redact(strings.TrimSpace(reason + ": " + cause.Error()))
+	}
+	return entry
 }

@@ -36,6 +36,7 @@ import (
 
 	"github.com/mitkox/esf/internal/factory"
 	"github.com/mitkox/esf/internal/factoryartifacts"
+	"github.com/mitkox/esf/internal/forge"
 )
 
 func main() {
@@ -82,6 +83,7 @@ verification, one verified patch out.`,
 		newWorkerCommand(&configPath),
 		newDoctorCommand(&configPath),
 		newIdentityCommand(&configPath),
+		newIntakeCommand(&configPath),
 		newSandboxesCommand(&configPath),
 		newInitCommand(),
 		newCancelCommand(&configPath),
@@ -689,6 +691,33 @@ func newDoctorCommand(configPath *string) *cobra.Command {
 			printIdentityReport(os.Stdout, identityReport)
 			if identityReport.Enabled && !identityReport.valid() {
 				problems++
+			}
+			fmt.Println()
+
+			fmt.Println("Forge intake:")
+			if cfg.Forge.Enabled {
+				fmt.Printf("  webhook bind:    %s (TLS %v)\n", cfg.Forge.Webhook.Bind, cfg.Forge.Webhook.TLS)
+				fmt.Printf("  webhook source:  %s\n", cfg.Forge.Webhook.Source)
+				secret := cfg.Forge.WebhookSecretStatus()
+				switch {
+				case !secret.Configured:
+					fmt.Println("  HMAC secret:     [FAIL] no webhook secret file is configured")
+					problems++
+				case secret.Valid:
+					fmt.Println("  HMAC secret:     [ok] loadable, value not printed")
+				default:
+					fmt.Printf("  HMAC secret:     [FAIL] %s\n", secret.Problem)
+					problems++
+				}
+				if kind := cfg.Forge.Sources[cfg.Forge.Webhook.Source].Kind; kind != "" {
+					state := "not implemented by this binary"
+					if forge.SourceKindRegistered(kind) {
+						state = "adapter registered"
+					}
+					fmt.Printf("  source adapter:  %s (%s)\n", kind, state)
+				}
+			} else {
+				fmt.Println("  [skip] forge intake disabled")
 			}
 			fmt.Println()
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mitkox/esf/internal/agentharness"
+	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/identity"
 	"github.com/mitkox/esf/internal/tomlx"
 
@@ -982,5 +983,262 @@ func TestExampleConfigLifecycleSectionIsDisabled(t *testing.T) {
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("example configuration is invalid: %v", err)
+	}
+}
+
+// ── Forge intake configuration ───────────────────────────────────────────────
+
+func TestForgeConfigurationIsDisabledByDefault(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+	cfg := Default()
+	if cfg.Forge.Enabled {
+		t.Fatal("forge intake must be disabled by default")
+	}
+	if cfg.Forge.Webhook.Bind != "127.0.0.1:8090" {
+		t.Fatalf("default webhook bind = %q", cfg.Forge.Webhook.Bind)
+	}
+	if cfg.Forge.Webhook.MaxBodyBytes != forge.DefaultWebhookMaxBodyBytes {
+		t.Fatalf("default body cap = %d", cfg.Forge.Webhook.MaxBodyBytes)
+	}
+	// A disabled section validates nothing and reads no file, even when a
+	// configured path is impossible.
+	cfg.Forge.Webhook.SecretFile = "/nonexistent/forge-secret"
+	cfg.Hardening.AcknowledgeOpenEgress = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a disabled forge section changed the default configuration contract: %v", err)
+	}
+}
+
+func forgeTestConfig(t *testing.T) Config {
+	t.Helper()
+	cfg := Config{
+		Cube:     cube.Config{APIURL: "http://127.0.0.1:4000", TemplateID: "tpl", IdleTimeout: tomlx.FromStd(time.Minute), RequestTimeout: tomlx.FromStd(time.Minute)},
+		Temporal: TemporalConfig{HostPort: "127.0.0.1:7233", TaskQueue: "factory"},
+		Storage:  StorageConfig{DataDir: ".factory"},
+		Harnesses: map[string]HarnessConfig{
+			"opencode2": {Type: "generic", Executable: "a", Timeout: tomlx.FromStd(time.Minute)},
+		},
+		Verification: defaultVerificationProfiles(),
+		Limits:       LimitsConfig{AgentTimeout: tomlx.FromStd(time.Minute), TotalTimeout: tomlx.FromStd(time.Hour)},
+		Hardening:    HardeningConfig{AcknowledgeOpenEgress: true},
+		Repositories: RepositoriesConfig{Allowed: []string{"https://github.com/acme"}},
+		Scopes:       map[string]ScopeConfig{DefaultScope: {}},
+		Lifecycle: LifecycleConfig{
+			Enabled:           true,
+			TaskQueue:         DefaultLifecycleTaskQueue,
+			ApprovalTimeout:   tomlx.FromStd(DefaultLifecycleApprovalTimeout),
+			CITimeout:         tomlx.FromStd(DefaultLifecycleCITimeout),
+			DeployTimeout:     tomlx.FromStd(DefaultLifecycleDeployTimeout),
+			MaxReworkAttempts: DefaultLifecycleMaxReworkAttempts,
+		},
+	}
+	dir := t.TempDir()
+	secretPath := filepath.Join(dir, "forge-webhook.secret")
+	if err := os.WriteFile(secretPath, []byte(strings.Repeat("s", 32)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Forge = forge.Config{
+		Enabled: true,
+		Webhook: forge.WebhookConfig{
+			Source:            "github",
+			Bind:              "127.0.0.1:8090",
+			SecretFile:        secretPath,
+			ReplayWindow:      tomlx.FromStd(5 * time.Minute),
+			MaxBodyBytes:      1 << 16,
+			RequestsPerMinute: 60,
+		},
+		Mapping: forge.Mapping{
+			Repository:          "https://github.com/acme/service",
+			BaseBranch:          "main",
+			Revision:            strings.Repeat("a", 40),
+			Harness:             "opencode2",
+			VerificationProfile: "default",
+			Scope:               DefaultScope,
+			RiskPolicy:          "default",
+			Sponsor:             "platform-owner@example.org",
+		},
+		Sources: map[string]forge.SourceConfig{"github": {Kind: "github"}},
+	}
+	return cfg
+}
+
+func TestForgeConfigRequiresLifecycleAndDeclaredResources(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{"valid", func(*Config) {}, ""},
+		{"lifecycle disabled", func(c *Config) { c.Lifecycle.Enabled = false }, "lifecycle.enabled"},
+		{"repository outside allowlist", func(c *Config) { c.Repositories.Allowed = nil }, "repositories.allowed"},
+		{"unknown harness", func(c *Config) { c.Forge.Mapping.Harness = "missing" }, "harness"},
+		{"unknown verification profile", func(c *Config) { c.Forge.Mapping.VerificationProfile = "missing" }, "verification_profile"},
+		{"unknown scope", func(c *Config) { c.Forge.Mapping.Scope = "missing" }, "scope"},
+		{"non-loopback plaintext bind", func(c *Config) { c.Forge.Webhook.Bind = "0.0.0.0:8090" }, "TLS"},
+		{"missing sponsor", func(c *Config) { c.Forge.Mapping.Sponsor = "" }, "sponsor"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := forgeTestConfig(t)
+			tc.mutate(&cfg)
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("configuration rejected: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("%s accepted", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not mention %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestForgeSecretsCannotReuseIdentityTokenFiles(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "operator.token")
+	if err := os.WriteFile(tokenPath, []byte(strings.Repeat("t", 32)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Identity = IdentityConfig{
+		Enabled:           true,
+		OperatorTokenFile: tokenPath,
+		AutomationSponsor: "platform-owner@example.org",
+	}
+	cfg.Forge.Webhook.SecretFile = tokenPath
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "webhook secret") {
+		t.Fatalf("identity token reuse as webhook secret: %v", err)
+	}
+
+	cfg = forgeTestConfig(t)
+	cfg.Identity = IdentityConfig{
+		Enabled:           true,
+		OperatorTokenFile: tokenPath,
+		AutomationSponsor: "platform-owner@example.org",
+	}
+	cfg.Forge.Webhook.ReadOnlyCloneCredentialFile = tokenPath
+	cfg.Forge.Webhook.SecretFile = writeIdentityToken(t, dir, "webhook.secret")
+	err = cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "clone credential") {
+		t.Fatalf("identity token reuse as clone credential: %v", err)
+	}
+}
+
+func writeIdentityToken(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(strings.Repeat("s", 32)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestLoadConfigForgeSection(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "webhook.secret")
+	if err := os.WriteFile(secret, []byte(strings.Repeat("s", 32)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "factory.toml")
+	body := `schema_version = 1
+
+[hardening]
+acknowledge_open_egress = true
+
+[lifecycle]
+enabled = true
+
+[repositories]
+allowed = ["https://github.com/acme"]
+
+[forge]
+enabled = true
+
+[forge.webhook]
+source = "github"
+bind = "127.0.0.1:8090"
+secret_file = "` + secret + `"
+replay_window = "5m"
+max_body_bytes = 65536
+requests_per_minute = 30
+
+[forge.mapping]
+repository = "https://github.com/acme/service"
+base_branch = "main"
+revision = "` + strings.Repeat("a", 40) + `"
+harness = "opencode2"
+verification_profile = "default"
+scope = "default"
+risk_policy = "default"
+sponsor = "platform-owner@example.org"
+
+[forge.sources.github]
+kind = "github"
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !cfg.Forge.Enabled || cfg.Forge.Mapping.Repository != "https://github.com/acme/service" ||
+		cfg.Forge.Webhook.MaxBodyBytes != 65536 || cfg.Forge.Sources["github"].Kind != "github" {
+		t.Fatalf("forge section decoded incorrectly: %+v", cfg.Forge)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("loaded forge configuration is invalid: %v", err)
+	}
+}
+
+func TestExampleConfigForgeSectionIsDisabled(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+	path := filepath.Join(t.TempDir(), "factory.toml")
+	if err := os.WriteFile(path, []byte(ExampleConfig()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Forge.Enabled {
+		t.Fatal("the production example must ship forge intake disabled")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("example configuration is invalid: %v", err)
+	}
+}
+
+func TestLoadConfigRejectsUnknownForgeFields(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+	path := filepath.Join(t.TempDir(), "factory.toml")
+	body := `schema_version = 1
+
+[hardening]
+acknowledge_open_egress = true
+
+[forge]
+enabled = false
+unexpected_setting = true
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("an unknown forge field was accepted")
+	} else if !strings.Contains(err.Error(), "strict mode") {
+		t.Fatalf("error %q does not report the strict decode failure", err)
 	}
 }
