@@ -159,6 +159,12 @@ var (
 	ErrMergeReceiptMismatch = errors.New("forge: merge receipt does not match the request")
 	// ErrMergeReceiptUnverified reports a receipt the provider did not verify.
 	ErrMergeReceiptUnverified = errors.New("forge: merge receipt is not provider-verified")
+	// ErrMergeReceiptNotFound reports that an executor has no receipt for the
+	// operation yet. It is a definitive "no completed effect was recorded"
+	// answer, distinct from a read failure: a caller may reconcile and then
+	// dispatch the same operation id again, because the executor keys the
+	// effect by that id.
+	ErrMergeReceiptNotFound = errors.New("forge: merge receipt not found")
 	// ErrMergeRequestSignature reports a missing or invalid merge-request
 	// signature.
 	ErrMergeRequestSignature = errors.New("forge: merge request signature is invalid")
@@ -844,6 +850,84 @@ func (q MergeReceiptQuery) Validate() error {
 		return err
 	}
 	return nil
+}
+
+// MergeCandidateQuery selects the pre-merge provider state the lifecycle merge
+// gate verifies. It is a read: the adapter observes the pull request's current
+// head, base and mergeability; it never changes provider state.
+type MergeCandidateQuery struct {
+	Repository        string `json:"repository"`
+	PullRequestNumber int    `json:"pull_request_number"`
+	// ApprovedHead is the revision the lifecycle verified. The adapter reports
+	// the observed head even when it differs; it never merges or guesses.
+	ApprovedHead string `json:"approved_head"`
+}
+
+// Validate rejects a query that cannot identify one pull request and one
+// verified revision.
+func (q MergeCandidateQuery) Validate() error {
+	var problems []string
+	if _, err := validateRepository(q.Repository); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if q.PullRequestNumber <= 0 {
+		problems = append(problems, "pull request number is required")
+	}
+	if _, err := validateCommitSHA("approved head", q.ApprovedHead); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("%w: %s", ErrInvalidPublication, strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// MergeCandidate is one provider read of the state a merge would act on.
+//
+// Verified and Verification mean the adapter observed the facts from the
+// provider. They are transport evidence only: the lifecycle merge gate still
+// decides whether the observed candidate matches its own approved artifact,
+// approval and verification records.
+//
+// MergeableState carries the provider's own vocabulary (for example GitHub's
+// clean, unstable, behind, dirty, blocked or unknown). A state this binary does
+// not recognize is preserved and treated as "not verified clean": the gate
+// fails closed instead of guessing that an unknown state is mergeable.
+type MergeCandidate struct {
+	Provider   string `json:"provider"`
+	Repository string `json:"repository"`
+	Number     int    `json:"number"`
+	// State is the provider pull-request state: open, closed or merged.
+	State string `json:"state"`
+	Draft bool   `json:"draft"`
+	// HeadSHA is the current pull-request head. A moved head is never merged.
+	HeadSHA string `json:"head_sha,omitempty"`
+	// BaseBranch and BaseSHA record the base the provider evaluated the
+	// candidate against. A base the lifecycle did not publish against is a
+	// mismatch.
+	BaseBranch string `json:"base_branch,omitempty"`
+	BaseSHA    string `json:"base_sha,omitempty"`
+	// Mergeable is the provider's answer to "can this merge right now".
+	// MergeableState is its finer-grained reason.
+	Mergeable      bool      `json:"mergeable"`
+	MergeableState string    `json:"mergeable_state,omitempty"`
+	Merged         bool      `json:"merged"`
+	MergeCommit    string    `json:"merge_commit,omitempty"`
+	MergedBy       string    `json:"merged_by,omitempty"`
+	ObservedAt     time.Time `json:"observed_at"`
+	Verified       bool      `json:"verified"`
+	Verification   string    `json:"verification"`
+	// Reason is a bounded, redacted diagnostic. It never carries a credential
+	// or a raw provider response body.
+	Reason string `json:"reason,omitempty"`
+}
+
+// MergeCandidateReader reads the pre-merge provider state. A first-party forge
+// adapter that supports the lifecycle merge gate implements it; the lifecycle
+// refuses to merge through an adapter that cannot report the state its gate is
+// supposed to verify.
+type MergeCandidateReader interface {
+	ReadMergeCandidate(ctx context.Context, query MergeCandidateQuery) (MergeCandidate, error)
 }
 
 // MergeSignatureAlgorithm is the signature scheme of a signed merge request.

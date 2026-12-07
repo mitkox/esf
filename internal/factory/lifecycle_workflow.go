@@ -295,7 +295,11 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 			result.State = auto.State
 			result.Detail = auto.Reason
 			if published.Configured && result.State == LifecycleMergeReady {
-				return promoteLifecycleReview(ctx, acts, in, result)
+				promoted, err := promoteLifecycleReview(ctx, acts, in, result)
+				if err != nil {
+					return promoted, err
+				}
+				return completeLifecycleMerge(ctx, acts, in, promoted)
 			}
 			return result, nil
 		}
@@ -310,7 +314,221 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 	if err != nil || result.State != LifecycleMergeReady || !published.Configured {
 		return result, err
 	}
-	return promoteLifecycleReview(ctx, acts, in, result)
+	promoted, err := promoteLifecycleReview(ctx, acts, in, result)
+	if err != nil {
+		return promoted, err
+	}
+	return completeLifecycleMerge(ctx, acts, in, promoted)
+}
+
+// completeLifecycleMerge evaluates the merge gate for an approved change and,
+// only when every condition holds, dispatches the merge operation. Every step is
+// an activity: the workflow decides the next durable state and performs no I/O.
+//
+// A gate that cannot be satisfied stops the change in the state its outcome
+// names (MERGE_READY, BLOCKED, NEEDS_HUMAN or REVIEW for rework); no merge is
+// dispatched. A verified merge records the operation receipt and the merge
+// commit on the change and advances it to MERGED. Merge is not completion:
+// deploy and rollback are later units.
+func completeLifecycleMerge(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult) (LifecycleResult, error) {
+	var gate LifecycleMergeGateOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.EvaluateMergeGate, LifecycleMergeGateInput{
+		ChangeID: in.ChangeID,
+	}).Get(ctx, &gate); err != nil {
+		if lifecycleCancelled(ctx) {
+			return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while evaluating the merge gate")
+		}
+		return result, fmt.Errorf("evaluate merge gate: %w", err)
+	}
+	if !gate.Satisfied {
+		return stopForMergeGate(ctx, acts, in, result, gate)
+	}
+
+	// The change enters MERGING before any external effect, so a crash or an
+	// ambiguous provider answer is visible as an in-flight merge, never as a
+	// merge-ready change whose operation may already have happened.
+	if err := advanceLifecycleFrom(ctx, acts, in, []ChangeState{LifecycleMergeReady, LifecycleMerging},
+		"dispatching verify-gated merge operation "+gate.OperationID); err != nil {
+		if lifecycleCancelled(ctx) {
+			return finishLifecycleCancelled(ctx, acts, in, result, "cancelled before dispatching the merge")
+		}
+		return result, fmt.Errorf("advance lifecycle to merging: %w", err)
+	}
+
+	var dispatched LifecycleMergeDispatchOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.MergeApprovedChange, LifecycleMergeDispatchInput{
+		ChangeID:    in.ChangeID,
+		OperationID: gate.OperationID,
+	}).Get(ctx, &dispatched); err != nil {
+		return result, fmt.Errorf("dispatch merge operation %s: %w", gate.OperationID, err)
+	}
+
+	switch dispatched.Outcome {
+	case MergeOutcomeMerged:
+		return recordVerifiedMerge(ctx, acts, in, result, dispatched.OperationID)
+	case MergeOutcomeAmbiguous:
+		return reconcileMerge(ctx, acts, in, result, dispatched)
+	case MergeOutcomeExternalMerge:
+		return recordLifecycleTerminalFrom(ctx, acts, in, result, []ChangeState{LifecycleMerging},
+			LifecycleBlocked, dispatched.Reason)
+	case MergeOutcomeClosed, MergeOutcomeConflict:
+		// The pull request cannot be merged as reviewed: return it to rework
+		// with the recorded reason instead of forcing the merge.
+		if err := advanceLifecycleFrom(ctx, acts, in,
+			[]ChangeState{LifecycleMerging, LifecycleMergeReady, LifecycleReview}, dispatched.Reason); err != nil {
+			return result, fmt.Errorf("return lifecycle to review after %s: %w", dispatched.Outcome, err)
+		}
+		result.State = LifecycleReview
+		result.Detail = dispatched.Reason
+		return result, nil
+	case MergeOutcomeBranchProtection:
+		return recordLifecycleTerminalFrom(ctx, acts, in, result, []ChangeState{LifecycleMerging},
+			LifecycleBlocked, dispatched.Reason)
+	case MergeOutcomeHeadMoved, MergeOutcomeBaseMoved, MergeOutcomeGateUnavailable,
+		MergeOutcomeProviderError, MergeOutcomeRefused:
+		if err := advanceLifecycleFrom(ctx, acts, in,
+			[]ChangeState{LifecycleMerging, LifecycleMergeReady}, dispatched.Reason); err != nil {
+			return result, fmt.Errorf("return lifecycle to merge-ready after %s: %w", dispatched.Outcome, err)
+		}
+		result.State = LifecycleMergeReady
+		result.Detail = dispatched.Reason
+		return result, nil
+	default:
+		return recordLifecycleTerminalFrom(ctx, acts, in, result, []ChangeState{LifecycleMerging},
+			LifecycleNeedsHuman,
+			"the merge outcome could not be classified; operator review is required")
+	}
+}
+
+// stopForMergeGate records the state a refused merge gate names. A conflict or
+// a closed pull request returns to REVIEW; a provider-side refusal blocks; a
+// missing approval keeps the change merge-ready for the operator.
+func stopForMergeGate(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, gate LifecycleMergeGateOutput) (LifecycleResult, error) {
+	reason := gate.Reason
+	switch gate.State {
+	case LifecycleReview:
+		if err := advanceLifecycleFrom(ctx, acts, in,
+			[]ChangeState{LifecycleMergeReady, LifecycleReview}, reason); err != nil {
+			return result, fmt.Errorf("return lifecycle to review after a refused merge gate: %w", err)
+		}
+		result.State = LifecycleReview
+		result.Detail = joinLifecycleDetail(result.Detail, reason)
+		return result, nil
+	case LifecycleMerged:
+		// The operation receipt is already a verified merge (a duplicate
+		// workflow run): converge on it instead of dispatching again.
+		return recordVerifiedMerge(ctx, acts, in, result, gate.OperationID)
+	case LifecycleBlocked, LifecycleNeedsHuman, LifecycleApprovalExpired, LifecycleSuperseded:
+		return recordLifecycleTerminalFrom(ctx, acts, in, result,
+			[]ChangeState{LifecycleMergeReady}, gate.State, reason)
+	default:
+		state := gate.State
+		if state == "" {
+			state = LifecycleMergeReady
+		}
+		result.State = state
+		result.Detail = joinLifecycleDetail(result.Detail, reason)
+		return result, nil
+	}
+}
+
+// reconcileMerge advances an ambiguous merge into RECONCILING and reconciles it
+// by its durable operation id before any retry. The reconciling activity reads
+// the provider's own answer; only when the provider reports no merge does it
+// dispatch the same operation id again.
+func reconcileMerge(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, dispatched LifecycleMergeDispatchOutput) (LifecycleResult, error) {
+	if err := advanceLifecycleFrom(ctx, acts, in,
+		[]ChangeState{LifecycleMerging, LifecycleReconciling}, dispatched.Reason); err != nil {
+		return result, fmt.Errorf("advance lifecycle to reconciling: %w", err)
+	}
+	var reconciled LifecycleMergeReconcileOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.ReconcileMergeOperation, LifecycleMergeReconcileInput{
+		ChangeID:    in.ChangeID,
+		OperationID: dispatched.OperationID,
+	}).Get(ctx, &reconciled); err != nil {
+		return result, fmt.Errorf("reconcile merge operation %s: %w", dispatched.OperationID, err)
+	}
+	switch reconciled.Outcome {
+	case MergeOutcomeMerged:
+		return recordVerifiedMerge(ctx, acts, in, result, reconciled.OperationID)
+	case MergeOutcomeExternalMerge:
+		return recordLifecycleTerminalFrom(ctx, acts, in, result, []ChangeState{LifecycleReconciling},
+			LifecycleBlocked, reconciled.Reason)
+	case MergeOutcomeClosed, MergeOutcomeConflict:
+		return recordLifecycleTerminalFrom(ctx, acts, in, result, []ChangeState{LifecycleReconciling},
+			LifecycleNeedsHuman, reconciled.Reason)
+	case MergeOutcomeBranchProtection:
+		return recordLifecycleTerminalFrom(ctx, acts, in, result, []ChangeState{LifecycleReconciling},
+			LifecycleBlocked, reconciled.Reason)
+	default:
+		// Unresolved: the change stays in RECONCILING with its durable operation
+		// receipt. An operator recovery action (U10) or a later reconciler
+		// resolves it; the workflow never guesses the effect.
+		result.State = LifecycleReconciling
+		result.Detail = reconciled.Reason
+		return result, nil
+	}
+}
+
+// recordVerifiedMerge records one verified merge receipt on the change and
+// returns MERGED.
+func recordVerifiedMerge(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, operationID string) (LifecycleResult, error) {
+	var recorded LifecycleMergeRecordOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.RecordVerifiedMerge, LifecycleMergeRecordInput{
+		ChangeID:    in.ChangeID,
+		OperationID: operationID,
+	}).Get(ctx, &recorded); err != nil {
+		return result, fmt.Errorf("record verified merge operation %s: %w", operationID, err)
+	}
+	result.State = recorded.State
+	result.Detail = "merge verified: commit " + recorded.MergeCommit + " for revision " + recorded.Revision
+	return result, nil
+}
+
+// advanceLifecycleFrom applies an ordered lifecycle path through the activity.
+func advanceLifecycleFrom(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, path []ChangeState, reason string) error {
+	var out LifecycleStateOutput
+	return workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.AdvanceLifecycle, LifecycleAdvanceInput{
+		ChangeID: in.ChangeID,
+		Path:     path,
+		Actor:    LifecycleSystemActor,
+		Reason:   reason,
+	}).Get(ctx, &out)
+}
+
+// joinLifecycleDetail appends one operator-facing reason to the workflow
+// result without losing the earlier evidence.
+func joinLifecycleDetail(existing, next string) string {
+	existing, next = strings.TrimSpace(existing), strings.TrimSpace(next)
+	switch {
+	case existing == "":
+		return next
+	case next == "":
+		return existing
+	default:
+		return existing + "; " + next
+	}
+}
+
+// recordLifecycleTerminalFrom records one non-review outcome from an accepted
+// set of current states.
+func recordLifecycleTerminalFrom(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, from []ChangeState, state ChangeState, reason string) (LifecycleResult, error) {
+	var out LifecycleStateOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.FinishLifecycle, LifecycleFinishInput{
+		ChangeID: in.ChangeID,
+		Target:   state,
+		From:     from,
+		Actor:    LifecycleSystemActor,
+		Reason:   reason,
+	}).Get(ctx, &out); err != nil {
+		if lifecycleCancelled(ctx) {
+			return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while recording the lifecycle outcome")
+		}
+		return result, fmt.Errorf("record lifecycle outcome %s: %w", state, err)
+	}
+	result.State = out.State
+	result.Detail = reason
+	return result, nil
 }
 
 // waitForLifecycleCI waits for an authenticated CI result on the exact head.
