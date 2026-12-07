@@ -299,6 +299,14 @@ func TestEvaluateRiskScenarios(t *testing.T) {
 			reason:        "always-human",
 		},
 		{
+			name:          "an allowlisted README in the deploy adapter class stays high",
+			facts:         RiskFacts{WorkType: "docs", ChangedPaths: []string{"internal/deploy/README.md"}, VerificationSucceeded: true},
+			wantTier:      RiskTierHigh,
+			wantApprovals: 2,
+			wantSpec:      true,
+			reason:        "always-human",
+		},
+		{
 			name:          "authentication path is high risk",
 			facts:         RiskFacts{WorkType: "maintenance", ChangedPaths: []string{"internal/identity/token.go"}, VerificationSucceeded: true},
 			wantTier:      RiskTierHigh,
@@ -781,6 +789,62 @@ func TestOperatorDeclaredAlwaysHumanClassWinsOverTheDocsAllowlist(t *testing.T) 
 	})
 	if allowed.Tier != RiskTierLow || !allowed.AutoApprove {
 		t.Fatalf("docs/README.md decision = %+v, want the allowlisted low tier", allowed)
+	}
+}
+
+// TestBuiltinAlwaysHumanClassesProtectLifecycleWiring proves a patch to the
+// merge, deploy or evidence wiring cannot auto-approve through a broad
+// operator allowlist. The allowlist matches these files; the built-in classes
+// win anyway, and a non-critical allowlisted file keeps its unattended path.
+func TestBuiltinAlwaysHumanClassesProtectLifecycleWiring(t *testing.T) {
+	t.Parallel()
+
+	policy := riskTestPolicy()
+	policy.DocsAllowlist = append(policy.DocsAllowlist, "internal/factory/*.go", "internal/deploy/*")
+	if err := policy.Validate("standard"); err != nil {
+		t.Fatalf("a broad allowlist overlapping the built-in classes must load: %v", err)
+	}
+	cfg := Config{
+		Storage:  StorageConfig{DataDir: t.TempDir()},
+		Scopes:   map[string]ScopeConfig{DefaultScope: {}},
+		Policies: map[string]RiskPolicy{"standard": policy},
+	}
+	snapshot := cfg.RiskPolicySnapshot("standard")
+	if snapshot.FailClosedReason != "" {
+		t.Fatalf("test policy is unusable: %s", snapshot.FailClosedReason)
+	}
+
+	critical := []string{
+		"internal/factory/lifecycle.go",
+		"internal/factory/lifecycle_activities.go",
+		"internal/factory/lifecycle_workflow.go",
+		"internal/factory/merge.go",
+		"internal/factory/worker.go",
+		"internal/deploy/http.go",
+	}
+	for _, path := range critical {
+		decision := EvaluateRisk(snapshot, RiskFacts{
+			WorkType:              "docs",
+			ChangedPaths:          []string{path},
+			VerificationSucceeded: true,
+		})
+		if decision.Tier != RiskTierHigh || decision.RequiredApprovals != 2 || decision.AutoApprove || !decision.RequiresSpec {
+			t.Fatalf("%s decision = %+v, want high with two approvals and a spec", path, decision)
+		}
+		if !strings.Contains(strings.Join(decision.Evidence, "; "), "always-human") {
+			t.Fatalf("%s evidence does not name the always-human rule: %+v", path, decision.Evidence)
+		}
+	}
+
+	// The broad allowlist still applies outside the built-in classes, so the
+	// protection did not turn the unattended path off wholesale.
+	allowed := EvaluateRisk(snapshot, RiskFacts{
+		WorkType:              "docs",
+		ChangedPaths:          []string{"internal/factory/workflow.go"},
+		VerificationSucceeded: true,
+	})
+	if allowed.Tier != RiskTierLow || !allowed.AutoApprove {
+		t.Fatalf("internal/factory/workflow.go decision = %+v, want the allowlisted low tier", allowed)
 	}
 }
 

@@ -2758,6 +2758,13 @@ func (a *ChangeLifecycleActivities) loadDeployFacts(changeID string) (deployFact
 	if strings.TrimSpace(triage.Head) == "" || mergeRecord.Revision != triage.Head {
 		return deployFacts{}, fmt.Errorf("%w: the merge revision is not the captured head", errDeployNoMergeEvidence)
 	}
+	mergeCommit := strings.TrimSpace(mergeRecord.MergeCommit)
+	if !lifecycleCommitPattern.MatchString(mergeCommit) {
+		return deployFacts{}, fmt.Errorf("%w: the merge receipt records no usable merge commit", errDeployNoMergeEvidence)
+	}
+	if recorded := strings.TrimSpace(change.Lifecycle.Merge.Commit); recorded != "" && recorded != mergeCommit {
+		return deployFacts{}, fmt.Errorf("%w: the change merge record and the merge receipt disagree on the merge commit", errDeployNoMergeEvidence)
+	}
 	if mergeRecord.ArtifactDigest != triage.ArtifactDigest || mergeRecord.PolicyDigest != triage.PolicyDigest {
 		return deployFacts{}, fmt.Errorf("%w: the merge no longer binds the captured artifact and policy", errDeployNoMergeEvidence)
 	}
@@ -2768,6 +2775,20 @@ func (a *ChangeLifecycleActivities) loadDeployFacts(changeID string) (deployFact
 		return deployFacts{}, fmt.Errorf("%w: the run-evidence digest is unavailable", errDeployNoMergeEvidence)
 	}
 	return deployFacts{change: change, triage: triage, publication: publication, merge: mergeRecord}, nil
+}
+
+// deployRevision is the revision the deploy phase dispatches: the merge commit
+// the merge gate observed. A squash or rebase merge creates a new commit, so
+// the reviewed head is not the merged revision; the signed evidence bundle
+// requires the deploy receipt to name the merge commit. The reviewed head stays
+// the merge and approval binding (ChangeMerge.Revision and triage.Head).
+func (f deployFacts) deployRevision() string {
+	if f.change.Lifecycle != nil && f.change.Lifecycle.Merge != nil {
+		if commit := strings.TrimSpace(f.change.Lifecycle.Merge.Commit); commit != "" {
+			return commit
+		}
+	}
+	return strings.TrimSpace(f.merge.MergeCommit)
 }
 
 // deployApprover returns the provider-verified approver recorded on the triage
@@ -3102,7 +3123,7 @@ func (a *ChangeLifecycleActivities) PrepareDeployment(_ context.Context, in Life
 	if targetName == "" {
 		output.Outcome = DeployOutcomeMergedNoDeploy
 		output.CompletionClass = deploy.CompletionMergedNoDeploy
-		output.Revision = facts.triage.Head
+		output.Revision = facts.deployRevision()
 		output.Reason = "the operator mapping names no deploy target; the change completes as merged with no deploy step"
 		return output, nil
 	}
@@ -3110,7 +3131,7 @@ func (a *ChangeLifecycleActivities) PrepareDeployment(_ context.Context, in Life
 	if !ok {
 		output.Outcome = DeployOutcomeRefused
 		output.FailureClass = DeployBlockTargetNotConfigured
-		output.Revision = facts.triage.Head
+		output.Revision = facts.deployRevision()
 		output.Reason = fmt.Sprintf("the mapped deploy target %q is not configured", targetName)
 		return output, nil
 	}
@@ -3118,7 +3139,7 @@ func (a *ChangeLifecycleActivities) PrepareDeployment(_ context.Context, in Life
 	output.Environment = binding.Target.Environment
 	output.CompletionClass = binding.Target.CompletionClass
 	output.RollbackClass = binding.Target.RollbackClass
-	output.Revision = facts.triage.Head
+	output.Revision = facts.deployRevision()
 	if !binding.Target.HasDeployStep() {
 		output.Outcome = DeployOutcomeMergedNoDeploy
 		output.Reason = fmt.Sprintf("deploy target %q declares completion_class %q; no deploy is dispatched",
@@ -3167,7 +3188,7 @@ func (a *ChangeLifecycleActivities) PrepareDeployment(_ context.Context, in Life
 	}
 	output.PriorRevision = baseline.Revision
 	output.PriorGeneration = baseline.Generation
-	output.OperationID = deploy.DeployOperationID(targetName, facts.triage.Head)
+	output.OperationID = deploy.DeployOperationID(targetName, facts.deployRevision())
 	if in.DryRun {
 		output.Outcome = DeployOutcomeDryRun
 		output.Reason = "dry_run records the intended deploy operation and dispatches nothing"
@@ -3295,7 +3316,7 @@ func (a *ChangeLifecycleActivities) DeployMergedChange(ctx context.Context, in L
 	}
 	request := deploy.DeployRequest{
 		Target:         binding.Target,
-		Revision:       facts.triage.Head,
+		Revision:       facts.deployRevision(),
 		ArtifactDigest: facts.triage.ArtifactDigest,
 		EvidenceDigest: facts.publication.RunEvidenceDigest,
 		Approver:       deployApprover(facts.triage),
@@ -3773,7 +3794,7 @@ func (a *ChangeLifecycleActivities) RollbackDeployment(ctx context.Context, in L
 			return output, fmt.Errorf("rollback: %w", err)
 		}
 	}
-	if failedRecord.Revision != facts.triage.Head ||
+	if failedRecord.Revision != facts.deployRevision() ||
 		failedRecord.ArtifactDigest != facts.triage.ArtifactDigest ||
 		failedRecord.PolicyDigest != facts.triage.PolicyDigest {
 		output.Outcome = RollbackOutcomeRefused
@@ -4179,7 +4200,7 @@ func (a *ChangeLifecycleActivities) RecordVerifiedDeployment(_ context.Context, 
 	if err != nil {
 		return output, fmt.Errorf("deployment completion: %w", err)
 	}
-	if record.Revision != facts.triage.Head ||
+	if record.Revision != facts.deployRevision() ||
 		record.ArtifactDigest != facts.triage.ArtifactDigest ||
 		record.PolicyDigest != facts.triage.PolicyDigest ||
 		record.EvidenceDigest != facts.publication.RunEvidenceDigest {
@@ -4232,12 +4253,13 @@ func (a *ChangeLifecycleActivities) RecordMergedNoDeploy(_ context.Context, in L
 		}
 	}
 	now := time.Now().UTC()
+	mergedRevision := facts.deployRevision()
 	classification := DeploymentClassificationRecord{
 		ChangeID:        in.ChangeID,
 		Stage:           DeployStage,
 		Target:          targetName,
 		Environment:     environment,
-		Revision:        facts.triage.Head,
+		Revision:        mergedRevision,
 		CompletionClass: completionClass,
 		Reason:          a.redactReason("the change merged and its target has no deploy step"),
 		CreatedAt:       now,
@@ -4245,16 +4267,16 @@ func (a *ChangeLifecycleActivities) RecordMergedNoDeploy(_ context.Context, in L
 	if err := store.SaveClassification(classification); err != nil {
 		return output, err
 	}
-	updated, err := a.changes.RecordMergedNoDeploy(in.ChangeID, targetName, environment, facts.triage.Head, now)
+	updated, err := a.changes.RecordMergedNoDeploy(in.ChangeID, targetName, environment, mergedRevision, now)
 	if err != nil {
 		return output, err
 	}
 	output.State = updated.Lifecycle.State
 	output.Target = targetName
-	output.Revision = facts.triage.Head
+	output.Revision = mergedRevision
 	output.Reason = string(completionClass)
 	if err := a.appendDeployAudit(in.ChangeID, "", AuditDeploy, "MERGED_NO_DEPLOY", map[string]any{
-		"target": targetName, "environment": environment, "revision": facts.triage.Head,
+		"target": targetName, "environment": environment, "revision": mergedRevision,
 		"completion_class": string(completionClass),
 	}, output.Reason); err != nil {
 		return output, err
@@ -4295,7 +4317,7 @@ func (a *ChangeLifecycleActivities) RecordDryRunDeployment(_ context.Context, in
 	now := time.Now().UTC()
 	request := deploy.DeployRequest{
 		Target:         binding.Target,
-		Revision:       facts.triage.Head,
+		Revision:       facts.deployRevision(),
 		ArtifactDigest: facts.triage.ArtifactDigest,
 		EvidenceDigest: facts.publication.RunEvidenceDigest,
 		Approver:       deployApprover(facts.triage),
@@ -4833,6 +4855,8 @@ func (a *ChangeLifecycleActivities) FinalizeChangeEvidence(ctx context.Context, 
 		output.AlreadyWritten = true
 		output.Written = true
 		output.BundleDigest = change.Lifecycle.Evidence.BundleDigest
+		output.KeyID = change.Lifecycle.Evidence.KeyID
+		output.KeyRef = change.Lifecycle.Evidence.KeyRef
 		if change.Lifecycle.Evidence.SignedAt != nil {
 			output.SignedAt = change.Lifecycle.Evidence.SignedAt.UTC()
 		}
@@ -4850,7 +4874,7 @@ func (a *ChangeLifecycleActivities) FinalizeChangeEvidence(ctx context.Context, 
 		if err != nil {
 			return output, fmt.Errorf("change evidence: sign and write bundle: %w", err)
 		}
-		if _, err := a.changes.RecordChangeEvidence(output.ChangeID, signature.BundleDigest, bundlePath, signature.SignedAt, time.Now().UTC()); err != nil {
+		if _, err := a.changes.RecordChangeEvidence(output.ChangeID, signature.BundleDigest, bundlePath, signature.KeyID, signature.KeyRef, signature.SignedAt, time.Now().UTC()); err != nil {
 			return output, fmt.Errorf("change evidence: record bundle on the change: %w", err)
 		}
 		output.Written = true
@@ -4927,17 +4951,22 @@ func (a *ChangeLifecycleActivities) appendEvidenceAudit(changeID, bundleDigest, 
 	return AppendChangeAudit(a.artifacts.Root(), changeID, entry, a.redactor)
 }
 
-// RecordChangeEvidence stores the signed bundle reference on the lifecycle
-// record. It refuses to replace a different digest, so a replayed activity can
-// only converge on the bundle it already published.
-func (s *ChangeStore) RecordChangeEvidence(changeID, bundleDigest, path string, signedAt, now time.Time) (Change, error) {
+// RecordChangeEvidence stores the signed bundle reference and signing key
+// identity on the lifecycle record. It refuses to replace a different digest,
+// so a replayed activity can only converge on the bundle it already published.
+func (s *ChangeStore) RecordChangeEvidence(changeID, bundleDigest, path, keyID, keyRef string, signedAt, now time.Time) (Change, error) {
 	bundleDigest = strings.TrimSpace(bundleDigest)
 	path = strings.TrimSpace(path)
+	keyID = strings.TrimSpace(keyID)
+	keyRef = strings.TrimSpace(keyRef)
 	if !lifecycleDigestPattern.MatchString(bundleDigest) {
 		return Change{}, errors.New("change store: evidence bundle digest must be a sha256:<hex> digest")
 	}
 	if path == "" || !filepath.IsAbs(path) {
 		return Change{}, errors.New("change store: evidence bundle path must be absolute")
+	}
+	if keyID != "" && !lifecycleDigestPattern.MatchString(keyID) {
+		return Change{}, errors.New("change store: evidence key id must be a sha256:<hex> digest")
 	}
 	if signedAt.IsZero() {
 		return Change{}, errors.New("change store: evidence signing time is required")
@@ -4951,7 +4980,20 @@ func (s *ChangeStore) RecordChangeEvidence(changeID, bundleDigest, path string, 
 			lifecycle.Evidence.BundleDigest != bundleDigest {
 			return fmt.Errorf("change store: change %s already records evidence bundle %s", changeID, lifecycle.Evidence.BundleDigest)
 		}
-		lifecycle.Evidence = &ChangeEvidence{BundleDigest: bundleDigest, Path: path, SignedAt: &at}
+		evidence := ChangeEvidence{BundleDigest: bundleDigest, Path: path, SignedAt: &at}
+		if lifecycle.Evidence != nil {
+			// A retried activity keeps the key identity it already recorded;
+			// this also lets an older record gain one when it is re-signed.
+			evidence.KeyID = lifecycle.Evidence.KeyID
+			evidence.KeyRef = lifecycle.Evidence.KeyRef
+		}
+		if keyID != "" {
+			evidence.KeyID = keyID
+		}
+		if keyRef != "" {
+			evidence.KeyRef = keyRef
+		}
+		lifecycle.Evidence = &evidence
 		return nil
 	})
 }
@@ -5140,6 +5182,9 @@ func (a *ChangeLifecycleActivities) lifecycleMergeEvidence(change Change, triage
 	}
 	if record.State != MergeOperationMerged || record.Receipt == nil {
 		return nil, fmt.Errorf("merge operation %s is %q, not a verified merge", record.OperationID, record.State)
+	}
+	if recorded := strings.TrimSpace(change.Lifecycle.Merge.Commit); recorded != "" && recorded != record.MergeCommit {
+		return nil, errors.New("the signed evidence cannot project a merge whose change record and merge receipt disagree on the merge commit")
 	}
 	mergedAt := record.MergedAt
 	if mergedAt.IsZero() && record.FinishedAt != nil {

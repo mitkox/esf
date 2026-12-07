@@ -333,9 +333,15 @@ type ChangeRollback struct {
 
 // ChangeEvidence points at the signed change-level evidence bundle.
 type ChangeEvidence struct {
-	BundleDigest string     `json:"bundle_digest,omitempty"`
-	Path         string     `json:"path,omitempty"`
-	SignedAt     *time.Time `json:"signed_at,omitempty"`
+	BundleDigest string `json:"bundle_digest,omitempty"`
+	Path         string `json:"path,omitempty"`
+	// KeyID is the stable fingerprint of the public key that signed the
+	// bundle. KeyRef is the operator's stable label for that key. Both are
+	// additive: a record written before they existed still loads, and the
+	// signed bundle's own signature block remains authoritative.
+	KeyID    string     `json:"key_id,omitempty"`
+	KeyRef   string     `json:"key_ref,omitempty"`
+	SignedAt *time.Time `json:"signed_at,omitempty"`
 }
 
 // ChangeLifecycle is the authoritative lifecycle record on a Change.

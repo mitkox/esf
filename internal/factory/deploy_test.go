@@ -777,22 +777,124 @@ func TestDeploySucceedsAndCompletesAfterIndependentVerification(t *testing.T) {
 	if err := record.Receipt.Validate(); err != nil {
 		t.Fatalf("verified receipt is not authoritative: %v", err)
 	}
-	if record.Receipt.ObservedRevision != testSHA || record.Receipt.ObservedGeneration != 5 {
+	// The provider merged by creating a commit: the deploy must name the merged
+	// revision, not the reviewed head it was approved at.
+	if record.Revision != testMergeCommit || record.Receipt.Revision != testMergeCommit ||
+		record.Receipt.ObservedRevision != testMergeCommit || record.Receipt.ObservedGeneration != 5 {
 		t.Fatalf("receipt observed revision/generation = %q/%d, want %q/5",
-			record.Receipt.ObservedRevision, record.Receipt.ObservedGeneration, testSHA)
+			record.Receipt.ObservedRevision, record.Receipt.ObservedGeneration, testMergeCommit)
+	}
+	triage, err := fixture.triage.Load(fixture.changeID)
+	if err != nil {
+		t.Fatalf("load triage: %v", err)
+	}
+	publication := fixture.publicationRecord(t)
+	if record.ArtifactDigest != triage.ArtifactDigest ||
+		record.EvidenceDigest != publication.RunEvidenceDigest ||
+		record.PolicyDigest != triage.PolicyDigest ||
+		record.Approver != deployApprover(triage) {
+		t.Fatalf("deploy receipt bindings = %+v, want the merge artifact, run evidence, policy and approver", record)
+	}
+	if record.PriorRevision != testDeployPriorSHA || record.PriorGeneration != 4 {
+		t.Fatalf("deploy baseline = %q/%d, want the current prior deployment %q/4",
+			record.PriorRevision, record.PriorGeneration, testDeployPriorSHA)
 	}
 	if calls, rollbacks, statusReads, effects := fake.counts(); calls != 1 || rollbacks != 0 || statusReads == 0 || effects != 1 {
 		t.Fatalf("adapter calls=%d rollbacks=%d status=%d effects=%d, want one deploy, no rollback and factory reads",
 			calls, rollbacks, statusReads, effects)
 	}
 	change := fixture.loadChange(t)
+	if change.Lifecycle.Merge == nil || change.Lifecycle.Merge.Commit != testMergeCommit ||
+		change.Lifecycle.Merge.Revision != testSHA {
+		t.Fatalf("merge record = %+v, want the reviewed head %q merged as commit %q",
+			change.Lifecycle.Merge, testSHA, testMergeCommit)
+	}
 	if change.Lifecycle.Deploy == nil || change.Lifecycle.Deploy.OperationID != record.OperationID {
 		t.Fatalf("change deploy record = %+v", change.Lifecycle.Deploy)
+	}
+	if change.Lifecycle.Deploy.Revision != testMergeCommit {
+		t.Fatalf("recorded deploy revision = %q, want the merge commit %q", change.Lifecycle.Deploy.Revision, testMergeCommit)
 	}
 	if len(fixture.historyHas(t, LifecycleMerged, LifecycleDeploying)) == 0 ||
 		len(fixture.historyHas(t, LifecycleDeploying, LifecyclePostDeployVerify)) == 0 ||
 		len(fixture.historyHas(t, LifecyclePostDeployVerify, LifecycleDeployed)) == 0 {
 		t.Fatalf("deploy phase history is incomplete: %+v", change.Lifecycle.History)
+	}
+}
+
+// TestDeploySquashMergeDispatchesTheMergeCommit covers a provider merge that
+// creates a new commit instead of fast-forwarding: the merged revision differs
+// from the reviewed head, and only the merged revision may be deployed. The
+// operation id is derived from it, every artifact/evidence/policy/approval
+// binding is retained, and the change records the merged revision.
+func TestDeploySquashMergeDispatchesTheMergeCommit(t *testing.T) {
+	fixture, fake := newMergedDeployFixture(t, "change-deploy-squash", "run-deploy-squash")
+	change := fixture.loadChange(t)
+	if change.Lifecycle.Merge == nil || change.Lifecycle.Merge.Revision != testSHA ||
+		change.Lifecycle.Merge.Commit != testMergeCommit {
+		t.Fatalf("merge record = %+v, want reviewed head %q merged as %q",
+			change.Lifecycle.Merge, testSHA, testMergeCommit)
+	}
+	prepared := fixture.preparedDispatch(t)
+	if prepared.Revision != testMergeCommit {
+		t.Fatalf("prepared revision = %q, want the merge commit %q", prepared.Revision, testMergeCommit)
+	}
+	if want := deploy.DeployOperationID("staging", testMergeCommit); prepared.OperationID != want {
+		t.Fatalf("prepared operation id = %q, want the merge-commit operation %q", prepared.OperationID, want)
+	}
+	fixture.advanceToDeploying(t)
+	dispatched, err := fixture.acts.DeployMergedChange(context.Background(), LifecycleDeployInput{
+		ChangeID: fixture.changeID, OperationID: prepared.OperationID,
+	})
+	if err != nil {
+		t.Fatalf("DeployMergedChange: %v", err)
+	}
+	if dispatched.Outcome != DeployOutcomeDeployed || dispatched.Revision != testMergeCommit {
+		t.Fatalf("dispatch = %+v, want a verified deploy of %q", dispatched, testMergeCommit)
+	}
+	observation, ok := fake.observation(prepared.OperationID)
+	if !ok || observation.Revision != testMergeCommit {
+		t.Fatalf("target observation = %+v, want revision %q", observation, testMergeCommit)
+	}
+	completed, err := fixture.acts.RecordVerifiedDeployment(context.Background(), LifecycleDeployCompletionInput{
+		ChangeID: fixture.changeID, OperationID: prepared.OperationID,
+	})
+	if err != nil {
+		t.Fatalf("RecordVerifiedDeployment: %v", err)
+	}
+	if completed.State != LifecycleDeployed || completed.Revision != testMergeCommit {
+		t.Fatalf("completion = %+v, want DEPLOYED at %q", completed, testMergeCommit)
+	}
+	records := fixture.deployReceipts(t)
+	if len(records) != 1 || records[0].Revision != testMergeCommit ||
+		records[0].Receipt == nil || records[0].Receipt.ObservedRevision != testMergeCommit {
+		t.Fatalf("deploy receipts = %+v, want the merge commit as the deployed and observed revision", records)
+	}
+	if recorded := fixture.loadChange(t).Lifecycle.Deploy; recorded == nil || recorded.Revision != testMergeCommit {
+		t.Fatalf("change deploy record = %+v, want revision %q", recorded, testMergeCommit)
+	}
+}
+
+// TestDeployRefusesWhenTheChangeAndReceiptDisagreeOnTheMergeCommit proves the
+// deploy facts cross-check the change's merge commit against the verified merge
+// receipt, so a rewritten change record cannot deploy an unauthorized revision.
+func TestDeployRefusesWhenTheChangeAndReceiptDisagreeOnTheMergeCommit(t *testing.T) {
+	fixture, fake := newMergedDeployFixture(t, "change-deploy-merge-disagree", "run-deploy-merge-disagree")
+	if _, err := fixture.changes.updateLifecycle(fixture.changeID, time.Now().UTC(), func(lifecycle *ChangeLifecycle) error {
+		lifecycle.Merge.Commit = testDeployAltSHA
+		return nil
+	}); err != nil {
+		t.Fatalf("rewrite change merge commit: %v", err)
+	}
+	prepared, err := fixture.acts.PrepareDeployment(context.Background(), LifecycleDeployPrepareInput{ChangeID: fixture.changeID})
+	if err != nil {
+		t.Fatalf("PrepareDeployment: %v", err)
+	}
+	if prepared.Outcome != DeployOutcomeRefused || prepared.FailureClass != DeployBlockNoMergeEvidence {
+		t.Fatalf("prepare = %+v, want a no-merge-evidence refusal", prepared)
+	}
+	if calls, _, _, _ := fake.counts(); calls != 0 {
+		t.Fatalf("a disagreeing merge record dispatched %d deploys", calls)
 	}
 }
 

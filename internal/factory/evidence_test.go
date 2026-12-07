@@ -131,9 +131,9 @@ func writeLifecycleEvidenceKeyPair(t *testing.T) (privatePath, publicPath string
 }
 
 // evidenceDeployFixture is a merge-and-deploy-capable lifecycle fixture with a
-// signed evidence surface and a fast-forward provider merge. A fast-forward
-// merge makes the merged commit the reviewed head, which is what the v1 bundle
-// requires when it correlates the deploy receipt with the merge.
+// signed evidence surface. The default provider merge fast-forwards, so the
+// merged commit is the reviewed head; a test that needs a squash or rebase
+// merge restores the merge fake's default, which observes another merge commit.
 type evidenceDeployFixture struct {
 	*deployFixture
 	merge          *fakeMergeForge
@@ -230,6 +230,10 @@ func requireVerifiedBundle(t *testing.T, fixture *evidenceDeployFixture, change 
 	if verdict.KeyRef != "factory-evidence-test" {
 		t.Fatalf("bundle key ref = %q", verdict.KeyRef)
 	}
+	if change.Lifecycle.Evidence.KeyID != verdict.KeyID || change.Lifecycle.Evidence.KeyRef != verdict.KeyRef {
+		t.Fatalf("change evidence key identity = %q/%q, want the signing key %q/%q",
+			change.Lifecycle.Evidence.KeyID, change.Lifecycle.Evidence.KeyRef, verdict.KeyID, verdict.KeyRef)
+	}
 	data, err := os.ReadFile(change.Lifecycle.Evidence.Path)
 	if err != nil {
 		t.Fatalf("read bundle: %v", err)
@@ -293,6 +297,62 @@ func TestChangeEvidenceDeployedBundleVerifiesOffline(t *testing.T) {
 		t.Fatalf("verify attachment digests: %v", err)
 	} else if count == 0 || count != len(bundle.Attachments) {
 		t.Fatalf("verified %d of %d attachments", count, len(bundle.Attachments))
+	}
+}
+
+// TestChangeEvidenceSquashMergeSignsTheMergedRevision covers a provider that
+// squashes the reviewed head into a new commit: the deploy must name that merge
+// commit, while the bundle keeps the reviewed head as its result commit and the
+// merge/approval binding. The signed bundle must verify offline.
+func TestChangeEvidenceSquashMergeSignsTheMergedRevision(t *testing.T) {
+	fixture := newEvidenceDeployFixture(t, "change-evidence-squash", "run-evidence-squash", nil)
+	// The default merge fake models a provider merge that creates its own
+	// commit (testMergeCommit), which differs from the reviewed head (testSHA).
+	fixture.merge.setMergeFn(nil)
+	result, err := fixture.deployWithEvidence(t)
+	if err != nil {
+		t.Fatalf("lifecycle with a squash merge: %v", err)
+	}
+	if result.State != LifecycleDeployed {
+		t.Fatalf("state = %q, want DEPLOYED (detail: %s)", result.State, result.Detail)
+	}
+	change := fixture.loadChange(t)
+	bundle := requireVerifiedBundle(t, fixture, change)
+
+	// The reviewed head stays the captured result and the merge/approval
+	// binding; the merge commit is the revision the provider created.
+	if bundle.ResultCommit != testSHA {
+		t.Fatalf("bundle result commit = %q, want the reviewed head %q", bundle.ResultCommit, testSHA)
+	}
+	if bundle.Merge == nil || bundle.Merge.Revision != testSHA || bundle.Merge.MergeCommit != testMergeCommit {
+		t.Fatalf("bundle merge = %+v, want revision %q merged as %q", bundle.Merge, testSHA, testMergeCommit)
+	}
+	if bundle.Deploy == nil || bundle.Deploy.Status != evidence.DeploymentDeployed {
+		t.Fatalf("bundle deploy = %+v, want a verified deployment", bundle.Deploy)
+	}
+	if bundle.Deploy.Revision != testMergeCommit || bundle.Deploy.ObservedRevision != testMergeCommit {
+		t.Fatalf("bundle deploy revision/observed = %q/%q, want the merge commit %q",
+			bundle.Deploy.Revision, bundle.Deploy.ObservedRevision, testMergeCommit)
+	}
+	triage, err := fixture.triage.Load(fixture.changeID)
+	if err != nil {
+		t.Fatalf("load triage: %v", err)
+	}
+	publication := fixture.publicationRecord(t)
+	if bundle.Deploy.ArtifactDigest != triage.ArtifactDigest ||
+		bundle.Deploy.EvidenceDigest != publication.RunEvidenceDigest ||
+		bundle.Deploy.PolicyDigest != triage.PolicyDigest ||
+		bundle.Deploy.Approver != deployApprover(triage) {
+		t.Fatalf("bundle deploy bindings = %+v, want the merge artifact, run evidence, policy and approver", bundle.Deploy)
+	}
+	if bundle.Deploy.PriorRevision != testDeployPriorSHA {
+		t.Fatalf("bundle deploy prior revision = %q, want the current prior deployment %q",
+			bundle.Deploy.PriorRevision, testDeployPriorSHA)
+	}
+	records := fixture.deployReceipts(t)
+	if len(records) != 1 || records[0].Revision != testMergeCommit ||
+		records[0].Receipt == nil || records[0].Receipt.ObservedRevision != testMergeCommit {
+		t.Fatalf("deploy receipts = %+v, want one verified deployment of the merge commit", records)
 	}
 }
 
@@ -832,24 +892,43 @@ func TestChangeEvidenceMergedNoDeployBundleVerifies(t *testing.T) {
 	}
 }
 
+// TestChangeEvidenceRefusesToSignWhenTheDeployedRevisionIsNotTheMergeCommit
+// keeps the projection guard: a durable deployment receipt that names another
+// revision than the verified merge commit must fail the bundle closed, even
+// though the deploy path itself now dispatches the merge commit.
 func TestChangeEvidenceRefusesToSignWhenTheDeployedRevisionIsNotTheMergeCommit(t *testing.T) {
 	fixture := newEvidenceDeployFixture(t, "change-evidence-moved-merge", "run-evidence-moved-merge", nil)
-	// The provider creates a new merge commit (for example a squash merge) while
-	// the U8 deploy dispatches the reviewed head. The v1 bundle requires the
-	// deployed revision to be the merged revision, so the projection fails
-	// closed instead of signing a bundle that contradicts the merge receipt.
 	fixture.merge.setMergeFn(nil)
-	result, err := fixture.deployWithEvidence(t)
+	if _, err := fixture.deployWithEvidence(t); err != nil {
+		t.Fatalf("lifecycle with a squash merge: %v", err)
+	}
+	records := fixture.deployReceipts(t)
+	if len(records) != 1 || records[0].Receipt == nil {
+		t.Fatalf("deploy receipts = %+v, want one verified receipt", records)
+	}
+	// Rewrite the durable receipt to the reviewed head, as an older deploy path
+	// or a tampered store would. The projection must not sign it against the
+	// merge receipt's merge commit.
+	tampered := records[0]
+	tampered.Revision = testSHA
+	tampered.Receipt.Revision = testSHA
+	tampered.Receipt.ObservedRevision = testSHA
+	if err := fixture.store.SaveDeployment(tampered); err != nil {
+		t.Fatalf("SaveDeployment: %v", err)
+	}
+	signed := fixture.loadChange(t).Lifecycle.Evidence
+	if signed == nil || signed.BundleDigest == "" {
+		t.Fatal("the squash-merge deployment did not record its signed evidence")
+	}
+	_, err := fixture.acts.buildChangeEvidence(fixture.changeID)
 	if err == nil {
-		t.Fatalf("the moved-merge boundary signed a bundle: %+v", result)
+		t.Fatal("the moved-merge boundary signed a bundle")
 	}
 	if !strings.Contains(err.Error(), "merge commit") {
 		t.Fatalf("boundary error = %v, want an actionable merge-commit message", err)
 	}
-	if result.EvidenceDigest != "" {
-		t.Fatalf("a refused projection reported an evidence digest: %+v", result)
-	}
-	if change := fixture.loadChange(t); change.Lifecycle.Evidence != nil {
-		t.Fatalf("a refused projection recorded evidence: %+v", change.Lifecycle.Evidence)
+	if change := fixture.loadChange(t); change.Lifecycle.Evidence == nil ||
+		change.Lifecycle.Evidence.BundleDigest != signed.BundleDigest {
+		t.Fatalf("a refused projection changed the recorded evidence: %+v", change.Lifecycle.Evidence)
 	}
 }

@@ -222,7 +222,8 @@ type RiskPolicy struct {
 // builtinAlwaysHumanPaths are the path classes this binary always treats as
 // high risk: CI and deploy configuration, authentication and payment code,
 // migrations, the policy and approval code itself, verification gates and
-// evidence helpers. An operator can add classes but cannot remove these.
+// evidence helpers, and the lifecycle merge/deploy/evidence wiring they depend
+// on. An operator can add classes but cannot remove these.
 func builtinAlwaysHumanPaths() []string {
 	return []string{
 		".github/",
@@ -256,6 +257,12 @@ func builtinAlwaysHumanPaths() []string {
 		"internal/factory/approval.go",
 		"internal/factory/config.go",
 		"internal/factory/example.toml",
+		"internal/factory/lifecycle.go",
+		"internal/factory/lifecycle_activities.go",
+		"internal/factory/lifecycle_workflow.go",
+		"internal/factory/merge.go",
+		"internal/factory/worker.go",
+		"internal/deploy/",
 		"internal/evidence/",
 		"internal/factory/audit.go",
 		"internal/factory/hardening_evidence.go",
