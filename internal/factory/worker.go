@@ -17,6 +17,7 @@ import (
 
 	"github.com/mitkox/esf/internal/agentharness"
 	"github.com/mitkox/esf/internal/chat"
+	"github.com/mitkox/esf/internal/deploy"
 	"github.com/mitkox/esf/internal/factoryartifacts"
 	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/repository"
@@ -261,7 +262,57 @@ func lifecycleDeliveryFromConfig(cfg Config, artifactRoot string) (LifecycleDeli
 		delivery.Chat = teams
 		delivery.TeamsConversationID = strings.TrimSpace(cfg.Chat.Teams.ConversationID)
 	}
+	deploySurface, err := buildLifecycleDeployOptions(cfg, artifactRoot)
+	if err != nil {
+		return delivery, err
+	}
+	delivery.Deploy = deploySurface
 	return delivery, nil
+}
+
+// buildLifecycleDeployOptions builds one runtime binding per enabled deploy
+// target. A disabled target is skipped and reads no file; an enabled target with
+// a deploy step builds the generic HTTP adapter from its validated section,
+// which reads the owner-only credential exactly once. Deploy is disabled by
+// default and this binary never enables a target.
+func buildLifecycleDeployOptions(cfg Config, artifactRoot string) (*LifecycleDeployOptions, error) {
+	if !cfg.Lifecycle.Enabled || len(cfg.Deploy) == 0 {
+		return nil, nil
+	}
+	targets := map[string]LifecycleDeployTarget{}
+	for name, targetConfig := range cfg.Deploy {
+		if !targetConfig.Enabled {
+			continue
+		}
+		target, err := targetConfig.target(name)
+		if err != nil {
+			return nil, fmt.Errorf("build deploy target %q: %w", name, err)
+		}
+		if err := target.Validate(); err != nil {
+			return nil, fmt.Errorf("build deploy target %q: %w", name, err)
+		}
+		binding := LifecycleDeployTarget{Target: target, Baseline: targetConfig.baseline()}
+		if target.HasDeployStep() {
+			adapter, err := deploy.NewHTTP(targetConfig.httpConfig())
+			if err != nil {
+				return nil, fmt.Errorf("build deploy target %q: %w", name, err)
+			}
+			binding.Deployer = adapter
+		}
+		targets[name] = binding
+	}
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	store, err := NewDeploymentReceiptStore(artifactRoot)
+	if err != nil {
+		return nil, fmt.Errorf("build deployment receipt store: %w", err)
+	}
+	timeout := cfg.Lifecycle.DeployTimeout.Std()
+	if timeout <= 0 {
+		timeout = DefaultLifecycleDeployTimeout
+	}
+	return &LifecycleDeployOptions{Targets: targets, Store: store, Timeout: timeout}, nil
 }
 
 // lifecycleWorkerSettings reports the queue of the optional lifecycle worker.
@@ -587,6 +638,15 @@ func collectSecrets(cfg Config, harnesses *agentharness.Registry) []string {
 		deliverySecrets["teams credential"] = cfg.Chat.Teams.CredentialFile
 		deliverySecrets["teams inbound credential"] = cfg.Chat.Teams.InboundCredentialFile
 		deliverySecrets["teams signing key"] = cfg.Chat.Teams.SigningKeyFile
+	}
+	// A deploy credential never enters a sandbox, a workflow payload or a
+	// provider request body, but an adapter diagnostic could echo it. Seed the
+	// redactor with each enabled target's value so no deploy secret can be
+	// persisted into change evidence or workflow history.
+	for name, target := range cfg.Deploy {
+		if target.Enabled {
+			deliverySecrets["deploy credential "+name] = target.TokenFile
+		}
 	}
 	for _, path := range deliverySecrets {
 		if strings.TrimSpace(path) == "" {

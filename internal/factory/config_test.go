@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mitkox/esf/internal/agentharness"
+	"github.com/mitkox/esf/internal/deploy"
 	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/identity"
 	"github.com/mitkox/esf/internal/tomlx"
@@ -1921,5 +1922,175 @@ func TestMergeExecutorConfigBuildsTheSignedWorkerPath(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("the constructed signed merge path never reached the executor")
+	}
+}
+
+// ── Deploy configuration (U8) ───────────────────────────────────────────────
+
+func TestDeployConfigDecodesAndBuildsTheTarget(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.Forge.Mapping.DeployTarget = "staging"
+	cfg.Forge.Mapping.Environment = "staging"
+	tokenFile := filepath.Join(t.TempDir(), "deploy.token")
+	if err := os.WriteFile(tokenFile, []byte(strings.Repeat("d", 32)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Deploy = map[string]DeployTargetConfig{"staging": {
+		Enabled:          true,
+		Environment:      "staging",
+		CompletionClass:  string(deploy.CompletionDeployedAndVerified),
+		RollbackClass:    string(deploy.RollbackSafe),
+		PriorRevision:    strings.Repeat("a", 40),
+		PriorGeneration:  7,
+		Endpoint:         "https://deploy.example.com",
+		DeployPath:       "/v1/deploy",
+		StatusPath:       "/v1/status",
+		RollbackPath:     "/v1/rollback",
+		TokenFile:        tokenFile,
+		RequestTimeout:   tomlx.FromStd(5 * time.Second),
+		MaxAttempts:      2,
+		RetryBaseBackoff: tomlx.FromStd(10 * time.Millisecond),
+		RetryMaxBackoff:  tomlx.FromStd(50 * time.Millisecond),
+		MaxResponseBytes: 4096,
+		PollInterval:     tomlx.FromStd(10 * time.Millisecond),
+		PollTimeout:      tomlx.FromStd(100 * time.Millisecond),
+		Capabilities: DeployCapabilitiesConfig{
+			IdempotencyKey:         true,
+			OperationStatus:        true,
+			PostDeployVerification: true,
+			Rollback:               true,
+		},
+	}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid deploy configuration was rejected: %v", err)
+	}
+	delivery, err := lifecycleDeliveryFromConfig(cfg, t.TempDir())
+	if err != nil {
+		t.Fatalf("lifecycleDeliveryFromConfig: %v", err)
+	}
+	if delivery.Deploy == nil {
+		t.Fatal("an enabled deploy target built no deploy surface")
+	}
+	binding, ok := delivery.Deploy.Targets["staging"]
+	if !ok {
+		t.Fatalf("deploy targets = %+v", delivery.Deploy.Targets)
+	}
+	if binding.Target.Environment != "staging" || binding.Target.RollbackClass != deploy.RollbackSafe {
+		t.Fatalf("deploy binding = %+v", binding)
+	}
+	if binding.Baseline.Revision != strings.Repeat("a", 40) || binding.Baseline.Generation != 7 {
+		t.Fatalf("deploy baseline = %+v", binding.Baseline)
+	}
+	if binding.Deployer == nil || !binding.Deployer.Capabilities().Enabled() {
+		t.Fatalf("deploy adapter = %+v", binding.Deployer)
+	}
+	if delivery.Deploy.Store == nil {
+		t.Fatal("the deploy surface has no durable receipt store")
+	}
+}
+
+func TestDeployDisabledTargetReadsNoCredential(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.Deploy = map[string]DeployTargetConfig{"staging": {
+		Enabled:         false,
+		Environment:     "staging",
+		CompletionClass: string(deploy.CompletionDeployedAndVerified),
+		RollbackClass:   string(deploy.RollbackSafe),
+		PriorRevision:   strings.Repeat("a", 40),
+		TokenFile:       "/nonexistent/deploy.token",
+	}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("a disabled deploy target changed validation: %v", err)
+	}
+	delivery, err := lifecycleDeliveryFromConfig(cfg, t.TempDir())
+	if err != nil {
+		t.Fatalf("lifecycleDeliveryFromConfig: %v", err)
+	}
+	if delivery.Deploy != nil {
+		t.Fatalf("a disabled deploy target built a surface: %+v", delivery.Deploy)
+	}
+}
+
+func TestDeployEnabledTargetRequiresAnOwnerOnlyCredential(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	cfg.Forge.Mapping.DeployTarget = "staging"
+	cfg.Forge.Mapping.Environment = "staging"
+	tokenFile := filepath.Join(t.TempDir(), "deploy.token")
+	if err := os.WriteFile(tokenFile, []byte(strings.Repeat("d", 32)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Deploy = map[string]DeployTargetConfig{"staging": {
+		Enabled:          true,
+		Environment:      "staging",
+		CompletionClass:  string(deploy.CompletionDeployedAndVerified),
+		RollbackClass:    string(deploy.RollbackSafe),
+		PriorRevision:    strings.Repeat("a", 40),
+		Endpoint:         "https://deploy.example.com",
+		DeployPath:       "/v1/deploy",
+		StatusPath:       "/v1/status",
+		RollbackPath:     "/v1/rollback",
+		TokenFile:        tokenFile,
+		RequestTimeout:   tomlx.FromStd(5 * time.Second),
+		RetryBaseBackoff: tomlx.FromStd(10 * time.Millisecond),
+		RetryMaxBackoff:  tomlx.FromStd(50 * time.Millisecond),
+		MaxResponseBytes: 4096,
+		PollInterval:     tomlx.FromStd(10 * time.Millisecond),
+		PollTimeout:      tomlx.FromStd(100 * time.Millisecond),
+		Capabilities: DeployCapabilitiesConfig{
+			IdempotencyKey: true, OperationStatus: true, PostDeployVerification: true, Rollback: true,
+		},
+	}}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("a world-readable deploy credential was accepted")
+	}
+	if !strings.Contains(err.Error(), "permissions") && !strings.Contains(err.Error(), "chmod") {
+		t.Fatalf("error %q does not name the unsafe permissions", err)
+	}
+}
+
+func TestDeployCollectSecretsSeedsTheCredential(t *testing.T) {
+	cfg := forgeTestConfig(t)
+	tokenFile := filepath.Join(t.TempDir(), "deploy.token")
+	token := strings.Repeat("d", 32)
+	if err := os.WriteFile(tokenFile, []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Deploy = map[string]DeployTargetConfig{"staging": {
+		Enabled:         true,
+		Environment:     "staging",
+		CompletionClass: string(deploy.CompletionDeployedAndVerified),
+		RollbackClass:   string(deploy.RollbackSafe),
+		PriorRevision:   strings.Repeat("a", 40),
+		TokenFile:       tokenFile,
+	}}
+	secrets := collectSecrets(cfg, nil)
+	for _, secret := range secrets {
+		if secret == token {
+			return
+		}
+	}
+	t.Fatalf("the deploy credential was not seeded into the redactor: %v", secrets)
+}
+
+func TestExampleConfigDeploySectionIsDisabled(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+
+	path := filepath.Join(t.TempDir(), "factory.toml")
+	if err := os.WriteFile(path, []byte(ExampleConfig()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range cfg.Deploy {
+		if target.Enabled {
+			t.Fatalf("the production example ships deploy target %q enabled", name)
+		}
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("example configuration is invalid: %v", err)
 	}
 }

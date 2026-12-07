@@ -295,6 +295,61 @@ are emitted only for dry-run executions (selected by
 phase cancelled after this change. Drain in-flight lifecycle workflows before a
 mixed-version rollout for the same reason.
 
+### 12. Deploy and rollback are receipted, and a 2xx is never success
+
+The deploy adapter is a provider boundary like the forge and CI surfaces, so it
+gets the same discipline. `internal/deploy` defines one `Deployer` contract
+(`Deploy`, `Status`, `Rollback`) and declares its capabilities before a target
+may be enabled: idempotency-key acceptance, an operation-status query and an
+independent post-deploy observation; rollback is required for a target whose
+rollback class permits automatic rollback. A target is disabled by default and
+is never enabled by the binary.
+
+- A deploy is allowed only after a verified merge, for the merged revision, and
+  into the operator-configured environment. The mapping's `deploy_target` and
+  `environment` select the target; no payload can.
+- The lifecycle writes a durable deployment receipt **before** it dispatches.
+  The receipt records the target, environment, dispatched revision, artifact,
+  evidence and policy digests, approver, deterministic operation id, prior
+  revision and generation, external deploy id, observed revision/generation,
+  rollback class, status, failure class and timestamps.
+- A 2xx response is not success. Only the factory's own independent observation
+  of the matching revision, a generation that advanced past the recorded prior
+  generation and a healthy target completes `DEPLOYED`. An adapter claim, a
+  timeout or a lost response is never completion.
+- A lost or ambiguous answer enters `RECONCILING` and is reconciled by operation
+  id before any retry. A target with no record of the operation permits exactly
+  one bounded re-dispatch of the same id; a second ambiguity is left for
+  operator reconciliation.
+- Deploy is refused before dispatch when no current prior deployment records the
+  rollback baseline, when the rollback class is unsafe, when the target is not
+  configured, when the merge evidence is missing, or when the adapter does not
+  declare the required capability. The change ends `BLOCKED` with the typed
+  failure class.
+- A safe rollback restores the recorded prior revision and generation and is
+  itself verified by the factory. A forward-only or unsafe migration is never
+  auto-rolled back: it ends `NEEDS_HUMAN` or `ROLLBACK_FAILED` with the
+  migration outcome recorded. A failed rollback is an incident: it ends
+  `ROLLBACK_FAILED`, writes an alert audit entry and a failing required status,
+  and blocks completion.
+- A verified rollback does not complete the change on its own. The change stays
+  in rework (`RECONCILING`) until a durable linked revert or deploy block is
+  recorded; only then does it become `ROLLED_BACK`.
+- A target with no deploy step completes `MERGED_NO_DEPLOY` explicitly and is
+  never dispatched to. With no deploy surface configured at all, a verified
+  merge keeps the pre-U8 `MERGED` behavior; deploy is off by default.
+- Deploys are single-flight per target through an owner-only advisory file lock
+  that serializes separate worker processes. A worker restart resumes from the
+  receipt and reconciles by operation id instead of dispatching a second effect.
+- Deploy never enables production and adds no promotion flow. A deploy target's
+  environment is an operator decision; local conformance evidence is not
+  production qualification (R32).
+
+The deploy phase is inserted after a verified merge and gated with
+`workflow.GetVersion("change-lifecycle-deploy", DefaultVersion, 3)`: an
+execution whose history predates U8 replays the merge-only path. Drain or
+disable in-flight lifecycle workflows before a mixed-version rollout.
+
 ## Consequences
 
 - The connector contract is testable without a provider: the webhook, schedule,
@@ -312,6 +367,10 @@ mixed-version rollout for the same reason.
   is operator acceptance evidence, not claimed by unit tests.
 - While the lifecycle is disabled no adapter is built and no lifecycle worker
   starts; the direct `factory run` contract is unchanged.
+- While deploy is disabled no deploy adapter is built, no credential file is
+  read, and a verified merge ends at `MERGED`. When deploy is configured, a
+  change mapped to a target with no deploy step completes `MERGED_NO_DEPLOY`;
+  no target is enabled by this change.
 
 ## Verification
 
@@ -351,6 +410,21 @@ operation-id reconciliation, the external-merge and `PreExisting` paths with
 deploy block/revert evidence, dry-run recording with no provider call, and
 cancellation reconciliation for a merge phase cancelled before dispatch, with a
 lost answer, or after a verified merge.
+
+U8 deploy coverage includes the disabled-by-default configuration and the
+absence of any enabled target, the owner-only credential and endpoint/path
+validation, the forge-mapping target/environment cross-check, the receipt
+written before dispatch, a duplicate event converging on one receipt, a lost
+response reconciled by operation id to one effect, a worker restart resuming
+from the receipt without redeploying, a pending target ending `BLOCKED` rather
+than `DEPLOYED` and a dispatch timeout never becoming success, an independent
+observation mismatch refusing completion, a target with no deploy step
+completing `MERGED_NO_DEPLOY`, dry-run recording with no HTTP call, the
+single-flight per-target lock, the refusal before dispatch with no prior
+baseline or no merge evidence, a safe rollback followed by rework until a
+linked revert or deploy block, a forward-only migration ending `NEEDS_HUMAN`
+with no automatic restore, and a failed rollback ending `ROLLBACK_FAILED` with
+an alert and no completion.
 
 It also covers the U6c remediation: clone-URL-to-slug normalization through a
 real intake URL value, the host-side apply/commit/push flow against a local

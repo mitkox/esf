@@ -91,6 +91,8 @@ ci_timeout          = "30m"
 decision_poll_interval = "30s"
 deploy_timeout      = "30m"
 max_rework_attempts = 3
+# dry_run records the merge and deploy operations the lifecycle intended and
+# performs no external mutation.
 dry_run             = false
 
 # ── Risk policy (operator-owned) ────────────────────────────────────────────
@@ -288,6 +290,64 @@ enabled = false
 # replay_window             = "5m"
 # card_expiry               = "1h"
 # conversation_id           = "19:00000000000000000000000000000000@thread.tacv2"
+
+# ── Deploy and rollback (U8) ────────────────────────────────────────────────
+# Deploy is disabled by default: with no enabled target a verified merge ends at
+# MERGED, no deploy adapter is built and no deploy credential file is read. This
+# example enables no target and never enables production.
+#
+# Each target is selected by the operator mapping ([forge.mapping] deploy_target
+# and environment); a payload can never select one. `completion_class` is
+# explicit: `deployed-and-verified` has a deploy step, while
+# `merged-with-no-deploy-step` never dispatches and completes MERGED_NO_DEPLOY.
+# A target with a deploy step also declares its migration semantics
+# (`rollback_class` = safe | forward-only | unsafe) and records the operator's
+# current deployment as the rollback baseline before enablement.
+#
+# The generic HTTP adapter cannot infer provider semantics, so the operator
+# declares the guarantees of the endpoint: idempotency-key acceptance, an
+# operation-status query and an independent post-deploy observation. A 2xx is
+# never success: only the factory's own observation of the deployed revision, an
+# advanced generation and a healthy target completes DEPLOYED. A lost or
+# ambiguous answer is reconciled by operation id and never blindly retried.
+# A safe rollback restores the prior revision; a forward-only or unsafe
+# migration is never auto-rolled back.
+#
+# The token file is the scoped deploy authority. It must be absolute,
+# owner-only, distinct from every other credential, and is never staged into a
+# sandbox or written to evidence.
+# [deploy.staging]
+# enabled           = false
+# environment       = "staging"
+# completion_class  = "deployed-and-verified"
+# rollback_class    = "safe"
+# prior_revision    = "0123456789abcdef0123456789abcdef01234567"
+# prior_generation  = 41
+# endpoint          = "https://deploy.example.com"
+# deploy_path       = "/v1/deploy"
+# status_path       = "/v1/status"
+# rollback_path     = "/v1/rollback"
+# token_file        = "/run/credentials/factory-worker.service/deploy.token"
+# request_timeout   = "30s"
+# max_attempts      = 3
+# retry_base_backoff = "1s"
+# retry_max_backoff  = "30s"
+# max_response_bytes = 1048576
+# poll_interval     = "2s"
+# poll_timeout      = "2m"
+#
+# [deploy.staging.capabilities]
+# idempotency_key          = true
+# operation_status         = true
+# post_deploy_verification = true
+# rollback                 = true
+#
+# A target with no deploy step is an explicit completion class and must not
+# configure an endpoint or credential:
+# [deploy.docs-preview]
+# enabled          = false
+# environment      = "preview"
+# completion_class = "merged-with-no-deploy-step"
 
 [sandbox]
 # Use a versioned Cube template with pinned Git, CA certificates, sha256sum,

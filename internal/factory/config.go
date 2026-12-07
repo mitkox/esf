@@ -12,6 +12,7 @@ import (
 
 	"github.com/mitkox/esf/internal/agentharness"
 	"github.com/mitkox/esf/internal/chat"
+	"github.com/mitkox/esf/internal/deploy"
 	artifacts "github.com/mitkox/esf/internal/factoryartifacts"
 	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/identity"
@@ -80,6 +81,14 @@ type Config struct {
 	// worker. It is disabled by default; enabling it starts a second Temporal
 	// worker on its own task queue.
 	Lifecycle LifecycleConfig `toml:"lifecycle"`
+
+	// Deploy maps operator-configured deploy targets by name. Every target is
+	// disabled by default; an enabled target requires the lifecycle worker, an
+	// operator-recorded prior deployment and (unless it has no deploy step) an
+	// owner-only credential file. A disabled target validates nothing and reads
+	// no file, so an upgrade that leaves deploy off cannot fail on settings it
+	// does not use. No target is ever enabled by this binary.
+	Deploy map[string]DeployTargetConfig `toml:"deploy"`
 
 	// Forge configures the signed work-item intake and its operator mapping. It
 	// is decoded through ForgeConnector (the same TOML table) and copied here
@@ -335,6 +344,243 @@ func (c LifecycleConfig) Validate() error {
 		return errors.New(strings.Join(problems, "; "))
 	}
 	return nil
+}
+
+// DeployCapabilitiesConfig is the [deploy.<target>.capabilities] section.
+//
+// The generic HTTP adapter cannot infer provider semantics, so the operator
+// declares what the configured endpoint guarantees. A target with a deploy step
+// is not enabled unless the adapter declares idempotency-key acceptance, an
+// operation-status query and an independent post-deploy observation (R13/R34).
+// A target whose rollback class permits automatic rollback must also declare
+// the rollback capability.
+type DeployCapabilitiesConfig struct {
+	// IdempotencyKey reports that the target accepts the deterministic
+	// operation id as its idempotency key.
+	IdempotencyKey bool `toml:"idempotency_key"`
+	// OperationStatus reports that the target can answer an operation-status
+	// query after dispatch.
+	OperationStatus bool `toml:"operation_status"`
+	// PostDeployVerification reports that the status read is an independent
+	// observation of the deployed revision, generation and health.
+	PostDeployVerification bool `toml:"post_deploy_verification"`
+	// Rollback reports that the target can restore a prior revision and
+	// generation.
+	Rollback bool `toml:"rollback"`
+}
+
+// capabilities maps the configuration onto the deploy contract's declaration.
+func (c DeployCapabilitiesConfig) capabilities() deploy.Capabilities {
+	return deploy.Capabilities{
+		IdempotencyKey:         c.IdempotencyKey,
+		OperationStatus:        c.OperationStatus,
+		PostDeployVerification: c.PostDeployVerification,
+		Rollback:               c.Rollback,
+	}
+}
+
+// DeployTargetConfig is one operator-configured deploy target under
+// [deploy.<name>].
+//
+// The target name is the TOML table key: it is the stable identifier the forge
+// mapping selects, never a hostname or an endpoint. A provider payload can
+// never select a target or an environment.
+type DeployTargetConfig struct {
+	// Enabled turns the target on. A disabled target validates nothing and
+	// reads no credential file.
+	Enabled bool `toml:"enabled"`
+	// Environment is the configured environment this target deploys into. It is
+	// cross-checked against the forge mapping so a change can never deploy into
+	// an environment the mapping did not name.
+	Environment string `toml:"environment"`
+	// CompletionClass declares how a change to this target completes. It is
+	// required and explicit: deployed-and-verified has a deploy step,
+	// merged-with-no-deploy-step never dispatches to the target.
+	CompletionClass string `toml:"completion_class"`
+	// RollbackClass is the target's declared migration semantics. It is
+	// required for a target with a deploy step.
+	RollbackClass string `toml:"rollback_class"`
+	// PriorRevision and PriorGeneration are the operator-recorded current
+	// deployment the first deploy replaces (R37). They are the rollback
+	// baseline; a target with a deploy step and no recorded prior deployment is
+	// refused before dispatch.
+	PriorRevision   string `toml:"prior_revision"`
+	PriorGeneration int64  `toml:"prior_generation"`
+
+	// Endpoint, DeployPath, StatusPath and RollbackPath address the deploy
+	// surface. They are required only for a target with a deploy step.
+	Endpoint     string `toml:"endpoint"`
+	DeployPath   string `toml:"deploy_path"`
+	StatusPath   string `toml:"status_path"`
+	RollbackPath string `toml:"rollback_path"`
+	// TokenFile is the absolute, owner-only deploy credential file. It is read
+	// through the shared private-file reader and is never stored in
+	// configuration or evidence.
+	TokenFile string `toml:"token_file"`
+	// AuthHeader and AuthScheme shape the credential header.
+	AuthHeader string `toml:"auth_header"`
+	AuthScheme string `toml:"auth_scheme"`
+	// RequestTimeout bounds one HTTP attempt.
+	RequestTimeout tomlx.Duration `toml:"request_timeout"`
+	// MaxAttempts bounds retries for 429/408/5xx.
+	MaxAttempts int `toml:"max_attempts"`
+	// RetryBaseBackoff and RetryMaxBackoff bound the retry delay.
+	RetryBaseBackoff tomlx.Duration `toml:"retry_base_backoff"`
+	RetryMaxBackoff  tomlx.Duration `toml:"retry_max_backoff"`
+	// MaxResponseBytes bounds one response body.
+	MaxResponseBytes int64 `toml:"max_response_bytes"`
+	// PollInterval is the delay between independent status reads.
+	PollInterval tomlx.Duration `toml:"poll_interval"`
+	// PollTimeout bounds the observation window after a dispatch.
+	PollTimeout tomlx.Duration `toml:"poll_timeout"`
+	// Capabilities declares what the configured endpoint guarantees.
+	Capabilities DeployCapabilitiesConfig `toml:"capabilities"`
+}
+
+// target maps a configured target onto the deploy contract's target value.
+func (c DeployTargetConfig) target(name string) (deploy.Target, error) {
+	return deploy.Target{
+		Name:            strings.TrimSpace(name),
+		Environment:     strings.TrimSpace(c.Environment),
+		CompletionClass: deploy.CompletionClass(strings.TrimSpace(c.CompletionClass)),
+		RollbackClass:   deploy.RollbackClass(strings.TrimSpace(c.RollbackClass)),
+	}, nil
+}
+
+// baseline returns the operator-recorded prior deployment.
+func (c DeployTargetConfig) baseline() deploy.DeploymentBaseline {
+	return deploy.DeploymentBaseline{
+		Revision:   strings.TrimSpace(c.PriorRevision),
+		Generation: c.PriorGeneration,
+	}
+}
+
+// httpConfig maps the target onto the generic HTTP adapter configuration. A
+// target with no deploy step is never dispatched to, so it has no adapter.
+func (c DeployTargetConfig) httpConfig() deploy.HTTPConfig {
+	return deploy.HTTPConfig{
+		Enabled:          c.Enabled,
+		Endpoint:         strings.TrimSpace(c.Endpoint),
+		DeployPath:       strings.TrimSpace(c.DeployPath),
+		StatusPath:       strings.TrimSpace(c.StatusPath),
+		RollbackPath:     strings.TrimSpace(c.RollbackPath),
+		TokenFile:        strings.TrimSpace(c.TokenFile),
+		AuthHeader:       strings.TrimSpace(c.AuthHeader),
+		AuthScheme:       strings.TrimSpace(c.AuthScheme),
+		RequestTimeout:   c.RequestTimeout.Std(),
+		MaxAttempts:      c.MaxAttempts,
+		RetryBaseBackoff: c.RetryBaseBackoff.Std(),
+		RetryMaxBackoff:  c.RetryMaxBackoff.Std(),
+		MaxResponseBytes: c.MaxResponseBytes,
+		PollInterval:     c.PollInterval.Std(),
+		PollTimeout:      c.PollTimeout.Std(),
+		Capabilities:     c.Capabilities.capabilities(),
+	}
+}
+
+// hasHTTPSettings reports whether any deploy-transport setting is present. A
+// target with no deploy step must not configure one.
+func (c DeployTargetConfig) hasHTTPSettings() bool {
+	return strings.TrimSpace(c.Endpoint) != "" ||
+		strings.TrimSpace(c.DeployPath) != "" ||
+		strings.TrimSpace(c.StatusPath) != "" ||
+		strings.TrimSpace(c.RollbackPath) != "" ||
+		strings.TrimSpace(c.TokenFile) != "" ||
+		strings.TrimSpace(c.AuthHeader) != "" ||
+		strings.TrimSpace(c.AuthScheme) != "" ||
+		c.RequestTimeout != 0 ||
+		c.MaxAttempts != 0 ||
+		c.RetryBaseBackoff != 0 ||
+		c.RetryMaxBackoff != 0 ||
+		c.MaxResponseBytes != 0 ||
+		c.PollInterval != 0 ||
+		c.PollTimeout != 0 ||
+		c.Capabilities != (DeployCapabilitiesConfig{})
+}
+
+// Validate checks one deploy target. A disabled target is always valid and
+// reads no file, so an operator can stage a section before enabling it.
+func (c DeployTargetConfig) Validate(name string) error {
+	if !c.Enabled {
+		return nil
+	}
+	var problems []string
+	target, err := c.target(name)
+	if err != nil {
+		problems = append(problems, err.Error())
+	} else if err := target.Validate(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if !target.HasDeployStep() {
+		if c.hasHTTPSettings() {
+			problems = append(problems, fmt.Sprintf(
+				"target %q declares completion_class %q: a target with no deploy step must not configure a deploy endpoint, credential or capability",
+				name, target.CompletionClass))
+		}
+		if len(problems) > 0 {
+			return fmt.Errorf("deploy target %q: %s", name, strings.Join(problems, "; "))
+		}
+		return nil
+	}
+	if err := c.baseline().Validate(); err != nil {
+		problems = append(problems, "the operator-recorded prior deployment is required: "+err.Error())
+	}
+	httpConfig := c.httpConfig()
+	if err := httpConfig.Validate(); err != nil {
+		problems = append(problems, "http: "+err.Error())
+	}
+	caps := c.Capabilities.capabilities()
+	if target.RollbackClass.AllowsAutomaticRollback() && !caps.Rollback {
+		problems = append(problems, "capabilities.rollback is required for a target whose rollback_class permits automatic rollback")
+	}
+	if err := caps.ValidateForTarget(target); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("deploy target %q: %s", name, strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// validateDeployTargets checks every configured deploy target and the operator
+// mapping's deploy cross-reference.
+func (c Config) validateDeployTargets() []string {
+	if len(c.Deploy) == 0 {
+		return nil
+	}
+	var problems []string
+	for name, target := range c.Deploy {
+		if err := target.Validate(name); err != nil {
+			problems = append(problems, err.Error())
+		}
+		if target.Enabled && !c.Lifecycle.Enabled {
+			problems = append(problems, fmt.Sprintf("deploy target %q requires lifecycle.enabled = true", name))
+		}
+	}
+	// The forge mapping is the only authority that selects a target for a work
+	// item. A mapped target must exist, be enabled and name the same
+	// environment; a target the mapping never selects is simply never used.
+	mapped := strings.TrimSpace(c.Forge.Mapping.DeployTarget)
+	if mapped == "" {
+		return problems
+	}
+	target, ok := c.Deploy[mapped]
+	if !ok {
+		problems = append(problems, fmt.Sprintf(
+			"forge.mapping.deploy_target %q is not a configured [deploy.%s] section", mapped, mapped))
+		return problems
+	}
+	if !target.Enabled {
+		problems = append(problems, fmt.Sprintf(
+			"forge.mapping.deploy_target %q names a disabled deploy target", mapped))
+	}
+	if environment := strings.TrimSpace(c.Forge.Mapping.Environment); environment != "" &&
+		environment != strings.TrimSpace(target.Environment) {
+		problems = append(problems, fmt.Sprintf(
+			"forge.mapping.environment %q does not match deploy target %q environment %q",
+			environment, mapped, strings.TrimSpace(target.Environment)))
+	}
+	return problems
 }
 
 // IdentityConfig configures the factory's scoped service identities.
@@ -666,6 +912,7 @@ func Default() Config {
 			DeployTimeout:        tomlx.FromStd(DefaultLifecycleDeployTimeout),
 			MaxReworkAttempts:    DefaultLifecycleMaxReworkAttempts,
 		},
+		Deploy:         map[string]DeployTargetConfig{},
 		Forge:          forgeConfig,
 		ForgeConnector: defaultForgeConnectorConfig(forgeConfig),
 		Chat:           defaultChatApprovalConfig(),
@@ -792,6 +1039,7 @@ func (c Config) Validate() error {
 	if c.Lifecycle.Enabled {
 		problems = append(problems, c.validateRiskPolicies()...)
 	}
+	problems = append(problems, c.validateDeployTargets()...)
 	if err := c.Forge.Validate(); err != nil {
 		problems = append(problems, err.Error())
 	}

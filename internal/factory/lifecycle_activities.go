@@ -9,9 +9,11 @@ package factory
 // review is evidence, never a decision; a Teams tenant verification is not a
 // repository permission; a CI result for another commit is stale.
 //
-// Nothing in this unit merges or deploys. The required merge-gate status stays
-// pending until U7's merge gate clears it, and the bundle-digest writeback seam
-// is exposed for U9's signed evidence bundle.
+// Merge and deploy are receipted here too: the merge gate and the deploy path
+// write a durable operation receipt before an external effect, reconcile an
+// ambiguous answer by operation id, and never treat an adapter acceptance as
+// proof. The bundle-digest writeback seam is exposed for U9's signed evidence
+// bundle.
 
 import (
 	"bytes"
@@ -25,10 +27,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mitkox/esf/internal/chat"
+	"github.com/mitkox/esf/internal/deploy"
 	artifacts "github.com/mitkox/esf/internal/factoryartifacts"
 	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/identity"
@@ -80,6 +86,10 @@ type LifecycleDeliveryOptions struct {
 	CheckContext string
 	// TeamsConversationID is the operator-configured chat destination.
 	TeamsConversationID string
+	// Deploy is the optional deploy/rollback surface. Nil means no deploy
+	// target is configured: a verified merge keeps the pre-U8 behavior and
+	// stops at MERGED without dispatching anything.
+	Deploy *LifecycleDeployOptions
 }
 
 // lifecyclePollOnlySignaler is the signaler used when the runtime has no
@@ -1632,4 +1642,2969 @@ func (a *ChangeLifecycleActivities) WritebackBundleDigest(ctx context.Context, i
 	output.Recorded = true
 	output.BundleDigest = in.BundleDigest
 	return output, nil
+}
+
+// ── Deploy, rollback and the deployment receipt (U8) ────────────────────────
+//
+// A deploy is an external mutation with the same discipline as a merge: a
+// deterministic operation id is the idempotency key, a durable receipt is
+// written before dispatch, an ambiguous answer is reconciled by operation id
+// before any retry, and completion requires the factory's own independent
+// observation of the deployed revision, an advanced generation and a healthy
+// target. A 2xx, an adapter claim or a lost response is never completion.
+//
+// The records live beside the change documents under <artifact root>/changes/
+// deploy. They are the authoritative deploy evidence; a receipt is only written
+// as verified after the factory observed the target itself.
+
+// DeployStage is the durable stage label on every deploy and rollback record.
+const DeployStage = "deploy"
+
+// Deploy outcome names. The activity classifies an outcome; the workflow maps it
+// onto one lifecycle state.
+const (
+	// DeployOutcomeDisabled reports that no deploy surface is configured. A
+	// verified merge keeps the pre-U8 behavior and stops at MERGED.
+	DeployOutcomeDisabled = "deploy-disabled"
+	// DeployOutcomeAlreadyComplete reports a change that already reached a
+	// terminal or rework state; nothing is dispatched again.
+	DeployOutcomeAlreadyComplete = "already-complete"
+	// DeployOutcomeMergedNoDeploy is the explicit completion of a target with
+	// no deploy step (R37).
+	DeployOutcomeMergedNoDeploy = "merged-no-deploy"
+	// DeployOutcomeRefused reports a pre-dispatch refusal. The durable block
+	// record carries the typed reason and the change ends BLOCKED.
+	DeployOutcomeRefused = "refused"
+	// DeployOutcomeDryRun reports the intended operation and receipt recorded
+	// without any HTTP call.
+	DeployOutcomeDryRun = "dry-run"
+	// DeployOutcomeDeploy asks the workflow to dispatch the deploy.
+	DeployOutcomeDeploy = "deploy"
+	// DeployOutcomeVerify asks the workflow to verify an already-dispatched
+	// operation.
+	DeployOutcomeVerify = "verify"
+	// DeployOutcomeReconcile asks the workflow to reconcile an ambiguous
+	// operation by id.
+	DeployOutcomeReconcile = "reconcile"
+	// DeployOutcomeRollback asks the workflow to run the rollback path for a
+	// recorded failure.
+	DeployOutcomeRollback = "rollback"
+	// DeployOutcomeRework reports a verified rollback that awaits a linked
+	// revert or durable deploy block.
+	DeployOutcomeRework = "rework"
+
+	// DeployOutcomeDeployed reports a factory-verified deployment.
+	DeployOutcomeDeployed = "deployed"
+	// DeployOutcomePending reports a bounded pending target. It is not success
+	// and not a verification failure (R40).
+	DeployOutcomePending = "pending"
+	// DeployOutcomeUnverified reports that the independent observation could
+	// not be made. It is a bounded blocked state.
+	DeployOutcomeUnverified = "unverified"
+	// DeployOutcomeAmbiguous reports a lost or ambiguous mutation answer.
+	DeployOutcomeAmbiguous = "ambiguous"
+	// DeployOutcomeNotApplied reports that reconciliation proved the target
+	// never applied the operation.
+	DeployOutcomeNotApplied = "not-applied"
+	DeployOutcomeFailed     = "failed"
+	DeployOutcomeMismatch   = "mismatch"
+	DeployOutcomeUnhealthy  = "unhealthy"
+	DeployOutcomeSuperseded = "superseded"
+)
+
+// Rollback outcome names.
+const (
+	RollbackOutcomeRolledBack = "rolled-back"
+	RollbackOutcomeFailed     = "rollback-failed"
+	RollbackOutcomeNotSafe    = "rollback-not-safe"
+	RollbackOutcomeSuperseded = "rollback-superseded"
+	RollbackOutcomePending    = "rollback-pending"
+	RollbackOutcomeUnverified = "rollback-unverified"
+	RollbackOutcomeAmbiguous  = "rollback-ambiguous"
+	RollbackOutcomeRefused    = "rollback-refused"
+)
+
+// Typed pre-dispatch refusal classes recorded on the durable block record.
+const (
+	DeployBlockNoPriorBaseline       = "no-prior-baseline"
+	DeployBlockNoMergeEvidence       = "no-merge-evidence"
+	DeployBlockTargetNotConfigured   = "target-not-configured"
+	DeployBlockCapabilityUnavailable = "capability-unavailable"
+	DeployBlockEnvironmentMismatch   = "environment-mismatch"
+	DeployBlockInvalidRequest        = "invalid-request"
+	DeployBlockSuperseded            = "superseded"
+	DeployBlockTargetUnavailable     = "target-unavailable"
+	DeployBlockNoDeployAdapter       = "no-deploy-adapter"
+	DeployBlockTargetNotMerged       = "target-not-merged"
+)
+
+// Deployment operation record states.
+const (
+	DeployOperationPrepared   = "prepared"
+	DeployOperationDispatched = "dispatched"
+	DeployOperationVerified   = "verified"
+	DeployOperationFailed     = "failed"
+	DeployOperationPending    = "pending"
+	DeployOperationUnverified = "unverified"
+	DeployOperationAmbiguous  = "ambiguous"
+	DeployOperationNotApplied = "not-applied"
+	DeployOperationDryRun     = "dry-run"
+)
+
+// Rollback operation record states.
+const (
+	RollbackOperationPrepared   = "prepared"
+	RollbackOperationVerified   = "verified"
+	RollbackOperationFailed     = "failed"
+	RollbackOperationPending    = "pending"
+	RollbackOperationUnverified = "unverified"
+	RollbackOperationAmbiguous  = "ambiguous"
+	RollbackOperationRefused    = "refused"
+)
+
+// maxDeployDetailBytes bounds a redacted diagnostic stored on a deploy
+// receipt.
+const maxDeployDetailBytes = 512
+
+// maxDeployDispatchAttempts bounds a re-dispatch after reconciliation proved the
+// target never applied the operation. A second ambiguous answer is left for
+// operator reconciliation; the lifecycle never blinds-retries.
+const maxDeployDispatchAttempts = 2
+
+var (
+	deployOperationIDPattern    = regexp.MustCompile(`^deploy-[0-9a-f]{16}$`)
+	rollbackOperationIDPattern  = regexp.MustCompile(`^rollback-[0-9a-f]{16}$`)
+	deploymentClassPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	deploymentIdentifierPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`)
+	// ErrDeploymentRecordNotFound reports that no durable deploy receipt exists.
+	ErrDeploymentRecordNotFound = errors.New("deploy: operation receipt not found")
+	// ErrDeploymentRevertNotFound reports that no linked revert or deploy block
+	// has been recorded for a change.
+	ErrDeploymentRevertNotFound = errors.New("deploy: no linked revert or deploy block is recorded")
+	// errDeployNoMergeEvidence reports that a deploy cannot be authorized: the
+	// change has no verified merge receipt binding the captured artifact.
+	errDeployNoMergeEvidence = errors.New("deploy: no verified merge evidence")
+)
+
+// LifecycleDeployTarget is one operator-configured target the activity set can
+// dispatch to. It is built only from validated configuration.
+type LifecycleDeployTarget struct {
+	// Target is the deploy contract's target: name, environment and classes.
+	Target deploy.Target
+	// Baseline is the operator-recorded prior deployment. The stored verified
+	// receipt for the target, when one exists, takes precedence.
+	Baseline deploy.DeploymentBaseline
+	// Deployer is the adapter. It is nil for a target with no deploy step,
+	// which is never dispatched to.
+	Deployer deploy.Deployer
+}
+
+// LifecycleDeployOptions is the deploy surface of the lifecycle activities.
+type LifecycleDeployOptions struct {
+	// Targets maps the operator target name to its runtime binding.
+	Targets map[string]LifecycleDeployTarget
+	// Store is the durable deployment receipt store.
+	Store *DeploymentReceiptStore
+	// Timeout bounds the workflow's post-dispatch observation window.
+	Timeout time.Duration
+}
+
+// DeploymentOperationRecord is the durable receipt of one deploy operation. It
+// is written before dispatch, updated with every observed fact, and read by the
+// verifying and reconciling paths. Exactly one record exists per operation id.
+type DeploymentOperationRecord struct {
+	ChangeID    string `json:"change_id"`
+	Stage       string `json:"stage"`
+	OperationID string `json:"operation_id"`
+	State       string `json:"state"`
+	// Attempts counts dispatch attempts, including a bounded re-dispatch after
+	// reconciliation proved the target never applied the operation.
+	Attempts int  `json:"attempts"`
+	DryRun   bool `json:"dry_run,omitempty"`
+
+	Provider         string                    `json:"provider,omitempty"`
+	Repository       string                    `json:"repository,omitempty"`
+	Target           deploy.Target             `json:"target"`
+	Environment      string                    `json:"environment"`
+	Revision         string                    `json:"revision"`
+	ArtifactDigest   string                    `json:"artifact_digest"`
+	EvidenceDigest   string                    `json:"evidence_digest"`
+	Approver         string                    `json:"approver,omitempty"`
+	PolicyDigest     string                    `json:"policy_digest"`
+	PriorRevision    string                    `json:"prior_revision"`
+	PriorGeneration  int64                     `json:"prior_generation"`
+	RollbackClass    deploy.RollbackClass      `json:"rollback_class"`
+	ExternalDeployID string                    `json:"external_deploy_id,omitempty"`
+	FailureClass     string                    `json:"failure_class,omitempty"`
+	Detail           string                    `json:"detail,omitempty"`
+	Receipt          *deploy.DeploymentReceipt `json:"receipt,omitempty"`
+
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+	DispatchedAt *time.Time `json:"dispatched_at,omitempty"`
+	ObservedAt   *time.Time `json:"observed_at,omitempty"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+}
+
+// Validate rejects an operation record that cannot be authoritative evidence.
+func (r DeploymentOperationRecord) Validate() error {
+	if err := validateLifecyclePathSegment("change id", r.ChangeID); err != nil {
+		return err
+	}
+	if r.Stage != DeployStage {
+		return fmt.Errorf("deploy operation: stage %q is not %q", r.Stage, DeployStage)
+	}
+	if !deployOperationIDPattern.MatchString(strings.TrimSpace(r.OperationID)) {
+		return fmt.Errorf("deploy operation: operation id %q is not a generated deploy operation id", r.OperationID)
+	}
+	switch r.State {
+	case DeployOperationPrepared, DeployOperationDispatched, DeployOperationVerified,
+		DeployOperationFailed, DeployOperationPending, DeployOperationUnverified,
+		DeployOperationAmbiguous, DeployOperationNotApplied, DeployOperationDryRun:
+	default:
+		return fmt.Errorf("deploy operation: unknown state %q", r.State)
+	}
+	if r.CreatedAt.IsZero() {
+		return errors.New("deploy operation: created_at is required")
+	}
+	if err := r.Target.Validate(); err != nil {
+		return fmt.Errorf("deploy operation: %w", err)
+	}
+	if r.State == DeployOperationVerified {
+		if r.Receipt == nil {
+			return errors.New("deploy operation: a verified operation requires a receipt")
+		}
+		if err := r.Receipt.Validate(); err != nil {
+			return fmt.Errorf("deploy operation: verified receipt: %w", err)
+		}
+		if r.Receipt.Status != deploy.StatusDeployed {
+			return fmt.Errorf("deploy operation: verified receipt status is %q, not deployed", r.Receipt.Status)
+		}
+	}
+	if r.State == DeployOperationDryRun && !r.DryRun {
+		return errors.New("deploy operation: a dry-run record must be marked dry_run")
+	}
+	return nil
+}
+
+// RollbackOperationRecord is the durable receipt of one rollback operation.
+type RollbackOperationRecord struct {
+	ChangeID    string `json:"change_id"`
+	Stage       string `json:"stage"`
+	OperationID string `json:"operation_id"`
+	State       string `json:"state"`
+	Attempts    int    `json:"attempts"`
+
+	FailedOperationID string               `json:"failed_operation_id"`
+	Repository        string               `json:"repository,omitempty"`
+	Target            deploy.Target        `json:"target"`
+	Environment       string               `json:"environment"`
+	FailedRevision    string               `json:"failed_revision"`
+	FailedGeneration  int64                `json:"failed_generation"`
+	Revision          string               `json:"revision"`
+	ArtifactDigest    string               `json:"artifact_digest"`
+	EvidenceDigest    string               `json:"evidence_digest"`
+	PolicyDigest      string               `json:"policy_digest"`
+	PriorRevision     string               `json:"prior_revision"`
+	PriorGeneration   int64                `json:"prior_generation"`
+	RollbackClass     deploy.RollbackClass `json:"rollback_class"`
+	// MigrationOutcome records what happened to the migration when an
+	// automatic rollback was refused (forward-only or unsafe).
+	MigrationOutcome string                  `json:"migration_outcome,omitempty"`
+	FailureClass     string                  `json:"failure_class,omitempty"`
+	Detail           string                  `json:"detail,omitempty"`
+	Receipt          *deploy.RollbackReceipt `json:"receipt,omitempty"`
+
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+	DispatchedAt *time.Time `json:"dispatched_at,omitempty"`
+	ObservedAt   *time.Time `json:"observed_at,omitempty"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+}
+
+// Validate rejects a rollback record that cannot be authoritative evidence.
+func (r RollbackOperationRecord) Validate() error {
+	if err := validateLifecyclePathSegment("change id", r.ChangeID); err != nil {
+		return err
+	}
+	if r.Stage != DeployStage {
+		return fmt.Errorf("rollback operation: stage %q is not %q", r.Stage, DeployStage)
+	}
+	if !rollbackOperationIDPattern.MatchString(strings.TrimSpace(r.OperationID)) {
+		return fmt.Errorf("rollback operation: operation id %q is not a generated rollback operation id", r.OperationID)
+	}
+	switch r.State {
+	case RollbackOperationPrepared, RollbackOperationVerified, RollbackOperationFailed,
+		RollbackOperationPending, RollbackOperationUnverified,
+		RollbackOperationAmbiguous, RollbackOperationRefused:
+	default:
+		return fmt.Errorf("rollback operation: unknown state %q", r.State)
+	}
+	if r.CreatedAt.IsZero() {
+		return errors.New("rollback operation: created_at is required")
+	}
+	if r.State == RollbackOperationVerified {
+		if r.Receipt == nil {
+			return errors.New("rollback operation: a verified operation requires a receipt")
+		}
+		if err := r.Receipt.Validate(); err != nil {
+			return fmt.Errorf("rollback operation: verified receipt: %w", err)
+		}
+		if r.Receipt.Status != deploy.StatusRolledBack {
+			return fmt.Errorf("rollback operation: verified receipt status is %q, not rolled-back", r.Receipt.Status)
+		}
+	}
+	return nil
+}
+
+// DeploymentRevertRecord is the linked revert or durable deploy block a rolled
+// back change needs before it can complete (R16/AE20).
+type DeploymentRevertRecord struct {
+	ChangeID string `json:"change_id"`
+	Target   string `json:"target,omitempty"`
+	// Revision and PriorRevision are the rolled-back deployment facts.
+	Revision            string `json:"revision,omitempty"`
+	PriorRevision       string `json:"prior_revision,omitempty"`
+	RollbackOperationID string `json:"rollback_operation_id,omitempty"`
+	// RevertRevision is the commit that reverses the change on the base branch.
+	RevertRevision string `json:"revert_revision,omitempty"`
+	// DeployBlockID identifies the durable deploy block that forbids completing
+	// the change as deployed.
+	DeployBlockID string    `json:"deploy_block_id,omitempty"`
+	Reason        string    `json:"reason,omitempty"`
+	Actor         string    `json:"actor,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// Validate rejects a revert record that does not link one durable completion
+// condition.
+func (r DeploymentRevertRecord) Validate() error {
+	if err := validateLifecyclePathSegment("change id", r.ChangeID); err != nil {
+		return err
+	}
+	if strings.TrimSpace(r.RevertRevision) == "" && strings.TrimSpace(r.DeployBlockID) == "" {
+		return errors.New("deploy revert: a linked revert revision or a durable deploy block is required")
+	}
+	if revision := strings.TrimSpace(r.RevertRevision); revision != "" {
+		if !regexp.MustCompile(`^[0-9a-f]{40,64}$`).MatchString(revision) {
+			return fmt.Errorf("deploy revert: revert revision %q must be a lowercase commit sha", revision)
+		}
+	}
+	if block := strings.TrimSpace(r.DeployBlockID); block != "" && !deploymentIdentifierPattern.MatchString(block) {
+		return fmt.Errorf("deploy revert: deploy block id %q must be a bounded identifier", block)
+	}
+	if r.CreatedAt.IsZero() {
+		return errors.New("deploy revert: created_at is required")
+	}
+	return nil
+}
+
+// DeploymentBlockRecord is the durable record of one pre-dispatch deploy
+// refusal, including the typed reason the change ended BLOCKED.
+type DeploymentBlockRecord struct {
+	ChangeID     string    `json:"change_id"`
+	Stage        string    `json:"stage"`
+	Target       string    `json:"target,omitempty"`
+	Environment  string    `json:"environment,omitempty"`
+	Revision     string    `json:"revision,omitempty"`
+	OperationID  string    `json:"operation_id,omitempty"`
+	FailureClass string    `json:"failure_class"`
+	Detail       string    `json:"detail,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// Validate rejects a block record that cannot be evidence of the refusal.
+func (r DeploymentBlockRecord) Validate() error {
+	if err := validateLifecyclePathSegment("change id", r.ChangeID); err != nil {
+		return err
+	}
+	if r.Stage != DeployStage {
+		return fmt.Errorf("deploy block: stage %q is not %q", r.Stage, DeployStage)
+	}
+	if !deploymentClassPattern.MatchString(strings.TrimSpace(r.FailureClass)) {
+		return fmt.Errorf("deploy block: failure class %q must be a bounded identifier", r.FailureClass)
+	}
+	if r.CreatedAt.IsZero() {
+		return errors.New("deploy block: created_at is required")
+	}
+	return nil
+}
+
+// DeploymentClassificationRecord is the explicit completion classification of a
+// target with no deploy step (R37).
+type DeploymentClassificationRecord struct {
+	ChangeID        string                 `json:"change_id"`
+	Stage           string                 `json:"stage"`
+	Target          string                 `json:"target,omitempty"`
+	Environment     string                 `json:"environment,omitempty"`
+	Revision        string                 `json:"revision,omitempty"`
+	CompletionClass deploy.CompletionClass `json:"completion_class"`
+	Reason          string                 `json:"reason,omitempty"`
+	CreatedAt       time.Time              `json:"created_at"`
+}
+
+// Validate rejects a classification record that is not an explicit completion
+// class.
+func (r DeploymentClassificationRecord) Validate() error {
+	if err := validateLifecyclePathSegment("change id", r.ChangeID); err != nil {
+		return err
+	}
+	if r.Stage != DeployStage {
+		return fmt.Errorf("deploy classification: stage %q is not %q", r.Stage, DeployStage)
+	}
+	if !r.CompletionClass.Valid() {
+		return fmt.Errorf("deploy classification: completion class %q is unknown", r.CompletionClass)
+	}
+	if r.CreatedAt.IsZero() {
+		return errors.New("deploy classification: created_at is required")
+	}
+	return nil
+}
+
+// DeploymentReceiptStore persists deploy, rollback, revert and classification
+// records under <artifact root>/changes/deploy. Every write is atomic and
+// owner-only, and every read is keyed by change and operation id.
+type DeploymentReceiptStore struct {
+	root string
+}
+
+// NewDeploymentReceiptStore returns a store rooted at an artifact root.
+func NewDeploymentReceiptStore(artifactRoot string) (*DeploymentReceiptStore, error) {
+	dir, err := deploymentStoreDir(artifactRoot, true)
+	if err != nil {
+		return nil, err
+	}
+	return &DeploymentReceiptStore{root: dir}, nil
+}
+
+// Root returns the directory holding deploy records.
+func (s *DeploymentReceiptStore) Root() string { return s.root }
+
+// deploymentStoreDir resolves one deploy store directory.
+func deploymentStoreDir(artifactRoot string, create bool, parts ...string) (string, error) {
+	if strings.TrimSpace(artifactRoot) == "" {
+		return "", errors.New("deploy store: artifact root is required")
+	}
+	abs, err := filepath.Abs(artifactRoot)
+	if err != nil {
+		return "", fmt.Errorf("deploy store: resolve root %q: %w", artifactRoot, err)
+	}
+	path := filepath.Join(append([]string{abs, ChangeDirName, "deploy"}, parts...)...)
+	if create {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			return "", fmt.Errorf("deploy store: create %s: %w", path, err)
+		}
+	}
+	return path, nil
+}
+
+func (s *DeploymentReceiptStore) subdir(create bool, parts ...string) (string, error) {
+	if s == nil || strings.TrimSpace(s.root) == "" {
+		return "", errors.New("deploy store: store is required")
+	}
+	path := filepath.Join(append([]string{s.root}, parts...)...)
+	if create {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			return "", fmt.Errorf("deploy store: create %s: %w", path, err)
+		}
+	}
+	return path, nil
+}
+
+// deploymentRecordPath resolves one per-change record file.
+func (s *DeploymentReceiptStore) deploymentRecordPath(kind, changeID, operationID string) (string, error) {
+	if err := validateLifecyclePathSegment("change id", changeID); err != nil {
+		return "", err
+	}
+	if !deployOperationIDPattern.MatchString(strings.TrimSpace(operationID)) {
+		return "", fmt.Errorf("deploy store: invalid deploy operation id %q", operationID)
+	}
+	dir, err := s.subdir(false, kind, changeID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, strings.TrimSpace(operationID)+".json"), nil
+}
+
+// rollbackRecordPath resolves one rollback record file.
+func (s *DeploymentReceiptStore) rollbackRecordPath(changeID, operationID string) (string, error) {
+	if err := validateLifecyclePathSegment("change id", changeID); err != nil {
+		return "", err
+	}
+	if !rollbackOperationIDPattern.MatchString(strings.TrimSpace(operationID)) {
+		return "", fmt.Errorf("deploy store: invalid rollback operation id %q", operationID)
+	}
+	dir, err := s.subdir(false, "rollbacks", changeID)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, strings.TrimSpace(operationID)+".json"), nil
+}
+
+// changeRecordPath resolves one per-change record such as a revert or block.
+func (s *DeploymentReceiptStore) changeRecordPath(kind, changeID string) (string, error) {
+	if err := validateLifecyclePathSegment("change id", changeID); err != nil {
+		return "", err
+	}
+	dir, err := s.subdir(true, kind)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, changeID+".json"), nil
+}
+
+// writeDeployRecord validates and atomically writes one record.
+func writeDeployRecord(path string, record interface{ Validate() error }, encode func() ([]byte, error)) error {
+	if err := record.Validate(); err != nil {
+		return err
+	}
+	data, err := encode()
+	if err != nil {
+		return err
+	}
+	return writeOwnerOnlyAtomic(path, data)
+}
+
+func encodeDeployRecord(value interface{}) ([]byte, error) {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("deploy store: encode: %w", err)
+	}
+	return data, nil
+}
+
+// SaveDeployment writes one deploy operation record. The write is refused
+// unless the record is valid evidence for its state.
+func (s *DeploymentReceiptStore) SaveDeployment(record DeploymentOperationRecord) error {
+	path, err := s.deploymentRecordPath("receipts", record.ChangeID, record.OperationID)
+	if err != nil {
+		return err
+	}
+	return writeDeployRecord(path, record, func() ([]byte, error) { return encodeDeployRecord(record) })
+}
+
+// ReadDeployment reads one deploy operation record.
+func (s *DeploymentReceiptStore) ReadDeployment(changeID, operationID string) (DeploymentOperationRecord, error) {
+	path, err := s.deploymentRecordPath("receipts", changeID, operationID)
+	if err != nil {
+		return DeploymentOperationRecord{}, err
+	}
+	var record DeploymentOperationRecord
+	if err := readDeployRecord(path, &record); err != nil {
+		return DeploymentOperationRecord{}, err
+	}
+	return record, nil
+}
+
+// ListDeployments reads every deploy operation record for one change, oldest
+// first.
+func (s *DeploymentReceiptStore) ListDeployments(changeID string) ([]DeploymentOperationRecord, error) {
+	dir, err := s.subdir(false, "receipts", changeID)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("deploy store: list %s: %w", changeID, err)
+	}
+	records := make([]DeploymentOperationRecord, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		record, err := s.ReadDeployment(changeID, strings.TrimSuffix(entry.Name(), ".json"))
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, record)
+	}
+	sort.Slice(records, func(i, j int) bool {
+		if !records[i].CreatedAt.Equal(records[j].CreatedAt) {
+			return records[i].CreatedAt.Before(records[j].CreatedAt)
+		}
+		return records[i].OperationID < records[j].OperationID
+	})
+	return records, nil
+}
+
+// LatestDeployment returns the newest deploy operation record for a change.
+func (s *DeploymentReceiptStore) LatestDeployment(changeID string) (DeploymentOperationRecord, error) {
+	records, err := s.ListDeployments(changeID)
+	if err != nil {
+		return DeploymentOperationRecord{}, err
+	}
+	if len(records) == 0 {
+		return DeploymentOperationRecord{}, ErrDeploymentRecordNotFound
+	}
+	return records[len(records)-1], nil
+}
+
+// SaveRollback writes one rollback operation record.
+func (s *DeploymentReceiptStore) SaveRollback(record RollbackOperationRecord) error {
+	path, err := s.rollbackRecordPath(record.ChangeID, record.OperationID)
+	if err != nil {
+		return err
+	}
+	return writeDeployRecord(path, record, func() ([]byte, error) { return encodeDeployRecord(record) })
+}
+
+// ReadRollback reads one rollback operation record.
+func (s *DeploymentReceiptStore) ReadRollback(changeID, operationID string) (RollbackOperationRecord, error) {
+	path, err := s.rollbackRecordPath(changeID, operationID)
+	if err != nil {
+		return RollbackOperationRecord{}, err
+	}
+	var record RollbackOperationRecord
+	if err := readDeployRecord(path, &record); err != nil {
+		return RollbackOperationRecord{}, err
+	}
+	return record, nil
+}
+
+// ListRollbacks reads every rollback record for one change, oldest first.
+func (s *DeploymentReceiptStore) ListRollbacks(changeID string) ([]RollbackOperationRecord, error) {
+	dir, err := s.subdir(false, "rollbacks", changeID)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("deploy store: list rollbacks %s: %w", changeID, err)
+	}
+	records := make([]RollbackOperationRecord, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		record, err := s.ReadRollback(changeID, strings.TrimSuffix(entry.Name(), ".json"))
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, record)
+	}
+	sort.Slice(records, func(i, j int) bool {
+		if !records[i].CreatedAt.Equal(records[j].CreatedAt) {
+			return records[i].CreatedAt.Before(records[j].CreatedAt)
+		}
+		return records[i].OperationID < records[j].OperationID
+	})
+	return records, nil
+}
+
+// LatestRollback returns the newest rollback record for a change.
+func (s *DeploymentReceiptStore) LatestRollback(changeID string) (RollbackOperationRecord, error) {
+	records, err := s.ListRollbacks(changeID)
+	if err != nil {
+		return RollbackOperationRecord{}, err
+	}
+	if len(records) == 0 {
+		return RollbackOperationRecord{}, ErrDeploymentRecordNotFound
+	}
+	return records[len(records)-1], nil
+}
+
+// SaveRevert records the linked revert or durable deploy block of a change.
+func (s *DeploymentReceiptStore) SaveRevert(record DeploymentRevertRecord) error {
+	path, err := s.changeRecordPath("reverts", record.ChangeID)
+	if err != nil {
+		return err
+	}
+	return writeDeployRecord(path, record, func() ([]byte, error) { return encodeDeployRecord(record) })
+}
+
+// LoadRevert reads the linked revert or deploy block of a change.
+func (s *DeploymentReceiptStore) LoadRevert(changeID string) (DeploymentRevertRecord, error) {
+	path, err := s.changeRecordPath("reverts", changeID)
+	if err != nil {
+		return DeploymentRevertRecord{}, err
+	}
+	var record DeploymentRevertRecord
+	if err := readDeployRecord(path, &record); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return DeploymentRevertRecord{}, ErrDeploymentRevertNotFound
+		}
+		return DeploymentRevertRecord{}, err
+	}
+	return record, nil
+}
+
+// SaveBlock records one pre-dispatch deploy refusal.
+func (s *DeploymentReceiptStore) SaveBlock(record DeploymentBlockRecord) error {
+	path, err := s.changeRecordPath("blocks", record.ChangeID)
+	if err != nil {
+		return err
+	}
+	return writeDeployRecord(path, record, func() ([]byte, error) { return encodeDeployRecord(record) })
+}
+
+// LoadBlock reads the pre-dispatch refusal of a change.
+func (s *DeploymentReceiptStore) LoadBlock(changeID string) (DeploymentBlockRecord, error) {
+	path, err := s.changeRecordPath("blocks", changeID)
+	if err != nil {
+		return DeploymentBlockRecord{}, err
+	}
+	var record DeploymentBlockRecord
+	if err := readDeployRecord(path, &record); err != nil {
+		return DeploymentBlockRecord{}, err
+	}
+	return record, nil
+}
+
+// SaveClassification records the explicit completion class of a target with no
+// deploy step.
+func (s *DeploymentReceiptStore) SaveClassification(record DeploymentClassificationRecord) error {
+	path, err := s.changeRecordPath("classifications", record.ChangeID)
+	if err != nil {
+		return err
+	}
+	return writeDeployRecord(path, record, func() ([]byte, error) { return encodeDeployRecord(record) })
+}
+
+// LoadClassification reads the completion classification of a change.
+func (s *DeploymentReceiptStore) LoadClassification(changeID string) (DeploymentClassificationRecord, error) {
+	path, err := s.changeRecordPath("classifications", changeID)
+	if err != nil {
+		return DeploymentClassificationRecord{}, err
+	}
+	var record DeploymentClassificationRecord
+	if err := readDeployRecord(path, &record); err != nil {
+		return DeploymentClassificationRecord{}, err
+	}
+	return record, nil
+}
+
+// readDeployRecord reads and decodes one record file.
+func readDeployRecord(path string, out interface{}) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("deploy store: decode %s: %w", filepath.Base(path), err)
+	}
+	return nil
+}
+
+// CurrentDeployment reads the target's current verified deployment from the
+// stored receipts. The newest verified deploy that is not the change being
+// deployed is the actual prior baseline; a target with no stored receipt falls
+// back to the operator-recorded baseline.
+func (s *DeploymentReceiptStore) CurrentDeployment(target, excludeChangeID string) (deploy.DeploymentReceipt, bool, error) {
+	dir, err := s.subdir(false, "receipts")
+	if err != nil {
+		return deploy.DeploymentReceipt{}, false, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return deploy.DeploymentReceipt{}, false, nil
+		}
+		return deploy.DeploymentReceipt{}, false, fmt.Errorf("deploy store: list receipts: %w", err)
+	}
+	var (
+		latest deploy.DeploymentReceipt
+		found  bool
+	)
+	for _, changeEntry := range entries {
+		if !changeEntry.IsDir() || changeEntry.Name() == excludeChangeID {
+			continue
+		}
+		records, err := s.ListDeployments(changeEntry.Name())
+		if err != nil {
+			return deploy.DeploymentReceipt{}, false, err
+		}
+		for _, record := range records {
+			if record.State != DeployOperationVerified || record.Receipt == nil {
+				continue
+			}
+			receipt := *record.Receipt
+			if receipt.Target.Name != target || receipt.Status != deploy.StatusDeployed {
+				continue
+			}
+			if !found || receipt.FinishedAt.After(latest.FinishedAt) {
+				latest, found = receipt, true
+			}
+		}
+	}
+	return latest, found, nil
+}
+
+// acquireDeployTargetLock takes the durable per-target deploy lock. The lock is
+// an advisory whole-file lock on an owner-only file under the artifact root, so
+// it serializes separate worker processes as well as goroutines and leaves no
+// in-memory state behind. The wait is bounded by ctx. A deploy holds it through
+// dispatch and the independent observation that follows (R42).
+func acquireDeployTargetLock(ctx context.Context, artifactRoot, target string) (func(), error) {
+	if strings.TrimSpace(target) == "" {
+		return nil, errors.New("deploy lock: target is required")
+	}
+	dir, err := deploymentStoreDir(artifactRoot, true, "locks")
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte("esf-deploy-target\x00" + strings.TrimSpace(target)))
+	path := filepath.Join(dir, "target-"+hex.EncodeToString(sum[:12])+".lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("deploy lock: open %s: %w", path, err)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+		err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() {
+				_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+				_ = file.Close()
+			}, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			_ = file.Close()
+			return nil, fmt.Errorf("deploy lock: lock %s: %w", path, err)
+		}
+		timer := time.NewTimer(5 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = file.Close()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// deployStoreFor returns the configured store, or an error when the deploy
+// surface is missing.
+func (a *ChangeLifecycleActivities) deployStore() (*DeploymentReceiptStore, error) {
+	if a == nil || a.delivery.Deploy == nil || a.delivery.Deploy.Store == nil {
+		return nil, errors.New("deploy: the deployment receipt store is not configured")
+	}
+	return a.delivery.Deploy.Store, nil
+}
+
+// deployTargetBinding looks up one configured target.
+func (a *ChangeLifecycleActivities) deployTargetBinding(name string) (LifecycleDeployTarget, bool) {
+	if a == nil || a.delivery.Deploy == nil {
+		return LifecycleDeployTarget{}, false
+	}
+	binding, ok := a.delivery.Deploy.Targets[strings.TrimSpace(name)]
+	return binding, ok
+}
+
+// ── Deploy activity inputs and outputs ──────────────────────────────────────
+
+// LifecycleDeployPrepareInput asks the activity to classify what the deploy
+// phase must do for a merged change. The activity is read-only; it decides
+// nothing about factory truth.
+type LifecycleDeployPrepareInput struct {
+	ChangeID string `json:"change_id"`
+	// DryRun asks the lifecycle to record the intended operation and receipt
+	// without any external mutation.
+	DryRun bool `json:"dry_run,omitempty"`
+}
+
+// LifecycleDeployPrepareOutput reports the deploy phase's next step and every
+// binding the workflow needs without re-reading configuration.
+type LifecycleDeployPrepareOutput struct {
+	ChangeID string      `json:"change_id"`
+	Outcome  string      `json:"outcome"`
+	State    ChangeState `json:"state,omitempty"`
+	Reason   string      `json:"reason,omitempty"`
+	// FailureClass is the typed pre-dispatch refusal class.
+	FailureClass string `json:"failure_class,omitempty"`
+
+	Target          string                 `json:"target,omitempty"`
+	Environment     string                 `json:"environment,omitempty"`
+	CompletionClass deploy.CompletionClass `json:"completion_class,omitempty"`
+	RollbackClass   deploy.RollbackClass   `json:"rollback_class,omitempty"`
+	OperationID     string                 `json:"operation_id,omitempty"`
+	Revision        string                 `json:"revision,omitempty"`
+	PriorRevision   string                 `json:"prior_revision,omitempty"`
+	PriorGeneration int64                  `json:"prior_generation,omitempty"`
+	Attempts        int                    `json:"attempts,omitempty"`
+}
+
+// LifecycleDeployInput asks the activity to dispatch one deploy operation. The
+// activity re-reads every durable binding; the input never supplies one.
+type LifecycleDeployInput struct {
+	ChangeID    string `json:"change_id"`
+	OperationID string `json:"operation_id"`
+	DryRun      bool   `json:"dry_run,omitempty"`
+}
+
+// LifecycleDeployOutput is the classified result of one deploy, verification or
+// reconciliation step. The workflow maps it onto the lifecycle state; the
+// activity never invents a transition.
+type LifecycleDeployOutput struct {
+	ChangeID string      `json:"change_id"`
+	Outcome  string      `json:"outcome"`
+	State    ChangeState `json:"state,omitempty"`
+	Reason   string      `json:"reason,omitempty"`
+
+	Target             string                 `json:"target,omitempty"`
+	Environment        string                 `json:"environment,omitempty"`
+	CompletionClass    deploy.CompletionClass `json:"completion_class,omitempty"`
+	RollbackClass      deploy.RollbackClass   `json:"rollback_class,omitempty"`
+	OperationID        string                 `json:"operation_id,omitempty"`
+	Revision           string                 `json:"revision,omitempty"`
+	ObservedRevision   string                 `json:"observed_revision,omitempty"`
+	PriorRevision      string                 `json:"prior_revision,omitempty"`
+	PriorGeneration    int64                  `json:"prior_generation,omitempty"`
+	ObservedGeneration int64                  `json:"observed_generation,omitempty"`
+	ExternalDeployID   string                 `json:"external_deploy_id,omitempty"`
+	FailureClass       string                 `json:"failure_class,omitempty"`
+	Detail             string                 `json:"detail,omitempty"`
+	Attempts           int                    `json:"attempts,omitempty"`
+	DryRun             bool                   `json:"dry_run,omitempty"`
+}
+
+// LifecycleDeployVerifyInput asks the activity to verify one dispatched
+// operation against the factory's own independent observation.
+type LifecycleDeployVerifyInput struct {
+	ChangeID    string `json:"change_id"`
+	OperationID string `json:"operation_id"`
+}
+
+// LifecycleDeployVerifyOutput reports the verified result.
+type LifecycleDeployVerifyOutput = LifecycleDeployOutput
+
+// LifecycleDeployReconcileInput asks the activity to reconcile an ambiguous
+// deploy operation by its operation id before any retry.
+type LifecycleDeployReconcileInput struct {
+	ChangeID    string `json:"change_id"`
+	OperationID string `json:"operation_id"`
+}
+
+// LifecycleDeployReconcileOutput reports the reconciled result.
+type LifecycleDeployReconcileOutput = LifecycleDeployOutput
+
+// LifecycleDeployCompletionInput asks the activity to record a verified
+// deployment on the change.
+type LifecycleDeployCompletionInput struct {
+	ChangeID    string `json:"change_id"`
+	OperationID string `json:"operation_id"`
+}
+
+// LifecycleDeployCompletionOutput reports the durable completion.
+type LifecycleDeployCompletionOutput struct {
+	ChangeID    string      `json:"change_id"`
+	State       ChangeState `json:"state"`
+	OperationID string      `json:"operation_id,omitempty"`
+	Target      string      `json:"target,omitempty"`
+	Revision    string      `json:"revision,omitempty"`
+	Reason      string      `json:"reason,omitempty"`
+}
+
+// LifecycleMergedNoDeployInput asks the activity to record the explicit
+// merged-with-no-deploy completion.
+type LifecycleMergedNoDeployInput struct {
+	ChangeID string `json:"change_id"`
+}
+
+// LifecycleDryRunDeploymentInput asks the activity to record the intended
+// deploy operation and receipt without any external call.
+type LifecycleDryRunDeploymentInput struct {
+	ChangeID    string `json:"change_id"`
+	OperationID string `json:"operation_id"`
+}
+
+// LifecycleDeploymentBlockInput asks the activity to record one pre-dispatch
+// deploy refusal or a bounded blocked state.
+type LifecycleDeploymentBlockInput struct {
+	ChangeID     string `json:"change_id"`
+	Target       string `json:"target,omitempty"`
+	Environment  string `json:"environment,omitempty"`
+	Revision     string `json:"revision,omitempty"`
+	OperationID  string `json:"operation_id,omitempty"`
+	FailureClass string `json:"failure_class"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+// LifecycleDeploymentBlockOutput reports the recorded block.
+type LifecycleDeploymentBlockOutput struct {
+	ChangeID string      `json:"change_id"`
+	State    ChangeState `json:"state,omitempty"`
+	Recorded bool        `json:"recorded"`
+	Reason   string      `json:"reason,omitempty"`
+}
+
+// LifecycleRollbackInput asks the activity to roll a failed deployment back to
+// the recorded prior revision when the migration class permits it.
+type LifecycleRollbackInput struct {
+	ChangeID    string `json:"change_id"`
+	OperationID string `json:"operation_id,omitempty"`
+	// FailureClass and Reason preserve why the deploy failed.
+	FailureClass string `json:"failure_class,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+// LifecycleRollbackOutput reports the classified rollback result.
+type LifecycleRollbackOutput struct {
+	ChangeID string      `json:"change_id"`
+	Outcome  string      `json:"outcome"`
+	State    ChangeState `json:"state,omitempty"`
+	Reason   string      `json:"reason,omitempty"`
+
+	Target            string               `json:"target,omitempty"`
+	Environment       string               `json:"environment,omitempty"`
+	OperationID       string               `json:"operation_id,omitempty"`
+	FailedOperationID string               `json:"failed_operation_id,omitempty"`
+	Revision          string               `json:"revision,omitempty"`
+	PriorRevision     string               `json:"prior_revision,omitempty"`
+	PriorGeneration   int64                `json:"prior_generation,omitempty"`
+	RollbackClass     deploy.RollbackClass `json:"rollback_class,omitempty"`
+	MigrationOutcome  string               `json:"migration_outcome,omitempty"`
+	FailureClass      string               `json:"failure_class,omitempty"`
+	Detail            string               `json:"detail,omitempty"`
+}
+
+// LifecycleRollbackCompletionInput asks the activity whether a rolled-back
+// change may complete.
+type LifecycleRollbackCompletionInput struct {
+	ChangeID string `json:"change_id"`
+}
+
+// LifecycleRollbackCompletionOutput reports whether the linked revert or
+// durable deploy block is recorded.
+type LifecycleRollbackCompletionOutput struct {
+	ChangeID       string      `json:"change_id"`
+	Completed      bool        `json:"completed"`
+	State          ChangeState `json:"state,omitempty"`
+	OperationID    string      `json:"operation_id,omitempty"`
+	RevertRevision string      `json:"revert_revision,omitempty"`
+	DeployBlockID  string      `json:"deploy_block_id,omitempty"`
+	Reason         string      `json:"reason,omitempty"`
+}
+
+// LifecycleDeploymentRevertInput records the linked revert commit or durable
+// deploy block a rolled-back change needs before completion (R16/AE20). It is
+// also the U10 recovery seam.
+type LifecycleDeploymentRevertInput struct {
+	ChangeID       string `json:"change_id"`
+	RevertRevision string `json:"revert_revision,omitempty"`
+	DeployBlockID  string `json:"deploy_block_id,omitempty"`
+	Actor          string `json:"actor,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+}
+
+// LifecycleDeploymentRevertOutput reports what the record completed.
+type LifecycleDeploymentRevertOutput struct {
+	ChangeID       string      `json:"change_id"`
+	Recorded       bool        `json:"recorded"`
+	Completed      bool        `json:"completed"`
+	State          ChangeState `json:"state,omitempty"`
+	RevertRevision string      `json:"revert_revision,omitempty"`
+	DeployBlockID  string      `json:"deploy_block_id,omitempty"`
+	Reason         string      `json:"reason,omitempty"`
+}
+
+// deployFacts are the durable merge/artifact bindings one deploy is authorized
+// by.
+type deployFacts struct {
+	change      Change
+	triage      RiskTriageRecord
+	publication LifecyclePublicationRecord
+	merge       MergeOperationRecord
+}
+
+// loadDeployFacts reads and cross-checks the durable records a deploy is
+// authorized by. A deploy without a verified merge receipt binding the captured
+// artifact, head and policy is refused before dispatch.
+func (a *ChangeLifecycleActivities) loadDeployFacts(changeID string) (deployFacts, error) {
+	change, err := a.loadChange(changeID)
+	if err != nil {
+		return deployFacts{}, err
+	}
+	if change.Lifecycle.Merge == nil || strings.TrimSpace(change.Lifecycle.Merge.OperationID) == "" {
+		return deployFacts{}, fmt.Errorf("%w: the change records no merge operation", errDeployNoMergeEvidence)
+	}
+	mergeRecord, err := ReadMergeOperation(a.artifacts.Root(), changeID, change.Lifecycle.Merge.OperationID)
+	if err != nil {
+		return deployFacts{}, fmt.Errorf("%w: merge receipt unavailable", errDeployNoMergeEvidence)
+	}
+	if mergeRecord.State != MergeOperationMerged || mergeRecord.Receipt == nil {
+		return deployFacts{}, fmt.Errorf("%w: merge operation %s is %q, not a verified merge",
+			errDeployNoMergeEvidence, mergeRecord.OperationID, mergeRecord.State)
+	}
+	triageStore, err := newRiskTriageReader(a.artifacts.Root())
+	if err != nil {
+		return deployFacts{}, err
+	}
+	triage, err := triageStore.Load(changeID)
+	if err != nil {
+		return deployFacts{}, fmt.Errorf("%w: risk triage unavailable", errDeployNoMergeEvidence)
+	}
+	publication, err := readLifecyclePublication(a.artifacts.Root(), changeID)
+	if err != nil {
+		return deployFacts{}, fmt.Errorf("%w: review publication unavailable", errDeployNoMergeEvidence)
+	}
+	if strings.TrimSpace(triage.Head) == "" || mergeRecord.Revision != triage.Head {
+		return deployFacts{}, fmt.Errorf("%w: the merge revision is not the captured head", errDeployNoMergeEvidence)
+	}
+	if mergeRecord.ArtifactDigest != triage.ArtifactDigest || mergeRecord.PolicyDigest != triage.PolicyDigest {
+		return deployFacts{}, fmt.Errorf("%w: the merge no longer binds the captured artifact and policy", errDeployNoMergeEvidence)
+	}
+	if publication.ArtifactDigest != "" && publication.ArtifactDigest != triage.ArtifactDigest {
+		return deployFacts{}, fmt.Errorf("%w: the publication binds another artifact", errDeployNoMergeEvidence)
+	}
+	if strings.TrimSpace(publication.RunEvidenceDigest) == "" {
+		return deployFacts{}, fmt.Errorf("%w: the run-evidence digest is unavailable", errDeployNoMergeEvidence)
+	}
+	return deployFacts{change: change, triage: triage, publication: publication, merge: mergeRecord}, nil
+}
+
+// deployApprover returns the provider-verified approver recorded on the triage
+// snapshot, if any. It is receipt attribution, never authorization.
+func deployApprover(triage RiskTriageRecord) string {
+	for index := len(triage.AcceptedApprovals) - 1; index >= 0; index-- {
+		if actor := strings.TrimSpace(triage.AcceptedApprovals[index].Actor); actor != "" {
+			return actor
+		}
+	}
+	return ""
+}
+
+// deploymentReceiptForRequest builds the pre-dispatch receipt. It binds the
+// exact target, revision, artifact, evidence, policy, approver, operation id and
+// rollback baseline, and never claims an observation.
+func deploymentReceiptForRequest(request deploy.DeployRequest, now time.Time) deploy.DeploymentReceipt {
+	return deploy.DeploymentReceipt{
+		Provider:        deploy.ProviderHTTP,
+		Target:          request.Target,
+		Environment:     request.Target.Environment,
+		Revision:        request.Revision,
+		ArtifactDigest:  request.ArtifactDigest,
+		EvidenceDigest:  request.EvidenceDigest,
+		Approver:        request.Approver,
+		PolicyDigest:    request.PolicyDigest,
+		OperationID:     request.OperationID,
+		PriorRevision:   request.Prior.Revision,
+		PriorGeneration: request.Prior.Generation,
+		RollbackClass:   request.RollbackClass,
+		Status:          deploy.StatusPending,
+		CreatedAt:       now,
+	}
+}
+
+// deployRequestForRecord rebuilds the dispatch binding from durable truth.
+func deployRequestForRecord(record DeploymentOperationRecord, now time.Time) deploy.DeployRequest {
+	request := deploy.DeployRequest{
+		Target:         record.Target,
+		Revision:       record.Revision,
+		ArtifactDigest: record.ArtifactDigest,
+		EvidenceDigest: record.EvidenceDigest,
+		Approver:       record.Approver,
+		PolicyDigest:   record.PolicyDigest,
+		OperationID:    record.OperationID,
+		Prior:          deploy.DeploymentBaseline{Revision: record.PriorRevision, Generation: record.PriorGeneration},
+		RollbackClass:  record.RollbackClass,
+		RequestedAt:    now,
+	}
+	return request
+}
+
+// deploymentOperationState maps an adapter status onto the durable operation
+// state.
+func deploymentOperationState(status deploy.Status) string {
+	switch status {
+	case deploy.StatusPending:
+		return DeployOperationPending
+	case deploy.StatusUnverified:
+		return DeployOperationUnverified
+	case deploy.StatusAmbiguous:
+		return DeployOperationAmbiguous
+	default:
+		return DeployOperationFailed
+	}
+}
+
+// deploymentFailureClassFor names a bounded failure class from an adapter
+// result.
+func deploymentFailureClassFor(status deploy.Status, failureClass string, err error) string {
+	if class := strings.TrimSpace(failureClass); class != "" && deploymentClassPattern.MatchString(class) {
+		return class
+	}
+	switch status {
+	case deploy.StatusMismatch:
+		return deploy.FailureObservedMismatch
+	case deploy.StatusUnhealthy:
+		return deploy.FailurePostDeployUnhealthy
+	case deploy.StatusPending:
+		return deploy.FailureStatusPending
+	case deploy.StatusUnverified:
+		return deploy.FailureVerificationUnavailable
+	case deploy.StatusAmbiguous:
+		return deploy.FailureAmbiguous
+	}
+	switch {
+	case errors.Is(err, deploy.ErrUnauthorized):
+		return deploy.FailureUnauthorized
+	case errors.Is(err, deploy.ErrRefused):
+		return deploy.FailureRefused
+	case errors.Is(err, deploy.ErrTimeout):
+		return deploy.FailureTimeout
+	case errors.Is(err, deploy.ErrSuperseded):
+		return deploy.FailureSuperseded
+	case errors.Is(err, deploy.ErrStatusPending):
+		return deploy.FailureStatusPending
+	case errors.Is(err, deploy.ErrPostDeployUnhealthy):
+		return deploy.FailurePostDeployUnhealthy
+	case errors.Is(err, deploy.ErrDeploymentMismatch):
+		return deploy.FailureObservedMismatch
+	case errors.Is(err, deploy.ErrVerificationUnavailable):
+		return deploy.FailureVerificationUnavailable
+	case errors.Is(err, deploy.ErrInvalidRequest), errors.Is(err, deploy.ErrNoPriorReceipt),
+		errors.Is(err, deploy.ErrCapabilityUnavailable), errors.Is(err, deploy.ErrNoDeployStep):
+		return deploy.FailureRequestRejected
+	case errors.Is(err, deploy.ErrDeploymentFailed):
+		return deploy.FailureTargetError
+	default:
+		return deploy.FailureTargetError
+	}
+}
+
+// deployOutputFromRecord builds the activity output from a durable record.
+func deployOutputFromRecord(record DeploymentOperationRecord, outcome, reason string) LifecycleDeployOutput {
+	output := LifecycleDeployOutput{
+		ChangeID:         record.ChangeID,
+		Outcome:          outcome,
+		Reason:           reason,
+		Target:           record.Target.Name,
+		Environment:      record.Environment,
+		CompletionClass:  record.Target.CompletionClass,
+		RollbackClass:    record.RollbackClass,
+		OperationID:      record.OperationID,
+		Revision:         record.Revision,
+		PriorRevision:    record.PriorRevision,
+		PriorGeneration:  record.PriorGeneration,
+		ExternalDeployID: record.ExternalDeployID,
+		FailureClass:     record.FailureClass,
+		Detail:           record.Detail,
+		Attempts:         record.Attempts,
+		DryRun:           record.DryRun,
+	}
+	if record.Receipt != nil {
+		output.ObservedRevision = record.Receipt.ObservedRevision
+		output.ObservedGeneration = record.Receipt.ObservedGeneration
+	}
+	return output
+}
+
+// verifiedDeploymentReceipt builds the authoritative receipt from the factory's
+// own observation.
+func verifiedDeploymentReceipt(record DeploymentOperationRecord, observation deploy.Observation, at time.Time) deploy.DeploymentReceipt {
+	receipt := deploymentReceiptForRecord(record)
+	receipt.Status = deploy.StatusDeployed
+	receipt.Completion = deploy.CompletionDeployedAndVerified
+	receipt.FailureClass = ""
+	receipt.Detail = ""
+	receipt.ExternalDeployID = firstNonEmptyTrimmed(observation.ExternalDeployID, record.ExternalDeployID)
+	receipt.ObservedRevision = observation.Revision
+	receipt.ObservedGeneration = observation.Generation
+	receipt.ObservedHealth = observation.Health
+	receipt.ObservedAt = observation.ObservedAt
+	receipt.FinishedAt = at
+	if record.DispatchedAt != nil {
+		receipt.DispatchedAt = *record.DispatchedAt
+	}
+	return receipt
+}
+
+// failedDeploymentReceipt builds the recorded receipt of an observed failure.
+func failedDeploymentReceipt(record DeploymentOperationRecord, observation deploy.Observation, status deploy.Status, failureClass, detail string, at time.Time) deploy.DeploymentReceipt {
+	receipt := deploymentReceiptForRecord(record)
+	receipt.Status = status
+	receipt.Completion = ""
+	receipt.FailureClass = failureClass
+	receipt.Detail = detail
+	receipt.ObservedRevision = observation.Revision
+	receipt.ObservedGeneration = observation.Generation
+	receipt.ObservedHealth = observation.Health
+	observedAt := observation.ObservedAt
+	if observedAt.IsZero() {
+		switch status {
+		case deploy.StatusMismatch, deploy.StatusUnhealthy:
+			observedAt = at
+		}
+	}
+	receipt.ObservedAt = observedAt
+	receipt.FinishedAt = at
+	if record.DispatchedAt != nil {
+		receipt.DispatchedAt = *record.DispatchedAt
+	}
+	return receipt
+}
+
+// deploymentReceiptForRecord rebuilds the receipt binding from a durable record.
+func deploymentReceiptForRecord(record DeploymentOperationRecord) deploy.DeploymentReceipt {
+	return deploymentReceiptForRequest(deployRequestForRecord(record, record.CreatedAt), record.CreatedAt)
+}
+
+// ── Deploy activities ───────────────────────────────────────────────────────
+
+// PrepareDeployment classifies what the deploy phase must do for a merged
+// change: dispatch, verify, reconcile, record the published intent, complete as
+// merged-with-no-deploy, or refuse before dispatch. It performs no external
+// mutation and writes no factory truth.
+func (a *ChangeLifecycleActivities) PrepareDeployment(_ context.Context, in LifecycleDeployPrepareInput) (LifecycleDeployPrepareOutput, error) {
+	output := LifecycleDeployPrepareOutput{ChangeID: in.ChangeID}
+	change, err := a.loadChange(in.ChangeID)
+	if err != nil {
+		return output, err
+	}
+	output.State = change.Lifecycle.State
+	switch change.Lifecycle.State {
+	case LifecycleDeployed, LifecycleMergedNoDeploy, LifecycleRolledBack, LifecycleRollbackFailed,
+		LifecycleNeedsHuman, LifecycleBlocked, LifecycleCancelled, LifecycleFailed,
+		LifecycleRejected, LifecycleApprovalExpired, LifecycleSuperseded, LifecycleAbandoned,
+		LifecycleVerificationFailed:
+		output.Outcome = DeployOutcomeAlreadyComplete
+		output.Reason = fmt.Sprintf("the change is already %q; no deploy is dispatched", change.Lifecycle.State)
+		return output, nil
+	}
+	if a.delivery.Deploy == nil || a.delivery.Deploy.Store == nil {
+		// No deploy surface is configured at all. The deploy feature is off by
+		// default, so a verified merge remains the last recorded state.
+		output.Outcome = DeployOutcomeDisabled
+		output.Reason = "deploy is not configured; a verified merge remains the last recorded state"
+		return output, nil
+	}
+	switch change.Lifecycle.State {
+	case LifecycleMerged, LifecycleDeploying, LifecyclePostDeployVerify, LifecycleReconciling:
+	default:
+		output.Outcome = DeployOutcomeAlreadyComplete
+		output.Reason = fmt.Sprintf("a deploy cannot start from state %q", change.Lifecycle.State)
+		return output, nil
+	}
+	facts, err := a.loadDeployFacts(in.ChangeID)
+	if err != nil {
+		if errors.Is(err, errDeployNoMergeEvidence) {
+			output.Outcome = DeployOutcomeRefused
+			output.FailureClass = DeployBlockNoMergeEvidence
+			output.Reason = a.redactReason(err.Error())
+			return output, nil
+		}
+		return output, fmt.Errorf("deploy prepare: %w", err)
+	}
+	store := a.delivery.Deploy.Store
+
+	// A recorded rollback means the change is in rework, never a new deploy.
+	if rollback, err := store.LatestRollback(in.ChangeID); err == nil {
+		switch rollback.State {
+		case RollbackOperationVerified:
+			output.Outcome = DeployOutcomeRework
+			output.OperationID = rollback.OperationID
+			output.Target = rollback.Target.Name
+			output.Environment = rollback.Environment
+			output.Revision = rollback.FailedRevision
+			output.RollbackClass = rollback.RollbackClass
+			output.Reason = "the deployment was rolled back and waits for a linked revert or durable deploy block before completion"
+			return output, nil
+		case RollbackOperationAmbiguous, RollbackOperationPending, RollbackOperationUnverified:
+			output.Outcome = DeployOutcomeAlreadyComplete
+			output.Reason = "the rollback result is unresolved; operator reconciliation is required"
+			return output, nil
+		case RollbackOperationFailed, RollbackOperationRefused:
+			output.Outcome = DeployOutcomeAlreadyComplete
+			output.Reason = "the rollback ended without a verified restore; operator review is required"
+			return output, nil
+		}
+	}
+
+	records, err := store.ListDeployments(in.ChangeID)
+	if err != nil {
+		return output, err
+	}
+	if len(records) > 0 {
+		latest := records[len(records)-1]
+		output.OperationID = latest.OperationID
+		output.Target = latest.Target.Name
+		output.Environment = latest.Environment
+		output.Revision = latest.Revision
+		output.PriorRevision = latest.PriorRevision
+		output.PriorGeneration = latest.PriorGeneration
+		output.RollbackClass = latest.RollbackClass
+		output.CompletionClass = latest.Target.CompletionClass
+		output.Attempts = latest.Attempts
+		output.FailureClass = latest.FailureClass
+		output.Reason = latest.Detail
+		binding, ok := a.deployTargetBinding(latest.Target.Name)
+		if !ok {
+			output.Outcome = DeployOutcomeRefused
+			output.FailureClass = DeployBlockTargetNotConfigured
+			output.Reason = fmt.Sprintf("the deploy target %q recorded on the receipt is no longer configured", latest.Target.Name)
+			return output, nil
+		}
+		if binding.Target != latest.Target {
+			output.Outcome = DeployOutcomeRefused
+			output.FailureClass = DeployBlockEnvironmentMismatch
+			output.Reason = fmt.Sprintf("the recorded deploy target %q no longer matches the configured target", latest.Target.Name)
+			return output, nil
+		}
+		switch latest.State {
+		case DeployOperationVerified:
+			output.Outcome = DeployOutcomeDeployed
+			return output, nil
+		case DeployOperationDryRun:
+			output.Outcome = DeployOutcomeDryRun
+			return output, nil
+		case DeployOperationFailed:
+			if deploymentRefusalClass(latest.FailureClass) {
+				output.Outcome = DeployOutcomeRefused
+			} else {
+				output.Outcome = DeployOutcomeRollback
+			}
+			return output, nil
+		case DeployOperationPending, DeployOperationUnverified:
+			output.Outcome = DeployOutcomeVerify
+			return output, nil
+		case DeployOperationAmbiguous:
+			output.Outcome = DeployOutcomeReconcile
+			return output, nil
+		case DeployOperationNotApplied:
+			if latest.Attempts < maxDeployDispatchAttempts {
+				output.Outcome = DeployOutcomeDeploy
+			} else {
+				output.Outcome = DeployOutcomeReconcile
+			}
+			return output, nil
+		default:
+			// Prepared or dispatched: the dispatch activity reconciles by
+			// operation id before it considers dispatching again.
+			if change.Lifecycle.State == LifecyclePostDeployVerify {
+				output.Outcome = DeployOutcomeVerify
+			} else {
+				output.Outcome = DeployOutcomeDeploy
+			}
+			return output, nil
+		}
+	}
+
+	// No receipt yet: resolve the operator-mapped target.
+	targetName := strings.TrimSpace(facts.triage.DeploymentTarget)
+	if targetName == "" {
+		output.Outcome = DeployOutcomeMergedNoDeploy
+		output.CompletionClass = deploy.CompletionMergedNoDeploy
+		output.Revision = facts.triage.Head
+		output.Reason = "the operator mapping names no deploy target; the change completes as merged with no deploy step"
+		return output, nil
+	}
+	binding, ok := a.deployTargetBinding(targetName)
+	if !ok {
+		output.Outcome = DeployOutcomeRefused
+		output.FailureClass = DeployBlockTargetNotConfigured
+		output.Revision = facts.triage.Head
+		output.Reason = fmt.Sprintf("the mapped deploy target %q is not configured", targetName)
+		return output, nil
+	}
+	output.Target = binding.Target.Name
+	output.Environment = binding.Target.Environment
+	output.CompletionClass = binding.Target.CompletionClass
+	output.RollbackClass = binding.Target.RollbackClass
+	output.Revision = facts.triage.Head
+	if !binding.Target.HasDeployStep() {
+		output.Outcome = DeployOutcomeMergedNoDeploy
+		output.Reason = fmt.Sprintf("deploy target %q declares completion_class %q; no deploy is dispatched",
+			targetName, binding.Target.CompletionClass)
+		return output, nil
+	}
+	if environment := strings.TrimSpace(facts.triage.Environment); environment != "" && environment != binding.Target.Environment {
+		output.Outcome = DeployOutcomeRefused
+		output.FailureClass = DeployBlockEnvironmentMismatch
+		output.Reason = fmt.Sprintf("the mapped environment %q does not match deploy target %q environment %q",
+			environment, targetName, binding.Target.Environment)
+		return output, nil
+	}
+	if binding.Deployer == nil {
+		output.Outcome = DeployOutcomeRefused
+		output.FailureClass = DeployBlockNoDeployAdapter
+		output.Reason = fmt.Sprintf("deploy target %q has no configured deploy adapter", targetName)
+		return output, nil
+	}
+	if err := binding.Target.Validate(); err != nil {
+		output.Outcome = DeployOutcomeRefused
+		output.FailureClass = DeployBlockInvalidRequest
+		output.Reason = a.redactReason(err.Error())
+		return output, nil
+	}
+	if err := binding.Deployer.Capabilities().ValidateForTarget(binding.Target); err != nil {
+		output.Outcome = DeployOutcomeRefused
+		output.FailureClass = DeployBlockCapabilityUnavailable
+		output.Reason = a.redactReason(err.Error())
+		return output, nil
+	}
+	baseline := binding.Baseline
+	if receipt, found, lookupErr := store.CurrentDeployment(targetName, in.ChangeID); lookupErr != nil {
+		return output, lookupErr
+	} else if found {
+		baseline = deploy.DeploymentBaseline{
+			Revision:   firstNonEmptyTrimmed(receipt.ObservedRevision, receipt.Revision),
+			Generation: receipt.ObservedGeneration,
+		}
+	}
+	if err := baseline.Validate(); err != nil {
+		output.Outcome = DeployOutcomeRefused
+		output.FailureClass = DeployBlockNoPriorBaseline
+		output.Reason = a.redactReason("no current prior deployment records the rollback baseline: " + err.Error())
+		return output, nil
+	}
+	output.PriorRevision = baseline.Revision
+	output.PriorGeneration = baseline.Generation
+	output.OperationID = deploy.DeployOperationID(targetName, facts.triage.Head)
+	if in.DryRun {
+		output.Outcome = DeployOutcomeDryRun
+		output.Reason = "dry_run records the intended deploy operation and dispatches nothing"
+		return output, nil
+	}
+	output.Outcome = DeployOutcomeDeploy
+	return output, nil
+}
+
+// deploymentRefusalClass reports whether a recorded failure happened before any
+// external effect (a credential or endpoint refusal), so the rollback path must
+// not run.
+func deploymentRefusalClass(failureClass string) bool {
+	switch failureClass {
+	case deploy.FailureUnauthorized, deploy.FailureRefused, deploy.FailureRequestRejected:
+		return true
+	default:
+		return false
+	}
+}
+
+// DeployMergedChange dispatches one deploy operation under the durable
+// per-target lock. It writes the receipt before dispatch, reconciles a recorded
+// operation by its id before any retry, and never claims completion from the
+// adapter's answer: the factory's own observation in VerifyDeployment decides.
+func (a *ChangeLifecycleActivities) DeployMergedChange(ctx context.Context, in LifecycleDeployInput) (LifecycleDeployOutput, error) {
+	output := LifecycleDeployOutput{ChangeID: in.ChangeID}
+	if in.DryRun {
+		return output, errors.New("deploy dispatch: a dry-run lifecycle must record the intent, not dispatch")
+	}
+	operationID := strings.TrimSpace(in.OperationID)
+	if !deployOperationIDPattern.MatchString(operationID) {
+		return output, fmt.Errorf("deploy dispatch: invalid operation id %q", operationID)
+	}
+	change, err := a.loadChange(in.ChangeID)
+	if err != nil {
+		return output, err
+	}
+	switch change.Lifecycle.State {
+	case LifecycleDeploying, LifecycleReconciling:
+	default:
+		return output, fmt.Errorf("deploy dispatch: change %s is %q, not deploying", in.ChangeID, change.Lifecycle.State)
+	}
+	facts, err := a.loadDeployFacts(in.ChangeID)
+	if err != nil {
+		if errors.Is(err, errDeployNoMergeEvidence) {
+			output.OperationID = operationID
+			output.Outcome = DeployOutcomeRefused
+			output.FailureClass = DeployBlockNoMergeEvidence
+			output.Reason = a.redactReason(err.Error())
+			return output, nil
+		}
+		return output, fmt.Errorf("deploy dispatch: %w", err)
+	}
+	store, err := a.deployStore()
+	if err != nil {
+		return output, err
+	}
+	var record *DeploymentOperationRecord
+	if existing, readErr := store.ReadDeployment(in.ChangeID, operationID); readErr == nil {
+		record = &existing
+		output = deployOutputFromRecord(existing, "", existing.Detail)
+		switch existing.State {
+		case DeployOperationVerified:
+			output.Outcome = DeployOutcomeDeployed
+			return output, nil
+		case DeployOperationDryRun:
+			output.Outcome = DeployOutcomeDryRun
+			return output, nil
+		case DeployOperationFailed:
+			if deploymentRefusalClass(existing.FailureClass) {
+				output.Outcome = DeployOutcomeRefused
+			} else {
+				output.Outcome = DeployOutcomeRollback
+			}
+			return output, nil
+		case DeployOperationPending, DeployOperationUnverified:
+			output.Outcome = DeployOutcomeVerify
+			return output, nil
+		case DeployOperationAmbiguous:
+			output.Outcome = DeployOutcomeReconcile
+			return output, nil
+		case DeployOperationNotApplied:
+			if existing.Attempts >= maxDeployDispatchAttempts {
+				output.Outcome = DeployOutcomeReconcile
+				return output, nil
+			}
+		}
+	}
+
+	targetName := strings.TrimSpace(facts.triage.DeploymentTarget)
+	if record != nil {
+		// A recorded operation is reconciled from its own durable binding: an
+		// operator configuration change after dispatch must not authorize a
+		// different target, prior baseline or policy.
+		targetName = record.Target.Name
+	}
+	binding, ok := a.deployTargetBinding(targetName)
+	if !ok {
+		output.Outcome = DeployOutcomeRefused
+		output.FailureClass = DeployBlockTargetNotConfigured
+		output.Reason = fmt.Sprintf("the mapped deploy target %q is not configured", targetName)
+		return output, nil
+	}
+	if binding.Deployer == nil {
+		output.Outcome = DeployOutcomeRefused
+		output.FailureClass = DeployBlockNoDeployAdapter
+		output.Reason = fmt.Sprintf("deploy target %q has no configured deploy adapter", binding.Target.Name)
+		return output, nil
+	}
+	if record != nil && binding.Target != record.Target {
+		output.Outcome = DeployOutcomeRefused
+		output.FailureClass = DeployBlockEnvironmentMismatch
+		output.Reason = fmt.Sprintf("the recorded deploy target %q no longer matches the configured target", targetName)
+		return output, nil
+	}
+	baseline := binding.Baseline
+	if receipt, found, lookupErr := store.CurrentDeployment(binding.Target.Name, in.ChangeID); lookupErr != nil {
+		return output, lookupErr
+	} else if found {
+		baseline = deploy.DeploymentBaseline{
+			Revision:   firstNonEmptyTrimmed(receipt.ObservedRevision, receipt.Revision),
+			Generation: receipt.ObservedGeneration,
+		}
+	}
+	request := deploy.DeployRequest{
+		Target:         binding.Target,
+		Revision:       facts.triage.Head,
+		ArtifactDigest: facts.triage.ArtifactDigest,
+		EvidenceDigest: facts.publication.RunEvidenceDigest,
+		Approver:       deployApprover(facts.triage),
+		PolicyDigest:   facts.triage.PolicyDigest,
+		OperationID:    operationID,
+		Prior:          baseline,
+		RollbackClass:  binding.Target.RollbackClass,
+		RequestedAt:    time.Now().UTC(),
+	}
+	if record != nil {
+		request = deployRequestForRecord(*record, request.RequestedAt)
+	}
+	if err := request.Validate(); err != nil {
+		output = deployOutputFromRecord(DeploymentOperationRecord{
+			ChangeID: in.ChangeID, OperationID: operationID, Target: binding.Target,
+			Revision: request.Revision, PriorRevision: baseline.Revision, PriorGeneration: baseline.Generation,
+			RollbackClass: binding.Target.RollbackClass,
+		}, DeployOutcomeRefused, a.redactReason(err.Error()))
+		output.FailureClass = deploy.FailureRequestRejected
+		return output, nil
+	}
+
+	lock, err := acquireDeployTargetLock(ctx, a.artifacts.Root(), binding.Target.Name)
+	if err != nil {
+		return output, err
+	}
+	defer lock()
+
+	// Re-read under the lock: another process may have completed it.
+	if current, readErr := store.ReadDeployment(in.ChangeID, operationID); readErr == nil {
+		if current.State == DeployOperationVerified {
+			return deployOutputFromRecord(current, DeployOutcomeDeployed, "the deployment is already recorded as verified"), nil
+		}
+		record = &current
+	}
+	now := time.Now().UTC()
+
+	// A recorded attempt is reconciled by operation id before any retry. The
+	// target may already have applied the operation; a second effect would be
+	// exactly the blind retry R34 forbids.
+	if record != nil && (record.State == DeployOperationPrepared || record.State == DeployOperationDispatched || record.State == DeployOperationNotApplied) {
+		observation, observeErr := binding.Deployer.Status(ctx, deploy.StatusQuery{Target: binding.Target, OperationID: operationID})
+		if observeErr == nil {
+			if verifyErr := deploy.VerifyDeployment(binding.Deployer.Capabilities(), request, observation); verifyErr == nil {
+				receipt := verifiedDeploymentReceipt(*record, observation, now)
+				record.Receipt = &receipt
+				record.State = DeployOperationVerified
+				record.FailureClass = ""
+				record.Detail = ""
+				record.ExternalDeployID = firstNonEmptyTrimmed(observation.ExternalDeployID, record.ExternalDeployID)
+				record.ObservedAt = timePointer(now)
+				record.FinishedAt = timePointer(now)
+				record.UpdatedAt = now
+				if err := store.SaveDeployment(*record); err != nil {
+					return output, err
+				}
+				return deployOutputFromRecord(*record, DeployOutcomeDeployed, "a recorded deploy operation was reconciled by operation id"), nil
+			}
+			return a.recordObservedDeploymentFailure(store, *record, binding, request, observation, now)
+		}
+		if !errors.Is(observeErr, deploy.ErrOperationNotFound) {
+			// The effect cannot be proven. Do not dispatch a second time.
+			record.State = DeployOperationUnverified
+			record.FailureClass = deploy.FailureVerificationUnavailable
+			record.Detail = a.redactReason(truncateForError(observeErr.Error(), maxDeployDetailBytes))
+			record.UpdatedAt = now
+			if err := store.SaveDeployment(*record); err != nil {
+				return output, err
+			}
+			return deployOutputFromRecord(*record, DeployOutcomeUnverified, record.Detail), nil
+		}
+		// The target has no record of the operation: no effect was applied, so
+		// dispatching the same operation id is a reconciled retry.
+	}
+
+	attempts := 1
+	createdAt := now
+	if record != nil {
+		attempts = record.Attempts + 1
+		createdAt = record.CreatedAt
+	}
+	receipt := deploymentReceiptForRequest(request, createdAt)
+	next := DeploymentOperationRecord{
+		ChangeID:        in.ChangeID,
+		Stage:           DeployStage,
+		OperationID:     operationID,
+		State:           DeployOperationPrepared,
+		Attempts:        attempts,
+		Provider:        deploy.ProviderHTTP,
+		Repository:      facts.merge.Repository,
+		Target:          binding.Target,
+		Environment:     binding.Target.Environment,
+		Revision:        request.Revision,
+		ArtifactDigest:  request.ArtifactDigest,
+		EvidenceDigest:  request.EvidenceDigest,
+		Approver:        request.Approver,
+		PolicyDigest:    request.PolicyDigest,
+		PriorRevision:   request.Prior.Revision,
+		PriorGeneration: request.Prior.Generation,
+		RollbackClass:   request.RollbackClass,
+		Receipt:         &receipt,
+		CreatedAt:       createdAt,
+		UpdatedAt:       now,
+		DispatchedAt:    timePointer(now),
+	}
+	if err := store.SaveDeployment(next); err != nil {
+		return output, err
+	}
+
+	adapterReceipt, dispatchErr := binding.Deployer.Deploy(ctx, request)
+	return a.recordDeploymentDispatchResult(ctx, store, next, binding, request, adapterReceipt, dispatchErr)
+}
+
+// recordDeploymentDispatchResult records the classified adapter answer. An
+// adapter claim of success is not completion: it is stored as a dispatched
+// operation awaiting the factory's own independent observation.
+func (a *ChangeLifecycleActivities) recordDeploymentDispatchResult(ctx context.Context, store *DeploymentReceiptStore, record DeploymentOperationRecord, binding LifecycleDeployTarget, request deploy.DeployRequest, adapterReceipt deploy.DeploymentReceipt, dispatchErr error) (LifecycleDeployOutput, error) {
+	now := time.Now().UTC()
+	output := deployOutputFromRecord(record, "", "")
+	if dispatchErr == nil && adapterReceipt.Status == deploy.StatusDeployed {
+		// Keep the binding facts, but strip the adapter's observation claim:
+		// only VerifyDeployment may record a verified receipt.
+		claim := adapterReceipt
+		claim.Status = deploy.StatusPending
+		claim.Completion = ""
+		claim.ObservedRevision = ""
+		claim.ObservedGeneration = 0
+		claim.ObservedHealth = ""
+		claim.ObservedAt = time.Time{}
+		claim.FinishedAt = time.Time{}
+		claim.Detail = "the adapter reported the deploy; the factory's independent verification is pending"
+		record.Receipt = &claim
+		record.State = DeployOperationDispatched
+		record.ExternalDeployID = adapterReceipt.ExternalDeployID
+		record.FailureClass = ""
+		record.Detail = ""
+		record.UpdatedAt = now
+		if err := store.SaveDeployment(record); err != nil {
+			return output, err
+		}
+		// The adapter claim is only a reason to observe. The factory reads the
+		// target itself while it still holds the per-target lock, so the whole
+		// deploy operation is single-flight through post-deploy verification.
+		return a.verifyDeploymentRecord(ctx, store, record, binding)
+	}
+
+	status := adapterReceipt.Status
+	if !status.Valid() {
+		status = deploy.StatusFailed
+	}
+	failureClass := deploymentFailureClassFor(status, adapterReceipt.FailureClass, dispatchErr)
+	detail := ""
+	if dispatchErr != nil {
+		detail = a.redactReason(truncateForError(dispatchErr.Error(), maxDeployDetailBytes))
+	} else if adapterReceipt.Detail != "" {
+		detail = a.redactReason(truncateForError(adapterReceipt.Detail, maxDeployDetailBytes))
+	}
+	receipt := adapterReceipt
+	if strings.TrimSpace(receipt.OperationID) == "" {
+		if record.Receipt != nil {
+			receipt = *record.Receipt
+		} else {
+			receipt = deploymentReceiptForRequest(request, now)
+		}
+	}
+	receipt.Detail = a.redactReason(receipt.Detail)
+	record.Receipt = &receipt
+	record.ExternalDeployID = firstNonEmptyTrimmed(adapterReceipt.ExternalDeployID, record.ExternalDeployID)
+	record.FailureClass = failureClass
+	record.Detail = detail
+	record.UpdatedAt = now
+	record.FinishedAt = timePointer(now)
+
+	outcome := DeployOutcomeFailed
+	switch {
+	case errors.Is(dispatchErr, deploy.ErrAmbiguous) || status == deploy.StatusAmbiguous:
+		record.State = DeployOperationAmbiguous
+		outcome = DeployOutcomeAmbiguous
+	case errors.Is(dispatchErr, deploy.ErrStatusPending) || status == deploy.StatusPending:
+		record.State = DeployOperationPending
+		outcome = DeployOutcomePending
+	case errors.Is(dispatchErr, deploy.ErrVerificationUnavailable) || status == deploy.StatusUnverified:
+		record.State = DeployOperationUnverified
+		outcome = DeployOutcomeUnverified
+	case errors.Is(dispatchErr, deploy.ErrDeploymentMismatch) || status == deploy.StatusMismatch:
+		record.State = DeployOperationFailed
+		outcome = DeployOutcomeMismatch
+	case errors.Is(dispatchErr, deploy.ErrPostDeployUnhealthy) || status == deploy.StatusUnhealthy:
+		record.State = DeployOperationFailed
+		outcome = DeployOutcomeUnhealthy
+	case errors.Is(dispatchErr, deploy.ErrSuperseded):
+		record.State = DeployOperationFailed
+		outcome = DeployOutcomeSuperseded
+	case errors.Is(dispatchErr, deploy.ErrInvalidRequest), errors.Is(dispatchErr, deploy.ErrNoPriorReceipt),
+		errors.Is(dispatchErr, deploy.ErrCapabilityUnavailable), errors.Is(dispatchErr, deploy.ErrNoDeployStep),
+		errors.Is(dispatchErr, deploy.ErrUnauthorized), errors.Is(dispatchErr, deploy.ErrRefused):
+		record.State = DeployOperationFailed
+		outcome = DeployOutcomeRefused
+	default:
+		record.State = DeployOperationFailed
+		if record.FailureClass == "" {
+			record.FailureClass = deploy.FailureTargetError
+		}
+	}
+	if err := store.SaveDeployment(record); err != nil {
+		return output, err
+	}
+	output = deployOutputFromRecord(record, outcome, detail)
+	if outcome == DeployOutcomeAmbiguous {
+		a.appendDeployAudit(record.ChangeID, record.OperationID, AuditDeploy, AuditOutcomeAttempted, map[string]any{
+			"target": record.Target.Name, "revision": record.Revision, "failure_class": record.FailureClass,
+		}, "the deploy answer was ambiguous; reconcile by operation id before any retry")
+	}
+	return output, nil
+}
+
+// VerifyDeployment reads the target's operation state independently and records
+// the authoritative receipt. Only a matching revision, an advanced generation
+// and healthy status complete the deployment.
+func (a *ChangeLifecycleActivities) VerifyDeployment(ctx context.Context, in LifecycleDeployVerifyInput) (LifecycleDeployVerifyOutput, error) {
+	output := LifecycleDeployVerifyOutput{ChangeID: in.ChangeID}
+	store, err := a.deployStore()
+	if err != nil {
+		return output, err
+	}
+	record, err := store.ReadDeployment(in.ChangeID, in.OperationID)
+	if err != nil {
+		return output, fmt.Errorf("deploy verify: %w", err)
+	}
+	if record.State == DeployOperationVerified {
+		return deployOutputFromRecord(record, DeployOutcomeDeployed, "the deployment is already verified"), nil
+	}
+	binding, ok := a.deployTargetBinding(record.Target.Name)
+	if !ok {
+		output = deployOutputFromRecord(record, DeployOutcomeRefused, "the recorded deploy target is no longer configured")
+		output.FailureClass = DeployBlockTargetNotConfigured
+		return output, nil
+	}
+	if binding.Deployer == nil {
+		output = deployOutputFromRecord(record, DeployOutcomeRefused, "the recorded deploy target has no adapter")
+		output.FailureClass = DeployBlockNoDeployAdapter
+		return output, nil
+	}
+	lock, err := acquireDeployTargetLock(ctx, a.artifacts.Root(), record.Target.Name)
+	if err != nil {
+		return output, err
+	}
+	defer lock()
+
+	// Re-read under the lock so a concurrent verification converges.
+	if current, readErr := store.ReadDeployment(in.ChangeID, in.OperationID); readErr == nil {
+		if current.State == DeployOperationVerified {
+			return deployOutputFromRecord(current, DeployOutcomeDeployed, "the deployment is already verified"), nil
+		}
+		record = current
+	}
+	return a.verifyDeploymentRecord(ctx, store, record, binding)
+}
+
+// verifyDeploymentRecord performs the factory's own observation of a dispatched
+// deploy operation and records the authoritative receipt. Callers hold the
+// durable per-target lock, so dispatch and this verification are single-flight
+// for the target. Only a matching revision, an advanced generation and a healthy
+// target complete the deployment.
+func (a *ChangeLifecycleActivities) verifyDeploymentRecord(ctx context.Context, store *DeploymentReceiptStore, record DeploymentOperationRecord, binding LifecycleDeployTarget) (LifecycleDeployOutput, error) {
+	output := deployOutputFromRecord(record, "", "")
+	observation, observeErr := binding.Deployer.Status(ctx, deploy.StatusQuery{Target: record.Target, OperationID: record.OperationID})
+	if observeErr != nil {
+		failureClass := deploy.FailureVerificationUnavailable
+		if errors.Is(observeErr, deploy.ErrTimeout) {
+			failureClass = deploy.FailureTimeout
+		}
+		now := time.Now().UTC()
+		record.State = DeployOperationUnverified
+		record.FailureClass = failureClass
+		record.Detail = a.redactReason(truncateForError(observeErr.Error(), maxDeployDetailBytes))
+		record.UpdatedAt = now
+		if err := store.SaveDeployment(record); err != nil {
+			return output, err
+		}
+		return deployOutputFromRecord(record, DeployOutcomeUnverified, record.Detail), nil
+	}
+	request := deployRequestForRecord(record, time.Now().UTC())
+	if err := request.Validate(); err != nil {
+		output = deployOutputFromRecord(record, DeployOutcomeRefused, a.redactReason(err.Error()))
+		output.FailureClass = deploy.FailureRequestRejected
+		return output, nil
+	}
+	now := time.Now().UTC()
+	if verifyErr := deploy.VerifyDeployment(binding.Deployer.Capabilities(), request, observation); verifyErr != nil {
+		return a.recordObservedDeploymentFailure(store, record, binding, request, observation, now)
+	}
+	receipt := verifiedDeploymentReceipt(record, observation, now)
+	record.Receipt = &receipt
+	record.State = DeployOperationVerified
+	record.FailureClass = ""
+	record.Detail = ""
+	record.ExternalDeployID = firstNonEmptyTrimmed(observation.ExternalDeployID, record.ExternalDeployID)
+	record.ObservedAt = timePointer(now)
+	record.FinishedAt = timePointer(now)
+	record.UpdatedAt = now
+	if err := store.SaveDeployment(record); err != nil {
+		return output, err
+	}
+	return deployOutputFromRecord(record, DeployOutcomeDeployed, "the factory observed the deployed revision, an advanced generation and a healthy target"), nil
+}
+
+// recordObservedDeploymentFailure records the factory's observed failure and
+// returns the classified outcome. It never marks a deployment verified.
+func (a *ChangeLifecycleActivities) recordObservedDeploymentFailure(store *DeploymentReceiptStore, record DeploymentOperationRecord, binding LifecycleDeployTarget, request deploy.DeployRequest, observation deploy.Observation, at time.Time) (LifecycleDeployOutput, error) {
+	output := deployOutputFromRecord(record, "", "")
+	verifyErr := deploy.VerifyDeployment(binding.Deployer.Capabilities(), request, observation)
+	status := deploy.StatusFailed
+	outcome := DeployOutcomeFailed
+	failureClass := deploy.FailureTargetError
+	switch {
+	case errors.Is(verifyErr, deploy.ErrStatusPending):
+		status, outcome, failureClass = deploy.StatusPending, DeployOutcomePending, deploy.FailureStatusPending
+	case errors.Is(verifyErr, deploy.ErrDeploymentMismatch):
+		status, outcome, failureClass = deploy.StatusMismatch, DeployOutcomeMismatch, deploy.FailureObservedMismatch
+	case errors.Is(verifyErr, deploy.ErrPostDeployUnhealthy):
+		status, outcome, failureClass = deploy.StatusUnhealthy, DeployOutcomeUnhealthy, deploy.FailurePostDeployUnhealthy
+	case errors.Is(verifyErr, deploy.ErrCapabilityUnavailable):
+		status, outcome, failureClass = deploy.StatusUnverified, DeployOutcomeUnverified, deploy.FailureVerificationUnavailable
+	}
+	detail := ""
+	if verifyErr != nil {
+		detail = a.redactReason(truncateForError(verifyErr.Error(), maxDeployDetailBytes))
+	}
+	receipt := failedDeploymentReceipt(record, observation, status, failureClass, detail, at)
+	record.Receipt = &receipt
+	record.State = deploymentOperationState(status)
+	record.FailureClass = failureClass
+	record.Detail = detail
+	record.ExternalDeployID = firstNonEmptyTrimmed(observation.ExternalDeployID, record.ExternalDeployID)
+	record.ObservedAt = timePointer(at)
+	record.FinishedAt = timePointer(at)
+	record.UpdatedAt = at
+	if err := store.SaveDeployment(record); err != nil {
+		return output, err
+	}
+	return deployOutputFromRecord(record, outcome, detail), nil
+}
+
+// ReconcileDeployment resolves an ambiguous deploy operation by its operation
+// id. It reads the target's own record; only when the target has no record of
+// the operation does a bounded re-dispatch become possible.
+func (a *ChangeLifecycleActivities) ReconcileDeployment(ctx context.Context, in LifecycleDeployReconcileInput) (LifecycleDeployReconcileOutput, error) {
+	output := LifecycleDeployReconcileOutput{ChangeID: in.ChangeID}
+	store, err := a.deployStore()
+	if err != nil {
+		return output, err
+	}
+	record, err := store.ReadDeployment(in.ChangeID, in.OperationID)
+	if err != nil {
+		return output, fmt.Errorf("deploy reconcile: %w", err)
+	}
+	switch record.State {
+	case DeployOperationVerified:
+		return deployOutputFromRecord(record, DeployOutcomeDeployed, "the operation is already verified"), nil
+	case DeployOperationFailed:
+		if deploymentRefusalClass(record.FailureClass) {
+			return deployOutputFromRecord(record, DeployOutcomeRefused, record.Detail), nil
+		}
+		return deployOutputFromRecord(record, DeployOutcomeRollback, record.Detail), nil
+	case DeployOperationDryRun:
+		return deployOutputFromRecord(record, DeployOutcomeDryRun, "the record is a dry-run intent"), nil
+	}
+	binding, ok := a.deployTargetBinding(record.Target.Name)
+	if !ok {
+		output = deployOutputFromRecord(record, DeployOutcomeRefused, "the recorded deploy target is no longer configured")
+		output.FailureClass = DeployBlockTargetNotConfigured
+		return output, nil
+	}
+	if binding.Deployer == nil {
+		output = deployOutputFromRecord(record, DeployOutcomeRefused, "the recorded deploy target has no adapter")
+		output.FailureClass = DeployBlockNoDeployAdapter
+		return output, nil
+	}
+	lock, err := acquireDeployTargetLock(ctx, a.artifacts.Root(), record.Target.Name)
+	if err != nil {
+		return output, err
+	}
+	defer lock()
+	if current, readErr := store.ReadDeployment(in.ChangeID, in.OperationID); readErr == nil {
+		record = current
+		if record.State == DeployOperationVerified {
+			return deployOutputFromRecord(record, DeployOutcomeDeployed, "the operation is already verified"), nil
+		}
+	}
+	now := time.Now().UTC()
+	observation, observeErr := binding.Deployer.Status(ctx, deploy.StatusQuery{Target: record.Target, OperationID: record.OperationID})
+	if observeErr != nil {
+		if errors.Is(observeErr, deploy.ErrOperationNotFound) {
+			// The target never recorded the operation: no external effect was
+			// applied. A bounded re-dispatch of the same operation id is safe.
+			record.State = DeployOperationNotApplied
+			record.Detail = a.redactReason("the target has no record of the operation")
+			record.UpdatedAt = now
+			if err := store.SaveDeployment(record); err != nil {
+				return output, err
+			}
+			if record.Attempts < maxDeployDispatchAttempts {
+				return deployOutputFromRecord(record, DeployOutcomeNotApplied, "the target has no record of the operation; one bounded retry is permitted"), nil
+			}
+			return deployOutputFromRecord(record, DeployOutcomeAmbiguous, "the target still has no record of the operation after the bounded attempts; operator reconciliation is required"), nil
+		}
+		record.State = DeployOperationUnverified
+		record.FailureClass = deploy.FailureVerificationUnavailable
+		record.Detail = a.redactReason(truncateForError(observeErr.Error(), maxDeployDetailBytes))
+		record.UpdatedAt = now
+		if err := store.SaveDeployment(record); err != nil {
+			return output, err
+		}
+		return deployOutputFromRecord(record, DeployOutcomeUnverified, record.Detail), nil
+	}
+	request := deployRequestForRecord(record, now)
+	if err := request.Validate(); err != nil {
+		output = deployOutputFromRecord(record, DeployOutcomeRefused, a.redactReason(err.Error()))
+		output.FailureClass = deploy.FailureRequestRejected
+		return output, nil
+	}
+	if verifyErr := deploy.VerifyDeployment(binding.Deployer.Capabilities(), request, observation); verifyErr == nil {
+		receipt := verifiedDeploymentReceipt(record, observation, now)
+		record.Receipt = &receipt
+		record.State = DeployOperationVerified
+		record.FailureClass = ""
+		record.Detail = ""
+		record.ExternalDeployID = firstNonEmptyTrimmed(observation.ExternalDeployID, record.ExternalDeployID)
+		record.ObservedAt = timePointer(now)
+		record.FinishedAt = timePointer(now)
+		record.UpdatedAt = now
+		if err := store.SaveDeployment(record); err != nil {
+			return output, err
+		}
+		return deployOutputFromRecord(record, DeployOutcomeDeployed, "the operation was reconciled by operation id to one verified deployment"), nil
+	}
+	return a.recordObservedDeploymentFailure(store, record, binding, request, observation, now)
+}
+
+// ── Rollback, completion and linked-revert activities ──────────────────────
+
+// RollbackDeployment restores the recorded prior revision when the migration
+// class permits an automatic rollback, and records the migration outcome when it
+// does not. A successful rollback is recorded only from the factory's own
+// independent observation of the restored revision and a healthy target.
+func (a *ChangeLifecycleActivities) RollbackDeployment(ctx context.Context, in LifecycleRollbackInput) (LifecycleRollbackOutput, error) {
+	output := LifecycleRollbackOutput{ChangeID: in.ChangeID}
+	change, err := a.loadChange(in.ChangeID)
+	if err != nil {
+		return output, err
+	}
+	switch change.Lifecycle.State {
+	case LifecycleDeploying, LifecyclePostDeployVerify, LifecycleReconciling:
+	default:
+		return output, fmt.Errorf("rollback: change %s is %q, not an active deploy state", in.ChangeID, change.Lifecycle.State)
+	}
+	facts, err := a.loadDeployFacts(in.ChangeID)
+	if err != nil {
+		return output, fmt.Errorf("rollback: %w", err)
+	}
+	store, err := a.deployStore()
+	if err != nil {
+		return output, err
+	}
+	var failedRecord DeploymentOperationRecord
+	if operationID := strings.TrimSpace(in.OperationID); operationID != "" {
+		failedRecord, err = store.ReadDeployment(in.ChangeID, operationID)
+		if err != nil {
+			return output, fmt.Errorf("rollback: %w", err)
+		}
+	} else {
+		failedRecord, err = store.LatestDeployment(in.ChangeID)
+		if err != nil {
+			return output, fmt.Errorf("rollback: %w", err)
+		}
+	}
+	if failedRecord.Revision != facts.triage.Head ||
+		failedRecord.ArtifactDigest != facts.triage.ArtifactDigest ||
+		failedRecord.PolicyDigest != facts.triage.PolicyDigest {
+		output.Outcome = RollbackOutcomeRefused
+		output.Reason = "the recorded deployment no longer binds the captured artifact, evidence and policy; an operator must restore the prior deployment"
+		return output, nil
+	}
+	output = LifecycleRollbackOutput{
+		ChangeID:          in.ChangeID,
+		Target:            failedRecord.Target.Name,
+		Environment:       failedRecord.Environment,
+		FailedOperationID: failedRecord.OperationID,
+		Revision:          failedRecord.Revision,
+		PriorRevision:     failedRecord.PriorRevision,
+		PriorGeneration:   failedRecord.PriorGeneration,
+		RollbackClass:     failedRecord.RollbackClass,
+	}
+	binding, ok := a.deployTargetBinding(failedRecord.Target.Name)
+	if !ok {
+		output.Outcome = RollbackOutcomeRefused
+		output.Reason = "the recorded deploy target is no longer configured; an operator must restore the prior deployment"
+		return output, nil
+	}
+	if binding.Deployer == nil {
+		output.Outcome = RollbackOutcomeRefused
+		output.Reason = "the recorded deploy target has no adapter; an operator must restore the prior deployment"
+		return output, nil
+	}
+	output.RollbackClass = binding.Target.RollbackClass
+	now := time.Now().UTC()
+
+	rollbackClass := binding.Target.RollbackClass
+	if failedRecord.RollbackClass != "" && failedRecord.RollbackClass != rollbackClass {
+		rollbackClass = failedRecord.RollbackClass
+	}
+	if !rollbackClass.AllowsAutomaticRollback() {
+		record := RollbackOperationRecord{
+			ChangeID:          in.ChangeID,
+			Stage:             DeployStage,
+			OperationID:       deploy.RollbackOperationID(failedRecord.OperationID),
+			State:             RollbackOperationRefused,
+			FailedOperationID: failedRecord.OperationID,
+			Repository:        failedRecord.Repository,
+			Target:            binding.Target,
+			Environment:       failedRecord.Environment,
+			FailedRevision:    failedRecord.Revision,
+			FailedGeneration:  rollbackFailedGeneration(failedRecord),
+			ArtifactDigest:    failedRecord.ArtifactDigest,
+			EvidenceDigest:    failedRecord.EvidenceDigest,
+			PolicyDigest:      failedRecord.PolicyDigest,
+			PriorRevision:     failedRecord.PriorRevision,
+			PriorGeneration:   failedRecord.PriorGeneration,
+			RollbackClass:     rollbackClass,
+			MigrationOutcome:  fmt.Sprintf("%s migration: old code is never restored automatically over a changed migration state", rollbackClass),
+			FailureClass:      "rollback-not-safe",
+			Detail:            a.redactReason(strings.TrimSpace(in.Reason)),
+			CreatedAt:         now,
+			UpdatedAt:         now,
+			FinishedAt:        timePointer(now),
+		}
+		if err := store.SaveRollback(record); err != nil {
+			return output, err
+		}
+		output.OperationID = record.OperationID
+		output.Outcome = RollbackOutcomeNotSafe
+		output.MigrationOutcome = record.MigrationOutcome
+		output.FailureClass = record.FailureClass
+		output.Reason = "the migration class does not permit an automatic rollback; the migration outcome is recorded and operator review is required"
+		if err := a.appendDeployAudit(in.ChangeID, record.OperationID, AuditRollback, "REFUSED", map[string]any{
+			"target": record.Target.Name, "failed_revision": record.FailedRevision,
+			"rollback_class": string(record.RollbackClass), "migration_outcome": record.MigrationOutcome,
+		}, output.Reason); err != nil {
+			return output, err
+		}
+		return output, nil
+	}
+
+	prior := deploy.DeploymentBaseline{Revision: failedRecord.PriorRevision, Generation: failedRecord.PriorGeneration}
+	rollbackOperationID := deploy.RollbackOperationID(failedRecord.OperationID)
+	request := deploy.RollbackRequest{
+		Target:            binding.Target,
+		FailedOperationID: failedRecord.OperationID,
+		FailedRevision:    failedRecord.Revision,
+		FailedGeneration:  rollbackFailedGeneration(failedRecord),
+		ArtifactDigest:    failedRecord.ArtifactDigest,
+		EvidenceDigest:    failedRecord.EvidenceDigest,
+		PolicyDigest:      failedRecord.PolicyDigest,
+		OperationID:       rollbackOperationID,
+		Prior:             prior,
+		RollbackClass:     rollbackClass,
+		Reason:            a.redactReason(strings.TrimSpace(in.Reason)),
+		RequestedAt:       now,
+	}
+	output.OperationID = rollbackOperationID
+	if err := request.Validate(); err != nil {
+		record := RollbackOperationRecord{
+			ChangeID: in.ChangeID, Stage: DeployStage, OperationID: rollbackOperationID,
+			State: RollbackOperationRefused, FailedOperationID: failedRecord.OperationID,
+			Repository: failedRecord.Repository, Target: binding.Target, Environment: failedRecord.Environment,
+			FailedRevision: failedRecord.Revision, FailedGeneration: request.FailedGeneration,
+			ArtifactDigest: failedRecord.ArtifactDigest, EvidenceDigest: failedRecord.EvidenceDigest,
+			PolicyDigest: failedRecord.PolicyDigest, PriorRevision: prior.Revision, PriorGeneration: prior.Generation,
+			RollbackClass: rollbackClass, FailureClass: deploy.FailureRequestRejected,
+			Detail: a.redactReason(err.Error()), CreatedAt: now, UpdatedAt: now, FinishedAt: timePointer(now),
+		}
+		if saveErr := store.SaveRollback(record); saveErr != nil {
+			return output, saveErr
+		}
+		output.Outcome = RollbackOutcomeRefused
+		output.FailureClass = record.FailureClass
+		output.Reason = a.redactReason(err.Error())
+		return output, nil
+	}
+
+	// An already-verified rollback converges without a second effect.
+	if existing, readErr := store.ReadRollback(in.ChangeID, rollbackOperationID); readErr == nil {
+		output = rollbackOutputFromRecord(existing, existing.Detail)
+		if existing.State == RollbackOperationVerified {
+			output.Outcome = RollbackOutcomeRolledBack
+			return output, nil
+		}
+	}
+	bindingCaps := binding.Deployer.Capabilities()
+	if !bindingCaps.Rollback {
+		output.Outcome = RollbackOutcomeFailed
+		output.FailureClass = DeployBlockCapabilityUnavailable
+		output.Reason = "the configured deploy adapter does not declare the rollback capability"
+		return output, nil
+	}
+
+	lock, err := acquireDeployTargetLock(ctx, a.artifacts.Root(), binding.Target.Name)
+	if err != nil {
+		return output, err
+	}
+	defer lock()
+	if current, readErr := store.ReadRollback(in.ChangeID, rollbackOperationID); readErr == nil && current.State == RollbackOperationVerified {
+		output = rollbackOutputFromRecord(current, current.Detail)
+		output.Outcome = RollbackOutcomeRolledBack
+		return output, nil
+	}
+	attempts := 1
+	if existing, readErr := store.ReadRollback(in.ChangeID, rollbackOperationID); readErr == nil {
+		attempts = existing.Attempts + 1
+	}
+	record := RollbackOperationRecord{
+		ChangeID: in.ChangeID, Stage: DeployStage, OperationID: rollbackOperationID,
+		State: RollbackOperationPrepared, Attempts: attempts,
+		FailedOperationID: failedRecord.OperationID, Repository: failedRecord.Repository,
+		Target: binding.Target, Environment: failedRecord.Environment,
+		FailedRevision: failedRecord.Revision, FailedGeneration: request.FailedGeneration,
+		Revision: prior.Revision, ArtifactDigest: failedRecord.ArtifactDigest,
+		EvidenceDigest: failedRecord.EvidenceDigest, PolicyDigest: failedRecord.PolicyDigest,
+		PriorRevision: prior.Revision, PriorGeneration: prior.Generation,
+		RollbackClass: rollbackClass, CreatedAt: now, UpdatedAt: now, DispatchedAt: timePointer(now),
+	}
+	if err := store.SaveRollback(record); err != nil {
+		return output, err
+	}
+
+	adapterReceipt, dispatchErr := binding.Deployer.Rollback(ctx, request)
+	return a.recordRollbackResult(ctx, store, record, binding, request, adapterReceipt, dispatchErr, now)
+}
+
+// rollbackFailedGeneration is the generation the target reported for the failed
+// deployment, or the prior baseline generation when the failure was never
+// observed.
+func rollbackFailedGeneration(record DeploymentOperationRecord) int64 {
+	if record.Receipt != nil && record.Receipt.ObservedGeneration > 0 {
+		return record.Receipt.ObservedGeneration
+	}
+	return record.PriorGeneration
+}
+
+// rollbackOutputFromRecord builds the activity output from a rollback record.
+func rollbackOutputFromRecord(record RollbackOperationRecord, reason string) LifecycleRollbackOutput {
+	return LifecycleRollbackOutput{
+		ChangeID:          record.ChangeID,
+		Target:            record.Target.Name,
+		Environment:       record.Environment,
+		OperationID:       record.OperationID,
+		FailedOperationID: record.FailedOperationID,
+		Revision:          record.FailedRevision,
+		PriorRevision:     record.PriorRevision,
+		PriorGeneration:   record.PriorGeneration,
+		RollbackClass:     record.RollbackClass,
+		MigrationOutcome:  record.MigrationOutcome,
+		FailureClass:      record.FailureClass,
+		Detail:            record.Detail,
+		Reason:            reason,
+	}
+}
+
+// recordRollbackResult classifies the adapter answer and records the factory's
+// own independent observation. A failed rollback is an incident: it is recorded
+// as ROLLBACK_FAILED, alerted, and never completes the change.
+func (a *ChangeLifecycleActivities) recordRollbackResult(ctx context.Context, store *DeploymentReceiptStore, record RollbackOperationRecord, binding LifecycleDeployTarget, request deploy.RollbackRequest, adapterReceipt deploy.RollbackReceipt, dispatchErr error, at time.Time) (LifecycleRollbackOutput, error) {
+	output := rollbackOutputFromRecord(record, "")
+	definitiveRefusal := errors.Is(dispatchErr, deploy.ErrRollbackNotSafe) ||
+		errors.Is(dispatchErr, deploy.ErrSuperseded) ||
+		errors.Is(dispatchErr, deploy.ErrInvalidRequest) ||
+		errors.Is(dispatchErr, deploy.ErrCapabilityUnavailable) ||
+		errors.Is(dispatchErr, deploy.ErrUnauthorized) ||
+		errors.Is(dispatchErr, deploy.ErrRefused)
+	if errors.Is(dispatchErr, deploy.ErrRollbackNotSafe) {
+		record.State = RollbackOperationRefused
+		record.MigrationOutcome = "the migration class does not permit automatic rollback"
+		record.FailureClass = "rollback-not-safe"
+		record.Detail = a.redactReason(truncateForError(dispatchErr.Error(), maxDeployDetailBytes))
+		record.UpdatedAt, record.FinishedAt = at, timePointer(at)
+		if err := store.SaveRollback(record); err != nil {
+			return output, err
+		}
+		output = rollbackOutputFromRecord(record, record.Detail)
+		output.Outcome = RollbackOutcomeNotSafe
+		return output, nil
+	}
+	if !definitiveRefusal {
+		// The factory observes the target itself; an adapter answer is a claim.
+		if observation, observeErr := binding.Deployer.Status(ctx, deploy.StatusQuery{Target: binding.Target, OperationID: request.OperationID}); observeErr == nil {
+			if verifyErr := deploy.VerifyRollback(binding.Deployer.Capabilities(), request, observation); verifyErr == nil {
+				receipt := verifiedRollbackReceipt(record, observation, at)
+				record.Receipt = &receipt
+				record.State = RollbackOperationVerified
+				record.FailureClass = ""
+				record.Detail = ""
+				record.ObservedAt = timePointer(at)
+				record.FinishedAt = timePointer(at)
+				record.UpdatedAt = at
+				if err := store.SaveRollback(record); err != nil {
+					return output, err
+				}
+				output = rollbackOutputFromRecord(record, "the factory observed the restored prior revision and a healthy target")
+				output.Outcome = RollbackOutcomeRolledBack
+				if err := a.appendDeployAudit(record.ChangeID, record.OperationID, AuditRollback, "SUCCESS", map[string]any{
+					"target": record.Target.Name, "failed_operation_id": record.FailedOperationID,
+					"restored_revision": record.PriorRevision, "rollback_class": string(record.RollbackClass),
+				}, output.Reason); err != nil {
+					return output, err
+				}
+				return output, nil
+			} else {
+				record.State = RollbackOperationFailed
+				record.FailureClass = deploy.FailureRollbackFailed
+				if errors.Is(verifyErr, deploy.ErrDeploymentMismatch) {
+					record.FailureClass = deploy.FailureObservedMismatch
+				} else if errors.Is(verifyErr, deploy.ErrPostDeployUnhealthy) {
+					record.FailureClass = deploy.FailurePostDeployUnhealthy
+				} else if errors.Is(verifyErr, deploy.ErrStatusPending) {
+					record.State = RollbackOperationPending
+					record.FailureClass = deploy.FailureStatusPending
+				}
+				record.Detail = a.redactReason(truncateForError(verifyErr.Error(), maxDeployDetailBytes))
+				record.ObservedAt = timePointer(at)
+				record.FinishedAt = timePointer(at)
+				record.UpdatedAt = at
+				if err := store.SaveRollback(record); err != nil {
+					return output, err
+				}
+				output = rollbackOutputFromRecord(record, record.Detail)
+				switch record.State {
+				case RollbackOperationPending:
+					output.Outcome = RollbackOutcomePending
+				case RollbackOperationUnverified:
+					output.Outcome = RollbackOutcomeUnverified
+				default:
+					output.Outcome = RollbackOutcomeFailed
+					a.alertRollbackFailure(ctx, record, output.Detail)
+				}
+				return output, nil
+			}
+		} else if errors.Is(observeErr, deploy.ErrOperationNotFound) {
+			record.State = RollbackOperationUnverified
+			record.FailureClass = deploy.FailureVerificationUnavailable
+			record.Detail = "the target has no record of the rollback operation"
+		} else {
+			record.State = RollbackOperationUnverified
+			record.FailureClass = deploy.FailureVerificationUnavailable
+			record.Detail = a.redactReason(truncateForError(observeErr.Error(), maxDeployDetailBytes))
+		}
+		record.ObservedAt = timePointer(at)
+		record.FinishedAt = timePointer(at)
+		record.UpdatedAt = at
+		if err := store.SaveRollback(record); err != nil {
+			return output, err
+		}
+		output = rollbackOutputFromRecord(record, record.Detail)
+		output.Outcome = RollbackOutcomeUnverified
+		return output, nil
+	}
+
+	// A definitive refusal: the rollback did not happen.
+	switch {
+	case errors.Is(dispatchErr, deploy.ErrSuperseded):
+		record.State = RollbackOperationRefused
+		record.FailureClass = deploy.FailureSuperseded
+		record.MigrationOutcome = "a newer deployment superseded the recorded prior revision; the rollback was refused"
+		output.Outcome = RollbackOutcomeSuperseded
+	case errors.Is(dispatchErr, deploy.ErrUnauthorized), errors.Is(dispatchErr, deploy.ErrRefused),
+		errors.Is(dispatchErr, deploy.ErrInvalidRequest), errors.Is(dispatchErr, deploy.ErrCapabilityUnavailable):
+		record.State = RollbackOperationFailed
+		record.FailureClass = deploymentFailureClassFor(adapterReceipt.Status, adapterReceipt.FailureClass, dispatchErr)
+		output.Outcome = RollbackOutcomeFailed
+	default:
+		record.State = RollbackOperationFailed
+		record.FailureClass = deploy.FailureRollbackFailed
+		output.Outcome = RollbackOutcomeFailed
+	}
+	if dispatchErr != nil {
+		record.Detail = a.redactReason(truncateForError(dispatchErr.Error(), maxDeployDetailBytes))
+	}
+	record.UpdatedAt, record.FinishedAt = at, timePointer(at)
+	if err := store.SaveRollback(record); err != nil {
+		return output, err
+	}
+	output = rollbackOutputFromRecord(record, record.Detail)
+	if output.Outcome == RollbackOutcomeSuperseded {
+		if err := a.appendDeployAudit(record.ChangeID, record.OperationID, AuditRollback, "REFUSED", map[string]any{
+			"target": record.Target.Name, "failed_operation_id": record.FailedOperationID,
+			"failure_class": record.FailureClass,
+		}, output.Reason); err != nil {
+			return output, err
+		}
+		return output, nil
+	}
+	a.alertRollbackFailure(ctx, record, output.Reason)
+	return output, nil
+}
+
+// verifiedRollbackReceipt builds the authoritative rollback receipt from the
+// factory's own observation.
+func verifiedRollbackReceipt(record RollbackOperationRecord, observation deploy.Observation, at time.Time) deploy.RollbackReceipt {
+	receipt := deploy.RollbackReceipt{
+		Provider:           deploy.ProviderHTTP,
+		Target:             record.Target,
+		Environment:        record.Environment,
+		OperationID:        record.OperationID,
+		FailedOperationID:  record.FailedOperationID,
+		FailedRevision:     record.FailedRevision,
+		FailedGeneration:   record.FailedGeneration,
+		ExternalDeployID:   observation.ExternalDeployID,
+		Revision:           record.PriorRevision,
+		ArtifactDigest:     record.ArtifactDigest,
+		EvidenceDigest:     record.EvidenceDigest,
+		PolicyDigest:       record.PolicyDigest,
+		PriorRevision:      record.PriorRevision,
+		PriorGeneration:    record.PriorGeneration,
+		ObservedRevision:   observation.Revision,
+		ObservedGeneration: observation.Generation,
+		ObservedHealth:     observation.Health,
+		RollbackClass:      record.RollbackClass,
+		Completion:         deploy.CompletionRolledBack,
+		Status:             deploy.StatusRolledBack,
+		CreatedAt:          record.CreatedAt,
+		ObservedAt:         observation.ObservedAt,
+		FinishedAt:         at,
+	}
+	if record.DispatchedAt != nil {
+		receipt.DispatchedAt = *record.DispatchedAt
+	}
+	return receipt
+}
+
+// alertRollbackFailure records the incident alert for a failed rollback. The
+// audit entry is always written; a configured forge surface additionally
+// receives a failing required status through the durable outbox.
+func (a *ChangeLifecycleActivities) alertRollbackFailure(ctx context.Context, record RollbackOperationRecord, reason string) {
+	detail := "a deploy rollback failed; completion is blocked and the prior revision may not be restored"
+	_ = a.appendDeployAudit(record.ChangeID, record.OperationID, AuditRollback, "FAILED", map[string]any{
+		"target": record.Target.Name, "failed_operation_id": record.FailedOperationID,
+		"failed_revision": record.FailedRevision, "prior_revision": record.PriorRevision,
+		"failure_class": record.FailureClass, "alert": true,
+	}, joinLifecycleDetail(detail, reason))
+	if a == nil || a.delivery.Outbox == nil || a.delivery.Forge == nil || record.Repository == "" || record.FailedRevision == "" {
+		return
+	}
+	_, _, _ = a.delivery.Outbox.Enqueue(forge.StatusPublication{
+		Repository:  record.Repository,
+		CommitSHA:   record.FailedRevision,
+		Context:     a.statusContext(),
+		State:       forge.StatusFailure,
+		Description: mergeStatusDescription(a.redactReason("ESF lifecycle: deploy rollback failed; completion is blocked")),
+	})
+	_, _ = a.delivery.Outbox.DeliverDue(ctx, a.delivery.Forge)
+}
+
+// RecordVerifiedDeployment writes the verified deployment receipt facts on the
+// change and advances POST_DEPLOY_VERIFY to DEPLOYED. Only a factory-verified
+// receipt whose binding still matches the captured artifact and policy can
+// complete the change.
+func (a *ChangeLifecycleActivities) RecordVerifiedDeployment(_ context.Context, in LifecycleDeployCompletionInput) (LifecycleDeployCompletionOutput, error) {
+	output := LifecycleDeployCompletionOutput{ChangeID: in.ChangeID, OperationID: in.OperationID}
+	store, err := a.deployStore()
+	if err != nil {
+		return output, err
+	}
+	record, err := store.ReadDeployment(in.ChangeID, in.OperationID)
+	if err != nil {
+		return output, fmt.Errorf("deployment completion: %w", err)
+	}
+	if record.State != DeployOperationVerified || record.Receipt == nil {
+		return output, fmt.Errorf("deployment completion: operation %s is %q, not a factory-verified deployment", in.OperationID, record.State)
+	}
+	facts, err := a.loadDeployFacts(in.ChangeID)
+	if err != nil {
+		return output, fmt.Errorf("deployment completion: %w", err)
+	}
+	if record.Revision != facts.triage.Head ||
+		record.ArtifactDigest != facts.triage.ArtifactDigest ||
+		record.PolicyDigest != facts.triage.PolicyDigest ||
+		record.EvidenceDigest != facts.publication.RunEvidenceDigest {
+		return output, errors.New("deployment completion: the recorded deployment no longer binds the captured artifact, evidence and policy")
+	}
+	updated, err := a.changes.RecordVerifiedDeployment(
+		in.ChangeID, record.OperationID, record.Target.Name, record.Environment,
+		record.Revision, record.ExternalDeployID, record.Receipt.ObservedGeneration,
+		record.PriorRevision, time.Now().UTC())
+	if err != nil {
+		return output, err
+	}
+	output.State = updated.Lifecycle.State
+	output.Target = record.Target.Name
+	output.Revision = record.Revision
+	output.Reason = "the deployment was verified and recorded"
+	if err := a.appendDeployAudit(in.ChangeID, record.OperationID, AuditDeploy, "SUCCESS", map[string]any{
+		"target": record.Target.Name, "environment": record.Environment,
+		"revision": record.Revision, "observed_revision": record.Receipt.ObservedRevision,
+		"observed_generation": record.Receipt.ObservedGeneration,
+		"prior_revision":      record.PriorRevision, "external_deploy_id": record.ExternalDeployID,
+	}, output.Reason); err != nil {
+		return output, err
+	}
+	return output, nil
+}
+
+// RecordMergedNoDeploy records the explicit merged-with-no-deploy completion of
+// a target with no deploy step. It never claims a deployment.
+func (a *ChangeLifecycleActivities) RecordMergedNoDeploy(_ context.Context, in LifecycleMergedNoDeployInput) (LifecycleDeployCompletionOutput, error) {
+	output := LifecycleDeployCompletionOutput{ChangeID: in.ChangeID}
+	store, err := a.deployStore()
+	if err != nil {
+		return output, err
+	}
+	facts, err := a.loadDeployFacts(in.ChangeID)
+	if err != nil {
+		return output, fmt.Errorf("merged-with-no-deploy completion: %w", err)
+	}
+	targetName := strings.TrimSpace(facts.triage.DeploymentTarget)
+	completionClass := deploy.CompletionMergedNoDeploy
+	environment := strings.TrimSpace(facts.triage.Environment)
+	if targetName != "" {
+		if binding, ok := a.deployTargetBinding(targetName); ok {
+			completionClass = binding.Target.CompletionClass
+			environment = binding.Target.Environment
+			if completionClass.HasDeployStep() {
+				return output, fmt.Errorf("merged-with-no-deploy completion: target %q has a deploy step", targetName)
+			}
+		}
+	}
+	now := time.Now().UTC()
+	classification := DeploymentClassificationRecord{
+		ChangeID:        in.ChangeID,
+		Stage:           DeployStage,
+		Target:          targetName,
+		Environment:     environment,
+		Revision:        facts.triage.Head,
+		CompletionClass: completionClass,
+		Reason:          a.redactReason("the change merged and its target has no deploy step"),
+		CreatedAt:       now,
+	}
+	if err := store.SaveClassification(classification); err != nil {
+		return output, err
+	}
+	updated, err := a.changes.RecordMergedNoDeploy(in.ChangeID, targetName, environment, facts.triage.Head, now)
+	if err != nil {
+		return output, err
+	}
+	output.State = updated.Lifecycle.State
+	output.Target = targetName
+	output.Revision = facts.triage.Head
+	output.Reason = string(completionClass)
+	if err := a.appendDeployAudit(in.ChangeID, "", AuditDeploy, "MERGED_NO_DEPLOY", map[string]any{
+		"target": targetName, "environment": environment, "revision": facts.triage.Head,
+		"completion_class": string(completionClass),
+	}, output.Reason); err != nil {
+		return output, err
+	}
+	return output, nil
+}
+
+// RecordDryRunDeployment records the intended deploy operation and receipt
+// without any HTTP call. It performs no state transition.
+func (a *ChangeLifecycleActivities) RecordDryRunDeployment(_ context.Context, in LifecycleDryRunDeploymentInput) (LifecycleDeployOutput, error) {
+	output := LifecycleDeployOutput{ChangeID: in.ChangeID, OperationID: in.OperationID, DryRun: true}
+	operationID := strings.TrimSpace(in.OperationID)
+	if !deployOperationIDPattern.MatchString(operationID) {
+		return output, fmt.Errorf("dry-run deploy: invalid operation id %q", operationID)
+	}
+	store, err := a.deployStore()
+	if err != nil {
+		return output, err
+	}
+	change, err := a.loadChange(in.ChangeID)
+	if err != nil {
+		return output, err
+	}
+	facts, err := a.loadDeployFacts(in.ChangeID)
+	if err != nil {
+		return output, fmt.Errorf("dry-run deploy: %w", err)
+	}
+	binding, ok := a.deployTargetBinding(facts.triage.DeploymentTarget)
+	if !ok || !binding.Target.HasDeployStep() {
+		return output, fmt.Errorf("dry-run deploy: no deploy-step target is configured for the change")
+	}
+	baseline := binding.Baseline
+	if receipt, found, lookupErr := store.CurrentDeployment(binding.Target.Name, in.ChangeID); lookupErr != nil {
+		return output, lookupErr
+	} else if found {
+		baseline = deploy.DeploymentBaseline{Revision: firstNonEmptyTrimmed(receipt.ObservedRevision, receipt.Revision), Generation: receipt.ObservedGeneration}
+	}
+	now := time.Now().UTC()
+	request := deploy.DeployRequest{
+		Target:         binding.Target,
+		Revision:       facts.triage.Head,
+		ArtifactDigest: facts.triage.ArtifactDigest,
+		EvidenceDigest: facts.publication.RunEvidenceDigest,
+		Approver:       deployApprover(facts.triage),
+		PolicyDigest:   facts.triage.PolicyDigest,
+		OperationID:    operationID,
+		Prior:          baseline,
+		RollbackClass:  binding.Target.RollbackClass,
+		RequestedAt:    now,
+	}
+	if err := request.Validate(); err != nil {
+		return output, err
+	}
+	receipt := deploymentReceiptForRequest(request, now)
+	receipt.Detail = "dry_run: the intended deploy operation was recorded and no HTTP request was sent"
+	record := DeploymentOperationRecord{
+		ChangeID: in.ChangeID, Stage: DeployStage, OperationID: operationID, State: DeployOperationDryRun,
+		DryRun: true, Provider: deploy.ProviderHTTP, Repository: facts.merge.Repository,
+		Target: binding.Target, Environment: binding.Target.Environment, Revision: request.Revision,
+		ArtifactDigest: request.ArtifactDigest, EvidenceDigest: request.EvidenceDigest,
+		Approver: request.Approver, PolicyDigest: request.PolicyDigest,
+		PriorRevision: request.Prior.Revision, PriorGeneration: request.Prior.Generation,
+		RollbackClass: request.RollbackClass, Receipt: &receipt, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := store.SaveDeployment(record); err != nil {
+		return output, err
+	}
+	output = deployOutputFromRecord(record, DeployOutcomeDryRun, "dry_run recorded the intended operation; nothing was dispatched")
+	output.State = change.Lifecycle.State
+	if err := a.appendDeployAudit(in.ChangeID, operationID, AuditDeploy, "DRY-RUN", map[string]any{
+		"target": binding.Target.Name, "revision": request.Revision,
+		"prior_revision": request.Prior.Revision, "rollback_class": string(request.RollbackClass),
+	}, output.Reason); err != nil {
+		return output, err
+	}
+	return output, nil
+}
+
+// RecordDeploymentBlock records one pre-dispatch deploy refusal or bounded block
+// on the change audit trail and in the deploy store.
+func (a *ChangeLifecycleActivities) RecordDeploymentBlock(_ context.Context, in LifecycleDeploymentBlockInput) (LifecycleDeploymentBlockOutput, error) {
+	output := LifecycleDeploymentBlockOutput{ChangeID: in.ChangeID}
+	store, err := a.deployStore()
+	if err != nil {
+		return output, err
+	}
+	change, err := a.loadChange(in.ChangeID)
+	if err != nil {
+		return output, err
+	}
+	failureClass := strings.TrimSpace(in.FailureClass)
+	if failureClass == "" {
+		failureClass = DeployBlockInvalidRequest
+	}
+	record := DeploymentBlockRecord{
+		ChangeID:     in.ChangeID,
+		Stage:        DeployStage,
+		Target:       strings.TrimSpace(in.Target),
+		Environment:  strings.TrimSpace(in.Environment),
+		Revision:     strings.TrimSpace(in.Revision),
+		OperationID:  strings.TrimSpace(in.OperationID),
+		FailureClass: failureClass,
+		Detail:       a.redactReason(strings.TrimSpace(in.Reason)),
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := store.SaveBlock(record); err != nil {
+		return output, err
+	}
+	output.Recorded = true
+	output.State = change.Lifecycle.State
+	output.Reason = record.Detail
+	if err := a.appendDeployAudit(in.ChangeID, record.OperationID, AuditDeploy, "BLOCKED", map[string]any{
+		"target": record.Target, "environment": record.Environment,
+		"revision": record.Revision, "failure_class": record.FailureClass,
+	}, record.Detail); err != nil {
+		return output, err
+	}
+	return output, nil
+}
+
+// CompleteRollback reports whether a verified rollback has the linked revert or
+// durable deploy block completion requires, and records ROLLED_BACK when it
+// does. It never completes without that link.
+func (a *ChangeLifecycleActivities) CompleteRollback(_ context.Context, in LifecycleRollbackCompletionInput) (LifecycleRollbackCompletionOutput, error) {
+	store, err := a.deployStore()
+	if err != nil {
+		return LifecycleRollbackCompletionOutput{ChangeID: in.ChangeID}, err
+	}
+	return a.completeVerifiedRollback(in.ChangeID, store, time.Now().UTC())
+}
+
+// completeVerifiedRollback is the shared completion check.
+func (a *ChangeLifecycleActivities) completeVerifiedRollback(changeID string, store *DeploymentReceiptStore, now time.Time) (LifecycleRollbackCompletionOutput, error) {
+	output := LifecycleRollbackCompletionOutput{ChangeID: changeID}
+	change, err := a.loadChange(changeID)
+	if err != nil {
+		return output, err
+	}
+	output.State = change.Lifecycle.State
+	rollback, err := store.LatestRollback(changeID)
+	if err != nil {
+		if errors.Is(err, ErrDeploymentRecordNotFound) {
+			output.Reason = "no verified rollback is recorded"
+			return output, nil
+		}
+		return output, err
+	}
+	output.OperationID = rollback.OperationID
+	if rollback.State != RollbackOperationVerified {
+		output.Reason = "no verified rollback is recorded"
+		return output, nil
+	}
+	revert, err := store.LoadRevert(changeID)
+	if err != nil {
+		if errors.Is(err, ErrDeploymentRevertNotFound) {
+			output.Reason = "the rollback is verified; a linked revert or durable deploy block is required before completion"
+			return output, nil
+		}
+		return output, err
+	}
+	output.RevertRevision = revert.RevertRevision
+	output.DeployBlockID = revert.DeployBlockID
+	if change.Lifecycle.State == LifecycleRolledBack {
+		output.Completed = true
+		output.Reason = "the change is already recorded as rolled back"
+		return output, nil
+	}
+	reason := "verified rollback with a linked revert or durable deploy block"
+	updated, err := a.changes.RecordRolledBack(changeID, rollback.OperationID, string(rollback.RollbackClass), rollback.Revision, reason, now)
+	if err != nil {
+		return output, err
+	}
+	output.Completed = true
+	output.State = updated.Lifecycle.State
+	output.Reason = reason
+	if err := a.appendDeployAudit(changeID, rollback.OperationID, AuditRollback, "COMPLETED", map[string]any{
+		"target": rollback.Target.Name, "restored_revision": rollback.Revision,
+		"revert_revision": revert.RevertRevision, "deploy_block_id": revert.DeployBlockID,
+	}, reason); err != nil {
+		return output, err
+	}
+	return output, nil
+}
+
+// RecordDeploymentRevert records the linked revert commit or durable deploy
+// block and completes a change whose rollback is verified (R16/AE20). It is the
+// operator recovery seam U10 calls.
+func (a *ChangeLifecycleActivities) RecordDeploymentRevert(_ context.Context, in LifecycleDeploymentRevertInput) (LifecycleDeploymentRevertOutput, error) {
+	output := LifecycleDeploymentRevertOutput{ChangeID: in.ChangeID}
+	store, err := a.deployStore()
+	if err != nil {
+		return output, err
+	}
+	change, err := a.loadChange(in.ChangeID)
+	if err != nil {
+		return output, err
+	}
+	actor := strings.TrimSpace(in.Actor)
+	if actor == "" {
+		actor = LifecycleSystemActor
+	}
+	now := time.Now().UTC()
+	record := DeploymentRevertRecord{
+		ChangeID:       in.ChangeID,
+		RevertRevision: strings.TrimSpace(in.RevertRevision),
+		DeployBlockID:  strings.TrimSpace(in.DeployBlockID),
+		Reason:         a.redactReason(strings.TrimSpace(in.Reason)),
+		Actor:          a.redactReason(actor),
+		CreatedAt:      now,
+	}
+	if rollback, rollbackErr := store.LatestRollback(in.ChangeID); rollbackErr == nil {
+		record.Target = rollback.Target.Name
+		record.Revision = rollback.Revision
+		record.PriorRevision = rollback.PriorRevision
+		record.RollbackOperationID = rollback.OperationID
+	}
+	if err := store.SaveRevert(record); err != nil {
+		return output, err
+	}
+	output.Recorded = true
+	output.RevertRevision = record.RevertRevision
+	output.DeployBlockID = record.DeployBlockID
+	completed, err := a.completeVerifiedRollback(in.ChangeID, store, now)
+	if err != nil {
+		return output, err
+	}
+	output.Completed = completed.Completed
+	output.State = completed.State
+	output.Reason = completed.Reason
+	if change.Lifecycle.State == LifecycleRolledBack {
+		output.Completed = true
+	}
+	return output, nil
+}
+
+// appendDeployAudit records one deploy decision or effect on the change audit
+// trail. The trail is the alert seam: a failed rollback must stay visible even
+// when no operator is reading the change document.
+func (a *ChangeLifecycleActivities) appendDeployAudit(changeID, operationID string, action AuditAction, outcome string, detail map[string]any, reason string) error {
+	merged := map[string]any{"operation_id": operationID, "stage": DeployStage}
+	for key, value := range detail {
+		merged[key] = value
+	}
+	entry := AuditEntry{
+		Action:      action,
+		ActorID:     LifecycleSystemActor,
+		ActorSource: identity.SourceSystem,
+		Verified:    true,
+		Channel:     "lifecycle",
+		ActionID:    operationID,
+		Outcome:     outcome,
+		Detail:      merged,
+		Error:       a.redactReason(reason),
+	}
+	return AppendChangeAudit(a.artifacts.Root(), changeID, entry, a.redactor)
+}
+
+// ── Change-store writes for deploy completion ──────────────────────────────
+
+// RecordVerifiedDeployment writes the deployment receipt facts on the lifecycle
+// record and advances DEPLOYING or POST_DEPLOY_VERIFY to DEPLOYED. The write is
+// one locked read/modify/write, so the facts and the transition cannot disagree.
+func (s *ChangeStore) RecordVerifiedDeployment(changeID, operationID, target, environment, revision, deploymentID string, generation int64, priorRevision string, now time.Time) (Change, error) {
+	if !deployOperationIDPattern.MatchString(strings.TrimSpace(operationID)) {
+		return Change{}, fmt.Errorf("change store: invalid deploy operation id %q", operationID)
+	}
+	if strings.TrimSpace(revision) == "" {
+		return Change{}, errors.New("change store: deployed revision is required")
+	}
+	return s.updateLifecycle(changeID, now, func(lifecycle *ChangeLifecycle) error {
+		at := now.UTC()
+		facts := &ChangeDeploy{
+			OperationID:   operationID,
+			Environment:   environment,
+			Target:        target,
+			Revision:      revision,
+			DeploymentID:  deploymentID,
+			Generation:    strconv.FormatInt(generation, 10),
+			PriorRevision: priorRevision,
+			At:            &at,
+		}
+		if lifecycle.Deploy == nil {
+			lifecycle.Deploy = facts
+		} else if lifecycle.Deploy.OperationID != operationID || lifecycle.Deploy.Revision != revision {
+			return fmt.Errorf("change store: change %s already records deploy operation %s", changeID, lifecycle.Deploy.OperationID)
+		}
+		switch lifecycle.State {
+		case LifecycleDeployed:
+			return nil
+		case LifecycleDeploying:
+			if err := lifecycle.Advance(LifecyclePostDeployVerify, LifecycleSystemActor,
+				"deploy operation "+operationID+" was verified independently", now); err != nil {
+				return err
+			}
+			return lifecycle.Advance(LifecycleDeployed, LifecycleSystemActor,
+				"observed the deployed revision "+revision+" with an advanced generation and healthy status", now)
+		case LifecyclePostDeployVerify:
+			return lifecycle.Advance(LifecycleDeployed, LifecycleSystemActor,
+				"observed the deployed revision "+revision+" with an advanced generation and healthy status", now)
+		default:
+			return fmt.Errorf("change store: change %s is %q, not post-deploy verification", changeID, lifecycle.State)
+		}
+	})
+}
+
+// RecordMergedNoDeploy records the explicit merged-with-no-deploy completion.
+func (s *ChangeStore) RecordMergedNoDeploy(changeID, target, environment, revision string, now time.Time) (Change, error) {
+	return s.updateLifecycle(changeID, now, func(lifecycle *ChangeLifecycle) error {
+		at := now.UTC()
+		facts := &ChangeDeploy{
+			Environment: environment,
+			Target:      target,
+			Revision:    revision,
+			At:          &at,
+		}
+		if lifecycle.Deploy == nil {
+			lifecycle.Deploy = facts
+		} else if lifecycle.Deploy.Revision != "" && lifecycle.Deploy.Revision != revision {
+			return fmt.Errorf("change store: change %s already records a deployment for another revision", changeID)
+		}
+		switch lifecycle.State {
+		case LifecycleMergedNoDeploy:
+			return nil
+		case LifecycleMerged:
+			return lifecycle.Advance(LifecycleMergedNoDeploy, LifecycleSystemActor,
+				"the verified merge has no deploy step for its target", now)
+		default:
+			return fmt.Errorf("change store: change %s is %q, not merged", changeID, lifecycle.State)
+		}
+	})
+}
+
+// RecordRolledBack records the verified rollback facts and advances an active
+// deploy state to ROLLED_BACK. Completion requires the linked revert or durable
+// deploy block the caller checked.
+func (s *ChangeStore) RecordRolledBack(changeID, operationID, rollbackClass, targetRevision, reason string, now time.Time) (Change, error) {
+	if !rollbackOperationIDPattern.MatchString(strings.TrimSpace(operationID)) {
+		return Change{}, fmt.Errorf("change store: invalid rollback operation id %q", operationID)
+	}
+	return s.updateLifecycle(changeID, now, func(lifecycle *ChangeLifecycle) error {
+		at := now.UTC()
+		if lifecycle.Rollback == nil {
+			lifecycle.Rollback = &ChangeRollback{
+				OperationID:    operationID,
+				Class:          rollbackClass,
+				TargetRevision: targetRevision,
+				Reason:         reason,
+				At:             &at,
+			}
+		} else if lifecycle.Rollback.OperationID != operationID {
+			return fmt.Errorf("change store: change %s already records rollback operation %s", changeID, lifecycle.Rollback.OperationID)
+		}
+		switch lifecycle.State {
+		case LifecycleRolledBack:
+			return nil
+		case LifecycleDeploying, LifecyclePostDeployVerify, LifecycleReconciling:
+			return lifecycle.Advance(LifecycleRolledBack, LifecycleSystemActor, reason, now)
+		default:
+			return fmt.Errorf("change store: change %s is %q, not an active deploy state", changeID, lifecycle.State)
+		}
+	})
 }

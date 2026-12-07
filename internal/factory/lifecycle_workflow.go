@@ -60,6 +60,13 @@ const (
 	// lifecycleForgeDeliveryVersion is the version that enables forge
 	// publication.
 	lifecycleForgeDeliveryVersion = 2
+	// lifecycleDeployVersionID is the workflow change id for the U8 deploy phase
+	// inserted after a verified merge. An execution started before this version
+	// replays its pre-U8 path (a verified merge stops at MERGED) instead of
+	// failing on a history that never contained the deploy commands.
+	lifecycleDeployVersionID = "change-lifecycle-deploy"
+	// lifecycleDeployVersion is the version that enables the deploy phase.
+	lifecycleDeployVersion = 3
 )
 
 // LifecycleWorkflowIDForChange derives the lifecycle workflow id for a change.
@@ -120,6 +127,10 @@ type LifecycleWorkflowInput struct {
 	// without making any external mutation. It is resolved from
 	// [lifecycle] dry_run by intake and is never a payload field.
 	DryRun bool `json:"dry_run,omitempty"`
+	// DeployTimeout bounds the post-dispatch observation window before the
+	// change ends in a bounded blocked state. Zero selects
+	// DefaultLifecycleDeployTimeout.
+	DeployTimeout time.Duration `json:"deploy_timeout,omitempty"`
 }
 
 // LifecycleActionSignal is the transport payload for a durable action. It
@@ -175,10 +186,12 @@ func lifecycleChildWorkflowOptions(in LifecycleWorkflowInput) workflow.ChildWork
 
 // ChangeLifecycleWorkflow drives one change from READY to a recorded outcome.
 //
-// Current scope: the child implementation run, the verified review gate, and a
-// verify-gated merge. A verified merge stops at MERGED; deploy and rollback are
-// later units and are never claimed here. With [lifecycle] dry_run enabled the
-// merge phase records the operation it intended and dispatches nothing.
+// Current scope: the child implementation run, the verified review gate, a
+// verify-gated merge, and the U8 deploy/rollback phase. A verified merge
+// continues into deploy when a deploy surface is configured; with no deploy
+// target it keeps the merge-only completion. With [lifecycle] dry_run enabled
+// the merge and deploy phases record the operation they intended and dispatch
+// nothing.
 func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (LifecycleResult, error) {
 	result := LifecycleResult{ChangeID: in.ChangeID, RunID: in.RunID}
 	if err := validateLifecycleWorkflowInput(in); err != nil {
@@ -192,6 +205,12 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 	// current version and publishes.
 	deliveryVersion := workflow.GetVersion(ctx, lifecycleForgeDeliveryVersionID, workflow.DefaultVersion, lifecycleForgeDeliveryVersion)
 	forgeDelivery := deliveryVersion >= lifecycleForgeDeliveryVersion
+	// Version-gate the U8 deploy phase the same way: a pre-U8 execution keeps
+	// its merge-only completion instead of failing on a deploy command that is
+	// not in its history. The lifecycle must be drained or disabled across the
+	// upgrade; see the operator guide.
+	deployVersion := workflow.GetVersion(ctx, lifecycleDeployVersionID, workflow.DefaultVersion, lifecycleDeployVersion)
+	deployEnabled := deployVersion >= lifecycleDeployVersion
 
 	// 1. Start at READY: record the activation, then enter IMPLEMENTING.
 	var started LifecycleStateOutput
@@ -325,7 +344,7 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 				if !ok {
 					return promoted, nil
 				}
-				return completeLifecycleMerge(ctx, acts, in, promoted)
+				return completeLifecycleMerge(ctx, acts, in, promoted, deployEnabled)
 			}
 			return result, nil
 		}
@@ -347,7 +366,7 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 	if !ok {
 		return promoted, nil
 	}
-	return completeLifecycleMerge(ctx, acts, in, promoted)
+	return completeLifecycleMerge(ctx, acts, in, promoted, deployEnabled)
 }
 
 // completeLifecycleMerge evaluates the merge gate for an approved change and,
@@ -361,7 +380,7 @@ func ChangeLifecycleWorkflow(ctx workflow.Context, in LifecycleWorkflowInput) (L
 // lifecycle operation blocks deploy and requires a revert. dry_run records the
 // intended operation without any external mutation. Merge is not completion:
 // deploy and rollback are later units.
-func completeLifecycleMerge(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult) (LifecycleResult, error) {
+func completeLifecycleMerge(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, deployEnabled bool) (LifecycleResult, error) {
 	var gate LifecycleMergeGateOutput
 	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.EvaluateMergeGate, LifecycleMergeGateInput{
 		ChangeID: in.ChangeID,
@@ -373,7 +392,7 @@ func completeLifecycleMerge(ctx workflow.Context, acts *ChangeLifecycleActivitie
 		return result, fmt.Errorf("evaluate merge gate: %w", err)
 	}
 	if !gate.Satisfied {
-		return stopForMergeGate(ctx, acts, in, result, gate)
+		return stopForMergeGate(ctx, acts, in, result, gate, deployEnabled)
 	}
 	if in.DryRun || gate.DryRun {
 		// dry_run records the operation the lifecycle would dispatch and makes
@@ -419,9 +438,9 @@ func completeLifecycleMerge(ctx workflow.Context, acts *ChangeLifecycleActivitie
 
 	switch dispatched.Outcome {
 	case MergeOutcomeMerged:
-		return recordVerifiedMerge(ctx, acts, in, result, dispatched.OperationID)
+		return finishVerifiedMerge(ctx, acts, in, result, dispatched.OperationID, deployEnabled)
 	case MergeOutcomeAmbiguous:
-		return reconcileMerge(ctx, acts, in, result, dispatched)
+		return reconcileMerge(ctx, acts, in, result, dispatched, deployEnabled)
 	case MergeOutcomeExternalMerge:
 		blocked, err := recordLifecycleTerminalFrom(ctx, acts, in, result, []ChangeState{LifecycleMerging},
 			LifecycleBlocked, dispatched.Reason)
@@ -480,7 +499,7 @@ func completeLifecycleMerge(ctx workflow.Context, acts *ChangeLifecycleActivitie
 // stopForMergeGate records the state a refused merge gate names. A conflict or
 // a closed pull request returns to REVIEW; a provider-side refusal blocks; a
 // missing approval keeps the change merge-ready for the operator.
-func stopForMergeGate(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, gate LifecycleMergeGateOutput) (LifecycleResult, error) {
+func stopForMergeGate(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, gate LifecycleMergeGateOutput, deployEnabled bool) (LifecycleResult, error) {
 	reason := gate.Reason
 	switch gate.State {
 	case LifecycleReview:
@@ -493,8 +512,9 @@ func stopForMergeGate(ctx workflow.Context, acts *ChangeLifecycleActivities, in 
 		return result, nil
 	case LifecycleMerged:
 		// The operation receipt is already a verified merge (a duplicate
-		// workflow run): converge on it instead of dispatching again.
-		return recordVerifiedMerge(ctx, acts, in, result, gate.OperationID)
+		// workflow run): converge on it instead of dispatching again, then
+		// continue into the deploy phase when it is enabled.
+		return finishVerifiedMerge(ctx, acts, in, result, gate.OperationID, deployEnabled)
 	case LifecycleBlocked, LifecycleNeedsHuman, LifecycleApprovalExpired, LifecycleSuperseded:
 		return recordLifecycleTerminalFrom(ctx, acts, in, result,
 			[]ChangeState{LifecycleMergeReady}, gate.State, reason)
@@ -513,7 +533,7 @@ func stopForMergeGate(ctx workflow.Context, acts *ChangeLifecycleActivities, in 
 // by its durable operation id before any retry. The reconciling activity reads
 // the provider's own answer; only when the provider reports no merge does it
 // dispatch the same operation id again.
-func reconcileMerge(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, dispatched LifecycleMergeDispatchOutput) (LifecycleResult, error) {
+func reconcileMerge(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, dispatched LifecycleMergeDispatchOutput, deployEnabled bool) (LifecycleResult, error) {
 	if err := advanceLifecycleFrom(ctx, acts, in,
 		[]ChangeState{LifecycleMerging, LifecycleReconciling}, dispatched.Reason); err != nil {
 		if lifecycleCancelled(ctx) {
@@ -535,7 +555,7 @@ func reconcileMerge(ctx workflow.Context, acts *ChangeLifecycleActivities, in Li
 	}
 	switch reconciled.Outcome {
 	case MergeOutcomeMerged:
-		return recordVerifiedMerge(ctx, acts, in, result, reconciled.OperationID)
+		return finishVerifiedMerge(ctx, acts, in, result, reconciled.OperationID, deployEnabled)
 	case MergeOutcomeExternalMerge:
 		blocked, err := recordLifecycleTerminalFrom(ctx, acts, in, result, []ChangeState{LifecycleReconciling},
 			LifecycleBlocked, reconciled.Reason)
@@ -662,6 +682,589 @@ func recordVerifiedMerge(ctx workflow.Context, acts *ChangeLifecycleActivities, 
 	result.State = recorded.State
 	result.Detail = "merge verified: commit " + recorded.MergeCommit + " for revision " + recorded.Revision
 	return result, nil
+}
+
+// finishVerifiedMerge records one verified merge receipt and, when the U8
+// deploy phase is enabled, continues into the deploy path. A verified merge is
+// no longer completion by itself when a deploy surface is configured.
+func finishVerifiedMerge(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, operationID string, deployEnabled bool) (LifecycleResult, error) {
+	merged, err := recordVerifiedMerge(ctx, acts, in, result, operationID)
+	if err != nil || !deployEnabled || merged.State != LifecycleMerged {
+		return merged, err
+	}
+	return completeLifecycleDeploy(ctx, acts, in, merged)
+}
+
+// completeLifecycleDeploy is the U8 deploy phase after a verified merge.
+//
+// Every external read and write is an activity. The phase follows the durable
+// state machine: MERGED -> DEPLOYING -> POST_DEPLOY_VERIFY -> DEPLOYED, or the
+// rollback path (ROLLED_BACK only with a linked revert or deploy block,
+// ROLLBACK_FAILED on a failed rollback, NEEDS_HUMAN for a forward-only or
+// unsafe migration, BLOCKED for a bounded blocked target). A change mapped to a
+// target with no deploy step completes MERGED_NO_DEPLOY explicitly. dry_run
+// records the intended operation and dispatches nothing.
+func completeLifecycleDeploy(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult) (LifecycleResult, error) {
+	var prepared LifecycleDeployPrepareOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.PrepareDeployment, LifecycleDeployPrepareInput{
+		ChangeID: in.ChangeID,
+		DryRun:   in.DryRun,
+	}).Get(ctx, &prepared); err != nil {
+		if lifecycleCancelled(ctx) {
+			return finishDeployCancelled(ctx, acts, in, result, "cancelled while preparing the deploy phase")
+		}
+		return result, fmt.Errorf("prepare deployment: %w", err)
+	}
+	switch prepared.Outcome {
+	case DeployOutcomeDisabled:
+		// Deploy is off by default. No deploy target is configured, so the
+		// verified merge remains the last recorded state and nothing is
+		// dispatched.
+		result.State = prepared.State
+		result.Detail = joinLifecycleDetail(result.Detail, prepared.Reason)
+		return result, nil
+	case DeployOutcomeAlreadyComplete:
+		result.State = prepared.State
+		result.Detail = joinLifecycleDetail(result.Detail, prepared.Reason)
+		return result, nil
+	case DeployOutcomeMergedNoDeploy:
+		var recorded LifecycleDeployCompletionOutput
+		if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.RecordMergedNoDeploy, LifecycleMergedNoDeployInput{
+			ChangeID: in.ChangeID,
+		}).Get(ctx, &recorded); err != nil {
+			if lifecycleCancelled(ctx) {
+				return finishDeployCancelled(ctx, acts, in, result, "cancelled while recording the merged-with-no-deploy completion")
+			}
+			return result, fmt.Errorf("record merged-with-no-deploy completion: %w", err)
+		}
+		result.State = recorded.State
+		result.Detail = joinLifecycleDetail(result.Detail, firstNonEmptyTrimmed(recorded.Reason, prepared.Reason))
+		return result, nil
+	case DeployOutcomeRefused:
+		return blockLifecycleDeployment(ctx, acts, in, result, prepared, prepared.Reason)
+	case DeployOutcomeDryRun:
+		var recorded LifecycleDeployOutput
+		if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.RecordDryRunDeployment, LifecycleDryRunDeploymentInput{
+			ChangeID:    in.ChangeID,
+			OperationID: prepared.OperationID,
+		}).Get(ctx, &recorded); err != nil {
+			if lifecycleCancelled(ctx) {
+				return finishDeployCancelled(ctx, acts, in, result, "cancelled while recording the dry-run deploy intent")
+			}
+			return result, fmt.Errorf("record dry-run deploy intent %s: %w", prepared.OperationID, err)
+		}
+		result.State = prepared.State
+		result.Detail = joinLifecycleDetail(result.Detail, recorded.Reason)
+		return result, nil
+	case DeployOutcomeDeployed:
+		// A verified deployment is already recorded (workflow replay or a
+		// resumed execution): converge on it without dispatching again.
+		if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecyclePostDeployVerify,
+			"resuming the recorded verified deployment "+prepared.OperationID); err != nil {
+			return result, fmt.Errorf("resume deploy verification: %w", err)
+		}
+		return recordVerifiedDeploymentPhase(ctx, acts, in, result, prepared)
+	case DeployOutcomeVerify:
+		if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecyclePostDeployVerify,
+			"resuming the independent verification of deploy operation "+prepared.OperationID); err != nil {
+			return result, fmt.Errorf("resume deploy verification: %w", err)
+		}
+		return runDeploymentVerification(ctx, acts, in, result, prepared)
+	case DeployOutcomeReconcile:
+		return runDeploymentReconciliation(ctx, acts, in, result, prepared)
+	case DeployOutcomeRework:
+		result.State = prepared.State
+		result.Detail = joinLifecycleDetail(result.Detail, prepared.Reason)
+		return result, nil
+	case DeployOutcomeRollback:
+		return runDeploymentRollback(ctx, acts, in, result, prepared, LifecycleDeployOutput{
+			ChangeID:         in.ChangeID,
+			OperationID:      prepared.OperationID,
+			Outcome:          DeployOutcomeRollback,
+			FailureClass:     prepared.FailureClass,
+			Reason:           prepared.Reason,
+			Target:           prepared.Target,
+			Revision:         prepared.Revision,
+			ObservedRevision: prepared.Revision,
+		})
+	case DeployOutcomeDeploy:
+		return runDeploymentDispatch(ctx, acts, in, result, prepared)
+	default:
+		return recordLifecycleTerminalFrom(ctx, acts, in, result, activeDeployStates(), LifecycleNeedsHuman,
+			"the deploy phase outcome could not be classified; operator review is required")
+	}
+}
+
+// runDeploymentDispatch dispatches the deploy operation and maps its classified
+// outcome. A bounded re-dispatch is allowed only after reconciliation proved the
+// target never applied the operation.
+func runDeploymentDispatch(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, prepared LifecycleDeployPrepareOutput) (LifecycleResult, error) {
+	for attempt := 0; attempt < maxDeployDispatchAttempts; attempt++ {
+		if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecycleDeploying,
+			"dispatching deploy operation "+prepared.OperationID); err != nil {
+			if lifecycleCancelled(ctx) {
+				return result, fmt.Errorf("deploy phase cancelled before dispatch: %w", err)
+			}
+			return result, fmt.Errorf("advance lifecycle to deploying: %w", err)
+		}
+		prepared.State = LifecycleDeploying
+		var dispatched LifecycleDeployOutput
+		if err := workflow.ExecuteActivity(lifecycleDeployActivityContext(ctx, in.DeployTimeout), acts.DeployMergedChange, LifecycleDeployInput{
+			ChangeID:    in.ChangeID,
+			OperationID: prepared.OperationID,
+		}).Get(ctx, &dispatched); err != nil {
+			if lifecycleCancelled(ctx) {
+				return finishDeployPhaseCancelled(ctx, acts, in, result, prepared.OperationID, "cancelled while the deploy operation was in flight")
+			}
+			return result, fmt.Errorf("dispatch deploy operation %s: %w", prepared.OperationID, err)
+		}
+		prepared = mergeDeployPreparation(prepared, dispatched)
+		switch dispatched.Outcome {
+		case DeployOutcomeDeployed:
+			if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecyclePostDeployVerify,
+				"independently verifying deploy operation "+prepared.OperationID); err != nil {
+				return result, fmt.Errorf("advance lifecycle to post-deploy verification: %w", err)
+			}
+			return runDeploymentVerification(ctx, acts, in, result, prepared)
+		case DeployOutcomeVerify, DeployOutcomePending, DeployOutcomeUnverified:
+			if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecyclePostDeployVerify,
+				"waiting for an independent observation of deploy operation "+prepared.OperationID); err != nil {
+				return result, fmt.Errorf("advance lifecycle to post-deploy verification: %w", err)
+			}
+			return runDeploymentVerification(ctx, acts, in, result, prepared)
+		case DeployOutcomeAmbiguous:
+			return runDeploymentReconciliation(ctx, acts, in, result, prepared)
+		case DeployOutcomeNotApplied:
+			prepared.State = LifecycleReconciling
+			continue
+		case DeployOutcomeFailed, DeployOutcomeMismatch, DeployOutcomeUnhealthy:
+			return runDeploymentRollback(ctx, acts, in, result, prepared, dispatched)
+		case DeployOutcomeRefused:
+			return blockLifecycleDeployment(ctx, acts, in, result, prepared, dispatched.Reason)
+		case DeployOutcomeSuperseded:
+			return blockLifecycleDeployment(ctx, acts, in, result, prepared,
+				joinLifecycleDetail("a newer deployment superseded the recorded deployment", dispatched.Reason))
+		default:
+			return recordLifecycleTerminalFrom(ctx, acts, in, result, activeDeployStates(), LifecycleNeedsHuman,
+				"the deploy dispatch outcome could not be classified; operator review is required")
+		}
+	}
+	// The bounded dispatch attempts are exhausted. Leave the change reconciling
+	// for an operator recovery action; never blindly retry again.
+	if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecycleReconciling,
+		"deploy operation "+prepared.OperationID+" remained unresolved after the bounded attempts"); err != nil {
+		return result, fmt.Errorf("advance lifecycle to reconciling: %w", err)
+	}
+	result.State = LifecycleReconciling
+	result.Detail = joinLifecycleDetail(result.Detail,
+		"the deploy operation remained unresolved after the bounded attempts; operator reconciliation is required")
+	return result, nil
+}
+
+// runDeploymentVerification waits, within deploy_timeout, for the factory's own
+// observation of the deployed revision, an advanced generation and a healthy
+// target. A pending or unobservable target at the bound is a bounded blocked
+// state with an alert, never success (R40).
+func runDeploymentVerification(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, prepared LifecycleDeployPrepareOutput) (LifecycleResult, error) {
+	timeout := in.DeployTimeout
+	if timeout <= 0 {
+		timeout = DefaultLifecycleDeployTimeout
+	}
+	interval := in.PollInterval
+	if interval <= 0 {
+		interval = lifecycleDefaultPollInterval
+	}
+	deadline := workflow.Now(ctx).Add(timeout)
+	lastDetail := "the deployment was not independently observed"
+	for {
+		var verified LifecycleDeployVerifyOutput
+		if err := workflow.ExecuteActivity(lifecycleDeployActivityContext(ctx, timeout), acts.VerifyDeployment, LifecycleDeployVerifyInput{
+			ChangeID:    in.ChangeID,
+			OperationID: prepared.OperationID,
+		}).Get(ctx, &verified); err != nil {
+			if lifecycleCancelled(ctx) {
+				return finishDeployPhaseCancelled(ctx, acts, in, result, prepared.OperationID, "cancelled while verifying the deployment")
+			}
+			return result, fmt.Errorf("verify deploy operation %s: %w", prepared.OperationID, err)
+		}
+		prepared = mergeDeployPreparation(prepared, verified)
+		switch verified.Outcome {
+		case DeployOutcomeDeployed:
+			return recordVerifiedDeploymentPhase(ctx, acts, in, result, prepared)
+		case DeployOutcomePending, DeployOutcomeUnverified:
+			lastDetail = firstNonEmptyTrimmed(verified.Detail, verified.Reason, lastDetail)
+			remaining := deadline.Sub(workflow.Now(ctx))
+			if remaining <= 0 {
+				return blockLifecycleDeployment(ctx, acts, in, result, prepared,
+					fmt.Sprintf("the deployment was not independently verified within %s: %s", timeout, lastDetail))
+			}
+			wait := interval
+			if wait > remaining {
+				wait = remaining
+			}
+			if err := workflow.NewTimer(ctx, wait).Get(ctx, nil); err != nil {
+				return result, err
+			}
+		case DeployOutcomeAmbiguous:
+			return runDeploymentReconciliation(ctx, acts, in, result, prepared)
+		case DeployOutcomeFailed, DeployOutcomeMismatch, DeployOutcomeUnhealthy:
+			return runDeploymentRollback(ctx, acts, in, result, prepared, verified)
+		case DeployOutcomeRefused, DeployOutcomeSuperseded:
+			return blockLifecycleDeployment(ctx, acts, in, result, prepared, verified.Reason)
+		default:
+			return recordLifecycleTerminalFrom(ctx, acts, in, result, activeDeployStates(), LifecycleNeedsHuman,
+				"the deploy verification outcome could not be classified; operator review is required")
+		}
+	}
+}
+
+// runDeploymentReconciliation resolves an ambiguous deploy by operation id
+// before any retry. A target with no record of the operation permits one bounded
+// re-dispatch of the same id; anything else is left reconciling or rolled back.
+func runDeploymentReconciliation(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, prepared LifecycleDeployPrepareOutput) (LifecycleResult, error) {
+	if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecycleReconciling,
+		"reconciling deploy operation "+prepared.OperationID+" by operation id"); err != nil {
+		if lifecycleCancelled(ctx) {
+			return finishDeployPhaseCancelled(ctx, acts, in, result, prepared.OperationID, "cancelled while entering deploy reconciliation")
+		}
+		return result, fmt.Errorf("advance lifecycle to reconciling: %w", err)
+	}
+	prepared.State = LifecycleReconciling
+	var reconciled LifecycleDeployReconcileOutput
+	if err := workflow.ExecuteActivity(lifecycleDeployActivityContext(ctx, in.DeployTimeout), acts.ReconcileDeployment, LifecycleDeployReconcileInput{
+		ChangeID:    in.ChangeID,
+		OperationID: prepared.OperationID,
+	}).Get(ctx, &reconciled); err != nil {
+		if lifecycleCancelled(ctx) {
+			return finishDeployPhaseCancelled(ctx, acts, in, result, prepared.OperationID, "cancelled while reconciling the deploy operation")
+		}
+		return result, fmt.Errorf("reconcile deploy operation %s: %w", prepared.OperationID, err)
+	}
+	prepared = mergeDeployPreparation(prepared, reconciled)
+	switch reconciled.Outcome {
+	case DeployOutcomeDeployed:
+		if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecyclePostDeployVerify,
+			"confirming the reconciled deployment "+prepared.OperationID); err != nil {
+			return result, fmt.Errorf("advance lifecycle to post-deploy verification: %w", err)
+		}
+		return runDeploymentVerification(ctx, acts, in, result, prepared)
+	case DeployOutcomeNotApplied:
+		// The target never recorded the operation: one bounded re-dispatch of
+		// the same operation id is a reconciled retry, not a blind one.
+		return runDeploymentDispatch(ctx, acts, in, result, prepared)
+	case DeployOutcomeFailed, DeployOutcomeMismatch, DeployOutcomeUnhealthy:
+		return runDeploymentRollback(ctx, acts, in, result, prepared, reconciled)
+	case DeployOutcomeRefused, DeployOutcomeSuperseded:
+		return blockLifecycleDeployment(ctx, acts, in, result, prepared, reconciled.Reason)
+	case DeployOutcomePending, DeployOutcomeUnverified:
+		return blockLifecycleDeployment(ctx, acts, in, result, prepared,
+			joinLifecycleDetail("the deploy operation could not be reconciled within its bounds", reconciled.Reason))
+	default:
+		// Unresolved: the durable operation receipt stays; an operator recovery
+		// action (U10) or a later reconciler resolves it. The workflow never
+		// guesses the external effect.
+		result.State = LifecycleReconciling
+		result.Detail = joinLifecycleDetail(result.Detail, reconciled.Reason)
+		return result, nil
+	}
+}
+
+// runDeploymentRollback maps the classified rollback outcome onto the lifecycle
+// state. A failed rollback is a ROLLBACK_FAILED incident; a forward-only or
+// unsafe migration ends NEEDS_HUMAN with the migration outcome; a verified
+// rollback stays in rework until the linked revert or durable deploy block is
+// recorded.
+func runDeploymentRollback(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, prepared LifecycleDeployPrepareOutput, failure LifecycleDeployOutput) (LifecycleResult, error) {
+	failureReason := strings.TrimSpace(failure.Reason)
+	if failureReason == "" {
+		failureReason = "the deploy did not complete"
+	}
+	var rolled LifecycleRollbackOutput
+	if err := workflow.ExecuteActivity(lifecycleDeployActivityContext(ctx, in.DeployTimeout), acts.RollbackDeployment, LifecycleRollbackInput{
+		ChangeID:     in.ChangeID,
+		OperationID:  firstNonEmptyTrimmed(failure.OperationID, prepared.OperationID),
+		FailureClass: firstNonEmptyTrimmed(failure.FailureClass, prepared.FailureClass),
+		Reason:       failureReason,
+	}).Get(ctx, &rolled); err != nil {
+		if lifecycleCancelled(ctx) {
+			return finishDeployPhaseCancelled(ctx, acts, in, result, prepared.OperationID, "cancelled while rolling the deployment back")
+		}
+		return result, fmt.Errorf("roll back deploy operation %s: %w", prepared.OperationID, err)
+	}
+	detail := joinLifecycleDetail("deploy operation "+prepared.OperationID+" failed: "+failureReason, rolled.Reason)
+	switch rolled.Outcome {
+	case RollbackOutcomeRolledBack:
+		var completed LifecycleRollbackCompletionOutput
+		if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.CompleteRollback, LifecycleRollbackCompletionInput{
+			ChangeID: in.ChangeID,
+		}).Get(ctx, &completed); err != nil {
+			return result, fmt.Errorf("complete the verified rollback: %w", err)
+		}
+		if completed.Completed {
+			result.State = completed.State
+			result.Detail = joinLifecycleDetail(detail, completed.Reason)
+			return result, nil
+		}
+		// The rollback is verified but the change must stay in rework until a
+		// durable linked revert or deploy block is recorded (AE20).
+		if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecycleReconciling,
+			"the rollback is verified and waits for a linked revert or durable deploy block"); err != nil {
+			return result, fmt.Errorf("advance lifecycle to rollback rework: %w", err)
+		}
+		result.State = LifecycleReconciling
+		result.Detail = joinLifecycleDetail(detail, firstNonEmptyTrimmed(completed.Reason,
+			"the rollback is verified; a linked revert or durable deploy block is required before completion"))
+		return result, nil
+	case RollbackOutcomeFailed:
+		// ROLLBACK_FAILED is not a legal edge from RECONCILING. A failed
+		// rollback after an ambiguous deploy first re-enters the dispatch state
+		// (without dispatching) so the incident has a legal durable edge.
+		if prepared.State == LifecycleReconciling {
+			if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecycleDeploying,
+				"recording the failed rollback incident"); err != nil {
+				return result, fmt.Errorf("advance lifecycle to record the rollback incident: %w", err)
+			}
+			prepared.State = LifecycleDeploying
+		}
+		return recordLifecycleTerminalFrom(ctx, acts, in, result, activeDeployStates(), LifecycleRollbackFailed,
+			joinLifecycleDetail(detail, "the rollback failed; completion is blocked and an alert was recorded"))
+	case RollbackOutcomeNotSafe:
+		migration := strings.TrimSpace(rolled.MigrationOutcome)
+		if migration == "" {
+			migration = "the rollback class does not permit an automatic rollback"
+		}
+		return recordLifecycleTerminalFrom(ctx, acts, in, result, activeDeployStates(), LifecycleNeedsHuman,
+			joinLifecycleDetail(detail, migration+"; old code was not restored over the migration state"))
+	case RollbackOutcomeSuperseded:
+		return recordLifecycleTerminalFrom(ctx, acts, in, result, activeDeployStates(), LifecycleNeedsHuman,
+			joinLifecycleDetail(detail, "a newer deployment superseded the recorded prior revision; the rollback was refused"))
+	case RollbackOutcomeAmbiguous, RollbackOutcomeUnverified:
+		if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecycleReconciling,
+			"reconciling the rollback operation "+rolled.OperationID); err != nil {
+			return result, fmt.Errorf("advance lifecycle to rollback reconciliation: %w", err)
+		}
+		result.State = LifecycleReconciling
+		result.Detail = joinLifecycleDetail(detail, "the rollback result could not be verified; operator reconciliation is required")
+		return result, nil
+	case RollbackOutcomePending:
+		return blockLifecycleDeployment(ctx, acts, in, result, prepared,
+			joinLifecycleDetail(detail, "the rollback operation is still pending"))
+	case RollbackOutcomeRefused:
+		return recordLifecycleTerminalFrom(ctx, acts, in, result, activeDeployStates(), LifecycleNeedsHuman,
+			joinLifecycleDetail(detail, rolled.Reason))
+	default:
+		return recordLifecycleTerminalFrom(ctx, acts, in, result, activeDeployStates(), LifecycleNeedsHuman,
+			joinLifecycleDetail(detail, "the rollback outcome could not be classified; operator review is required"))
+	}
+}
+
+// recordVerifiedDeploymentPhase records the verified deployment on the change.
+func recordVerifiedDeploymentPhase(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, prepared LifecycleDeployPrepareOutput) (LifecycleResult, error) {
+	var recorded LifecycleDeployCompletionOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.RecordVerifiedDeployment, LifecycleDeployCompletionInput{
+		ChangeID:    in.ChangeID,
+		OperationID: prepared.OperationID,
+	}).Get(ctx, &recorded); err != nil {
+		if lifecycleCancelled(ctx) {
+			return result, fmt.Errorf("record the verified deployment: %w", err)
+		}
+		return result, fmt.Errorf("record the verified deployment: %w", err)
+	}
+	result.State = recorded.State
+	result.Detail = "deployment verified: " + firstNonEmptyTrimmed(recorded.Revision, prepared.Revision) +
+		" on target " + firstNonEmptyTrimmed(recorded.Target, prepared.Target)
+	return result, nil
+}
+
+// blockLifecycleDeployment records one durable block and ends the change in the
+// bounded BLOCKED state. A pending or unavailable deploy target is blocked with
+// an alert, never a verification failure and never completion (R40).
+func blockLifecycleDeployment(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, prepared LifecycleDeployPrepareOutput, reason string) (LifecycleResult, error) {
+	var blocked LifecycleDeploymentBlockOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.RecordDeploymentBlock, LifecycleDeploymentBlockInput{
+		ChangeID:     in.ChangeID,
+		Target:       prepared.Target,
+		Environment:  prepared.Environment,
+		Revision:     prepared.Revision,
+		OperationID:  prepared.OperationID,
+		FailureClass: firstNonEmptyTrimmed(prepared.FailureClass, DeployBlockTargetUnavailable),
+		Reason:       reason,
+	}).Get(ctx, &blocked); err != nil {
+		if lifecycleCancelled(ctx) {
+			return finishDeployPhaseCancelled(ctx, acts, in, result, prepared.OperationID, "cancelled while recording the deploy block")
+		}
+		return result, fmt.Errorf("record deploy block: %w", err)
+	}
+	return recordLifecycleTerminalFrom(ctx, acts, in, result, activeDeployStates(), LifecycleBlocked, reason)
+}
+
+// finishDeployCancelled records a cancellation that arrived before any deploy
+// operation was dispatched. It uses a disconnected context so cancelling the
+// workflow cannot cancel the write that records it.
+func finishDeployCancelled(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, reason string) (LifecycleResult, error) {
+	dctx, _ := workflow.NewDisconnectedContext(ctx)
+	var finished LifecycleStateOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(dctx), acts.FinishLifecycle, LifecycleFinishInput{
+		ChangeID: in.ChangeID,
+		Target:   LifecycleCancelled,
+		From:     activeDeployStates(),
+		Actor:    LifecycleSystemActor,
+		Reason:   reason,
+	}).Get(dctx, &finished); err != nil {
+		return result, fmt.Errorf("record lifecycle cancellation before deploy: %w", err)
+	}
+	result.State = finished.State
+	result.Detail = reason
+	return result, nil
+}
+
+// finishDeployPhaseCancelled reconciles an in-flight deploy operation with a
+// disconnected context before it records a cancellation outcome. What actually
+// happened decides the recorded state: a verified deployment is recorded, and
+// an unresolved or failed operation is left BLOCKED for operator reconciliation.
+func finishDeployPhaseCancelled(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, operationID, reason string) (LifecycleResult, error) {
+	dctx, _ := workflow.NewDisconnectedContext(ctx)
+	var reconciled LifecycleDeployReconcileOutput
+	if err := workflow.ExecuteActivity(lifecycleDeployActivityContext(dctx, in.DeployTimeout), acts.ReconcileDeployment, LifecycleDeployReconcileInput{
+		ChangeID:    in.ChangeID,
+		OperationID: operationID,
+	}).Get(dctx, &reconciled); err == nil && reconciled.Outcome == DeployOutcomeDeployed {
+		var recorded LifecycleDeployCompletionOutput
+		if err := workflow.ExecuteActivity(lifecycleActivityContext(dctx), acts.RecordVerifiedDeployment, LifecycleDeployCompletionInput{
+			ChangeID:    in.ChangeID,
+			OperationID: operationID,
+		}).Get(dctx, &recorded); err != nil {
+			return result, fmt.Errorf("record the deployment verified before cancellation: %w", err)
+		}
+		result.State = recorded.State
+		result.Detail = joinLifecycleDetail(reason, "the deploy operation was verified before the cancellation: "+recorded.Revision)
+		return result, nil
+	}
+	var finished LifecycleStateOutput
+	if err := workflow.ExecuteActivity(lifecycleActivityContext(dctx), acts.FinishLifecycle, LifecycleFinishInput{
+		ChangeID: in.ChangeID,
+		Target:   LifecycleBlocked,
+		From:     activeDeployStates(),
+		Actor:    LifecycleSystemActor,
+		Reason:   joinLifecycleDetail(reason, "the external deploy effect could not be reconciled before cancellation"),
+	}).Get(dctx, &finished); err != nil {
+		return result, fmt.Errorf("record deploy cancellation: %w", err)
+	}
+	result.State = finished.State
+	result.Detail = joinLifecycleDetail(reason, "the external deploy effect could not be reconciled before cancellation; operator review is required")
+	return result, nil
+}
+
+// mergeDeployPreparation folds an activity result's binding facts into the
+// workflow's preparation so later helpers see the durable target facts.
+func mergeDeployPreparation(prepared LifecycleDeployPrepareOutput, update LifecycleDeployOutput) LifecycleDeployPrepareOutput {
+	prepared.OperationID = firstNonEmptyTrimmed(update.OperationID, prepared.OperationID)
+	prepared.Target = firstNonEmptyTrimmed(update.Target, prepared.Target)
+	prepared.Environment = firstNonEmptyTrimmed(update.Environment, prepared.Environment)
+	prepared.Revision = firstNonEmptyTrimmed(update.Revision, prepared.Revision)
+	prepared.PriorRevision = firstNonEmptyTrimmed(update.PriorRevision, prepared.PriorRevision)
+	if update.PriorGeneration > 0 {
+		prepared.PriorGeneration = update.PriorGeneration
+	}
+	prepared.RollbackClass = update.RollbackClass
+	prepared.CompletionClass = update.CompletionClass
+	prepared.FailureClass = firstNonEmptyTrimmed(update.FailureClass, prepared.FailureClass)
+	prepared.Attempts = update.Attempts
+	if update.State != "" {
+		prepared.State = update.State
+	}
+	return prepared
+}
+
+// deployPhasePath returns the ordered lifecycle path from one deploy state to
+// another. A nil path means the change is already in the target state.
+func deployPhasePath(from, to ChangeState) ([]ChangeState, bool) {
+	switch to {
+	case LifecycleDeploying:
+		switch from {
+		case LifecycleDeploying:
+			return nil, true
+		case LifecycleMerged:
+			return []ChangeState{LifecycleMerged, LifecycleDeploying}, true
+		case LifecycleReconciling:
+			return []ChangeState{LifecycleReconciling, LifecycleDeploying}, true
+		}
+	case LifecyclePostDeployVerify:
+		switch from {
+		case LifecyclePostDeployVerify:
+			return nil, true
+		case LifecycleDeploying:
+			return []ChangeState{LifecycleDeploying, LifecyclePostDeployVerify}, true
+		case LifecycleMerged:
+			return []ChangeState{LifecycleMerged, LifecycleDeploying, LifecyclePostDeployVerify}, true
+		case LifecycleReconciling:
+			return []ChangeState{LifecycleReconciling, LifecycleDeploying, LifecyclePostDeployVerify}, true
+		}
+	case LifecycleReconciling:
+		switch from {
+		case LifecycleReconciling:
+			return nil, true
+		case LifecycleDeploying:
+			return []ChangeState{LifecycleDeploying, LifecycleReconciling}, true
+		case LifecyclePostDeployVerify:
+			return []ChangeState{LifecyclePostDeployVerify, LifecycleReconciling}, true
+		case LifecycleMerged:
+			return []ChangeState{LifecycleMerged, LifecycleDeploying, LifecycleReconciling}, true
+		}
+	}
+	return nil, false
+}
+
+// advanceDeployPhase applies one deploy-phase state path through the activity.
+func advanceDeployPhase(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, from, to ChangeState, reason string) (LifecycleStateOutput, error) {
+	path, ok := deployPhasePath(from, to)
+	if !ok {
+		return LifecycleStateOutput{}, fmt.Errorf("deploy phase: no lifecycle path from %q to %q", from, to)
+	}
+	if path == nil {
+		return LifecycleStateOutput{ChangeID: in.ChangeID, State: to, Stage: to.Stage()}, nil
+	}
+	var out LifecycleStateOutput
+	err := workflow.ExecuteActivity(lifecycleActivityContext(ctx), acts.AdvanceLifecycle, LifecycleAdvanceInput{
+		ChangeID: in.ChangeID,
+		Path:     path,
+		Actor:    LifecycleSystemActor,
+		Reason:   a1(reason),
+	}).Get(ctx, &out)
+	return out, err
+}
+
+// a1 is a tiny identity helper so an empty reason is replaced by a bounded
+// default without repeating the literal at every call site.
+func a1(reason string) string {
+	if strings.TrimSpace(reason) == "" {
+		return "deploy phase transition"
+	}
+	return reason
+}
+
+// activeDeployStates are the states the deploy phase can legitimately finish
+// from.
+func activeDeployStates() []ChangeState {
+	return []ChangeState{LifecycleMerged, LifecycleDeploying, LifecyclePostDeployVerify, LifecycleReconciling}
+}
+
+// lifecycleDeployActivityContext bounds a deploy activity. The adapter may poll
+// its target for the whole configured observation window, so the start-to-close
+// bound is the deploy timeout plus slack. A retry is safe because the durable
+// receipt and operation id make it a reconciliation, not a second effect.
+func lifecycleDeployActivityContext(ctx workflow.Context, deployTimeout time.Duration) workflow.Context {
+	if deployTimeout <= 0 {
+		deployTimeout = DefaultLifecycleDeployTimeout
+	}
+	return workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: deployTimeout + 5*time.Minute,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    2 * time.Second,
+			BackoffCoefficient: 2.0,
+			MaximumAttempts:    2,
+		},
+	})
 }
 
 // advanceLifecycleFrom applies an ordered lifecycle path through the activity.
@@ -1306,6 +1909,7 @@ func SubmitLifecycleIntake(ctx context.Context, cfg Config, changes *ChangeStore
 		PollInterval:        cfg.Lifecycle.DecisionPollInterval.Std(),
 		BaseBranch:          strings.TrimSpace(in.BaseBranch),
 		DryRun:              cfg.Lifecycle.DryRun,
+		DeployTimeout:       cfg.Lifecycle.DeployTimeout.Std(),
 	}
 	if input.ApprovalTimeout <= 0 {
 		input.ApprovalTimeout = DefaultLifecycleApprovalTimeout

@@ -84,6 +84,32 @@ func NewChangeLifecycleActivities(opts ChangeLifecycleActivitiesOptions) (*Chang
 			return nil, errors.New("factory: lifecycle status writeback requires the durable outbox")
 		}
 	}
+	if opts.Delivery.Deploy != nil {
+		if opts.Delivery.Deploy.Store == nil {
+			return nil, errors.New("factory: lifecycle deploy surface requires the deployment receipt store")
+		}
+		for name, binding := range opts.Delivery.Deploy.Targets {
+			if strings.TrimSpace(name) == "" || binding.Target.Name != name {
+				return nil, fmt.Errorf("factory: deploy target %q does not bind its configured name", name)
+			}
+			if err := binding.Target.Validate(); err != nil {
+				return nil, fmt.Errorf("factory: deploy target %q: %v", name, err)
+			}
+			if !binding.Target.HasDeployStep() {
+				continue
+			}
+			if binding.Deployer == nil {
+				return nil, fmt.Errorf("factory: deploy target %q has a deploy step but no adapter", name)
+			}
+			caps := binding.Deployer.Capabilities()
+			if err := caps.ValidateForTarget(binding.Target); err != nil {
+				return nil, fmt.Errorf("factory: deploy target %q: %v", name, err)
+			}
+			if binding.Target.RollbackClass.AllowsAutomaticRollback() && !caps.Rollback {
+				return nil, fmt.Errorf("factory: deploy target %q declares a safe rollback class but its adapter has no rollback capability", name)
+			}
+		}
+	}
 	redactor := opts.Redactor
 	if redactor == nil {
 		redactor = NewRedactor()

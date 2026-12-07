@@ -713,8 +713,9 @@ CI results enter through the lifecycle's authenticated ingestion activity, not
 through a new command: the operator/CI surface signs a result and calls
 `IngestCIResult`; the lifecycle reads it back with `ReadCIResult` for the exact
 head. An unsigned, unattributable or stale result is refused and stored nowhere.
-The lifecycle dispatches one verify-gated merge when the gate holds and stops
-at `MERGED`; it dispatches no deploy call.
+The lifecycle dispatches one verify-gated merge when the gate holds. With no
+deploy target configured it stops at `MERGED`; when a deploy target is enabled
+it continues into the deploy phase described below.
 
 **Upgrade note.** The publication, CI-wait and promotion commands use the
 Temporal workflow version gate `change-lifecycle-forge-delivery` (current
@@ -732,6 +733,117 @@ has this change. Drain in-flight lifecycle workflows before a mixed-version
 rollout for the same reason. The dry-run path is selected by
 `LifecycleWorkflowInput.dry_run`, which older executions do not carry, so it
 adds no command to their replay.
+
+### Deploy, rollback, and deployment receipts (U8)
+
+Deploy is **off by default**. Every target lives under `[deploy.<name>]` with
+`enabled = false` in the shipped example, and this change enables no target.
+While deploy is disabled (or no target is configured at all) a verified merge
+ends at `MERGED`, no deploy adapter is built and no deploy credential file is
+read.
+
+A target is the only authority that selects where a change ships. The forge
+mapping's `deploy_target` and `environment` must name the same configured
+target and environment; a payload can never select either. A target declares
+one explicit completion class:
+
+- `deployed-and-verified` — the target has a deploy step. The deploy runs after
+  a verified merge, and the change completes `DEPLOYED` only when the factory's
+  own status read observes the dispatched revision, a deployment generation
+  that advanced past the recorded prior generation, and a healthy target.
+- `merged-with-no-deploy-step` — the target has no deploy step. The change
+  completes `MERGED_NO_DEPLOY` and is never dispatched to.
+- `rolled-back` — recorded by the lifecycle after a verified rollback, not
+  configured.
+
+A target with a deploy step also declares a rollback class (`safe`,
+`forward-only` or `unsafe`), the full HTTP surface, and explicit capabilities:
+
+```toml
+# [deploy.staging]
+# enabled          = false
+# environment      = "staging"
+# completion_class = "deployed-and-verified"
+# rollback_class   = "safe"
+# # The operator records the current deployment before enabling the target.
+# prior_revision   = "0123456789abcdef0123456789abcdef01234567"
+# prior_generation = 41
+# endpoint         = "https://deploy.example.com"
+# deploy_path      = "/v1/deploy"
+# status_path      = "/v1/status"
+# rollback_path    = "/v1/rollback"
+# token_file       = "/run/credentials/factory-worker.service/deploy.token"
+# request_timeout  = "30s"
+# max_attempts     = 3
+# retry_base_backoff = "1s"
+# retry_max_backoff  = "30s"
+# max_response_bytes = 1048576
+# poll_interval    = "2s"
+# poll_timeout     = "2m"
+# [deploy.staging.capabilities]
+# idempotency_key          = true
+# operation_status         = true
+# post_deploy_verification = true
+# rollback                 = true
+```
+
+Validation is fail-closed. An enabled target requires `[lifecycle].enabled`,
+an absolute owner-only credential file, `https` unless the host is an explicit
+loopback address without userinfo/query/fragment, valid paths, idempotency-key
+acceptance, an operation-status query and an independent post-deploy
+observation; a safe rollback class also requires the rollback capability. A
+target with no deploy step must not configure an endpoint or credential. A
+mapped target that is missing, disabled or bound to another environment is a
+configuration error.
+
+The deploy path writes a durable deployment receipt **before** dispatch under
+`<data_dir>/changes/deploy/` (one record per change and deterministic operation
+id). The receipt binds the target, environment, dispatched revision, artifact,
+evidence and policy digests, approver, prior revision and generation, external
+deploy id, observed revision/generation/health, rollback class, status, failure
+class and timestamps. A 2xx answer is never success: only the factory's own
+observation completes the deployment.
+
+Failure handling:
+
+- The deploy is refused before dispatch when no current prior deployment (the
+  recorded receipt or the operator baseline) records the rollback target, when
+  the merge evidence is missing or stale, when the target is not configured, or
+  when the adapter lacks a required capability. The change ends `BLOCKED` with
+  the typed failure class and no external call.
+- A lost or ambiguous answer enters `RECONCILING` and is reconciled by
+  operation id. A target with no record of the operation permits one bounded
+  re-dispatch of the same id; anything else waits for operator reconciliation.
+- A timeout or a target that stays pending is a bounded `BLOCKED` state with a
+  recorded block; it is never `DEPLOYED`.
+- A failed deploy with a `safe` class restores the recorded prior revision.
+  The rollback is verified independently and the change stays in rework
+  (`RECONCILING`) until a durable linked revert commit or deploy block is
+  recorded; only then does it become `ROLLED_BACK`. The U10 recovery command
+  records that link; the activity is `RecordDeploymentRevert`.
+- A `forward-only` or `unsafe` migration is never auto-rolled back. It ends
+  `NEEDS_HUMAN` (or `ROLLBACK_FAILED` when the rollback itself failed) with the
+  migration outcome recorded. A failed rollback is an incident: it writes an
+  alert audit entry, publishes a failing required status when a forge adapter is
+  configured, and blocks completion.
+- Deploys are single-flight per target through an owner-only advisory file lock
+  that also serializes separate worker processes. A duplicate event or a worker
+  restart resumes from the receipt and reconciles; it never dispatches a second
+  effect. `dry_run = true` records the intended operation and receipt and makes
+  no HTTP call.
+
+Deploy never enables production and adds no promotion flow. Environment choice
+is an operator decision; local conformance evidence is not production
+qualification. The deploy credential is separate from the forge write, CI and
+identity credentials, is read only through the shared owner-only reader, and is
+seeded into the redactor so it cannot be persisted into evidence, a workflow
+result or a log.
+
+**Upgrade note.** The deploy phase is inserted after the verified merge and
+gated with the Temporal workflow version `change-lifecycle-deploy` (version 3).
+An execution that started before this change replays its merge-only path and
+stops at `MERGED`. Disable the lifecycle or let in-flight lifecycle workflows
+drain before rolling a mixed-version worker pool.
 
 ### Operator access to a live sandbox
 
