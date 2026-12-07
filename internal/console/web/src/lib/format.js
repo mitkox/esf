@@ -184,34 +184,89 @@ export function runStateTone(state) {
   }
 }
 
+// Change status covers both the legacy run-derived states (OPEN, IN_REVIEW,
+// DONE) and the authoritative lifecycle states. Every label is explicit so a
+// lifecycle change can never be rendered with a legacy label, and an unknown
+// state from a newer factory is shown by name instead of being hidden.
+const CHANGE_STATUS_LABELS = {
+  // Legacy run-derived states.
+  OPEN: "In progress",
+  IN_REVIEW: "In review",
+  DONE: "Approved",
+  // Pre-activation.
+  INTAKE: "Intake",
+  TRIAGED: "Triaged",
+  SPEC_REVIEW: "Spec review",
+  READY: "Ready",
+  // Active and reconciling.
+  IMPLEMENTING: "Implementing",
+  VERIFYING: "Verifying",
+  REVIEW: "Review",
+  MERGE_READY: "Merge ready",
+  MERGING: "Merging",
+  MERGED: "Merged",
+  DEPLOYING: "Deploying",
+  POST_DEPLOY_VERIFY: "Post-deploy verification",
+  RECONCILING: "Reconciling",
+  // Successful terminal.
+  DEPLOYED: "Deployed",
+  MERGED_NO_DEPLOY: "Merged, no deploy",
+  ROLLED_BACK: "Rolled back",
+  // Recovery terminal.
+  ROLLBACK_FAILED: "Rollback failed",
+  VERIFICATION_FAILED: "Verification failed",
+  NEEDS_HUMAN: "Needs a human",
+  BLOCKED: "Blocked",
+  REJECTED: "Rejected",
+  APPROVAL_EXPIRED: "Approval expired",
+  SUPERSEDED: "Superseded",
+  ABANDONED: "Abandoned",
+  CANCELLED: "Cancelled",
+  FAILED: "Failed",
+};
+
+const CHANGE_STATUS_TONES = {
+  OPEN: "info",
+  IN_REVIEW: "warning",
+  DONE: "success",
+  ABANDONED: "muted",
+  INTAKE: "info",
+  TRIAGED: "info",
+  SPEC_REVIEW: "info",
+  READY: "info",
+  IMPLEMENTING: "info",
+  VERIFYING: "info",
+  REVIEW: "warning",
+  MERGE_READY: "warning",
+  MERGING: "info",
+  MERGED: "info",
+  DEPLOYING: "info",
+  POST_DEPLOY_VERIFY: "info",
+  RECONCILING: "warning",
+  DEPLOYED: "success",
+  MERGED_NO_DEPLOY: "success",
+  ROLLED_BACK: "warning",
+  ROLLBACK_FAILED: "danger",
+  VERIFICATION_FAILED: "danger",
+  NEEDS_HUMAN: "warning",
+  BLOCKED: "warning",
+  REJECTED: "danger",
+  APPROVAL_EXPIRED: "warning",
+  SUPERSEDED: "muted",
+  CANCELLED: "muted",
+  FAILED: "danger",
+};
+
+function upperStatus(status) {
+  return String(status || "").toUpperCase();
+}
+
 export function changeStatusLabel(status) {
-  switch (status) {
-    case "OPEN":
-      return "In progress";
-    case "IN_REVIEW":
-      return "In review";
-    case "DONE":
-      return "Approved";
-    case "ABANDONED":
-      return "Abandoned";
-    default:
-      return titleCase(status || "Unknown");
-  }
+  return CHANGE_STATUS_LABELS[upperStatus(status)] || titleCase(status || "Unknown");
 }
 
 export function changeStatusTone(status) {
-  switch (status) {
-    case "DONE":
-      return "success";
-    case "IN_REVIEW":
-      return "warning";
-    case "OPEN":
-      return "info";
-    case "ABANDONED":
-      return "muted";
-    default:
-      return "muted";
-  }
+  return CHANGE_STATUS_TONES[upperStatus(status)] || "muted";
 }
 
 export function cleanupTone(cleanup) {
@@ -318,4 +373,152 @@ export function initials(name) {
     .slice(0, 2)
     .map((part) => part[0]?.toUpperCase() || "")
     .join("");
+}
+
+// ── Lifecycle operator view ─────────────────────────────────────────────────
+
+const LIFECYCLE_STAGE_LABELS = {
+  PRE_ACTIVATION: "Pre-activation",
+  ACTIVE: "Active",
+  RECONCILING: "Reconciling",
+  SUCCESSFUL_TERMINAL: "Successful terminal",
+  RECOVERY_TERMINAL: "Recovery terminal",
+  LEGACY: "Legacy",
+  UNKNOWN: "Unknown",
+};
+
+export function lifecycleStageLabel(stage) {
+  return LIFECYCLE_STAGE_LABELS[upperStatus(stage)] || titleCase(stage || "Unknown");
+}
+
+const APPROVAL_STATE_LABELS = {
+  current: "Current",
+  stale: "Stale",
+  expired: "Expired",
+  consumed: "Consumed",
+  withdrawn: "Withdrawn",
+  superseded: "Superseded",
+  refused: "Refused",
+  "permission-lost": "Permission lost",
+  early: "Early",
+  recorded: "Recorded",
+  none: "None",
+};
+
+export function approvalStateLabel(state) {
+  return APPROVAL_STATE_LABELS[String(state || "none").toLowerCase()] || titleCase(state || "None");
+}
+
+export function approvalStateTone(state) {
+  switch (String(state || "").toLowerCase()) {
+    case "current":
+      return "success";
+    case "expired":
+      return "danger";
+    case "stale":
+    case "withdrawn":
+    case "superseded":
+    case "refused":
+    case "permission-lost":
+    case "early":
+      return "warning";
+    case "consumed":
+      return "muted";
+    default:
+      return "muted";
+  }
+}
+
+const DEPLOY_STATE_LABELS = {
+  prepared: "Prepared",
+  dispatched: "Dispatched",
+  verified: "Verified",
+  failed: "Failed",
+  pending: "Pending",
+  unverified: "Unverified",
+  ambiguous: "Ambiguous",
+  "not-applied": "Not applied",
+  "dry-run": "Dry run",
+  "merged-no-deploy": "No deploy step",
+  recorded: "Recorded",
+};
+
+export function deployStateLabel(state) {
+  return DEPLOY_STATE_LABELS[String(state || "").toLowerCase()] || titleCase(state || "Not recorded");
+}
+
+export function deployStateTone(state) {
+  switch (String(state || "").toLowerCase()) {
+    case "verified":
+      return "success";
+    case "failed":
+      return "danger";
+    case "ambiguous":
+    case "pending":
+    case "unverified":
+    case "not-applied":
+      return "warning";
+    case "dispatched":
+    case "prepared":
+      return "info";
+    default:
+      return "muted";
+  }
+}
+
+export function deadManTone(deadMan) {
+  if (!deadMan?.stuck) return "muted";
+  switch (String(deadMan.kind || "").toLowerCase()) {
+    case "rollback":
+    case "deploy":
+      return "danger";
+    default:
+      return "warning";
+  }
+}
+
+export function deadManLabel(deadMan) {
+  if (!deadMan?.stuck) return "No dead-man signal";
+  const kind = titleCase(deadMan.kind || "stuck");
+  return `${kind} stuck`;
+}
+
+export function deadManAge(deadMan) {
+  if (!deadMan?.stuck || !deadMan.age_seconds) return "";
+  return formatDuration(Number(deadMan.age_seconds) * 1000);
+}
+
+// riskTierLabel never upgrades an unmeasured tier. A provisional value is
+// labelled as provisional; an absent one reads "Not measured".
+export function riskTierLabel(tier, source) {
+  if (!tier) {
+    if (source === "legacy") return "Legacy change";
+    return "Not measured";
+  }
+  if (source === "triage-provisional") return `${tier} (provisional)`;
+  return titleCase(tier);
+}
+
+// evidenceVerdict keeps the three honest states distinct: no bundle, present
+// but unverified, and verified.
+export function evidenceVerdict(lifecycle, evidence) {
+  if (evidence?.verified) {
+    return { label: "Verified", tone: "success", detail: evidence.key_id ? `key ${evidence.key_id}` : "" };
+  }
+  if (evidence?.available || evidence?.bundle_digest) {
+    return {
+      label: "Unverified",
+      tone: "danger",
+      detail: evidence?.verification_error || "the configured verification key did not prove the bundle",
+    };
+  }
+  if (lifecycle?.evidence_recorded || lifecycle?.bundle_digest) {
+    return { label: "Bundle recorded, not verified here", tone: "warning", detail: "" };
+  }
+  return { label: "No bundle", tone: "muted", detail: "no signed evidence bundle is recorded" };
+}
+
+export function lifecycleCommandValue(action) {
+  if (!action?.command) return "";
+  return action.available ? action.command : "";
 }

@@ -1,19 +1,34 @@
 # Architecture
 
-The factory is a Temporal-coordinated software production system. A task is one
-activation of a durable `Change`; each run executes a coding agent in its own
-CubeSandbox microVM, verifies the result with deterministic gates, and preserves
-the patch and evidence on the factory host.
+The factory is a Temporal-coordinated, forge-native software production system.
+A work item becomes a durable `Change`; the change lifecycle runs the existing
+verified run as its implementation activation, applies deterministic gates and
+operator risk policy, records a provider-verified human approval when policy
+requires one, merges, deploys, verifies the deployment, and signs one portable
+evidence bundle. Each run executes a coding agent in its own CubeSandbox
+microVM, and the patch and execution evidence remain on the factory host.
 
 ```text
-Task → Temporal → CubeSandbox → coding agent → verification → patch + evidence
+Work item → signed intake → change lifecycle → verified run → approval
+          → merge → deploy → signed change evidence bundle
 ```
 
-The `factory` CLI is the control plane and the security boundary. It accepts
-only an approved repository, an exact revision and task text; it never accepts
-an executable, a host path or an environment override. The factory exposes no
-general-purpose control-plane HTTP API and no web UI. One narrow surface is
-separate: the private sf turn service described below.
+The `factory` CLI is the operator control plane and the direct-run security
+boundary. A direct `factory run` accepts only an approved repository, an exact
+revision and task text; it never accepts an executable, a host path or an
+environment override.
+
+The factory exposes no general-purpose mutable control-plane HTTP API and no
+developer cockpit. Three narrow surfaces are separate:
+
+- the read-only console (`factory console`), an embedded SPA plus a GET-only
+  JSON API over the durable evidence store;
+- the signed intake webhook, which serves exactly one configured tracker source
+  and normalizes work items into changes when a provider intake adapter is
+  registered (this binary registers none; the CLI and schedule channels use the
+  operator source);
+- the forge, CI, Teams and deploy adapters, which act only under operator
+  configuration and only on a change whose durable lifecycle authorizes them.
 
 ## The factory layer
 
@@ -24,12 +39,32 @@ separate: the private sf turn service described below.
 - `internal/factory/change.go` owns the durable work item. A run is an activation of a
   `Change`; aggregates are recomputed from the durable run manifests and never
   estimated.
+- `internal/factory/lifecycle.go` defines the lifecycle record and the
+  transition table. `internal/factory/lifecycle_workflow.go` drives one change
+  from intake through a terminal outcome on its own Temporal task queue, with
+  the implementation run as a child workflow and no I/O in workflow code.
+- `internal/factory/policy.go` and `internal/factory/approval.go` compute risk
+  from operator policy and the captured patch, and store durable, digest-bound,
+  single-use approval records.
 - `internal/factory/inventory.go` writes the harness contract document into the sandbox
   before the agent starts. The task text is delivered by stdin-file as before and is
   never copied into the inventory.
 - `internal/factory/workflow.go` records conditions per step and, when review is
   enabled, pauses after the gates report, checkpoints the sandbox (capability-gated),
   waits for the `review-decision` signal or a timeout, then resumes before continuing.
+- `internal/forge` owns the provider-agnostic work-item connector (signed
+  webhook, schedule, CLI), the GitHub reference adapter, the authenticated CI
+  ingester, the durable status-writeback outbox and the signed merge executor.
+- `internal/chat` owns the Microsoft Teams approval adapter: a signed card
+  action from a verified tenant user whose identity is linked to a provider
+  account.
+- `internal/deploy` owns the deploy contract and the generic HTTP deploy
+  adapter. A deployment is complete only when the factory observes the matching
+  revision, an advanced generation and a healthy target.
+- `internal/evidence` owns the canonical, redacted, Ed25519-signed change
+  evidence bundle and its offline verifier.
+- `internal/console` serves the read-only operator views; no route mutates a
+  run, change, sandbox, approval or configuration.
 - `internal/sandbox/lifecycle.go` declares the optional `Suspender`, `Previewer` and
   `Stater` capabilities. The factory records `SKIPPED` with a reason when a provider
   lacks one, so evidence never claims a cost was saved when it was not.
@@ -52,6 +87,23 @@ factory_result      = VERIFICATION_FAILED
 
 An agent saying it succeeded is never enough.
 
+## Shipping authority
+
+The factory decides whether a change may ship; the forge, CI system and deploy
+platform still execute. Merge, deploy and rollback are dispatched through
+provider-adapter boundaries with a deterministic operation id and a durable
+receipt written before the external call. A provider's optimistic response is
+never proof: an ambiguous answer enters `RECONCILING`, a merge is verified from
+provider facts, and a deploy completes only from the factory's own observation.
+A failed rollback is an incident, not a retry.
+
+Every shipping surface is disabled by default: `[lifecycle]`, `[forge]`, the
+GitHub/CI/outbox/merge-executor adapters, `[chat.teams]`, the deploy targets and
+`[evidence]`. Enabling the lifecycle is a deliberate operator action with
+policy, credential, rollback-baseline and signing-key prerequisites; the
+workflow never enables a target itself. Production deploy enablement is outside
+this phase, and local conformance is not production qualification.
+
 ## sf execution boundary
 
 `cmd/turn-executor` and `internal/turnexec` expose a private named-profile turn
@@ -72,7 +124,9 @@ constraints, deployment, cost evidence and retained live qualification limits.
 ESF began as a fork of [Machinist](https://github.com/owainlewis/machinist). The
 inherited `machinist` CLI, local control plane, SQLite store, managed worker and
 web UI were removed in 0.6.2; the factory architecture above is the only
-supported surface. See [ADR 0008](docs/adr/0008-remove-machinist.md) and
+supported product surface. The read-only operator console (`factory console`)
+was added later on top of the same durable evidence and is not the removed
+Machinist UI. See [ADR 0008](docs/adr/0008-remove-machinist.md) and
 [docs/upstream.md](docs/upstream.md).
 
 The experimental Harness2 improvement implementation was removed before 1.0.0
@@ -80,3 +134,10 @@ because it never reached production qualification; ordinary factory runs,
 verification, review and the console are unchanged. See
 [ADR 0009](docs/adr/0009-remove-harness2-poc.md) and the
 [1.0.0-rc.1 release notes](docs/release-v1.0.0-rc.1.md).
+
+The forge-native change lifecycle, its shipping adapters and the signed change
+evidence bundle are recorded in ADRs
+[0010](docs/adr/0010-change-lifecycle-and-shipping-authority.md),
+[0011](docs/adr/0011-forge-connector-and-ingress.md),
+[0012](docs/adr/0012-risk-tiered-autonomy-and-approval-binding.md) and
+[0013](docs/adr/0013-signed-change-evidence.md).

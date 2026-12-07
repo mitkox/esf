@@ -2,10 +2,15 @@ package console
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/factory"
 	"github.com/mitkox/esf/internal/threatmon"
 )
@@ -912,5 +918,679 @@ func TestSummarizeRunOmitsZeroTimestamps(t *testing.T) {
 	}
 	if strings.Contains(string(encoded), "0001-01-01") {
 		t.Fatalf("summary rendered a year-1 timestamp: %s", encoded)
+	}
+}
+
+// ── Signed change evidence (U9) ─────────────────────────────────────────────
+
+func writeConsoleEvidenceKey(t *testing.T) (privatePath, publicPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(privateKey)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	privatePath = filepath.Join(dir, "evidence-signing-key.pem")
+	if err := os.WriteFile(privatePath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write signing key: %v", err)
+	}
+	publicPEM, err := evidence.EncodePublicKeyPEM(privateKey.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatalf("encode public key: %v", err)
+	}
+	publicPath = filepath.Join(dir, "evidence-public-key.pem")
+	if err := os.WriteFile(publicPath, publicPEM, 0o600); err != nil {
+		t.Fatalf("write public key: %v", err)
+	}
+	return privatePath, publicPath
+}
+
+// writeConsoleChangeEvidence creates a terminal change and its signed bundle so
+// the console can read and verify it over the same filesystem layout the
+// lifecycle writes.
+func writeConsoleChangeEvidence(t *testing.T, root, changeID string, now time.Time) (bundlePath, bundleDigest, publicKeyPath string) {
+	t.Helper()
+	privatePath, publicKeyPath := writeConsoleEvidenceKey(t)
+	bundle := evidence.Bundle{
+		SchemaVersion: evidence.SchemaVersion,
+		Change: evidence.ChangeIdentity{
+			ID: changeID, Scope: "default", Repository: "github.com/acme/api",
+			RiskTier: "human-approval", FinalState: evidence.FinalStateRejected,
+		},
+		WorkItem:       evidence.WorkItem{Kind: evidence.WorkItemForge, ID: "WI-1", Requester: "alice"},
+		TaskHash:       strings.Repeat("a", 64),
+		ArtifactDigest: "sha256:" + strings.Repeat("b", 64),
+		BaselineCommit: strings.Repeat("1", 40),
+		ResultCommit:   strings.Repeat("2", 40),
+		Policy:         evidence.PolicyEvidence{Name: "standard", Digest: "sha256:" + strings.Repeat("c", 64), Tier: "human-approval", RequiredApprovals: 1},
+		Stages: []evidence.StageTimestamp{
+			{Stage: "INTAKE", At: now.Add(-time.Hour)},
+			{Stage: "REJECTED", At: now.Add(-time.Minute)},
+		},
+		NonClaims: evidence.DefaultNonClaims(),
+	}
+	directory := filepath.Join(root, factory.ChangeDirName, factory.ChangeEvidenceDirName)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatalf("mkdir evidence: %v", err)
+	}
+	bundlePath = filepath.Join(directory, changeID+".json")
+	signature, err := evidence.SignAndWrite(bundlePath, bundle, evidence.SignOptions{
+		PrivateKeyPath: privatePath, KeyRef: "console-evidence-key", SignedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("sign bundle: %v", err)
+	}
+	lifecycle := factory.NewChangeLifecycle(now.Add(-time.Hour))
+	lifecycle.State = factory.LifecycleRejected
+	lifecycle.UpdatedAt = now.Add(-time.Minute)
+	lifecycle.Evidence = &factory.ChangeEvidence{
+		BundleDigest: signature.BundleDigest,
+		Path:         bundlePath,
+		SignedAt:     timePointer(now),
+	}
+	writeJSONFile(t, filepath.Join(root, factory.ChangeDirName, changeID+".json"), factory.Change{
+		ChangeID: changeID, Scope: "default", Repository: "github.com/acme/api",
+		RequestedRevision: strings.Repeat("1", 40), Task: "rejected change", TaskHash: strings.Repeat("a", 64),
+		CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Minute), Status: factory.ChangeAbandoned,
+		Lifecycle: &lifecycle, Attempts: 1, LastRunID: "run-" + changeID,
+		Activations: []factory.Activation{{RunID: "run-" + changeID, Reason: "initial", CreatedAt: now.Add(-time.Hour)}},
+	})
+	return bundlePath, signature.BundleDigest, publicKeyPath
+}
+
+func timePointer(value time.Time) *time.Time { return &value }
+
+func TestCaptureArtifactIsAllowlistedAndPreviewable(t *testing.T) {
+	root, clock := buildFixtureStore(t)
+	writeTextFile(t, filepath.Join(root, "runs", "run-success", factory.ArtifactPatchCapture), `{"patch":"changes.patch"}`)
+	if !allowedArtifactPath(factory.ArtifactPatchCapture) {
+		t.Fatal("patch-capture.json is not on the console artifact allowlist")
+	}
+	server := newTestServer(t, root, clock, nil)
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/runs/run-success/artifacts?path="+factory.ArtifactPatchCapture, testToken)
+	if status != http.StatusOK {
+		t.Fatalf("capture artifact status = %d: %s", status, body)
+	}
+	var artifact struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	decode(t, body, &artifact)
+	if artifact.Path != factory.ArtifactPatchCapture || !strings.Contains(artifact.Content, "changes.patch") {
+		t.Fatalf("capture artifact = %+v", artifact)
+	}
+}
+
+func TestChangeEvidenceAllowlistOnlyExposesSignedBundles(t *testing.T) {
+	valid := factory.ChangeDirName + "/" + factory.ChangeEvidenceDirName + "/change-one.json"
+	if !allowedChangeEvidencePath(valid) {
+		t.Fatalf("signed bundle path %q was refused", valid)
+	}
+	for _, path := range []string{
+		"changes/change-one.json",
+		"changes/evidence/../change-one.json",
+		"changes/evidence/nested/change-one.json",
+		"runs/run-one/run.json",
+		"changes/evidence/change-one.txt",
+		"changes/evidence/.json",
+		"/changes/evidence/change-one.json",
+	} {
+		if allowedChangeEvidencePath(path) {
+			t.Fatalf("path %q was exposed by the change evidence allowlist", path)
+		}
+	}
+}
+
+func TestChangeDetailVerifiesSignedEvidenceBundle(t *testing.T) {
+	root := t.TempDir()
+	clock := &testClock{current: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
+	_, digest, publicKeyPath := writeConsoleChangeEvidence(t, root, "change-evidence", clock.current)
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Evidence.PublicKeyFiles = []string{publicKeyPath}
+	})
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/changes/change-evidence", testToken)
+	if status != http.StatusOK {
+		t.Fatalf("change detail status = %d: %s", status, body)
+	}
+	var detail ChangeDetail
+	decode(t, body, &detail)
+	if detail.Evidence == nil || !detail.Evidence.Available || !detail.Evidence.Verified {
+		t.Fatalf("evidence summary = %+v (warnings %v)", detail.Evidence, detail.Warnings)
+	}
+	if detail.Evidence.BundleDigest != digest || detail.Evidence.KeyRef != "console-evidence-key" {
+		t.Fatalf("evidence summary = %+v", detail.Evidence)
+	}
+	if detail.Evidence.FinalState != string(evidence.FinalStateRejected) || detail.Evidence.Path == "" {
+		t.Fatalf("evidence summary = %+v", detail.Evidence)
+	}
+	for _, warning := range detail.Warnings {
+		if strings.Contains(warning, "not verified") || strings.Contains(warning, "evidence bundle") {
+			t.Fatalf("verified evidence produced an evidence warning: %v", detail.Warnings)
+		}
+	}
+}
+
+func TestChangeDetailDoesNotPresentTamperedEvidenceAsValid(t *testing.T) {
+	root := t.TempDir()
+	clock := &testClock{current: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
+	bundlePath, _, publicKeyPath := writeConsoleChangeEvidence(t, root, "change-evidence-tampered", clock.current)
+	data, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := []byte(strings.Replace(string(data), `"final_state":"REJECTED"`, `"final_state":"CANCELLED"`, 1))
+	if string(tampered) == string(data) {
+		t.Fatal("the tamper fixture did not change the signed bundle")
+	}
+	if err := os.WriteFile(bundlePath, tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Evidence.PublicKeyFiles = []string{publicKeyPath}
+	})
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/changes/change-evidence-tampered", testToken)
+	if status != http.StatusOK {
+		t.Fatalf("change detail status = %d: %s", status, body)
+	}
+	var detail ChangeDetail
+	decode(t, body, &detail)
+	if detail.Evidence == nil || detail.Evidence.Verified {
+		t.Fatalf("tampered evidence was presented as verified: %+v", detail.Evidence)
+	}
+	if detail.Evidence.VerificationError == "" {
+		t.Fatal("tampered evidence carries no verification error")
+	}
+	found := false
+	for _, warning := range detail.Warnings {
+		if strings.Contains(warning, "not verified") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("tampered evidence produced no warning: %v", detail.Warnings)
+	}
+}
+
+// TestLifecycleRoutesAreReadOnly pins the console's hard boundary for the
+// lifecycle views: the list, detail and evidence routes exist for GET, and
+// every mutating method is refused. The console never acts on a change; the
+// operator runs the rendered CLI command instead.
+func TestLifecycleRoutesAreReadOnly(t *testing.T) {
+	root, clock := buildFixtureStore(t)
+	server := newTestServer(t, root, clock, nil)
+
+	routes := []string{
+		"/api/v1/console/lifecycle",
+		"/api/v1/console/lifecycle/change-success",
+		"/api/v1/console/lifecycle/change-success/evidence",
+	}
+	for _, route := range routes {
+		status, body, _ := request(t, server, http.MethodGet, route, testToken)
+		if status != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200: %s", route, status, body)
+		}
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+			status, body, header := request(t, server, method, route, testToken)
+			if status != http.StatusMethodNotAllowed {
+				t.Fatalf("%s %s = %d, want 405: %s", method, route, status, body)
+			}
+			if allow := header.Get("Allow"); !strings.Contains(allow, http.MethodGet) {
+				t.Fatalf("%s %s Allow = %q, want GET", method, route, allow)
+			}
+		}
+	}
+	// The read-only token is the console's only credential: it can view the
+	// lifecycle views, but the session reports that actions are not available.
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/session", testToken)
+	if status != http.StatusOK {
+		t.Fatalf("session status = %d: %s", status, body)
+	}
+	var session SessionResponse
+	decode(t, body, &session)
+	if session.Capabilities.Actions {
+		t.Fatalf("the console advertised an action capability: %+v", session.Capabilities)
+	}
+	if !session.Capabilities.Lifecycle {
+		t.Fatalf("the console did not advertise the read-only lifecycle views: %+v", session.Capabilities)
+	}
+}
+
+// lifecycleTestChange writes one durable change record.
+func lifecycleTestChange(t *testing.T, root string, change factory.Change) factory.Change {
+	t.Helper()
+	if change.Status == "" {
+		change.Status = factory.ChangeOpen
+	}
+	writeJSONFile(t, filepath.Join(root, factory.ChangeDirName, change.ChangeID+".json"), change)
+	return change
+}
+
+func lifecycleTestLifecycle(state factory.ChangeState, at time.Time) factory.ChangeLifecycle {
+	return factory.ChangeLifecycle{
+		Stage:     state.Stage(),
+		State:     state,
+		UpdatedAt: at,
+		History:   []factory.LifecycleTransition{{To: state, Action: factory.LifecycleActionCreate, At: at}},
+	}
+}
+
+func writeLifecycleApproval(t *testing.T, root string, record map[string]any) {
+	t.Helper()
+	changeID, _ := record["change_id"].(string)
+	approvalID, _ := record["approval_id"].(string)
+	writeJSONFile(t, filepath.Join(root, factory.ChangeDirName, "approvals", changeID, approvalID+".json"), record)
+}
+
+func writeLifecycleApprovalMarker(t *testing.T, root, changeID, approvalID, suffix, content string) {
+	t.Helper()
+	writeTextFile(t, filepath.Join(root, factory.ChangeDirName, "approvals", changeID, approvalID+suffix), content)
+}
+
+func approvalRecord(changeID, approvalID string, expires time.Time) map[string]any {
+	return map[string]any{
+		"approval_id":         approvalID,
+		"change_id":           changeID,
+		"decision":            "approve",
+		"actor":               map[string]any{"id": "alice@example.com", "source": "forge", "verified": true},
+		"account_type":        "User",
+		"permission":          "write",
+		"permission_verified": true,
+		"channel":             "forge",
+		"artifact_digest":     "sha256:" + strings.Repeat("a", 64),
+		"approved_head":       strings.Repeat("b", 40),
+		"policy_digest":       "sha256:" + strings.Repeat("c", 64),
+		"tier":                "human-approval",
+		"nonce":               "nonce-" + approvalID,
+		"created_at":          expires.Add(-time.Hour).Format(time.RFC3339),
+		"approved_at":         expires.Add(-time.Hour).Format(time.RFC3339),
+		"expires_at":          expires.Format(time.RFC3339),
+	}
+}
+
+func urlPathEscape(value string) string {
+	return strings.ReplaceAll(url.PathEscape(value), "/", "%2F")
+}
+
+func TestLifecycleDetailShowsStaleApprovalsAndDeadMan(t *testing.T) {
+	root, clock := buildFixtureStore(t)
+	now := clock.current
+	changeID := "change-review"
+	lifecycle := lifecycleTestLifecycle(factory.LifecycleReview, now.Add(-2*time.Hour))
+	lifecycle.WorkType = "feature"
+	lifecycle.Sponsor = "sponsor@example.com"
+	lifecycleTestChange(t, root, factory.Change{
+		ChangeID: changeID, Scope: "default", Repository: "github.com/acme/api",
+		RequestedRevision: strings.Repeat("d", 40), Task: "a reviewable change",
+		CreatedAt: now.Add(-3 * time.Hour), UpdatedAt: now.Add(-2 * time.Hour),
+		Lifecycle: &lifecycle, Attempts: 1, LastRunID: "run-success",
+	})
+	writeLifecycleApproval(t, root, approvalRecord(changeID, "approval-expired", now.Add(-time.Hour)))
+	writeLifecycleApproval(t, root, approvalRecord(changeID, "approval-stale", now.Add(time.Hour)))
+	writeLifecycleApprovalMarker(t, root, changeID, "approval-stale", ".invalidated",
+		`{"kind":"stale","reason":"a newer commit moved the review target","at":"`+now.Add(-30*time.Minute).Format(time.RFC3339)+`"}`)
+	writeJSONFile(t, filepath.Join(root, factory.ChangeDirName, "triage", changeID+".json"), map[string]any{
+		"change_id": changeID, "work_type": "feature", "policy_name": "default",
+		"policy_digest": "sha256:" + strings.Repeat("c", 64),
+		"provisional":   map[string]any{"tier": "human-approval", "required_approvals": 1},
+		"enforced":      map[string]any{"tier": "human-approval", "required_approvals": 1},
+		"created_at":    now.Add(-3 * time.Hour).Format(time.RFC3339),
+		"updated_at":    now.Add(-2 * time.Hour).Format(time.RFC3339),
+	})
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Lifecycle.Enabled = true
+	})
+
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/lifecycle/"+changeID, testToken)
+	if status != http.StatusOK {
+		t.Fatalf("lifecycle detail status = %d: %s", status, body)
+	}
+	var detail LifecycleDetailResponse
+	decode(t, body, &detail)
+	view := detail.Change
+	if view.State != string(factory.LifecycleReview) || view.Stage != string(factory.StageActive) {
+		t.Fatalf("state/stage = %q/%q", view.State, view.Stage)
+	}
+	if view.FinalRiskTier != "human-approval" || view.FinalRiskTierSource != "triage-enforced" || view.RequiredApprovals != 1 {
+		t.Fatalf("risk = %q via %q required %d", view.FinalRiskTier, view.FinalRiskTierSource, view.RequiredApprovals)
+	}
+	states := map[string]int{}
+	for _, approval := range view.Approvals {
+		states[approval.State]++
+		if approval.Current {
+			t.Fatalf("approval %s presented as current: %+v", approval.ApprovalID, approval)
+		}
+	}
+	if states["expired"] != 1 || states["stale"] != 1 {
+		t.Fatalf("approval states = %v, want one expired and one stale", states)
+	}
+	if view.ApprovalSummary.State != "expired" || view.ApprovalSummary.Expired != 1 || view.ApprovalSummary.Stale != 1 || view.ApprovalSummary.Current != 0 {
+		t.Fatalf("approval summary = %+v", view.ApprovalSummary)
+	}
+	if !view.DeadMan.Stuck || view.DeadMan.Kind != "approval" {
+		t.Fatalf("dead-man = %+v, want a stuck approval", view.DeadMan)
+	}
+	if view.Deploy == nil || !view.Deploy.NotMeasured || view.Deploy.Recorded {
+		t.Fatalf("deploy = %+v, want a not-measured deployment", view.Deploy)
+	}
+	if view.Merge != nil {
+		t.Fatalf("merge = %+v, want no merge receipt", view.Merge)
+	}
+	var commands []string
+	for _, action := range view.Actions {
+		commands = append(commands, action.Command)
+		if action.ID == "approve" || action.ID == "reject" || strings.Contains(action.Command, " approve") || strings.Contains(action.Command, " reject") {
+			t.Fatalf("console rendered a lifecycle decision command: %+v", action)
+		}
+	}
+	joined := strings.Join(commands, "\n")
+	for _, want := range []string{"factory lifecycle reopen", "factory lifecycle cancel", "factory describe changes"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("rendered commands are missing %q: %s", want, joined)
+		}
+	}
+	status, body, _ = request(t, server, http.MethodGet, "/api/v1/console/changes/"+changeID, testToken)
+	if status != http.StatusOK {
+		t.Fatalf("change detail status = %d: %s", status, body)
+	}
+	var changeDetail ChangeDetail
+	decode(t, body, &changeDetail)
+	if changeDetail.LifecycleDetail == nil || !changeDetail.LifecycleDetail.DeadMan.Stuck {
+		t.Fatalf("change detail lifecycle projection = %+v", changeDetail.LifecycleDetail)
+	}
+}
+
+func TestLifecycleDetailShowsMissingDeploymentReceiptAsNotMeasured(t *testing.T) {
+	root, clock := buildFixtureStore(t)
+	now := clock.current
+	changeID := "change-merged"
+	lifecycle := lifecycleTestLifecycle(factory.LifecycleMerged, now.Add(-10*time.Minute))
+	mergedAt := now.Add(-20 * time.Minute)
+	lifecycle.Merge = &factory.ChangeMerge{OperationID: "merge-0123456789abcdef", Commit: strings.Repeat("e", 40), Revision: strings.Repeat("d", 40), At: &mergedAt}
+	lifecycleTestChange(t, root, factory.Change{
+		ChangeID: changeID, Repository: "github.com/acme/api", RequestedRevision: strings.Repeat("d", 40),
+		CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-10 * time.Minute), Lifecycle: &lifecycle,
+	})
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Lifecycle.Enabled = true
+	})
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/lifecycle/"+changeID, testToken)
+	if status != http.StatusOK {
+		t.Fatalf("lifecycle detail status = %d: %s", status, body)
+	}
+	var detail LifecycleDetailResponse
+	decode(t, body, &detail)
+	view := detail.Change
+	if view.Merge == nil || !view.Merge.Recorded || !view.Merge.Verified || view.Merge.Commit == "" {
+		t.Fatalf("merge receipt = %+v", view.Merge)
+	}
+	if view.Deploy == nil || view.Deploy.Recorded || !view.Deploy.NotMeasured {
+		t.Fatalf("deploy = %+v, want a recorded-as-missing deployment", view.Deploy)
+	}
+	if view.Deploy.Verified {
+		t.Fatal("a missing deployment receipt was presented as verified")
+	}
+	found := false
+	for _, warning := range detail.Warnings {
+		if strings.Contains(warning, "No deployment receipt") && strings.Contains(warning, "not measured") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing deployment receipt produced no not-measured warning: %v", detail.Warnings)
+	}
+}
+
+func writeLifecycleDeployRecord(t *testing.T, root, changeID, operationID, state string, createdAt time.Time) {
+	t.Helper()
+	writeJSONFile(t, filepath.Join(root, factory.ChangeDirName, "deploy", "receipts", changeID, operationID+".json"), map[string]any{
+		"change_id": changeID, "stage": "deploy", "operation_id": operationID, "state": state,
+		"attempts": 1, "target": map[string]any{"name": "production", "environment": "production"},
+		"environment": "production", "revision": strings.Repeat("d", 40),
+		"created_at": createdAt.Format(time.RFC3339), "updated_at": createdAt.Add(time.Minute).Format(time.RFC3339),
+	})
+}
+
+func writeLifecycleRollbackRecord(t *testing.T, root, changeID, operationID, state string, createdAt time.Time) {
+	t.Helper()
+	writeJSONFile(t, filepath.Join(root, factory.ChangeDirName, "deploy", "rollbacks", changeID, operationID+".json"), map[string]any{
+		"change_id": changeID, "stage": "deploy", "operation_id": operationID, "state": state,
+		"attempts": 1, "failed_operation_id": "deploy-0123456789abcdef",
+		"target":      map[string]any{"name": "production", "environment": "production"},
+		"environment": "production", "created_at": createdAt.Format(time.RFC3339),
+		"updated_at": createdAt.Add(time.Minute).Format(time.RFC3339),
+	})
+}
+
+func TestLifecycleDeadManCoversMergeDeployAndRollback(t *testing.T) {
+	root, clock := buildFixtureStore(t)
+	now := clock.current
+	stuckAt := now.Add(-2 * time.Hour)
+
+	mergeLifecycle := lifecycleTestLifecycle(factory.LifecycleMerging, stuckAt)
+	lifecycleTestChange(t, root, factory.Change{ChangeID: "change-stuck-merge", Repository: "github.com/acme/merge", Lifecycle: &mergeLifecycle, UpdatedAt: stuckAt})
+	deployLifecycle := lifecycleTestLifecycle(factory.LifecycleDeploying, stuckAt)
+	lifecycleTestChange(t, root, factory.Change{ChangeID: "change-stuck-deploy", Repository: "github.com/acme/deploy", Lifecycle: &deployLifecycle, UpdatedAt: stuckAt})
+	writeLifecycleDeployRecord(t, root, "change-stuck-deploy", "deploy-0123456789abcdef", "ambiguous", stuckAt)
+
+	rollbackLifecycle := lifecycleTestLifecycle(factory.LifecycleReconciling, stuckAt)
+	lifecycleTestChange(t, root, factory.Change{ChangeID: "change-stuck-rollback", Repository: "github.com/acme/rollback", Lifecycle: &rollbackLifecycle, UpdatedAt: stuckAt})
+	writeLifecycleRollbackRecord(t, root, "change-stuck-rollback", "rollback-0123456789abcdef", "ambiguous", stuckAt)
+
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Lifecycle.Enabled = true
+	})
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/lifecycle?stuck=true&window=all", testToken)
+	if status != http.StatusOK {
+		t.Fatalf("lifecycle list status = %d: %s", status, body)
+	}
+	var list LifecycleListResponse
+	decode(t, body, &list)
+	if list.Stuck != 3 || len(list.Changes) != 3 {
+		t.Fatalf("stuck list = %d changes (stuck %d), want 3: %+v", len(list.Changes), list.Stuck, list.Changes)
+	}
+	kinds := map[string]string{}
+	operations := map[string]string{}
+	for _, view := range list.Changes {
+		if !view.DeadMan.Stuck {
+			t.Fatalf("change %s is not stuck: %+v", view.ChangeID, view.DeadMan)
+		}
+		kinds[view.ChangeID] = view.DeadMan.Kind
+		if view.Deploy != nil {
+			operations[view.ChangeID] = view.Deploy.OperationID
+		}
+		if view.Reconciliation.OperationID != "" {
+			operations[view.ChangeID] = view.Reconciliation.OperationID
+		}
+	}
+	if kinds["change-stuck-merge"] != "merge" || kinds["change-stuck-deploy"] != "deploy" || kinds["change-stuck-rollback"] != "rollback" {
+		t.Fatalf("dead-man kinds = %v", kinds)
+	}
+	if operations["change-stuck-deploy"] != "deploy-0123456789abcdef" {
+		t.Fatalf("deploy operation id = %q", operations["change-stuck-deploy"])
+	}
+	status, body, _ = request(t, server, http.MethodGet, "/api/v1/console/lifecycle/change-stuck-rollback", testToken)
+	if status != http.StatusOK {
+		t.Fatalf("rollback detail status = %d: %s", status, body)
+	}
+	var detail LifecycleDetailResponse
+	decode(t, body, &detail)
+	if !detail.Change.Reconciliation.Active || detail.Change.Reconciliation.Kind != "rollback" ||
+		detail.Change.Reconciliation.OperationID != "rollback-0123456789abcdef" {
+		t.Fatalf("reconciliation = %+v", detail.Change.Reconciliation)
+	}
+	found := false
+	for _, action := range detail.Change.Actions {
+		if action.ID == "reconcile" && action.Available && strings.Contains(action.Command, "rollback-0123456789abcdef") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("reconcile command does not name the operation: %+v", detail.Change.Actions)
+	}
+}
+
+// TestLifecycleReconcileCommandUsesTheRollbackOperation proves an ambiguous
+// rollback renders a valid CLI reconcile command naming the rollback operation
+// id, even when the change also has a recorded deploy operation.
+func TestLifecycleReconcileCommandUsesTheRollbackOperation(t *testing.T) {
+	root, clock := buildFixtureStore(t)
+	now := clock.current
+	const (
+		changeID   = "change-reconcile-rollback"
+		deployID   = "deploy-0123456789abcdef"
+		rollbackID = "rollback-0123456789abcdef"
+	)
+	reconciling := lifecycleTestLifecycle(factory.LifecycleReconciling, now.Add(-time.Minute))
+	lifecycleTestChange(t, root, factory.Change{
+		ChangeID: changeID, Repository: "github.com/acme/rollback", Lifecycle: &reconciling, UpdatedAt: now.Add(-time.Minute),
+	})
+	// A deploy record is present too: the reconcile command must not let it
+	// overwrite the rollback operation the change is actually reconciling.
+	writeLifecycleDeployRecord(t, root, changeID, deployID, "failed", now.Add(-2*time.Minute))
+	writeLifecycleRollbackRecord(t, root, changeID, rollbackID, "ambiguous", now.Add(-time.Minute))
+
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Lifecycle.Enabled = true
+	})
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/lifecycle/"+changeID, testToken)
+	if status != http.StatusOK {
+		t.Fatalf("lifecycle detail status = %d: %s", status, body)
+	}
+	var detail LifecycleDetailResponse
+	decode(t, body, &detail)
+	if detail.Change.Reconciliation.Kind != "rollback" || detail.Change.Reconciliation.OperationID != rollbackID {
+		t.Fatalf("reconciliation = %+v", detail.Change.Reconciliation)
+	}
+	found := false
+	for _, action := range detail.Change.Actions {
+		if action.ID != "reconcile" {
+			continue
+		}
+		found = true
+		if !action.Available {
+			t.Fatalf("the reconcile action is unavailable: %+v", action)
+		}
+		if !strings.Contains(action.Command, "--kind rollback ") {
+			t.Fatalf("reconcile command does not use --kind rollback: %q", action.Command)
+		}
+		if !strings.Contains(action.Command, rollbackID) {
+			t.Fatalf("reconcile command does not name the rollback operation: %q", action.Command)
+		}
+		if strings.Contains(action.Command, deployID) {
+			t.Fatalf("reconcile command names the deploy operation instead: %q", action.Command)
+		}
+	}
+	if !found {
+		t.Fatalf("no reconcile action: %+v", detail.Change.Actions)
+	}
+}
+
+func TestLifecycleEvidenceViewReportsVerdictAndMissingBundle(t *testing.T) {
+	root := t.TempDir()
+	clock := &testClock{current: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
+	_, digest, publicKeyPath := writeConsoleChangeEvidence(t, root, "change-evidence", clock.current)
+	now := clock.current
+	lifecycle := lifecycleTestLifecycle(factory.LifecycleRejected, now.Add(-time.Minute))
+	lifecycleTestChange(t, root, factory.Change{
+		ChangeID: "change-no-evidence", Repository: "github.com/acme/api",
+		CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Minute), Lifecycle: &lifecycle,
+	})
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Evidence.PublicKeyFiles = []string{publicKeyPath}
+		cfg.Factory.Lifecycle.Enabled = true
+	})
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/lifecycle/change-evidence/evidence", testToken)
+	if status != http.StatusOK {
+		t.Fatalf("evidence view status = %d: %s", status, body)
+	}
+	var evidenceView LifecycleEvidenceDetailResponse
+	decode(t, body, &evidenceView)
+	if evidenceView.Evidence == nil || !evidenceView.Evidence.Verified || evidenceView.Evidence.BundleDigest != digest {
+		t.Fatalf("evidence view = %+v", evidenceView.Evidence)
+	}
+	if evidenceView.VerifyCommand != "factory lifecycle verify-evidence change-evidence" {
+		t.Fatalf("verify command = %q", evidenceView.VerifyCommand)
+	}
+
+	status, body, _ = request(t, server, http.MethodGet, "/api/v1/console/lifecycle/change-no-evidence/evidence", testToken)
+	if status != http.StatusOK {
+		t.Fatalf("missing evidence status = %d: %s", status, body)
+	}
+	var missing LifecycleEvidenceDetailResponse
+	decode(t, body, &missing)
+	if missing.Evidence != nil {
+		t.Fatalf("missing bundle was not reported as missing: %+v", missing.Evidence)
+	}
+	if missing.VerifyCommand != "" {
+		t.Fatalf("missing bundle rendered a verify command: %q", missing.VerifyCommand)
+	}
+	found := false
+	for _, warning := range missing.Warnings {
+		if strings.Contains(warning, "No signed evidence bundle") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing bundle warnings = %v", missing.Warnings)
+	}
+}
+
+func TestLifecycleCommandsQuoteUnsafeChangeIDs(t *testing.T) {
+	root, clock := buildFixtureStore(t)
+	now := clock.current
+	changeID := "change-$; echo owned"
+	lifecycle := lifecycleTestLifecycle(factory.LifecycleReview, now)
+	lifecycleTestChange(t, root, factory.Change{ChangeID: changeID, Repository: "github.com/acme/api", Lifecycle: &lifecycle, UpdatedAt: now})
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Lifecycle.Enabled = true
+	})
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/lifecycle/"+urlPathEscape(changeID), testToken)
+	if status != http.StatusOK {
+		t.Fatalf("lifecycle detail status = %d: %s", status, body)
+	}
+	var detail LifecycleDetailResponse
+	decode(t, body, &detail)
+	found := false
+	for _, action := range detail.Change.Actions {
+		if action.ID == "cancel" {
+			found = true
+			if !strings.Contains(action.Command, `'change-$; echo owned'`) {
+				t.Fatalf("unsafe change id was not shell-quoted: %q", action.Command)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("cancel command is missing")
+	}
+}
+
+func TestLifecycleReadsCreateNoStoreDirectories(t *testing.T) {
+	root, clock := buildFixtureStore(t)
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Lifecycle.Enabled = true
+	})
+	for _, route := range []string{
+		"/api/v1/console/lifecycle?window=all",
+		"/api/v1/console/lifecycle/change-success",
+		"/api/v1/console/lifecycle/change-success/evidence",
+	} {
+		status, body, _ := request(t, server, http.MethodGet, route, testToken)
+		if status != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", route, status, body)
+		}
+	}
+	for _, created := range []string{
+		filepath.Join(root, factory.ChangeDirName, "deploy"),
+		filepath.Join(root, factory.ChangeDirName, "merge"),
+		filepath.Join(root, factory.ChangeDirName, "approvals"),
+		filepath.Join(root, factory.ChangeDirName, "actions"),
+	} {
+		if _, err := os.Stat(created); err == nil {
+			t.Fatalf("a console read created %s", created)
+		}
 	}
 }

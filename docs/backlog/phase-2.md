@@ -1,9 +1,21 @@
 # Phase 2 Backlog
 
-Phase 1 is complete: one task in, one isolated Cube microVM, one coding agent,
-deterministic verification, one verified patch out.
+Phase 2 is the **forge-native change factory**: a change travels from a forge or
+tracker work item through deterministic verification, risk-tiered approval,
+merge, deploy and rollback, and completes with a signed evidence bundle. The
+contract is in
+[the forge-native change factory plan](../plans/2026-12-07-0012-feat-forge-native-change-factory-plan.md)
+and ADRs
+[0010](../adr/0010-change-lifecycle-and-shipping-authority.md)–[0013](../adr/0013-signed-change-evidence.md).
 
-Phase 2 is **high-density speculative software engineering**:
+Phase 1 remains the implementation activation inside that lifecycle: one task
+in, one isolated Cube microVM, one coding agent, deterministic verification, one
+verified patch out.
+
+The material below predates that decision. It is retained as a **deferred
+speculative-execution and quality track**, not as the current Phase 2 scope.
+The plan explicitly supersedes the earlier "Phase 2 is speculative fan-out"
+framing; the seams listed here remain available for later work:
 
 ```
 prepare environment once → snapshot → clone N ways → N independent agents
@@ -20,7 +32,7 @@ Correct: the *workflow* snapshots, clones and assigns.
 
 ---
 
-## P0 — The speculative core
+## Deferred P0 — The speculative core
 
 ### P0.1 Cube snapshot abstraction
 
@@ -119,7 +131,7 @@ lexicographic and total, so it is reproducible; there are no ties broken by
 
 ---
 
-## P1 — Breadth and quality
+## Deferred P1 — Breadth and quality
 
 ### P1.1 Codex harness
 An `[harnesses.codex]` configuration, plus a provisioning variant if the binary
@@ -162,26 +174,27 @@ the sandbox, proven by grepping the sandbox filesystem and environment.
 
 ---
 
-## P2 — Platform
+## Platform follow-ups
 
 | # | Item | Notes |
 | --- | --- | --- |
-| P2.1 | GitHub PR creation | First remote mutation. Requires a human-approval gate before creation. |
-| P2.2 | Azure DevOps support | Repository provider extension. |
-| P2.3 | GitLab support | Repository provider extension. |
-| P2.4 | OIDC / RBAC | Replaces the single-operator assumption; attaches identity to "who may request what". |
-| P2.5 | Vault integration | Short-lived, audited credentials replacing `pass_env` and `provider_files`. |
-| P2.6 | OPA policies | Expresses allowlists as reviewable policy instead of TOML. |
-| P2.7 | S3/MinIO artifact store | `ArtifactStore` is already domain-free, so this is an implementation, not a refactor. |
-| P2.8 | OpenTelemetry dashboards | Metrics and the trace shape already exist. |
-| P2.9 | Evaluation / history database | Ingests `run.json` across runs to answer the product questions. |
+| P2.1 | GitHub PR creation | **Implemented** by the forge-native lifecycle: a deterministic draft branch and pull request are published per change and revision, with the artifact and run-evidence digests, before any approval wait. Approval and merge remain policy- and gate-driven, not unconditional. |
+| P2.2 | Azure DevOps support | Repository/forge provider extension through the connector contract; not implemented. |
+| P2.3 | GitLab support | Repository/forge provider extension through the connector contract; not implemented. |
+| P2.4 | OIDC / RBAC | Scoped service-token identity and audit attribution exist; OIDC, SSO, SCIM and full RBAC are deferred. |
+| P2.5 | Vault integration | Credentials are owner-only files today; short-lived Vault-issued credentials are deferred. |
+| P2.6 | OPA policies | Risk policy is operator TOML today; OPA is deferred. |
+| P2.7 | S3/MinIO artifact store | Durable storage is local or block-backed; shared network filesystems are unsupported. S3/MinIO is an implementation behind the domain-free artifact store, not implemented. |
+| P2.8 | OpenTelemetry dashboards | Metrics and the trace shape exist; dashboards are deferred. |
+| P2.9 | Evaluation / history database | Ingests `run.json` across runs to answer the product questions; deferred. |
 
 ---
 
 ## What the evidence model must eventually answer
 
 Every item above should be justified by one of these questions. If a proposed
-Phase 2 feature does not help answer one, it probably is not Phase 2:
+speculative-execution feature does not help answer one, it probably does not
+belong on this deferred track:
 
 - Which agent is best for this repository?
 - Which model is best for this class of task?

@@ -7,7 +7,86 @@
 
 import { formatNumber, formatUsd } from "@/lib/format";
 
-export const CHANGE_STATUS_ORDER = ["OPEN", "IN_REVIEW", "DONE", "ABANDONED"];
+// Display order for status facets: legacy states first, then the lifecycle in
+// its natural progression. The list is a presentation order only; a value that
+// is present in the payload but missing here is appended by the caller.
+export const CHANGE_STATUS_ORDER = [
+  "OPEN",
+  "IN_REVIEW",
+  "DONE",
+  "INTAKE",
+  "TRIAGED",
+  "SPEC_REVIEW",
+  "READY",
+  "IMPLEMENTING",
+  "VERIFYING",
+  "REVIEW",
+  "MERGE_READY",
+  "MERGING",
+  "MERGED",
+  "DEPLOYING",
+  "POST_DEPLOY_VERIFY",
+  "RECONCILING",
+  "DEPLOYED",
+  "MERGED_NO_DEPLOY",
+  "ROLLED_BACK",
+  "ROLLBACK_FAILED",
+  "VERIFICATION_FAILED",
+  "NEEDS_HUMAN",
+  "BLOCKED",
+  "REJECTED",
+  "APPROVAL_EXPIRED",
+  "SUPERSEDED",
+  "ABANDONED",
+  "CANCELLED",
+  "FAILED",
+];
+
+const CHANGE_STATUS_GROUPS = {
+  review: ["IN_REVIEW", "REVIEW"],
+  active: [
+    "OPEN",
+    "INTAKE",
+    "TRIAGED",
+    "SPEC_REVIEW",
+    "READY",
+    "IMPLEMENTING",
+    "VERIFYING",
+    "MERGING",
+    "MERGED",
+    "MERGE_READY",
+    "DEPLOYING",
+    "POST_DEPLOY_VERIFY",
+    "RECONCILING",
+  ],
+  completed: ["DONE", "DEPLOYED", "MERGED_NO_DEPLOY", "ROLLED_BACK"],
+  stopped: [
+    "ROLLBACK_FAILED",
+    "VERIFICATION_FAILED",
+    "NEEDS_HUMAN",
+    "BLOCKED",
+    "REJECTED",
+    "APPROVAL_EXPIRED",
+    "SUPERSEDED",
+    "ABANDONED",
+    "CANCELLED",
+    "FAILED",
+  ],
+};
+
+// changeStatusGroupCounts folds the per-status facet counts into the four
+// portfolio groups the change list summarises. A lifecycle change contributes
+// to the group its authoritative state belongs to, never to a legacy bucket.
+export function changeStatusGroupCounts(statusCounts) {
+  const counts = statusCounts instanceof Map ? statusCounts : new Map();
+  const total = (values) => values.reduce((sum, value) => sum + (Number(counts.get(value)) || 0), 0);
+  return {
+    review: total(CHANGE_STATUS_GROUPS.review),
+    active: total(CHANGE_STATUS_GROUPS.active),
+    completed: total(CHANGE_STATUS_GROUPS.completed),
+    stopped: total(CHANGE_STATUS_GROUPS.stopped),
+  };
+}
 
 function facetList(facets, key) {
   const list = facets?.[key];
@@ -32,11 +111,13 @@ export function facetOptions(facets, key) {
     .sort((left, right) => right.count - left.count || left.value.localeCompare(right.value));
 }
 
-// Review state in the portfolio table is derived from the durable change
-// status only. The list payload does not carry a review outcome, so the label
-// describes the decision state without claiming an outcome.
+// Review state in the portfolio table prefers the authoritative lifecycle state
+// and falls back to the legacy durable status. The list payload does not carry
+// a review outcome, so the label describes the decision state without claiming
+// an outcome.
 export function reviewStateMeta(change) {
-  switch (change?.status) {
+  const state = change?.lifecycle?.state || change?.status;
+  switch (state) {
     case "IN_REVIEW":
       return { label: "Awaiting decision", tone: "warning", hint: "This change is waiting in the human review queue." };
     case "DONE":
@@ -49,6 +130,38 @@ export function reviewStateMeta(change) {
       return { label: "No decision pending", tone: "muted", hint: "The change is not waiting for a human decision." };
     case "ABANDONED":
       return { label: "No decision pending", tone: "muted", hint: "The change was abandoned before a decision." };
+    case "REVIEW":
+      return { label: "Awaiting approval", tone: "warning", hint: "The change is waiting on its lifecycle approval." };
+    case "MERGE_READY":
+      return { label: "Ready to merge", tone: "info", hint: "The change is approved and waiting for merge dispatch." };
+    case "NEEDS_HUMAN":
+    case "BLOCKED":
+    case "APPROVAL_EXPIRED":
+      return { label: "Needs an operator", tone: "warning", hint: "The lifecycle stopped for a human decision." };
+    case "ROLLBACK_FAILED":
+    case "VERIFICATION_FAILED":
+    case "FAILED":
+      return { label: "Stopped", tone: "danger", hint: "The lifecycle ended without shipping the change." };
+    case "REJECTED":
+    case "CANCELLED":
+    case "SUPERSEDED":
+      return { label: "Closed", tone: "muted", hint: "The change is closed and needs no decision." };
+    case "DEPLOYED":
+    case "MERGED_NO_DEPLOY":
+    case "ROLLED_BACK":
+      return { label: "Resolved", tone: "success", hint: "The lifecycle reached a successful terminal state." };
+    case "INTAKE":
+    case "TRIAGED":
+    case "SPEC_REVIEW":
+    case "READY":
+    case "IMPLEMENTING":
+    case "VERIFYING":
+    case "MERGING":
+    case "MERGED":
+    case "DEPLOYING":
+    case "POST_DEPLOY_VERIFY":
+    case "RECONCILING":
+      return { label: "No decision pending", tone: "muted", hint: "The change is moving through its lifecycle." };
     default:
       return { label: "Not reported", tone: "muted", hint: "The durable record has no review state." };
   }

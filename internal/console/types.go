@@ -60,6 +60,7 @@ type Facets struct {
 	Repositories []Facet `json:"repositories"`
 	Scopes       []Facet `json:"scopes"`
 	Statuses     []Facet `json:"statuses,omitempty"`
+	Stages       []Facet `json:"stages,omitempty"`
 }
 
 // ── Runs ────────────────────────────────────────────────────────────────────
@@ -260,25 +261,51 @@ type ActivationSummary struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// LifecycleSummary is the console projection of a change's authoritative
+// lifecycle record. A legacy change has none; its status is the legacy
+// run-derived value.
+type LifecycleSummary struct {
+	State              string     `json:"state"`
+	Stage              string     `json:"stage"`
+	Known              bool       `json:"known"`
+	Terminal           bool       `json:"terminal"`
+	Reopenable         bool       `json:"reopenable"`
+	WorkType           string     `json:"work_type,omitempty"`
+	RiskTier           string     `json:"risk_tier,omitempty"`
+	Sponsor            string     `json:"sponsor,omitempty"`
+	SourceKind         string     `json:"source_kind,omitempty"`
+	SourceID           string     `json:"source_id,omitempty"`
+	SupersededBy       string     `json:"superseded_by,omitempty"`
+	SupersededRevision string     `json:"superseded_revision,omitempty"`
+	UpdatedAt          *time.Time `json:"updated_at,omitempty"`
+}
+
 // ChangeSummary is the durable work item projection.
 type ChangeSummary struct {
-	ChangeID          string              `json:"change_id"`
-	Scope             string              `json:"scope,omitempty"`
-	Repository        string              `json:"repository"`
-	RequestedRevision string              `json:"requested_revision"`
-	TaskPreview       string              `json:"task_preview"`
-	TaskHash          string              `json:"task_hash"`
-	Status            string              `json:"status"`
-	Attempts          int                 `json:"attempts"`
-	TotalCostUSD      float64             `json:"total_cost_usd"`
-	TotalTokens       int64               `json:"total_tokens"`
-	LastRunID         string              `json:"last_run_id,omitempty"`
-	LastResult        string              `json:"last_result,omitempty"`
-	CreatedAt         time.Time           `json:"created_at"`
-	UpdatedAt         time.Time           `json:"updated_at"`
-	ReworkNote        string              `json:"rework_note,omitempty"`
-	Activations       []ActivationSummary `json:"activations"`
-	HasEvidence       bool                `json:"has_evidence"`
+	ChangeID          string `json:"change_id"`
+	Scope             string `json:"scope,omitempty"`
+	Repository        string `json:"repository"`
+	RequestedRevision string `json:"requested_revision"`
+	TaskPreview       string `json:"task_preview"`
+	TaskHash          string `json:"task_hash"`
+	// Status is the state to display: the lifecycle state when the change has a
+	// lifecycle record, otherwise the legacy run-derived status.
+	Status string `json:"status"`
+	// LegacyStatus preserves the run-derived status for a lifecycle change so
+	// an auditor can tell the two records apart. It is omitted for legacy-only
+	// changes, where Status already is that value.
+	LegacyStatus string              `json:"legacy_status,omitempty"`
+	Lifecycle    *LifecycleSummary   `json:"lifecycle,omitempty"`
+	Attempts     int                 `json:"attempts"`
+	TotalCostUSD float64             `json:"total_cost_usd"`
+	TotalTokens  int64               `json:"total_tokens"`
+	LastRunID    string              `json:"last_run_id,omitempty"`
+	LastResult   string              `json:"last_result,omitempty"`
+	CreatedAt    time.Time           `json:"created_at"`
+	UpdatedAt    time.Time           `json:"updated_at"`
+	ReworkNote   string              `json:"rework_note,omitempty"`
+	Activations  []ActivationSummary `json:"activations"`
+	HasEvidence  bool                `json:"has_evidence"`
 }
 
 // ReviewContext tells the change detail page whether a human gate applies.
@@ -295,11 +322,256 @@ type ReviewContext struct {
 
 // ChangeDetail is one change with its activations.
 type ChangeDetail struct {
-	Change      ChangeSummary `json:"change"`
-	Runs        []RunSummary  `json:"runs"`
-	Review      ReviewContext `json:"review"`
-	GeneratedAt time.Time     `json:"generated_at"`
-	Warnings    []string      `json:"warnings"`
+	Change   ChangeSummary          `json:"change"`
+	Runs     []RunSummary           `json:"runs"`
+	Review   ReviewContext          `json:"review"`
+	Evidence *ChangeEvidenceSummary `json:"evidence,omitempty"`
+	// LifecycleDetail is the read-only operator projection of the authoritative
+	// lifecycle record: approvals, merge/deploy/rollback receipts,
+	// reconciliation, bundle verification and the CLI commands that would act on
+	// it. The console never executes them.
+	LifecycleDetail *LifecycleView `json:"lifecycle_detail,omitempty"`
+	GeneratedAt     time.Time      `json:"generated_at"`
+	Warnings        []string       `json:"warnings"`
+}
+
+// ChangeEvidenceSummary is the read-only console projection of a change's
+// signed evidence bundle. The console never verifies with a private key: it
+// uses the operator's configured public verification ring and reports an
+// unverified bundle as unverified, never as valid.
+//
+// The bundle document itself is not returned here; the signed file stays in
+// the customer-owned store at Path. A dedicated read route belongs to the
+// lifecycle console unit that owns server route registration.
+type ChangeEvidenceSummary struct {
+	Available         bool       `json:"available"`
+	Path              string     `json:"path,omitempty"`
+	Bytes             int64      `json:"bytes,omitempty"`
+	BundleDigest      string     `json:"bundle_digest,omitempty"`
+	KeyID             string     `json:"key_id,omitempty"`
+	KeyRef            string     `json:"key_ref,omitempty"`
+	SignedAt          *time.Time `json:"signed_at,omitempty"`
+	FinalState        string     `json:"final_state,omitempty"`
+	Verified          bool       `json:"verified"`
+	VerificationError string     `json:"verification_error,omitempty"`
+	Approvals         int        `json:"approvals,omitempty"`
+	CurrentApprovals  int        `json:"current_approvals,omitempty"`
+	MergeCommit       string     `json:"merge_commit,omitempty"`
+	DeployTarget      string     `json:"deploy_target,omitempty"`
+	RolledBack        bool       `json:"rolled_back,omitempty"`
+	NonClaims         []string   `json:"non_claims,omitempty"`
+}
+
+// ── Lifecycle operator views ────────────────────────────────────────────────
+
+// LifecycleApproval is one recorded approval with the authority the durable
+// approval store derives for it. A stale, expired or consumed approval is
+// displayed by that state; the console never promotes one to current.
+type LifecycleApproval struct {
+	ApprovalID         string     `json:"approval_id"`
+	Decision           string     `json:"decision"`
+	State              string     `json:"state"`
+	Detail             string     `json:"detail,omitempty"`
+	Actor              string     `json:"actor,omitempty"`
+	Channel            string     `json:"channel,omitempty"`
+	AccountType        string     `json:"account_type,omitempty"`
+	Permission         string     `json:"permission,omitempty"`
+	PermissionVerified bool       `json:"permission_verified"`
+	ArtifactDigest     string     `json:"artifact_digest,omitempty"`
+	ApprovedHead       string     `json:"approved_head,omitempty"`
+	PolicyDigest       string     `json:"policy_digest,omitempty"`
+	SpecHash           string     `json:"spec_hash,omitempty"`
+	Tier               string     `json:"tier,omitempty"`
+	ApprovedAt         *time.Time `json:"approved_at,omitempty"`
+	ExpiresAt          *time.Time `json:"expires_at,omitempty"`
+	Current            bool       `json:"current"`
+}
+
+// LifecycleApprovalSummary counts approval authority states. Required is the
+// enforceable approval count when a triage record provides one.
+type LifecycleApprovalSummary struct {
+	Current  int    `json:"current"`
+	Stale    int    `json:"stale"`
+	Expired  int    `json:"expired"`
+	Consumed int    `json:"consumed"`
+	Other    int    `json:"other"`
+	Required int    `json:"required"`
+	State    string `json:"state"`
+}
+
+// LifecycleMergeReceipt is the durable merge operation projection. Recorded is
+// false when no merge receipt exists; it is never inferred from state alone.
+type LifecycleMergeReceipt struct {
+	Recorded       bool       `json:"recorded"`
+	OperationID    string     `json:"operation_id,omitempty"`
+	State          string     `json:"state,omitempty"`
+	Commit         string     `json:"commit,omitempty"`
+	Revision       string     `json:"revision,omitempty"`
+	At             *time.Time `json:"at,omitempty"`
+	Verified       bool       `json:"verified"`
+	RevertRequired bool       `json:"revert_required,omitempty"`
+	DeployBlocked  bool       `json:"deploy_blocked,omitempty"`
+	GateSatisfied  *bool      `json:"gate_satisfied,omitempty"`
+	GateOperation  string     `json:"gate_operation,omitempty"`
+	GateReason     string     `json:"gate_reason,omitempty"`
+}
+
+// LifecycleDeployReceipt is the durable deployment operation projection. A
+// change with no recorded deployment says NotMeasured; the console never
+// renders a missing receipt as a successful deploy.
+type LifecycleDeployReceipt struct {
+	Recorded           bool       `json:"recorded"`
+	OperationID        string     `json:"operation_id,omitempty"`
+	State              string     `json:"state,omitempty"`
+	Target             string     `json:"target,omitempty"`
+	Environment        string     `json:"environment,omitempty"`
+	Revision           string     `json:"revision,omitempty"`
+	ObservedRevision   string     `json:"observed_revision,omitempty"`
+	PriorRevision      string     `json:"prior_revision,omitempty"`
+	Generation         int64      `json:"generation,omitempty"`
+	ObservedGeneration int64      `json:"observed_generation,omitempty"`
+	ExternalDeployID   string     `json:"external_deploy_id,omitempty"`
+	FailureClass       string     `json:"failure_class,omitempty"`
+	Detail             string     `json:"detail,omitempty"`
+	ReceiptStatus      string     `json:"receipt_status,omitempty"`
+	At                 *time.Time `json:"at,omitempty"`
+	Verified           bool       `json:"verified"`
+	PriorRecorded      bool       `json:"prior_recorded"`
+	CompletionClass    string     `json:"completion_class,omitempty"`
+	NotMeasured        bool       `json:"not_measured"`
+	NotMeasuredReason  string     `json:"not_measured_reason,omitempty"`
+}
+
+// LifecycleRollbackReceipt is the durable rollback operation projection.
+type LifecycleRollbackReceipt struct {
+	Recorded          bool       `json:"recorded"`
+	OperationID       string     `json:"operation_id,omitempty"`
+	State             string     `json:"state,omitempty"`
+	Class             string     `json:"class,omitempty"`
+	TargetRevision    string     `json:"target_revision,omitempty"`
+	FailedOperationID string     `json:"failed_operation_id,omitempty"`
+	FailureClass      string     `json:"failure_class,omitempty"`
+	MigrationOutcome  string     `json:"migration_outcome,omitempty"`
+	RevertRevision    string     `json:"revert_revision,omitempty"`
+	DeployBlockID     string     `json:"deploy_block_id,omitempty"`
+	Completed         bool       `json:"completed"`
+	At                *time.Time `json:"at,omitempty"`
+	Verified          bool       `json:"verified"`
+}
+
+// LifecycleReconciliation describes why a change is in RECONCILING and which
+// durable operation must be resolved before any retry.
+type LifecycleReconciliation struct {
+	Active      bool   `json:"active"`
+	Kind        string `json:"kind,omitempty"`
+	OperationID string `json:"operation_id,omitempty"`
+	State       string `json:"state,omitempty"`
+	Detail      string `json:"detail,omitempty"`
+}
+
+// LifecycleDeadMan is the console's derived stuck-work signal. It is computed
+// from durable timestamps and the configured bounds; it is not a workflow
+// claim or a paging delivery.
+type LifecycleDeadMan struct {
+	Stuck        bool       `json:"stuck"`
+	Kind         string     `json:"kind,omitempty"`
+	Since        *time.Time `json:"since,omitempty"`
+	AgeSeconds   int64      `json:"age_seconds,omitempty"`
+	BoundSeconds int64      `json:"bound_seconds,omitempty"`
+	Detail       string     `json:"detail,omitempty"`
+}
+
+// LifecycleCommand is one copyable CLI command. The console only renders the
+// string; it never executes it and it holds no write credential.
+type LifecycleCommand struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Command   string `json:"command"`
+	Available bool   `json:"available"`
+	Note      string `json:"note,omitempty"`
+}
+
+// LifecycleView is the read-only console projection of one lifecycle change.
+type LifecycleView struct {
+	ChangeID          string `json:"change_id"`
+	Repository        string `json:"repository"`
+	Scope             string `json:"scope,omitempty"`
+	RequestedRevision string `json:"requested_revision,omitempty"`
+	TaskPreview       string `json:"task_preview,omitempty"`
+
+	State      string `json:"state"`
+	Stage      string `json:"stage"`
+	Known      bool   `json:"known"`
+	Terminal   bool   `json:"terminal"`
+	Reopenable bool   `json:"reopenable"`
+	Legacy     bool   `json:"legacy,omitempty"`
+
+	WorkType   string `json:"work_type,omitempty"`
+	Sponsor    string `json:"sponsor,omitempty"`
+	SourceKind string `json:"source_kind,omitempty"`
+	SourceID   string `json:"source_id,omitempty"`
+
+	// FinalRiskTier is the enforceable tier when one is recorded. When no
+	// triage record exists the field is empty and FinalRiskTierSource says
+	// "not measured"; the console never guesses a tier.
+	FinalRiskTier       string `json:"final_risk_tier,omitempty"`
+	FinalRiskTierSource string `json:"final_risk_tier_source"`
+	ProvisionalTier     string `json:"provisional_tier,omitempty"`
+	PolicyName          string `json:"policy_name,omitempty"`
+	PolicyDigest        string `json:"policy_digest,omitempty"`
+	RequiredApprovals   int    `json:"required_approvals"`
+	AutoApproved        bool   `json:"auto_approved,omitempty"`
+
+	Approvals        []LifecycleApproval       `json:"approvals"`
+	ApprovalSummary  LifecycleApprovalSummary  `json:"approval_summary"`
+	Merge            *LifecycleMergeReceipt    `json:"merge,omitempty"`
+	Deploy           *LifecycleDeployReceipt   `json:"deploy,omitempty"`
+	Rollback         *LifecycleRollbackReceipt `json:"rollback,omitempty"`
+	Reconciliation   LifecycleReconciliation   `json:"reconciliation"`
+	DeadMan          LifecycleDeadMan          `json:"dead_man"`
+	EvidenceRecorded bool                      `json:"evidence_recorded"`
+	BundleDigest     string                    `json:"bundle_digest,omitempty"`
+	Evidence         *ChangeEvidenceSummary    `json:"evidence,omitempty"`
+
+	Attempts   int                `json:"attempts"`
+	LastRunID  string             `json:"last_run_id,omitempty"`
+	LastResult string             `json:"last_result,omitempty"`
+	CreatedAt  *time.Time         `json:"created_at,omitempty"`
+	UpdatedAt  *time.Time         `json:"updated_at,omitempty"`
+	Actions    []LifecycleCommand `json:"actions"`
+	Warnings   []string           `json:"warnings"`
+}
+
+// LifecycleListResponse is the paginated lifecycle ledger.
+type LifecycleListResponse struct {
+	Changes          []LifecycleView `json:"changes"`
+	Page             PageMeta        `json:"page"`
+	Facets           Facets          `json:"facets"`
+	Window           WindowInfo      `json:"window"`
+	GeneratedAt      time.Time       `json:"generated_at"`
+	Stuck            int             `json:"stuck"`
+	LifecycleEnabled bool            `json:"lifecycle_enabled"`
+	Warnings         []string        `json:"warnings"`
+}
+
+// LifecycleDetailResponse is one change with its durable audit trail.
+type LifecycleDetailResponse struct {
+	Change      LifecycleView        `json:"change"`
+	Audit       []factory.AuditEntry `json:"audit"`
+	GeneratedAt time.Time            `json:"generated_at"`
+	Warnings    []string             `json:"warnings"`
+}
+
+// LifecycleEvidenceDetailResponse is the read-only bundle verification view.
+// BundleBytes and Verdicts are deliberately omitted: the console reports the
+// verdict and bounded identifiers, never bundle content.
+type LifecycleEvidenceDetailResponse struct {
+	ChangeID      string                 `json:"change_id"`
+	Evidence      *ChangeEvidenceSummary `json:"evidence,omitempty"`
+	VerifyCommand string                 `json:"verify_command,omitempty"`
+	VerifyArgs    []string               `json:"verify_argv,omitempty"`
+	Warnings      []string               `json:"warnings"`
+	GeneratedAt   time.Time              `json:"generated_at"`
 }
 
 // ── List responses ──────────────────────────────────────────────────────────
@@ -739,6 +1011,7 @@ type Capabilities struct {
 	LiveSandboxes bool `json:"live_sandboxes"`
 	Search        bool `json:"search"`
 	Artifacts     bool `json:"artifacts"`
+	Lifecycle     bool `json:"lifecycle"`
 }
 
 type SessionResponse struct {

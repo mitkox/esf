@@ -1,16 +1,24 @@
 package factory
 
 import (
+	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/mitkox/esf/internal/agentharness"
+	"github.com/mitkox/esf/internal/chat"
+	"github.com/mitkox/esf/internal/deploy"
+	"github.com/mitkox/esf/internal/evidence"
 	artifacts "github.com/mitkox/esf/internal/factoryartifacts"
+	"github.com/mitkox/esf/internal/forge"
+	"github.com/mitkox/esf/internal/identity"
 	"github.com/mitkox/esf/internal/repository"
 	"github.com/mitkox/esf/internal/sandbox/cube"
 	"github.com/mitkox/esf/internal/tomlx"
@@ -68,6 +76,49 @@ type Config struct {
 	// Intake is an optional host-side advisory, never an execution policy.
 	Intake IntakeConfig `toml:"intake"`
 
+	// Identity configures the scoped service credentials and the automation
+	// sponsor. It is disabled by default, and a disabled section reads no file.
+	Identity IdentityConfig `toml:"identity"`
+
+	// Lifecycle configures the change lifecycle workflow and its separate
+	// worker. It is disabled by default; enabling it starts a second Temporal
+	// worker on its own task queue.
+	Lifecycle LifecycleConfig `toml:"lifecycle"`
+
+	// Deploy maps operator-configured deploy targets by name. Every target is
+	// disabled by default; an enabled target requires the lifecycle worker, an
+	// operator-recorded prior deployment and (unless it has no deploy step) an
+	// owner-only credential file. A disabled target validates nothing and reads
+	// no file, so an upgrade that leaves deploy off cannot fail on settings it
+	// does not use. No target is ever enabled by this binary.
+	Deploy map[string]DeployTargetConfig `toml:"deploy"`
+
+	// Forge configures the signed work-item intake and its operator mapping. It
+	// is decoded through ForgeConnector (the same TOML table) and copied here
+	// after load, so readers keep one canonical connector value.
+	Forge forge.Config `toml:"-"`
+	// ForgeConnector decodes the complete [forge] table: the intake connector
+	// plus the U6c delivery adapters. It is disabled by default; a disabled
+	// section reads no secret file and adds no external surface.
+	ForgeConnector ForgeConnectorConfig `toml:"forge"`
+
+	// Chat configures the optional chat-approval surface. It decodes [chat]
+	// and [chat.teams]; a disabled section reads no credential.
+	Chat ChatApprovalConfig `toml:"chat"`
+
+	// Evidence configures the signed change evidence bundle and its offline
+	// verification keys. It is disabled by default; a disabled section reads no
+	// key file and no bundle is written. Enabling it requires the lifecycle,
+	// because the bundle is a lifecycle completion artifact.
+	Evidence EvidenceConfig `toml:"evidence"`
+
+	// Policies are the named, operator-owned risk policies a change selects by
+	// name from its operator mapping. A missing or unknown policy fails closed
+	// to the human-approval tier. The TOML section is always decoded, so a
+	// malformed section is still a configuration error; only its semantic
+	// validation and use are gated on the lifecycle being enabled.
+	Policies map[string]RiskPolicy `toml:"policies"`
+
 	// Verification holds the deterministic gate profiles.
 	Verification map[string]verification.Profile `toml:"verification"`
 
@@ -75,6 +126,688 @@ type Config struct {
 	Repositories RepositoriesConfig `toml:"repositories"`
 
 	Observability ObservabilityConfig `toml:"observability"`
+}
+
+// ForgeConnectorConfig is the decoded [forge] table. The connector contract is
+// embedded so every pre-U6c setting keeps its meaning, and the delivery
+// adapters are explicit sub-tables.
+type ForgeConnectorConfig struct {
+	forge.Config
+	// RepositorySlug optionally supplies the provider owner/name the mapped
+	// clone URL should resolve to. It exists for a preparation path that is not
+	// itself a provider URL; when the mapped repository is a provider URL the
+	// slug must agree with it, and either way its host must be the configured
+	// forge host.
+	RepositorySlug string `toml:"repository_slug"`
+	// GitHub is the reference forge adapter that publishes and reads provider
+	// facts.
+	GitHub forge.GitHubConfig `toml:"github"`
+	// CI is the authenticated CI result ingester.
+	CI ForgeCIConfig `toml:"ci"`
+	// Outbox is the durable status-writeback queue.
+	Outbox ForgeOutboxConfig `toml:"outbox"`
+	// MergeExecutor is the optional signed external merge transport. It is
+	// disabled by default; when enabled, the lifecycle keeps the first-party
+	// adapter for publication and the pre-merge candidate read and delegates
+	// only the merge effect to the signed executor.
+	MergeExecutor forge.MergeExecutorConfig `toml:"merge_executor"`
+}
+
+// ForgeCIConfig is the [forge.ci] section. The ingester configuration is
+// embedded from internal/forge; only the enable switch and the required check
+// context belong to the factory.
+type ForgeCIConfig struct {
+	Enabled bool `toml:"enabled"`
+	// CheckContext is the required CI check this lifecycle accepts. It must be
+	// configured when CI reading is enabled.
+	CheckContext string `toml:"check_context"`
+	forge.CIConfig
+}
+
+// ForgeOutboxConfig is the [forge.outbox] section. The queue itself is built
+// by internal/forge from these bounded retry settings.
+type ForgeOutboxConfig struct {
+	Enabled     bool           `toml:"enabled"`
+	MaxAttempts int            `toml:"max_attempts"`
+	BaseBackoff tomlx.Duration `toml:"base_backoff"`
+	MaxBackoff  tomlx.Duration `toml:"max_backoff"`
+	// DrainInterval bounds how often the lifecycle worker retries pending
+	// status writebacks on its own, so a failed write is not stranded until the
+	// next publication. Zero selects DefaultForgeOutboxDrainInterval.
+	DrainInterval tomlx.Duration `toml:"drain_interval"`
+}
+
+// DefaultForgeOutboxDrainInterval is the conservative scheduled drain
+// interval. It is slower than the first retry backoff so a transient provider
+// failure is normally retried by the in-line delivery first.
+const DefaultForgeOutboxDrainInterval = 30 * time.Second
+
+// MaxForgeOutboxDrainInterval is the largest operator-configurable drain
+// interval.
+const MaxForgeOutboxDrainInterval = time.Hour
+
+// drainInterval returns the configured scheduled-drain interval. It is the
+// runtime accessor; Validate rejects a negative value instead of letting this
+// method silently replace a misconfiguration with the default.
+func (c ForgeOutboxConfig) drainInterval() time.Duration {
+	if interval := c.DrainInterval.Std(); interval > 0 {
+		return interval
+	}
+	return DefaultForgeOutboxDrainInterval
+}
+
+// validateDrainInterval distinguishes an unset/zero interval (the default)
+// from a negative one, which is a configuration error rather than a request for
+// the default.
+func (c ForgeOutboxConfig) validateDrainInterval() (time.Duration, error) {
+	interval := c.DrainInterval.Std()
+	if interval < 0 {
+		return 0, errors.New("drain_interval must not be negative")
+	}
+	if interval == 0 {
+		return DefaultForgeOutboxDrainInterval, nil
+	}
+	if interval < time.Second || interval > MaxForgeOutboxDrainInterval {
+		return 0, fmt.Errorf("drain_interval must be between 1s and %s", MaxForgeOutboxDrainInterval)
+	}
+	return interval, nil
+}
+
+// retryPolicy returns the configured bounds with operator defaults.
+func (c ForgeOutboxConfig) retryPolicy() forge.RetryPolicy {
+	policy := forge.DefaultRetryPolicy()
+	if c.MaxAttempts > 0 {
+		policy.MaxAttempts = c.MaxAttempts
+	}
+	if c.BaseBackoff.Std() > 0 {
+		policy.BaseBackoff = c.BaseBackoff.Std()
+	}
+	if c.MaxBackoff.Std() > 0 {
+		policy.MaxBackoff = c.MaxBackoff.Std()
+	}
+	return policy
+}
+
+// forgeConfig builds the adapter configuration for one provider.
+func (c ForgeOutboxConfig) forgeConfig(provider, artifactRoot string) forge.OutboxConfig {
+	return forge.OutboxConfig{Provider: provider, ArtifactRoot: artifactRoot, Policy: c.retryPolicy()}
+}
+
+// ChatApprovalConfig is the [chat] table. Only the Microsoft Teams adapter
+// exists in this phase.
+type ChatApprovalConfig struct {
+	Teams TeamsApprovalConfig `toml:"teams"`
+}
+
+// TeamsApprovalConfig is the [chat.teams] section: the adapter contract plus
+// the operator-configured destination conversation.
+type TeamsApprovalConfig struct {
+	chat.TeamsConfig
+	// ConversationID is the operator-configured Teams conversation the approval
+	// card is sent to. It is configuration, never read from a payload.
+	ConversationID string `toml:"conversation_id"`
+}
+
+// resolveForgeConnector fills Forge from the decoded [forge] table. LoadConfig
+// calls it after decode; Config values constructed in code keep working because
+// their Forge field is set directly.
+func (c *Config) resolveForgeConnector() {
+	if c == nil {
+		return
+	}
+	c.Forge = c.ForgeConnector.Config
+}
+
+// Defaults for the change lifecycle. They are named here so the worker, the
+// workflow and the operator documentation cannot drift.
+const (
+	// DefaultLifecycleTaskQueue is the lifecycle worker's queue. It must stay
+	// disjoint from temporal.task_queue: lifecycle decisions and implementation
+	// activities never share a poller.
+	DefaultLifecycleTaskQueue = "factory-lifecycle"
+	// DefaultLifecycleApprovalTimeout bounds the wait for a verified review
+	// action. Expiry is recorded as NEEDS_HUMAN, never as approval.
+	DefaultLifecycleApprovalTimeout = 24 * time.Hour
+	// DefaultLifecycleCITimeout bounds external CI ingestion once the shipping
+	// path uses it.
+	DefaultLifecycleCITimeout = 30 * time.Minute
+	// DefaultLifecycleDecisionPollInterval is how often the lifecycle workflow
+	// polls the provider decision surface while it waits at REVIEW. The durable
+	// approval store is still the authority; the poll only discovers a
+	// provider-verified decision that was written after the last signal.
+	DefaultLifecycleDecisionPollInterval = 30 * time.Second
+	// MaxLifecycleDecisionPollInterval is the largest operator-configurable
+	// poll interval.
+	MaxLifecycleDecisionPollInterval = time.Hour
+	// DefaultLifecycleDeployTimeout bounds a deploy once the shipping path uses
+	// it.
+	DefaultLifecycleDeployTimeout = 30 * time.Minute
+	// DefaultLifecycleMaxReworkAttempts bounds automated rework activations.
+	DefaultLifecycleMaxReworkAttempts = 3
+	// MaxLifecycleReworkAttempts is the largest operator-configurable bound.
+	// A larger value is a configuration error rather than an accepted retry
+	// loop.
+	MaxLifecycleReworkAttempts = 10
+	// DefaultEvidenceRetentionDays is how long a signed change evidence bundle
+	// is retained before the operator's retention policy lists it as expired.
+	// Retention never deletes a bundle without an explicit `factory retention
+	// apply` with the preview's plan digest.
+	DefaultEvidenceRetentionDays = 365
+	// MaxEvidenceRetentionDays bounds the operator-configurable retention age.
+	MaxEvidenceRetentionDays = 36500
+)
+
+// LifecycleConfig configures the change lifecycle workflow and its separate
+// worker.
+//
+// The section is disabled by default. While it is disabled the factory starts
+// no lifecycle worker and skips the section's semantic validation, so the
+// direct run path is unchanged. The TOML section is still decoded, so a
+// malformed value is still a configuration error.
+type LifecycleConfig struct {
+	// Enabled starts the second worker and admits lifecycle workflows.
+	Enabled bool `toml:"enabled"`
+	// TaskQueue is the lifecycle worker's Temporal queue. It must differ from
+	// temporal.task_queue.
+	TaskQueue string `toml:"task_queue"`
+	// ApprovalTimeout bounds the wait for a verified approval, rejection or
+	// cancellation action. An expiry records NEEDS_HUMAN, never success.
+	ApprovalTimeout tomlx.Duration `toml:"approval_timeout"`
+	// CITimeout bounds external CI result ingestion.
+	CITimeout tomlx.Duration `toml:"ci_timeout"`
+	// DecisionPollInterval bounds how often the workflow polls the provider
+	// decision surface. Empty defaults to DefaultLifecycleDecisionPollInterval.
+	DecisionPollInterval tomlx.Duration `toml:"decision_poll_interval"`
+	// DeployTimeout bounds a deploy.
+	DeployTimeout tomlx.Duration `toml:"deploy_timeout"`
+	// MaxReworkAttempts bounds automated rework activations.
+	MaxReworkAttempts int `toml:"max_rework_attempts"`
+	// DryRun records the merge operation the lifecycle intended to dispatch and
+	// performs no external mutation: no provider merge call, no required-status
+	// success and no merge alert. Merging therefore requires both
+	// enabled = true and dry_run = false; dry_run also applies to future deploy
+	// activations.
+	DryRun bool `toml:"dry_run"`
+}
+
+// Validate checks a lifecycle section. A disabled section is always valid and
+// reads no setting, so an upgrade that keeps the lifecycle off cannot fail on
+// fields it does not use.
+func (c LifecycleConfig) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	var problems []string
+	if strings.TrimSpace(c.TaskQueue) == "" {
+		problems = append(problems, "task_queue is required")
+	}
+	if c.ApprovalTimeout <= 0 {
+		problems = append(problems, "approval_timeout must be positive")
+	}
+	if c.CITimeout <= 0 {
+		problems = append(problems, "ci_timeout must be positive")
+	}
+	if c.DecisionPollInterval < 0 || (c.DecisionPollInterval > 0 && (c.DecisionPollInterval.Std() < time.Second || c.DecisionPollInterval.Std() > MaxLifecycleDecisionPollInterval)) {
+		problems = append(problems, fmt.Sprintf("decision_poll_interval must be between 1s and %s", MaxLifecycleDecisionPollInterval))
+	}
+	if c.DeployTimeout <= 0 {
+		problems = append(problems, "deploy_timeout must be positive")
+	}
+	if c.MaxReworkAttempts < 1 || c.MaxReworkAttempts > MaxLifecycleReworkAttempts {
+		problems = append(problems, fmt.Sprintf("max_rework_attempts must be between 1 and %d", MaxLifecycleReworkAttempts))
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// EvidenceConfig is the [evidence] operator section: the factory-held Ed25519
+// signing key, its stable key reference, the retained verification-key ring and
+// the retention age.
+//
+// The section is disabled by default. While it is disabled the factory writes
+// no bundle, reads no key and changes no lifecycle behavior. A bundle is a
+// lifecycle completion artifact, so enabling evidence requires the lifecycle.
+type EvidenceConfig struct {
+	// Enabled turns on signed change evidence. A change started while it is
+	// disabled completes without a bundle.
+	Enabled bool `toml:"enabled"`
+	// SigningKeyFile is the absolute, owner-only Ed25519 PKCS#8 PEM private
+	// key. It is read through internal/secretfile; the value is never printed,
+	// stored in a bundle or placed in a workflow payload.
+	SigningKeyFile string `toml:"signing_key_file"`
+	// KeyRef is the operator's stable label for the signing key, recorded in
+	// every signature block. Empty defaults to the key id at signing time; set
+	// it to make rotation legible (for example "factory-evidence-2027-01").
+	KeyRef string `toml:"key_ref"`
+	// PublicKeyFiles are the retained verification-key files. A rotated key
+	// and every old key whose bundles are still retained belong here. Each
+	// file may hold several PKIX PEM blocks or OpenSSH ssh-ed25519 lines.
+	PublicKeyFiles []string `toml:"public_key_files"`
+	// VerificationKeyFile is the optional single key the console and operator
+	// tooling use when no explicit public-key path is supplied.
+	VerificationKeyFile string `toml:"verification_key_file"`
+	// RetentionDays is the age after which a signed bundle is listed as
+	// expired by `factory retention preview --kind change-evidence`. It never
+	// deletes without `apply` and the preview plan digest.
+	RetentionDays int `toml:"retention_days"`
+}
+
+// Validate checks an evidence section. A disabled section is always valid and
+// reads no key file, so an upgrade that leaves evidence off cannot fail on
+// fields it does not use.
+func (c EvidenceConfig) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	var problems []string
+	if strings.TrimSpace(c.SigningKeyFile) == "" {
+		problems = append(problems, "signing_key_file is required when evidence is enabled")
+	} else {
+		signingKey, err := evidence.LoadSigningKey(c.SigningKeyFile)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("signing_key_file: %v", err))
+		} else {
+			ring, ringProblems := c.verificationKeys()
+			problems = append(problems, ringProblems...)
+			if pub, ok := signingKey.Public().(ed25519.PublicKey); ok && len(ring) > 0 && !containsEvidenceKeyID(ring, evidence.KeyID(pub)) {
+				problems = append(problems, "public_key_files/verification_key_file do not contain the configured signing key; retain the public half of the signing key so bundles verify offline")
+			}
+		}
+	}
+	if strings.TrimSpace(c.KeyRef) != "" && !evidenceKeyRefPattern.MatchString(strings.TrimSpace(c.KeyRef)) {
+		problems = append(problems, "key_ref must be a stable operator label (letters, digits, '.', '_', ':' and '-')")
+	}
+	// A configured key reference must not contain credential-shaped text; the
+	// signer refuses it, so configuration validation reports it at startup
+	// instead of at the first completion.
+	if evidence.RedactText(c.KeyRef) != c.KeyRef {
+		problems = append(problems, "key_ref contains a credential-shaped value; choose a stable operator label")
+	}
+	if c.RetentionDays < 7 || c.RetentionDays > MaxEvidenceRetentionDays {
+		problems = append(problems, fmt.Sprintf("retention_days must be between 7 and %d", MaxEvidenceRetentionDays))
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// evidenceKeyRefPattern mirrors the signer's key-reference grammar. It is
+// duplicated rather than exported from internal/evidence so configuration
+// validation stays a pure read of the value.
+var evidenceKeyRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@#-]{0,127}$`)
+
+// verificationKeys loads every configured public verification key. A malformed
+// or unreadable key file is a configuration error when evidence is enabled.
+func (c EvidenceConfig) verificationKeys() ([]ed25519.PublicKey, []string) {
+	var keys []ed25519.PublicKey
+	var problems []string
+	paths := append([]string(nil), c.PublicKeyFiles...)
+	if path := strings.TrimSpace(c.VerificationKeyFile); path != "" {
+		paths = append(paths, path)
+	}
+	for _, path := range paths {
+		if strings.TrimSpace(path) != path || path == "" || !filepath.IsAbs(path) {
+			problems = append(problems, fmt.Sprintf("verification key path %q must be absolute", path))
+			continue
+		}
+		loaded, err := evidence.LoadPublicKeys(path)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("verification key %s: %v", path, err))
+			continue
+		}
+		keys = append(keys, loaded...)
+	}
+	return keys, problems
+}
+
+func containsEvidenceKeyID(keys []ed25519.PublicKey, id string) bool {
+	for _, key := range keys {
+		if evidence.KeyID(key) == id {
+			return true
+		}
+	}
+	return false
+}
+
+// validateEvidence cross-checks the evidence section with the lifecycle. The
+// bundle is written at lifecycle completion, so evidence without the lifecycle
+// is a configuration that can never take effect.
+func (c Config) validateEvidence() []string {
+	if !c.Evidence.Enabled {
+		return nil
+	}
+	var problems []string
+	if !c.Lifecycle.Enabled {
+		problems = append(problems, "evidence.enabled requires lifecycle.enabled = true: a bundle is a lifecycle completion artifact")
+	}
+	if err := c.Evidence.Validate(); err != nil {
+		problems = append(problems, "evidence: "+err.Error())
+	}
+	return problems
+}
+
+// DeployCapabilitiesConfig is the [deploy.<target>.capabilities] section.
+//
+// The generic HTTP adapter cannot infer provider semantics, so the operator
+// declares what the configured endpoint guarantees. A target with a deploy step
+// is not enabled unless the adapter declares idempotency-key acceptance, an
+// operation-status query and an independent post-deploy observation (R13/R34).
+// A target whose rollback class permits automatic rollback must also declare
+// the rollback capability.
+type DeployCapabilitiesConfig struct {
+	// IdempotencyKey reports that the target accepts the deterministic
+	// operation id as its idempotency key.
+	IdempotencyKey bool `toml:"idempotency_key"`
+	// OperationStatus reports that the target can answer an operation-status
+	// query after dispatch.
+	OperationStatus bool `toml:"operation_status"`
+	// PostDeployVerification reports that the status read is an independent
+	// observation of the deployed revision, generation and health.
+	PostDeployVerification bool `toml:"post_deploy_verification"`
+	// Rollback reports that the target can restore a prior revision and
+	// generation.
+	Rollback bool `toml:"rollback"`
+}
+
+// capabilities maps the configuration onto the deploy contract's declaration.
+func (c DeployCapabilitiesConfig) capabilities() deploy.Capabilities {
+	return deploy.Capabilities{
+		IdempotencyKey:         c.IdempotencyKey,
+		OperationStatus:        c.OperationStatus,
+		PostDeployVerification: c.PostDeployVerification,
+		Rollback:               c.Rollback,
+	}
+}
+
+// DeployTargetConfig is one operator-configured deploy target under
+// [deploy.<name>].
+//
+// The target name is the TOML table key: it is the stable identifier the forge
+// mapping selects, never a hostname or an endpoint. A provider payload can
+// never select a target or an environment.
+type DeployTargetConfig struct {
+	// Enabled turns the target on. A disabled target validates nothing and
+	// reads no credential file.
+	Enabled bool `toml:"enabled"`
+	// Environment is the configured environment this target deploys into. It is
+	// cross-checked against the forge mapping so a change can never deploy into
+	// an environment the mapping did not name.
+	Environment string `toml:"environment"`
+	// CompletionClass declares how a change to this target completes. It is
+	// required and explicit: deployed-and-verified has a deploy step,
+	// merged-with-no-deploy-step never dispatches to the target.
+	CompletionClass string `toml:"completion_class"`
+	// RollbackClass is the target's declared migration semantics. It is
+	// required for a target with a deploy step.
+	RollbackClass string `toml:"rollback_class"`
+	// PriorRevision and PriorGeneration are the operator-recorded current
+	// deployment the first deploy replaces (R37). They are the rollback
+	// baseline; a target with a deploy step and no recorded prior deployment is
+	// refused before dispatch.
+	PriorRevision   string `toml:"prior_revision"`
+	PriorGeneration int64  `toml:"prior_generation"`
+
+	// Endpoint, DeployPath, StatusPath and RollbackPath address the deploy
+	// surface. They are required only for a target with a deploy step.
+	Endpoint     string `toml:"endpoint"`
+	DeployPath   string `toml:"deploy_path"`
+	StatusPath   string `toml:"status_path"`
+	RollbackPath string `toml:"rollback_path"`
+	// TokenFile is the absolute, owner-only deploy credential file. It is read
+	// through the shared private-file reader and is never stored in
+	// configuration or evidence.
+	TokenFile string `toml:"token_file"`
+	// AuthHeader and AuthScheme shape the credential header.
+	AuthHeader string `toml:"auth_header"`
+	AuthScheme string `toml:"auth_scheme"`
+	// RequestTimeout bounds one HTTP attempt.
+	RequestTimeout tomlx.Duration `toml:"request_timeout"`
+	// MaxAttempts bounds retries for 429/408/5xx.
+	MaxAttempts int `toml:"max_attempts"`
+	// RetryBaseBackoff and RetryMaxBackoff bound the retry delay.
+	RetryBaseBackoff tomlx.Duration `toml:"retry_base_backoff"`
+	RetryMaxBackoff  tomlx.Duration `toml:"retry_max_backoff"`
+	// MaxResponseBytes bounds one response body.
+	MaxResponseBytes int64 `toml:"max_response_bytes"`
+	// PollInterval is the delay between independent status reads.
+	PollInterval tomlx.Duration `toml:"poll_interval"`
+	// PollTimeout bounds the observation window after a dispatch.
+	PollTimeout tomlx.Duration `toml:"poll_timeout"`
+	// Capabilities declares what the configured endpoint guarantees.
+	Capabilities DeployCapabilitiesConfig `toml:"capabilities"`
+}
+
+// target maps a configured target onto the deploy contract's target value.
+func (c DeployTargetConfig) target(name string) (deploy.Target, error) {
+	return deploy.Target{
+		Name:            strings.TrimSpace(name),
+		Environment:     strings.TrimSpace(c.Environment),
+		CompletionClass: deploy.CompletionClass(strings.TrimSpace(c.CompletionClass)),
+		RollbackClass:   deploy.RollbackClass(strings.TrimSpace(c.RollbackClass)),
+	}, nil
+}
+
+// baseline returns the operator-recorded prior deployment.
+func (c DeployTargetConfig) baseline() deploy.DeploymentBaseline {
+	return deploy.DeploymentBaseline{
+		Revision:   strings.TrimSpace(c.PriorRevision),
+		Generation: c.PriorGeneration,
+	}
+}
+
+// httpConfig maps the target onto the generic HTTP adapter configuration. A
+// target with no deploy step is never dispatched to, so it has no adapter.
+func (c DeployTargetConfig) httpConfig() deploy.HTTPConfig {
+	return deploy.HTTPConfig{
+		Enabled:          c.Enabled,
+		Endpoint:         strings.TrimSpace(c.Endpoint),
+		DeployPath:       strings.TrimSpace(c.DeployPath),
+		StatusPath:       strings.TrimSpace(c.StatusPath),
+		RollbackPath:     strings.TrimSpace(c.RollbackPath),
+		TokenFile:        strings.TrimSpace(c.TokenFile),
+		AuthHeader:       strings.TrimSpace(c.AuthHeader),
+		AuthScheme:       strings.TrimSpace(c.AuthScheme),
+		RequestTimeout:   c.RequestTimeout.Std(),
+		MaxAttempts:      c.MaxAttempts,
+		RetryBaseBackoff: c.RetryBaseBackoff.Std(),
+		RetryMaxBackoff:  c.RetryMaxBackoff.Std(),
+		MaxResponseBytes: c.MaxResponseBytes,
+		PollInterval:     c.PollInterval.Std(),
+		PollTimeout:      c.PollTimeout.Std(),
+		Capabilities:     c.Capabilities.capabilities(),
+	}
+}
+
+// hasHTTPSettings reports whether any deploy-transport setting is present. A
+// target with no deploy step must not configure one.
+func (c DeployTargetConfig) hasHTTPSettings() bool {
+	return strings.TrimSpace(c.Endpoint) != "" ||
+		strings.TrimSpace(c.DeployPath) != "" ||
+		strings.TrimSpace(c.StatusPath) != "" ||
+		strings.TrimSpace(c.RollbackPath) != "" ||
+		strings.TrimSpace(c.TokenFile) != "" ||
+		strings.TrimSpace(c.AuthHeader) != "" ||
+		strings.TrimSpace(c.AuthScheme) != "" ||
+		c.RequestTimeout != 0 ||
+		c.MaxAttempts != 0 ||
+		c.RetryBaseBackoff != 0 ||
+		c.RetryMaxBackoff != 0 ||
+		c.MaxResponseBytes != 0 ||
+		c.PollInterval != 0 ||
+		c.PollTimeout != 0 ||
+		c.Capabilities != (DeployCapabilitiesConfig{})
+}
+
+// Validate checks one deploy target. A disabled target is always valid and
+// reads no file, so an operator can stage a section before enabling it.
+func (c DeployTargetConfig) Validate(name string) error {
+	if !c.Enabled {
+		return nil
+	}
+	var problems []string
+	target, err := c.target(name)
+	if err != nil {
+		problems = append(problems, err.Error())
+	} else if err := target.Validate(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if !target.HasDeployStep() {
+		if c.hasHTTPSettings() {
+			problems = append(problems, fmt.Sprintf(
+				"target %q declares completion_class %q: a target with no deploy step must not configure a deploy endpoint, credential or capability",
+				name, target.CompletionClass))
+		}
+		if len(problems) > 0 {
+			return fmt.Errorf("deploy target %q: %s", name, strings.Join(problems, "; "))
+		}
+		return nil
+	}
+	if err := c.baseline().Validate(); err != nil {
+		problems = append(problems, "the operator-recorded prior deployment is required: "+err.Error())
+	}
+	httpConfig := c.httpConfig()
+	if err := httpConfig.Validate(); err != nil {
+		problems = append(problems, "http: "+err.Error())
+	}
+	caps := c.Capabilities.capabilities()
+	if target.RollbackClass.AllowsAutomaticRollback() && !caps.Rollback {
+		problems = append(problems, "capabilities.rollback is required for a target whose rollback_class permits automatic rollback")
+	}
+	if err := caps.ValidateForTarget(target); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("deploy target %q: %s", name, strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// validateDeployTargets checks every configured deploy target and the operator
+// mapping's deploy cross-reference.
+func (c Config) validateDeployTargets() []string {
+	if len(c.Deploy) == 0 {
+		return nil
+	}
+	var problems []string
+	for name, target := range c.Deploy {
+		if err := target.Validate(name); err != nil {
+			problems = append(problems, err.Error())
+		}
+		if target.Enabled && !c.Lifecycle.Enabled {
+			problems = append(problems, fmt.Sprintf("deploy target %q requires lifecycle.enabled = true", name))
+		}
+	}
+	// The forge mapping is the only authority that selects a target for a work
+	// item. A mapped target must exist, be enabled and name the same
+	// environment; a target the mapping never selects is simply never used.
+	mapped := strings.TrimSpace(c.Forge.Mapping.DeployTarget)
+	if mapped == "" {
+		return problems
+	}
+	target, ok := c.Deploy[mapped]
+	if !ok {
+		problems = append(problems, fmt.Sprintf(
+			"forge.mapping.deploy_target %q is not a configured [deploy.%s] section", mapped, mapped))
+		return problems
+	}
+	if !target.Enabled {
+		problems = append(problems, fmt.Sprintf(
+			"forge.mapping.deploy_target %q names a disabled deploy target", mapped))
+	}
+	if environment := strings.TrimSpace(c.Forge.Mapping.Environment); environment != "" &&
+		environment != strings.TrimSpace(target.Environment) {
+		problems = append(problems, fmt.Sprintf(
+			"forge.mapping.environment %q does not match deploy target %q environment %q",
+			environment, mapped, strings.TrimSpace(target.Environment)))
+	}
+	return problems
+}
+
+// IdentityConfig configures the factory's scoped service identities.
+//
+// A token's role is decided by the configuration slot it occupies; the file
+// supplies only the secret. Paths must be absolute, distinct, owner-only
+// regular files read through the shared private-file reader.
+type IdentityConfig struct {
+	// Enabled turns service-token attribution on. When false the factory reads
+	// no identity file and the direct-run review path keeps its current local
+	// OS-actor behavior. The section is still decoded.
+	Enabled bool `toml:"enabled"`
+	// OperatorTokenFile holds the operator-role token. A token file path is
+	// configuration; the token value is never part of configuration.
+	OperatorTokenFile string `toml:"operator_token_file"`
+	// PipelineTokenFile holds the pipeline-role token.
+	PipelineTokenFile string `toml:"pipeline_token_file"`
+	// ReadOnlyTokenFile holds the read-only-role token.
+	ReadOnlyTokenFile string `toml:"read_only_token_file"`
+	// AutomationSponsor is the operator-configured owner recorded as the
+	// sponsor for scheduled and automation intake. A sponsor is an owner
+	// recorded at intake, never an approval.
+	AutomationSponsor string `toml:"automation_sponsor"`
+}
+
+// CredentialFiles returns the configured role slots in canonical role order.
+// Empty paths are included so validation can name the missing slot.
+func (c IdentityConfig) CredentialFiles() []identity.CredentialFile {
+	return []identity.CredentialFile{
+		{Role: identity.RoleOperator, Path: c.OperatorTokenFile},
+		{Role: identity.RolePipeline, Path: c.PipelineTokenFile},
+		{Role: identity.RoleReadOnly, Path: c.ReadOnlyTokenFile},
+	}
+}
+
+// CredentialStatus reports each configured role token file's validity without
+// returning token material. A disabled identity section reports no roles
+// because it is not required to have any file.
+func (c IdentityConfig) CredentialStatus() []identity.CredentialStatus {
+	if !c.Enabled {
+		return nil
+	}
+	return identity.CheckCredentials(c.CredentialFiles())
+}
+
+// LoadCredentials validates the identity section and loads its role tokens.
+// It returns nil credentials for a disabled section.
+func (c IdentityConfig) LoadCredentials() (*identity.Credentials, error) {
+	if !c.Enabled {
+		return nil, nil
+	}
+	credentials, problems := c.load()
+	if len(problems) > 0 {
+		return nil, fmt.Errorf("identity: %s", strings.Join(problems, "; "))
+	}
+	return credentials, nil
+}
+
+// Validate checks the identity section. A disabled section requires nothing.
+func (c IdentityConfig) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	_, problems := c.load()
+	if len(problems) > 0 {
+		return fmt.Errorf("identity: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// load is the single validation path used by Validate and LoadCredentials, so
+// the two can never disagree about what a valid identity section is.
+func (c IdentityConfig) load() (*identity.Credentials, []string) {
+	var problems []string
+	credentials, err := identity.LoadCredentials(c.CredentialFiles())
+	if err != nil {
+		problems = append(problems, strings.TrimPrefix(err.Error(), "identity: "))
+	}
+	if strings.TrimSpace(c.AutomationSponsor) == "" {
+		problems = append(problems, "automation_sponsor is required when identity is enabled")
+	} else if err := validateProviderAccountIdentifier("automation_sponsor", c.AutomationSponsor); err != nil {
+		problems = append(problems, err.Error())
+	}
+	return credentials, problems
 }
 
 // SandboxConfig controls factory-owned sandbox preparation.
@@ -249,6 +982,7 @@ type HarnessConfig struct {
 // Defaults are a convenience, not an assumption: every value is overridable and
 // Validate reports what is missing.
 func Default() Config {
+	forgeConfig := forge.DefaultConfig()
 	return Config{
 		FactoryVersion: Version,
 		SchemaVersion:  ConfigSchemaVersion,
@@ -312,6 +1046,21 @@ func Default() Config {
 			Suspend: true,
 		},
 		Intake: IntakeConfig{Model: "jev-latest", Timeout: tomlx.FromStd(15 * time.Second)},
+		Lifecycle: LifecycleConfig{
+			Enabled:              false,
+			TaskQueue:            DefaultLifecycleTaskQueue,
+			ApprovalTimeout:      tomlx.FromStd(DefaultLifecycleApprovalTimeout),
+			CITimeout:            tomlx.FromStd(DefaultLifecycleCITimeout),
+			DecisionPollInterval: tomlx.FromStd(DefaultLifecycleDecisionPollInterval),
+			DeployTimeout:        tomlx.FromStd(DefaultLifecycleDeployTimeout),
+			MaxReworkAttempts:    DefaultLifecycleMaxReworkAttempts,
+		},
+		Deploy:         map[string]DeployTargetConfig{},
+		Forge:          forgeConfig,
+		ForgeConnector: defaultForgeConnectorConfig(forgeConfig),
+		Chat:           defaultChatApprovalConfig(),
+		Evidence:       EvidenceConfig{Enabled: false, RetentionDays: DefaultEvidenceRetentionDays},
+		Policies:       map[string]RiskPolicy{},
 		Hardening: HardeningConfig{
 			// Deliberately fail-closed: a deployment whose egress policy does
 			// not deny public internet must acknowledge that explicitly. Nil
@@ -330,6 +1079,33 @@ func Default() Config {
 	}
 }
 
+// defaultForgeConnectorConfig returns the [forge] defaults, including the
+// disabled delivery adapters.
+func defaultForgeConnectorConfig(connector forge.Config) ForgeConnectorConfig {
+	return ForgeConnectorConfig{
+		Config: connector,
+		GitHub: forge.DefaultGitHubConfig(),
+		CI: ForgeCIConfig{
+			Enabled:  false,
+			CIConfig: forge.DefaultCIConfig(),
+		},
+		Outbox: ForgeOutboxConfig{
+			Enabled:       false,
+			MaxAttempts:   forge.DefaultRetryPolicy().MaxAttempts,
+			BaseBackoff:   tomlx.FromStd(forge.DefaultRetryPolicy().BaseBackoff),
+			MaxBackoff:    tomlx.FromStd(forge.DefaultRetryPolicy().MaxBackoff),
+			DrainInterval: tomlx.FromStd(DefaultForgeOutboxDrainInterval),
+		},
+		MergeExecutor: forge.DefaultMergeExecutorConfig(),
+	}
+}
+
+// defaultChatApprovalConfig returns the [chat] defaults: the Teams adapter is
+// disabled, so no credential or link file is read.
+func defaultChatApprovalConfig() ChatApprovalConfig {
+	return ChatApprovalConfig{Teams: TeamsApprovalConfig{TeamsConfig: chat.DefaultTeamsConfig()}}
+}
+
 // LoadConfig reads a TOML configuration file and applies environment overrides.
 func LoadConfig(path string) (Config, error) {
 	cfg := Default()
@@ -344,6 +1120,7 @@ func LoadConfig(path string) (Config, error) {
 			return Config{}, fmt.Errorf("parse factory config %q: %w", path, err)
 		}
 	}
+	cfg.resolveForgeConnector()
 	applyEnvOverrides(&cfg)
 	return cfg, nil
 }
@@ -391,6 +1168,30 @@ func (c Config) Validate() error {
 	if err := c.Intake.Validate(); err != nil {
 		problems = append(problems, "intake: "+err.Error())
 	}
+	if err := c.Identity.Validate(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if err := c.validateIdentityCredentialIsolation(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if err := c.Lifecycle.Validate(); err != nil {
+		problems = append(problems, "lifecycle: "+err.Error())
+	}
+	if c.Lifecycle.Enabled && strings.TrimSpace(c.Lifecycle.TaskQueue) == strings.TrimSpace(c.Temporal.TaskQueue) {
+		problems = append(problems, "lifecycle: task_queue must differ from temporal.task_queue")
+	}
+	if c.Lifecycle.Enabled {
+		problems = append(problems, c.validateRiskPolicies()...)
+	}
+	problems = append(problems, c.validateDeployTargets()...)
+	problems = append(problems, c.validateEvidence()...)
+	if err := c.Forge.Validate(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if c.Forge.Enabled {
+		problems = append(problems, c.validateForgeResources()...)
+	}
+	problems = append(problems, c.validateForgeDelivery()...)
 	if err := c.validateHardening(); err != nil {
 		problems = append(problems, err.Error())
 	}
@@ -560,7 +1361,376 @@ func (c Config) Validate() error {
 	if len(problems) > 0 {
 		return fmt.Errorf("invalid factory configuration: %s", strings.Join(problems, "; "))
 	}
+	// Capture the resolved policies of the configuration in force. Lifecycle
+	// decision activities have no access to Config and must re-resolve the
+	// operator policy rather than trust the triage snapshot forever.
+	registerOperatorRiskPolicies(c)
 	return nil
+}
+
+// validateIdentityCredentialIsolation keeps a control-plane identity token out
+// of any file the harness may stage into a sandbox. The identity loader already
+// rejects duplicate identity paths; this check covers the cross-surface case.
+func (c Config) validateIdentityCredentialIsolation() error {
+	identityPaths := map[string]string{}
+	if c.Identity.Enabled {
+		for _, entry := range c.Identity.CredentialFiles() {
+			if strings.TrimSpace(entry.Path) != "" {
+				identityPaths[filepath.Clean(entry.Path)] = string(entry.Role)
+			}
+		}
+	}
+	check := func(surface, path string) error {
+		if strings.TrimSpace(path) == "" {
+			return nil
+		}
+		role, ok := identityPaths[filepath.Clean(path)]
+		if !ok {
+			return nil
+		}
+		return fmt.Errorf("identity.%s_token_file must not reuse the %s credential file %s", role, surface, path)
+	}
+	for name, harness := range c.Harnesses {
+		if err := check("harness "+name+" api_key_file", harness.APIKeyFile); err != nil {
+			return err
+		}
+		for inSandbox, hostPath := range harness.ProviderFiles {
+			if err := check("harness "+name+" provider_files["+inSandbox+"]", hostPath); err != nil {
+				return err
+			}
+		}
+	}
+	if err := check("hardening.alert_webhook_token_file", c.Hardening.AlertWebhookTokenFile); err != nil {
+		return err
+	}
+	// A deploy credential is its own authority surface: a control-plane
+	// identity token must never be reused as the token that mutates a deploy
+	// target.
+	for _, name := range sortedStringKeys(c.Deploy) {
+		target := c.Deploy[name]
+		if !target.Enabled {
+			continue
+		}
+		if err := check("deploy."+name+".token_file", target.TokenFile); err != nil {
+			return err
+		}
+	}
+	// Forge intake secrets are a different authority surface: a control-plane
+	// identity token must not be reused as the webhook HMAC key, and the
+	// read-only clone credential must not be a merge or deploy credential.
+	if c.Forge.Enabled {
+		forgeSecrets := map[string]string{
+			"webhook secret":             c.Forge.Webhook.SecretFile,
+			"read-only clone credential": c.Forge.Webhook.ReadOnlyCloneCredentialFile,
+		}
+		for _, entry := range c.Identity.CredentialFiles() {
+			if strings.TrimSpace(entry.Path) == "" {
+				continue
+			}
+			for surface, path := range forgeSecrets {
+				if strings.TrimSpace(path) == "" {
+					continue
+				}
+				if filepath.Clean(entry.Path) == filepath.Clean(path) {
+					return fmt.Errorf("identity.%s_token_file must not reuse the forge %s file %s", entry.Role, surface, path)
+				}
+			}
+		}
+	}
+	// Delivery credentials are a third authority surface: a control-plane
+	// identity token must never be reused as the forge-write, CI or chat
+	// credential.
+	deliverySecrets := map[string]string{}
+	if c.ForgeConnector.GitHub.Enabled {
+		deliverySecrets["forge github token"] = c.ForgeConnector.GitHub.TokenFile
+	}
+	if c.ForgeConnector.CI.Enabled {
+		deliverySecrets["forge ci signing key"] = c.ForgeConnector.CI.SigningKeyFile
+	}
+	if c.Chat.Teams.Enabled {
+		deliverySecrets["teams credential"] = c.Chat.Teams.CredentialFile
+		deliverySecrets["teams inbound credential"] = c.Chat.Teams.InboundCredentialFile
+		deliverySecrets["teams signing key"] = c.Chat.Teams.SigningKeyFile
+		deliverySecrets["teams links file"] = c.Chat.Teams.LinksFile
+	}
+	for _, entry := range c.Identity.CredentialFiles() {
+		if strings.TrimSpace(entry.Path) == "" {
+			continue
+		}
+		for surface, path := range deliverySecrets {
+			if strings.TrimSpace(path) == "" {
+				continue
+			}
+			if filepath.Clean(entry.Path) == filepath.Clean(path) {
+				return fmt.Errorf("identity.%s_token_file must not reuse the %s file %s", entry.Role, surface, path)
+			}
+		}
+	}
+	return nil
+}
+
+// validateForgeResources checks the forge operator mapping against the
+// resources this configuration actually declares. A mapping that names an
+// unknown harness, verification profile or scope would fail after intake has
+// already recorded a change, so it is refused at startup.
+func (c Config) validateForgeResources() []string {
+	var problems []string
+	if !c.Lifecycle.Enabled {
+		problems = append(problems, "forge: lifecycle.enabled must be true when forge intake is enabled")
+	}
+	mapping := c.Forge.Mapping
+	// The sponsor is compared with a provider-verified login when the approval
+	// path excludes self-approval, so it must be a provider account identifier.
+	// A free-form owner label or an email address cannot be compared safely.
+	if err := validateProviderAccountIdentifier("forge.mapping.sponsor", mapping.Sponsor); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if strings.TrimSpace(mapping.Repository) != "" {
+		approved := false
+		for _, prefix := range c.Repositories.Allowed {
+			if repository.URLMatchesPrefix(mapping.Repository, prefix) {
+				approved = true
+				break
+			}
+		}
+		if !approved {
+			problems = append(problems, fmt.Sprintf("forge.mapping.repository %q is not in repositories.allowed", mapping.Repository))
+		}
+	}
+	if strings.TrimSpace(mapping.Harness) != "" {
+		if _, ok := c.Harnesses[mapping.Harness]; !ok {
+			problems = append(problems, fmt.Sprintf("forge.mapping.harness %q is not configured", mapping.Harness))
+		}
+	}
+	if strings.TrimSpace(mapping.VerificationProfile) != "" {
+		if _, ok := c.Verification[mapping.VerificationProfile]; !ok {
+			problems = append(problems, fmt.Sprintf("forge.mapping.verification_profile %q is not configured", mapping.VerificationProfile))
+		}
+	}
+	if strings.TrimSpace(mapping.Scope) != "" {
+		if _, ok := c.Scopes[mapping.Scope]; !ok {
+			problems = append(problems, fmt.Sprintf("forge.mapping.scope %q is not configured", mapping.Scope))
+		}
+	}
+	return problems
+}
+
+// validateForgeDelivery checks the U6c delivery adapters. A disabled section
+// reads no credential and validates nothing; an enabled one is validated only
+// when the lifecycle (and, for every provider surface, forge intake) is also
+// enabled.
+func (c Config) validateForgeDelivery() []string {
+	var problems []string
+	githubEnabled := c.ForgeConnector.GitHub.Enabled
+	ciEnabled := c.ForgeConnector.CI.Enabled
+	outboxEnabled := c.ForgeConnector.Outbox.Enabled
+	mergeExecutorEnabled := c.ForgeConnector.MergeExecutor.Enabled
+	teamsEnabled := c.Chat.Teams.Enabled
+	anyAdapter := githubEnabled || ciEnabled || outboxEnabled || mergeExecutorEnabled || teamsEnabled
+	if !anyAdapter {
+		return nil
+	}
+	if !c.Lifecycle.Enabled {
+		return []string{"forge.github, forge.ci, forge.outbox, forge.merge_executor and chat.teams require lifecycle.enabled = true"}
+	}
+	if !c.Forge.Enabled {
+		return []string{"forge.github, forge.ci, forge.outbox, forge.merge_executor and chat.teams require forge.enabled = true: the lifecycle is started by connector intake"}
+	}
+	artifactRoot, err := filepath.Abs(strings.TrimSpace(c.Storage.DataDir))
+	if err != nil {
+		return []string{"storage.data_dir could not be resolved: " + err.Error()}
+	}
+
+	if githubEnabled {
+		if err := c.ForgeConnector.GitHub.Validate(); err != nil {
+			problems = append(problems, err.Error())
+		}
+		// The mapped repository must resolve to the provider host the adapter
+		// talks to. Publication keeps the clone URL for preparation and sends
+		// only the owner/name slug to forge calls.
+		providerHost, hostErr := forge.ProviderRepositoryHost(c.ForgeConnector.GitHub.APIBaseURL)
+		if hostErr != nil {
+			problems = append(problems, hostErr.Error())
+		} else if repository := strings.TrimSpace(c.Forge.Mapping.Repository); repository != "" {
+			if _, resolveErr := forge.ResolveRepositoryIdentity(repository, c.ForgeConnector.RepositorySlug, providerHost); resolveErr != nil {
+				problems = append(problems, "forge.mapping.repository: "+resolveErr.Error())
+			}
+		}
+		// The required merge-gate status must never be delivered directly: it is
+		// enqueued durably before it is sent.
+		if !outboxEnabled {
+			problems = append(problems, "forge.outbox.enabled must be true when forge.github is enabled: status writeback is durable")
+		}
+	}
+	if ciEnabled {
+		if !githubEnabled {
+			problems = append(problems, "forge.ci requires forge.github: CI results are bound to the published pull-request head")
+		}
+		if strings.TrimSpace(c.ForgeConnector.CI.CheckContext) == "" {
+			problems = append(problems, "forge.ci.check_context is required when CI ingestion is enabled")
+		}
+		ciConfig := c.ForgeConnector.CI.CIConfig
+		ciConfig.ArtifactRoot = artifactRoot
+		if err := ciConfig.Validate(); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+	if outboxEnabled {
+		if !githubEnabled {
+			problems = append(problems, "forge.outbox requires forge.github: the outbox delivers through a configured status publisher")
+		}
+		policy := c.ForgeConnector.Outbox.retryPolicy()
+		if err := policy.Validate(); err != nil {
+			problems = append(problems, err.Error())
+		}
+		if _, err := c.ForgeConnector.Outbox.validateDrainInterval(); err != nil {
+			problems = append(problems, "forge.outbox."+err.Error())
+		}
+		if err := c.ForgeConnector.Outbox.forgeConfig(forge.ProviderGitHub, artifactRoot).Validate(); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+	if mergeExecutorEnabled {
+		if !githubEnabled {
+			problems = append(problems, "forge.merge_executor requires forge.github: the merge gate reads the candidate state through the first-party adapter and delegates only the merge effect")
+		}
+		if err := c.ForgeConnector.MergeExecutor.Validate(); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+	if teamsEnabled {
+		if !githubEnabled {
+			problems = append(problems, "chat.teams requires forge.github: a Teams decision needs the linked login's provider repository permission")
+		}
+		if err := c.Chat.Teams.TeamsConfig.Validate(); err != nil {
+			problems = append(problems, err.Error())
+		}
+		if err := validateTeamsConversationID(c.Chat.Teams.ConversationID); err != nil {
+			problems = append(problems, err.Error())
+		}
+	}
+	problems = append(problems, c.validateDeliveryCredentialSeparation()...)
+	return problems
+}
+
+// validateTeamsConversationID bounds the operator-configured Teams destination.
+func validateTeamsConversationID(value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return errors.New("chat.teams.conversation_id is required when the Teams adapter is enabled")
+	}
+	if trimmed != value {
+		return errors.New("chat.teams.conversation_id must not have leading or trailing whitespace")
+	}
+	if len(trimmed) > 512 {
+		return errors.New("chat.teams.conversation_id is unreasonably long")
+	}
+	for index := 0; index < len(trimmed); index++ {
+		if trimmed[index] < 0x20 || trimmed[index] == 0x7f {
+			return errors.New("chat.teams.conversation_id must not contain control characters")
+		}
+	}
+	return nil
+}
+
+// validateDeliveryCredentialSeparation refuses two enabled surfaces sharing one
+// credential file. A forge-write token must not double as a deploy, webhook,
+// chat or CI secret.
+func (c Config) validateDeliveryCredentialSeparation() []string {
+	files := map[string]string{}
+	add := func(surface, path string) []string {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			return nil
+		}
+		cleaned := filepath.Clean(path)
+		if previous, exists := files[cleaned]; exists {
+			return []string{fmt.Sprintf("%s must not reuse the %s credential file %s", surface, previous, path)}
+		}
+		files[cleaned] = surface
+		return nil
+	}
+	var problems []string
+	if c.Forge.Enabled {
+		problems = append(problems, add("forge webhook secret", c.Forge.Webhook.SecretFile)...)
+		problems = append(problems, add("read-only clone credential", c.Forge.Webhook.ReadOnlyCloneCredentialFile)...)
+		for name, source := range c.Forge.Sources {
+			problems = append(problems, add("forge source "+name+" api key", source.APIKeyFile)...)
+		}
+	}
+	if c.ForgeConnector.GitHub.Enabled {
+		problems = append(problems, add("forge.github.token_file", c.ForgeConnector.GitHub.TokenFile)...)
+	}
+	if c.ForgeConnector.CI.Enabled {
+		problems = append(problems, add("forge.ci.signing_key_file", c.ForgeConnector.CI.SigningKeyFile)...)
+	}
+	if c.ForgeConnector.MergeExecutor.Enabled {
+		problems = append(problems, add("forge.merge_executor.signing_key_file", c.ForgeConnector.MergeExecutor.SigningKeyFile)...)
+	}
+	if c.Chat.Teams.Enabled {
+		problems = append(problems, add("chat.teams.credential_file", c.Chat.Teams.CredentialFile)...)
+		problems = append(problems, add("chat.teams.inbound_credential_file", c.Chat.Teams.InboundCredentialFile)...)
+		problems = append(problems, add("chat.teams.signing_key_file", c.Chat.Teams.SigningKeyFile)...)
+		problems = append(problems, add("chat.teams.links_file", c.Chat.Teams.LinksFile)...)
+	}
+	// A deploy credential is a distinct authority surface from every control
+	// and delivery credential. Check it against the files added above and
+	// against every other enabled deploy target, so the deploy token can never
+	// double as a forge-write, CI, Teams, webhook or evidence credential.
+	for _, name := range sortedStringKeys(c.Deploy) {
+		target := c.Deploy[name]
+		if !target.Enabled {
+			continue
+		}
+		problems = append(problems, add("deploy."+name+".token_file", target.TokenFile)...)
+	}
+	if c.Evidence.Enabled {
+		// The evidence signing key must not double as a connector, deploy or
+		// chat credential: key possession is authority over every bundle the
+		// factory will ever sign.
+		problems = append(problems, add("evidence.signing_key_file", c.Evidence.SigningKeyFile)...)
+	}
+	return problems
+}
+
+// validateProviderAccountIdentifier checks that a configured sponsor is the
+// identifier a provider actually verifies (a forge or chat login), not a
+// free-form display name or an email address. The approval path compares it
+// with the provider-verified actor, so anything else makes the comparison
+// meaningless.
+func validateProviderAccountIdentifier(field, value string) error {
+	if trimmed := strings.TrimSpace(value); trimmed != "" && isProviderAccountIdentifier(trimmed) {
+		return nil
+	}
+	return fmt.Errorf("%s %q must be a provider account identifier (1-64 characters, for example a forge login; not an email address or display name)", field, value)
+}
+
+// isProviderAccountIdentifier reports whether value is a provider login: one
+// leading letter or digit followed by letters, digits, dot, underscore or
+// hyphen. That is the intersection of the forge and chat provider account
+// namespaces the approval path compares against.
+func isProviderAccountIdentifier(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || len(trimmed) > 64 {
+		return false
+	}
+	for index := 0; index < len(trimmed); index++ {
+		character := trimmed[index]
+		alphanumeric := character >= 'a' && character <= 'z' ||
+			character >= 'A' && character <= 'Z' ||
+			character >= '0' && character <= '9'
+		if index == 0 {
+			if !alphanumeric {
+				return false
+			}
+			continue
+		}
+		if alphanumeric || character == '.' || character == '_' || character == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // VerificationProfiles returns the configured profiles as a resolved set.

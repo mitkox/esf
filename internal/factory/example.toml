@@ -4,6 +4,11 @@
 # repository, and an exact revision. It can never choose an executable, a host
 # path, or a credential.
 #
+# Run `factory config validate` after editing. A configuration written before
+# schema_version was introduced is upgraded by `factory config migrate --apply`,
+# which adds schema_version = 1, removes the legacy factory_version line, and
+# keeps comments and values; it backs up the original file first.
+#
 
 schema_version = 1
 
@@ -34,6 +39,367 @@ task_queue = "factory"
 
 [storage]
 data_dir = "/var/lib/esf/factory"
+
+# ── Identity, attribution, and audit ────────────────────────────────────────
+# Scoped service credentials for operator automation, the pipeline, and
+# read-only consumers. A token's role is decided by the slot below: the file
+# supplies only the secret, and nothing inside it can change the role. Each
+# path must be an absolute, owner-only regular file (chmod 600) holding at
+# least 32 characters from the ASCII bearer token alphabet, and every role must
+# use a distinct token value. `factory identity status` reports the configured
+# roles and file validity without printing any value; `factory doctor` fails
+# closed when a configured file is missing or invalid.
+#
+# Approvals are provider-verified forge or Teams decisions. No service token,
+# including the operator token, can satisfy a human-required lifecycle
+# approval. The automation sponsor is recorded at intake for scheduled and
+# automation work as an owner; it is never an approval. The sponsor must be a
+# provider account identifier (a forge or chat login), because the approval
+# path compares it with the provider-verified actor to exclude self-approval.
+#
+# Disabled by default: no file is read and the direct-run `factory review` path
+# keeps its current local OS-actor behavior. Enable this together with the
+# lifecycle worker only after provisioning the files.
+# [identity]
+# enabled              = true
+# operator_token_file  = "/run/credentials/factory-worker.service/operator.token"
+# pipeline_token_file  = "/run/credentials/factory-worker.service/pipeline.token"
+# read_only_token_file = "/run/credentials/factory-worker.service/read-only.token"
+# automation_sponsor   = "platform-owner"
+
+# ── Change lifecycle ────────────────────────────────────────────────────────
+# The change lifecycle runs work from intake through independent review on a
+# separate task queue and worker. It is disabled by default; while disabled no
+# lifecycle worker starts and the direct `factory run` path is unchanged.
+#
+# `task_queue` must differ from `temporal.task_queue`. The lifecycle worker
+# consumes only its own queue, and implementation activities stay on the
+# factory queue. An approval wait that exceeds `approval_timeout` ends in
+# NEEDS_HUMAN; silence is never treated as approval. After an approval the
+# workflow evaluates the merge gate and, when every condition holds, dispatches
+# one verify-gated merge. With a deploy target configured it then deploys the
+# verified merge commit and observes the result; with no deploy target the
+# change stops at MERGED. A terminal success writes the signed evidence bundle
+# when [evidence] is enabled.
+#
+# Events are applied only from durable, actor-attributed action records; a
+# direct Temporal signal without one is ignored. `max_rework_attempts` is
+# validated and recorded; automated rework is not implemented in this phase, so
+# a failed gate ends at VERIFICATION_FAILED and the operator decides recovery.
+#
+# `dry_run = true` records the merge or deploy operation the lifecycle
+# intended to dispatch — gate decision, operation receipt and audit entry — and
+# makes no external mutation: no provider merge call, no required-status
+# success, no merge alert and no deploy HTTP call. Merging and deploying
+# therefore require both `enabled = true` and `dry_run = false`.
+[lifecycle]
+enabled             = false
+task_queue          = "factory-lifecycle"
+approval_timeout    = "24h"
+ci_timeout          = "30m"
+decision_poll_interval = "30s"
+deploy_timeout      = "30m"
+max_rework_attempts = 3
+# dry_run records the merge and deploy operations the lifecycle intended and
+# performs no external mutation.
+dry_run             = false
+
+# ── Signed change evidence ──────────────────────────────────────────────────
+# Every completed change can publish one signed, portable evidence bundle under
+# <storage.data_dir>/changes/evidence/<change-id>.json. The bundle links the
+# work item, task and spec hashes, baseline and result commits, deterministic
+# gate and CI results, policy digest, approvals, merge, deploy and rollback
+# receipts, per-stage timestamps, explicit non-claims and attachment digests.
+# Approvals, merge, deploy and rollback are authoritative records; an AI review
+# is advisory and never satisfies a human approval, and a deploy adapter's 2xx
+# is never deployment evidence.
+#
+# Evidence is disabled by default and requires [lifecycle] enabled = true. The
+# signing key is an absolute, owner-only Ed25519 PKCS#8 PEM file the factory
+# holds; its material never enters a sandbox, a workflow payload or a bundle.
+# `factory evidence verify <bundle> --public-key <path|->` verifies a bundle
+# offline. Keep the public half of the signing key in `public_key_files` (or
+# `verification_key_file`); during rotation retain the old public key so an
+# earlier bundle keeps verifying, and record the revocation in operator policy.
+#
+# Retention previews with `factory retention preview --kind change-evidence`
+# and never deletes a bundle without `apply` plus the preview plan digest.
+# Export is operator-controlled: copy the bundle and its attachments to the
+# customer-owned store; the factory never exports on its own.
+#
+# Local conformance is not production qualification. The bundle records what
+# this factory observed; it is not an independent security attestation.
+[evidence]
+enabled               = false
+signing_key_file      = "/etc/esf/evidence-signing-key.pem"
+key_ref               = "factory-evidence-example"
+public_key_files      = ["/etc/esf/evidence-public-keys.pem"]
+verification_key_file = ""
+retention_days        = 365
+
+# ── Risk policy (operator-owned) ────────────────────────────────────────────
+# The factory computes the risk tier; a forge label, a pull-request title or
+# the author can never lower it. Triage records a provisional tier, the tier is
+# recomputed from the captured patch after the deterministic gates, and any
+# changed path outside the docs and test allowlists is at least the
+# human-approval tier. CI and deploy configuration, authentication and payment
+# code, migrations, this policy and the evidence helpers are always high risk.
+# Work types must be declared: an undeclared work type, a missing policy or an
+# invalid policy fails closed to a human decision.
+#
+# A change selects one policy by name from its operator mapping
+# ([forge.mapping].risk_policy). `ceiling` is the highest tier that may follow
+# an unattended path, and a per-scope ceiling may only narrow it. `auto_merge`
+# lists the tiers permitted to merge without a human; listing a tier above the
+# ceiling is a configuration error. `auto_deploy` gates the automatic
+# post-merge deploy phase: a tier not listed stops at MERGED and needs the
+# audited operator `factory lifecycle deploy` action. The list is empty below,
+# so no tier deploys unattended until the operator names it. `approvals` is how
+# many provider-verified human approvals each tier needs.
+#
+# An always-human path class wins over every allowlist: a docs file named
+# README.md under .github/ (built-in always human) or handbook/security.md
+# (operator-declared always human) stays high risk even though *.md is
+# allowlisted. An allowlist entry that duplicates an always-human class is a
+# configuration error, because it could never apply.
+#
+# The [policies] table is still decoded while [lifecycle] is disabled, so a
+# malformed policy table is a configuration error; only its semantic validation
+# and use are gated on the lifecycle being enabled.
+[policies.standard]
+ceiling             = "low"
+approvals           = { low = 0, human-approval = 1, high = 2 }
+auto_merge          = ["low"]
+auto_deploy         = []
+docs_allowlist      = ["docs/", "*.md", "README.md"]
+test_allowlist      = ["*_test.go", "tests/", "testdata/"]
+always_human_paths  = ["handbook/"]
+required_permission = "write"
+approval_lifetime   = "24h"
+
+[policies.standard.work_types.docs]
+tier = "low"
+
+[policies.standard.work_types.maintenance]
+tier = "low"
+
+[policies.standard.work_types.feature]
+tier          = "human-approval"
+requires_spec = true
+
+[policies.standard.work_types.high-risk]
+tier          = "high"
+requires_spec = true
+
+[policies.standard.scopes.default]
+ceiling = "low"
+
+# ── Forge intake (signed webhook, schedule, CLI) ────────────────────────────
+# One normalization path accepts work items from a signed webhook, a schedule
+# and the CLI. The payload never selects execution resources: the `mapping`
+# below resolves the repository, base branch, revision, harness, verification
+# profile, scope, deploy target, environment, risk policy and human sponsor.
+# A payload naming an authority field (base branch, environment, scope, risk
+# tier, gate or verification profile, deploy target, host path) is refused; a
+# payload naming a repository, revision, harness or executable is ignored and
+# recorded, and the mapping wins. Sponsor is an accountability record, never an
+# approval. It must be a provider account identifier (for example a forge login)
+# rather than an email address or display name, so the self-approval comparison
+# is meaningful.
+#
+# The listener verifies HMAC-SHA256 over
+# `<timestamp>.<delivery id>.<raw body>`, with a replay window, a body cap and
+# a request rate, and refuses a non-loopback bind without TLS. The HMAC key,
+# the source API key and the read-only clone credential are read through the
+# shared owner-only reader and are never printed. The clone credential is for
+# private repository preparation only and is separate from the merge and deploy
+# credentials.
+#
+# Disabled by default: no secret file is read and no listener is opened.
+# Intake requires the lifecycle workflow, so enable `[lifecycle]` first.
+# The CLI and schedule channels use the operator source. The signed webhook
+# additionally needs a provider intake source adapter registered for the
+# configured kind; this binary registers none, so `factory intake webhook`
+# refuses a provider kind until such an adapter is deployed.
+[forge]
+enabled = false
+# Optional provider repository slug (owner/name) for delivery. When the mapped
+# preparation repository is a provider URL the slug is derived from it and must
+# agree with this value; set it only for a preparation path that is not a
+# provider URL (for example a local mirror). The host must match the configured
+# forge API host.
+# repository_slug = "acme/service"
+# [forge.webhook]
+# source                          = "github"
+# bind                            = "127.0.0.1:8090"
+# secret_file                     = "/run/credentials/factory-worker.service/forge-webhook.secret"
+# tls                             = false
+# tls_cert_file                   = ""
+# tls_key_file                    = ""
+# replay_window                   = "5m"
+# max_body_bytes                  = 1048576
+# requests_per_minute             = 60
+# read_only_clone_credential_file = "/run/credentials/factory-worker.service/git-clone.token"
+#
+# [forge.mapping]
+# repository           = "https://github.com/acme/service"
+# base_branch          = "main"
+# revision             = "0123456789abcdef0123456789abcdef01234567"
+# harness              = "opencode2"
+# verification_profile = "default"
+# scope                = "default"
+# deploy_target        = "staging"
+# environment          = "staging"
+# risk_policy          = "default"
+# work_type            = "maintenance"
+# sponsor              = "platform-owner"
+#
+# [forge.sources.github]
+# kind         = "github"
+# api_key_file = "/run/credentials/factory-worker.service/forge-api.token"
+#
+# ── Forge delivery adapters ─────────────────────────────────────────────────
+# The forge-native lifecycle publishes a draft branch, a draft pull request,
+# the required pending status and an evidence comment before it waits for a
+# decision, and reads provider review and permission facts back. All adapters
+# are disabled by default; a disabled section reads no credential or key file
+# and validates nothing. Enabling any adapter requires [lifecycle] and [forge]
+# to be enabled, because the lifecycle is started by connector intake.
+#
+# The GitHub token file is the forge-write authority. It must be absolute,
+# owner-only and distinct from every intake, CI, Teams, merge-executor and
+# scoped-identity credential. The required status context is published as
+# `pending`; the merge gate sets it to success only when every condition holds,
+# before dispatch, so branch protection can require it. A definitive merge
+# refusal turns it red with the recorded reason.
+# [forge.github]
+# enabled               = false
+# api_base_url          = "https://api.github.com"
+# token_file            = "/run/credentials/factory-worker.service/forge-api.token"
+# repository_permission = "write"
+# status_context        = "esf/change-lifecycle"
+# request_timeout       = "30s"
+# max_attempts          = 3
+# retry_base_backoff    = "1s"
+# retry_max_backoff     = "30s"
+# max_response_bytes    = 1048576
+#
+# CI results are authenticated with the operator's HMAC key, submitted with
+# `factory ci ingest`, and keyed by provider, run, commit and check context. A
+# result for another commit is stale and is never read as green. The check
+# context must be configured when CI ingestion is enabled.
+# [forge.ci]
+# enabled          = false
+# provider         = "github-actions"
+# check_context    = "esf/verified"
+# signing_key_file = "/run/credentials/factory-worker.service/ci-result.key"
+# max_clock_skew   = "5m"
+#
+# Status writeback is a durable outbox: every write is enqueued before it is
+# sent, delivered in order per repository, commit and context, and retried
+# within these bounds. A failed writeback never changes factory truth. The
+# lifecycle worker drains due entries on the configured interval, so a failed
+# write is retried even when no further publication occurs.
+# [forge.outbox]
+# enabled      = false
+# max_attempts = 5
+# base_backoff = "1s"
+# max_backoff  = "1m"
+# drain_interval = "30s"
+#
+# The signed merge executor is the optional transport that performs the merge
+# effect. The first-party adapter still publishes and still supplies the
+# pre-merge candidate read the gate verifies; only the merge call is delegated.
+# The executor endpoint is signed with the operator-held key file and must use
+# https unless it is an explicit loopback address. The merge dispatch is never
+# retried: a lost answer is reconciled by the deterministic operation id.
+# Disabled by default: no endpoint is called and no key file is read.
+# [forge.merge_executor]
+# enabled            = false
+# endpoint           = "https://merge-executor.example.com"
+# signing_key_file   = "/run/credentials/factory-worker.service/merge-executor.key"
+# request_timeout    = "30s"
+# max_attempts       = 3
+# retry_base_backoff = "1s"
+# retry_max_backoff  = "30s"
+#
+# Microsoft Teams approval cards. The tenant and the linked GitHub login are
+# verified by the Teams adapter; repository permission is always resolved
+# again through the forge adapter, so a Teams identity alone can never approve.
+# A bare chat message is not an approval, and a replayed or expired card fails
+# closed. The trusted ingress (or `factory teams decision` when no separate
+# ingress service is deployed) delivers one verified card action.
+# `conversation_id` is the operator-configured destination.
+# [chat.teams]
+# enabled                   = false
+# tenant_id                 = "00000000-0000-0000-0000-000000000000"
+# app_id                    = "00000000-0000-0000-0000-000000000000"
+# endpoint                  = "https://smba.trafficmanager.net/teams/"
+# credential_file           = "/run/credentials/factory-worker.service/teams-bot.token"
+# inbound_credential_file   = "/run/credentials/factory-worker.service/teams-ingress.token"
+# signing_key_file          = "/run/credentials/factory-worker.service/teams-card.key"
+# links_file                = "/etc/factory/teams-links.json"
+# replay_window             = "5m"
+# card_expiry               = "1h"
+# conversation_id           = "19:00000000000000000000000000000000@thread.tacv2"
+
+# ── Deploy and rollback ─────────────────────────────────────────────────────
+# Deploy is disabled by default: with no enabled target a verified merge ends at
+# MERGED, no deploy adapter is built and no deploy credential file is read. This
+# example enables no target and never enables production.
+#
+# Each target is selected by the operator mapping ([forge.mapping] deploy_target
+# and environment); a payload can never select one. `completion_class` is
+# explicit: `deployed-and-verified` has a deploy step, while
+# `merged-with-no-deploy-step` never dispatches and completes MERGED_NO_DEPLOY.
+# A target with a deploy step also declares its migration semantics
+# (`rollback_class` = safe | forward-only | unsafe) and records the operator's
+# current deployment as the rollback baseline before enablement.
+#
+# The generic HTTP adapter cannot infer provider semantics, so the operator
+# declares the guarantees of the endpoint: idempotency-key acceptance, an
+# operation-status query and an independent post-deploy observation. A 2xx is
+# never success: only the factory's own observation of the deployed revision, an
+# advanced generation and a healthy target completes DEPLOYED. A lost or
+# ambiguous answer is reconciled by operation id and never blindly retried.
+# A safe rollback restores the prior revision; a forward-only or unsafe
+# migration is never auto-rolled back.
+#
+# The token file is the scoped deploy authority. It must be absolute,
+# owner-only, distinct from every other credential, and is never staged into a
+# sandbox or written to evidence.
+# [deploy.staging]
+# enabled           = false
+# environment       = "staging"
+# completion_class  = "deployed-and-verified"
+# rollback_class    = "safe"
+# prior_revision    = "0123456789abcdef0123456789abcdef01234567"
+# prior_generation  = 41
+# endpoint          = "https://deploy.example.com"
+# deploy_path       = "/v1/deploy"
+# status_path       = "/v1/status"
+# rollback_path     = "/v1/rollback"
+# token_file        = "/run/credentials/factory-worker.service/deploy.token"
+# request_timeout   = "30s"
+# max_attempts      = 3
+# retry_base_backoff = "1s"
+# retry_max_backoff  = "30s"
+# max_response_bytes = 1048576
+# poll_interval     = "2s"
+# poll_timeout      = "2m"
+#
+# [deploy.staging.capabilities]
+# idempotency_key          = true
+# operation_status         = true
+# post_deploy_verification = true
+# rollback                 = true
+#
+# A target with no deploy step is an explicit completion class and must not
+# configure an endpoint or credential:
+# [deploy.docs-preview]
+# enabled          = false
+# environment      = "preview"
+# completion_class = "merged-with-no-deploy-step"
 
 [sandbox]
 # Use a versioned Cube template with pinned Git, CA certificates, sha256sum,

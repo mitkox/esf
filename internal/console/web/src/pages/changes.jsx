@@ -31,6 +31,7 @@ import { RefreshControl } from "@/components/flows/refresh-control";
 import {
   CHANGE_STATUS_ORDER,
   changeSpend,
+  changeStatusGroupCounts,
   facetMap,
   facetOptions,
   pageSpend,
@@ -102,16 +103,24 @@ export function ChangesPage() {
   const filtersActive = Boolean(debouncedQuery || statuses.length || repository || scope);
 
   const statusCounts = useMemo(() => facetMap(facets, "statuses"), [facets]);
-  const statusOptions = useMemo(
-    () =>
-      CHANGE_STATUS_ORDER.map((value) => ({
-        value,
-        label: changeStatusLabel(value),
-        count: statusCounts.get(value) || 0,
-        tone: changeStatusTone(value),
-      })),
-    [statusCounts],
-  );
+  const statusOptions = useMemo(() => {
+    const order = new Map(CHANGE_STATUS_ORDER.map((value, index) => [value, index]));
+    // Every status present in the payload is offered as a filter, including a
+    // lifecycle state this bundle does not list. The shared order only decides
+    // placement; it never hides a value.
+    return facetOptions(facets, "statuses")
+      .map((entry) => ({
+        value: entry.value,
+        label: changeStatusLabel(entry.value),
+        count: entry.count,
+        tone: changeStatusTone(entry.value),
+        rank: order.has(entry.value) ? order.get(entry.value) : CHANGE_STATUS_ORDER.length,
+      }))
+      .sort(
+        (left, right) =>
+          left.rank - right.rank || right.count - left.count || left.value.localeCompare(right.value),
+      );
+  }, [facets]);
 
   const repositoryOptions = useMemo(() => {
     return [
@@ -134,13 +143,10 @@ export function ChangesPage() {
   }, [facets]);
 
   const pageSpendInfo = useMemo(() => pageSpend(changes), [changes]);
+  const statusGroups = useMemo(() => changeStatusGroupCounts(statusCounts), [statusCounts]);
 
   const stats = useMemo(() => {
     const total = Number(page.total) || 0;
-    const inReview = statusCounts.get("IN_REVIEW") || 0;
-    const open = statusCounts.get("OPEN") || 0;
-    const done = statusCounts.get("DONE") || 0;
-    const abandoned = statusCounts.get("ABANDONED") || 0;
     return [
       {
         key: "total",
@@ -150,36 +156,36 @@ export function ChangesPage() {
         hint: "Changes whose last update falls inside the selected window, after every active filter.",
       },
       {
-        key: "in-review",
-        label: "In review",
-        value: formatNumber(inReview),
+        key: "review",
+        label: "Awaiting decision",
+        value: formatNumber(statusGroups.review),
         tone: "warning",
-        sub: "awaiting decision",
-        hint: "Status facet count for the window and search, across all repositories and scopes.",
+        sub: "legacy review or lifecycle approval",
+        hint: "Legacy IN_REVIEW changes plus lifecycle changes in REVIEW.",
       },
       {
-        key: "open",
+        key: "active",
         label: "In progress",
-        value: formatNumber(open),
+        value: formatNumber(statusGroups.active),
         tone: "info",
-        sub: "status OPEN",
-        hint: "Changes that are still open for execution or rework.",
+        sub: "moving through the lifecycle",
+        hint: "Legacy OPEN changes plus pre-activation, implementation, merge-ready and shipping states.",
       },
       {
-        key: "done",
-        label: "Approved",
-        value: formatNumber(done),
+        key: "completed",
+        label: "Approved or shipped",
+        value: formatNumber(statusGroups.completed),
         tone: "success",
-        sub: "status DONE",
-        hint: "Changes that reached the approved terminal state.",
+        sub: "legacy approval or lifecycle completion",
+        hint: "Legacy DONE (approved patch) plus DEPLOYED, MERGED_NO_DEPLOY and ROLLED_BACK.",
       },
       {
-        key: "abandoned",
-        label: "Abandoned",
-        value: formatNumber(abandoned),
-        muted: abandoned === 0,
-        sub: abandoned === 0 ? "none in window" : "closed without decision",
-        hint: "Changes abandoned before approval.",
+        key: "stopped",
+        label: "Stopped",
+        value: formatNumber(statusGroups.stopped),
+        muted: statusGroups.stopped === 0,
+        sub: statusGroups.stopped === 0 ? "none in window" : "closed or needs a human",
+        hint: "Recovery terminal states: rejected, cancelled, blocked, failed, superseded or abandoned.",
       },
       {
         key: "tokens",
@@ -198,7 +204,7 @@ export function ChangesPage() {
         hint: "Sum of total_cost_usd over the changes on this page. The console never estimates cost.",
       },
     ];
-  }, [page.total, statusCounts, windowKey, pageSpendInfo, changes.length]);
+  }, [page.total, statusGroups, windowKey, pageSpendInfo, changes.length]);
 
   const toggleStatus = useCallback((value) => {
     setStatuses((current) => (current.includes(value) ? current.filter((entry) => entry !== value) : [...current, value]));

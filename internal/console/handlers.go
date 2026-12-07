@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/factory"
 )
 
@@ -47,6 +49,7 @@ func (s *Server) handleSession(response http.ResponseWriter, _ *http.Request) {
 			LiveSandboxes: s.cfg.Live,
 			Search:        true,
 			Artifacts:     true,
+			Lifecycle:     true,
 		},
 	})
 }
@@ -531,9 +534,31 @@ var allowedArtifactExact = map[string]bool{
 	factory.ArtifactPatchScan:          true,
 	factory.ArtifactGateIntegrity:      true,
 	factory.ArtifactAudit:              true,
+	// The captured-patch record is the provenance of the patch a reviewer
+	// approved. It is evidence, not a host path, so it is previewable.
+	factory.ArtifactPatchCapture: true,
 }
 
 var allowedArtifactPrefixes = []string{"verification/", "hardening/"}
+
+// changeEvidencePrefix is the only artifact store location the console reads a
+// signed change evidence bundle from. The bundle is not a run artifact, so it
+// has its own allowlist rather than widening the run artifact prefixes.
+var changeEvidencePrefix = factory.ChangeDirName + "/" + factory.ChangeEvidenceDirName + "/"
+
+// allowedChangeEvidencePath reports whether a store-relative path names exactly
+// one signed bundle. It never allows a traversal segment, an absolute path or a
+// nested path.
+func allowedChangeEvidencePath(path string) bool {
+	if !strings.HasPrefix(path, changeEvidencePrefix) || strings.Contains(path, "..") || len(path) >= 200 {
+		return false
+	}
+	name := strings.TrimPrefix(path, changeEvidencePrefix)
+	if name == "" || strings.Contains(name, "/") || !strings.HasSuffix(name, ".json") {
+		return false
+	}
+	return validEvidenceID(strings.TrimSuffix(name, ".json"))
+}
 
 func allowedArtifactPath(path string) bool {
 	if allowedArtifactExact[path] {
@@ -760,7 +785,7 @@ func (s *Server) handleChanges(response http.ResponseWriter, request *http.Reque
 	repositoryCounts := map[string]int{}
 	scopeCounts := map[string]int{}
 	for _, record := range base {
-		statusCounts[string(record.Change.Status)]++
+		statusCounts[string(record.Change.EffectiveState())]++
 		if record.Change.Repository != "" {
 			repositoryCounts[record.Change.Repository]++
 		}
@@ -776,7 +801,7 @@ func (s *Server) handleChanges(response http.ResponseWriter, request *http.Reque
 
 	filtered := make([]*changeRecord, 0, len(base))
 	for _, record := range base {
-		if len(statuses) > 0 && !containsValue(statuses, string(record.Change.Status)) {
+		if len(statuses) > 0 && !containsValue(statuses, string(record.Change.EffectiveState())) {
 			continue
 		}
 		if repository != "" && record.Change.Repository != repository {
@@ -799,6 +824,103 @@ func (s *Server) handleChanges(response http.ResponseWriter, request *http.Reque
 	writeJSON(response, http.StatusOK, ChangesResponse{
 		Changes: summaries, Page: meta, Facets: facets, Window: spec.info(), GeneratedAt: s.now().UTC(),
 	})
+}
+
+// changeEvidenceSummary reads and verifies the signed bundle a change records.
+// A missing bundle is reported by the caller; an unverified bundle is never
+// presented as valid.
+func (s *Server) changeEvidenceSummary(change factory.Change) *ChangeEvidenceSummary {
+	if change.Lifecycle == nil || change.Lifecycle.Evidence == nil || strings.TrimSpace(change.Lifecycle.Evidence.BundleDigest) == "" {
+		return nil
+	}
+	record := change.Lifecycle.Evidence
+	summary := &ChangeEvidenceSummary{Available: true, BundleDigest: record.BundleDigest}
+	if record.SignedAt != nil {
+		at := record.SignedAt.UTC()
+		summary.SignedAt = &at
+	}
+	absolute := strings.TrimSpace(record.Path)
+	if absolute == "" {
+		if derived, err := factory.ChangeEvidencePath(s.root, change.ChangeID); err == nil {
+			absolute = derived
+		}
+	}
+	if absolute == "" {
+		summary.VerificationError = "the signed bundle path is not recorded"
+		return summary
+	}
+	relative, err := filepath.Rel(s.root, absolute)
+	if err != nil || !allowedChangeEvidencePath(filepath.ToSlash(relative)) {
+		summary.VerificationError = "the recorded bundle path is not a change evidence artifact"
+		return summary
+	}
+	summary.Path = filepath.ToSlash(relative)
+	info, err := os.Stat(absolute)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > evidence.MaxBundleBytes {
+		summary.VerificationError = "the signed bundle file is unavailable"
+		return summary
+	}
+	summary.Bytes = info.Size()
+	data, err := os.ReadFile(absolute)
+	if err != nil {
+		summary.VerificationError = "the signed bundle file could not be read"
+		return summary
+	}
+	keys, keyProblem := s.evidenceVerificationKeys()
+	if keyProblem != "" {
+		summary.VerificationError = keyProblem
+		return summary
+	}
+	if len(keys) == 0 {
+		summary.VerificationError = "no verification public key is configured; the bundle is present but unverified"
+		return summary
+	}
+	result, err := evidence.Verify(data, evidence.VerifyOptions{PublicKeys: keys})
+	if err != nil {
+		summary.VerificationError = evidence.RedactText(err.Error())
+		return summary
+	}
+	if result.BundleDigest != record.BundleDigest {
+		summary.VerificationError = "the signed bundle digest does not match the digest recorded on the change"
+		return summary
+	}
+	summary.Verified = true
+	summary.KeyID = result.KeyID
+	summary.KeyRef = result.KeyRef
+	summary.FinalState = string(result.FinalState)
+	summary.Approvals = result.Approvals
+	summary.CurrentApprovals = result.CurrentApprovals
+	summary.MergeCommit = result.MergeCommit
+	summary.DeployTarget = result.DeployTarget
+	summary.RolledBack = result.RolledBack
+	summary.NonClaims = append([]string(nil), result.NonClaims...)
+	if !result.SignedAt.IsZero() {
+		at := result.SignedAt.UTC()
+		summary.SignedAt = &at
+	}
+	return summary
+}
+
+// evidenceVerificationKeys loads the operator's retained public verification
+// keys. A malformed configured key is reported, never guessed around.
+func (s *Server) evidenceVerificationKeys() ([]ed25519.PublicKey, string) {
+	cfg := s.cfg.Factory.Evidence
+	paths := append([]string(nil), cfg.PublicKeyFiles...)
+	if path := strings.TrimSpace(cfg.VerificationKeyFile); path != "" {
+		paths = append(paths, path)
+	}
+	var keys []ed25519.PublicKey
+	for _, path := range paths {
+		if strings.TrimSpace(path) != path || path == "" || !filepath.IsAbs(path) {
+			return nil, "a configured verification key path is not absolute"
+		}
+		loaded, err := evidence.LoadPublicKeys(path)
+		if err != nil {
+			return nil, "a configured verification key could not be read: " + evidence.RedactText(err.Error())
+		}
+		keys = append(keys, loaded...)
+	}
+	return keys, ""
 }
 
 func (s *Server) handleChangeDetail(response http.ResponseWriter, request *http.Request) {
@@ -847,7 +969,7 @@ func (s *Server) handleChangeDetail(response http.ResponseWriter, request *http.
 	}
 	review := ReviewContext{
 		GlobalEnabled: s.cfg.Factory.Review.Enabled,
-		Pending:       change.Status == factory.ChangeInReview || pausedRunID != "",
+		Pending:       changeAwaitsLegacyReview(change) || pausedRunID != "",
 		Actionable:    pausedRunID != "",
 	}
 	if review.Actionable {
@@ -877,9 +999,22 @@ func (s *Server) handleChangeDetail(response http.ResponseWriter, request *http.
 	if len(summaries) == 0 {
 		warnings = append(warnings, "No run evidence is available for this change; activations may have been pruned.")
 	}
+	evidenceSummary := s.changeEvidenceSummary(change)
+	if evidenceSummary == nil && change.HasLifecycle() && change.Lifecycle.State.Terminal() && s.cfg.Factory.Evidence.Enabled {
+		warnings = append(warnings, "The change is terminal but no signed evidence bundle is recorded for it.")
+	} else if evidenceSummary != nil && !evidenceSummary.Verified {
+		warnings = append(warnings, "The signed evidence bundle is present but was not verified: "+firstNonEmpty(evidenceSummary.VerificationError, "the configured verification key did not prove it"))
+	}
+	var lifecycleDetail *LifecycleView
+	if change.HasLifecycle() {
+		view, lifecycleWarnings := s.buildLifecycleView(change, true, true, evidenceSummary, s.now().UTC())
+		lifecycleDetail = &view
+		warnings = uniqueStrings(append(warnings, lifecycleWarnings...))
+	}
 	writeJSON(response, http.StatusOK, ChangeDetail{
-		Change: summary, Runs: summaries, Review: review,
-		GeneratedAt: s.now().UTC(), Warnings: warnings,
+		Change: summary, Runs: summaries, Review: review, Evidence: evidenceSummary,
+		LifecycleDetail: lifecycleDetail,
+		GeneratedAt:     s.now().UTC(), Warnings: warnings,
 	})
 }
 
@@ -903,7 +1038,7 @@ func (s *Server) handleReviews(response http.ResponseWriter, request *http.Reque
 	pendingReview := 0
 	for _, record := range changes {
 		change := record.Change
-		if change.Status != factory.ChangeInReview {
+		if !changeAwaitsLegacyReview(change) {
 			continue
 		}
 		pendingReview++
@@ -1018,14 +1153,14 @@ func (s *Server) handleSearch(response http.ResponseWriter, request *http.Reques
 	}
 	for _, record := range orderedChanges {
 		change := record.Change
-		fields := []string{change.ChangeID, change.Repository, change.Scope, change.Task, string(change.Status), change.LastRunID}
+		fields := []string{change.ChangeID, change.Repository, change.Scope, change.Task, string(change.EffectiveState()), change.LastRunID}
 		score := searchScore(lower, fields)
 		if score == 0 {
 			continue
 		}
 		scoredResults = append(scoredResults, scored{score: score, result: SearchResult{
-			Kind: "change", ID: change.ChangeID, Title: change.ChangeID, Status: string(change.Status),
-			Subtitle: strings.TrimSpace(strings.Join(nonEmpty(change.Repository, change.Scope, string(change.Status)), " · ")),
+			Kind: "change", ID: change.ChangeID, Title: change.ChangeID, Status: string(change.EffectiveState()),
+			Subtitle: strings.TrimSpace(strings.Join(nonEmpty(change.Repository, change.Scope, string(change.EffectiveState())), " · ")),
 			Href:     detailHref("#/changes/", change.ChangeID),
 		}})
 	}
@@ -1192,7 +1327,7 @@ func changeMatchesQuery(record *changeRecord, query string) bool {
 	change := record.Change
 	return containsInsensitive(query,
 		change.ChangeID, change.Repository, change.Scope, change.Task,
-		string(change.Status), change.LastRunID,
+		string(change.EffectiveState()), change.LastRunID,
 	)
 }
 

@@ -24,6 +24,61 @@ their existing names. Staging rejects escaping symlinks, nonregular files,
 files over 64 KiB, and totals over 1 MiB. Drain and recreate the pod when
 rotating credentials; running pods retain their staged credential snapshot.
 
+## Change lifecycle
+
+The change lifecycle is **disabled by default** and this chart renders exactly
+the single direct-run worker it always has while `factory.lifecycle.enabled` is
+`false`. Enable it by:
+
+1. setting `[lifecycle] enabled = true`, `[forge] enabled = true` and the
+   connector, delivery, deploy, policy and evidence sections in the mounted
+   `factory.toml` (see `internal/factory/example.toml` and the operator guide);
+2. setting `factory.lifecycle.enabled: true` and
+   `factory.lifecycle.taskQueue` to the same `[lifecycle] task_queue` value;
+3. optionally mounting lifecycle-only credentials with
+   `factory.lifecycle.credentialSecret`.
+
+The two credential Secrets are independent. With only
+`factory.credentialSecret` set, the chart renders only the private-credential
+init container and volume; with only `factory.lifecycle.credentialSecret` set,
+it renders only the lifecycle-credential init container and volume. Each init
+container is never emitted without the volumes it mounts, so upgrading an
+existing private-credential deployment does not add a crash-looping lifecycle
+init container. `factory.lifecycle.credentialSecret` also requires
+`factory.lifecycle.enabled = true`.
+
+The chart refuses an empty lifecycle queue and a lifecycle queue equal to
+`factory.taskQueue` (the direct-run queue recorded in the operator config), so a
+release cannot silently mix the two workflows. The enabled Deployment carries
+`esf.io/lifecycle-enabled: "true"` and `esf.io/lifecycle-task-queue` annotations
+so the queue is visible from `kubectl describe`.
+
+`factory.worker` starts the lifecycle poller on that queue **in the same pod**.
+Do not add a second replica, a second Deployment, or a second storage claim: the
+durable change store, evidence bundles and deployment receipts live under
+`storage.data_dir` on the one RWO factory PVC, and two pods cannot share it.
+The startup/readiness probes run `factory doctor --profile production
+--offline`, which validates the enabled lifecycle section, rejects a lifecycle
+queue equal to the factory queue, and fails closed when a configured credential
+or evidence signing key is missing or not owner-only.
+
+`factory.lifecycle.credentialSecret` is an optional second Secret staged by its
+own restricted init container (same copy rules as `credentialSecret`) and
+mounted read-only at `/etc/esf/lifecycle-credentials`. Point the lifecycle
+config paths at that directory. The files are separate authorities and must not
+be reused from another slot: the forge-write token, CI HMAC key, Teams bot and
+ingress tokens, Teams card signing key, deploy token, evidence signing key and
+public key ring are all distinct; the webhook HMAC key and the read-only clone
+credential stay separate from the merge and deploy credentials. The teams links
+file is not secret material but is staged with the lifecycle credentials so one
+directory feeds the Teams adapter.
+
+While the lifecycle is enabled the deployment still creates no Service, no
+Ingress and no public UI: intake arrives through the operator-mapped connector
+endpoint, and the read-only console stays a separate `factory console` process.
+The local fake-provider acceptance run is `scripts/factory-lifecycle-demo.sh`;
+it proves factory plumbing only and is not production qualification.
+
 ## Upgrade and recovery
 
 1. Stop new submissions, allow active runs to finish, and verify sandbox

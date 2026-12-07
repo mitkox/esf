@@ -5,6 +5,23 @@ factory:
     digest: "" # set sha256:<qualified digest>
   configSecret: "" # existing Secret containing factory.toml
   credentialSecret: "" # optional existing Secret mounted at /etc/esf/credentials
+  # Direct-run Temporal task queue recorded in the operator configuration. It
+  # is used only to validate the lifecycle queue separation below.
+  taskQueue: factory
+  # Change lifecycle. Disabled by default: with enabled=false the chart renders
+  # exactly the single direct-run worker it always has. Enabling it requires the
+  # mounted factory.toml to set [lifecycle] enabled = true, [forge] enabled =
+  # true, and [lifecycle] task_queue to the value below.
+  lifecycle:
+    enabled: false
+    taskQueue: factory-lifecycle
+    # Optional existing Secret with lifecycle-only credential files (forge-write
+    # token, forge webhook/CI/Teams keys, deploy token, evidence signing key and
+    # public key ring, Teams links). Staged by a restricted init container and
+    # mounted read-only at /etc/esf/lifecycle-credentials. This is a separate
+    # authority surface from credentialSecret: a merge or deploy credential must
+    # never be reused as an intake, CI or identity credential.
+    credentialSecret: ""
   agentClaim: "" # optional RWO claim containing separately distributed agents
   storage:
     existingClaim: ""

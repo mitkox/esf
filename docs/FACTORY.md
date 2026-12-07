@@ -4,30 +4,65 @@ ESF is a self-hosted agentic software factory built on
 [CubeSandbox](https://github.com/TencentCloud/CubeSandbox) microVMs as the
 isolated execution fabric. It began as a fork of
 [Machinist](https://github.com/owainlewis/machinist); the inherited CLI, control
-plane and web UI were removed in 0.6.2, so the factory described here is the only
-product surface. See [ADR 0008](adr/0008-remove-machinist.md).
+plane and web UI were removed in 0.6.2. The read-only operator console and the
+forge-native change lifecycle described here are the only product surfaces; the
+removed Machinist console is not part of them. See
+[ADR 0008](adr/0008-remove-machinist.md).
 
 ## The vertical slice
 
 ```
-        Task
+     Work item (signed webhook, schedule, or CLI)
           ↓
-   Factory Control Plane            cmd/factory
+   Change lifecycle workflow        internal/factory (factory-lifecycle queue)
           ↓
-   Temporal Durable Workflow        internal/factory
+   Verified implementation run      SoftwareChangeWorkflow + CubeSandbox
           ↓
-      CubeSandbox                   internal/sandbox/cube
+   Risk policy and approval         internal/factory policy + forge/Teams
           ↓
-   OpenCode / any coding agent      internal/agentharness
+   Merge, deploy and rollback       internal/forge, internal/deploy
           ↓
-   Deterministic build + test       internal/verification
+   Signed change evidence bundle    internal/evidence
           ↓
-   Patch + evidence + artifacts     internal/factoryartifacts
-          ↓
-     Verified result
+     DEPLOYED / MERGED_NO_DEPLOY / ROLLED_BACK
 ```
 
-**One task in. One isolated Cube microVM. One agent. One verified patch out.**
+One change in. One isolated Cube microVM per activation. One verified outcome,
+with every step receipted and one portable evidence bundle out.
+
+## The change lifecycle
+
+The lifecycle is the product surface above the run. `factory intake` normalizes
+a work item into a durable change (signed webhook, schedule or CLI), triage
+records a provisional risk tier and spec, the existing verified run executes the
+implementation in a microVM, the enforceable tier is recomputed from the
+captured patch, and the change waits for a provider-verified human approval when
+policy requires one. When every merge-gate condition holds, the factory
+dispatches one verified merge; when a deploy target is configured it deploys the
+merged revision, observes the result itself and rolls back only within the
+target's declared migration class. A terminal change gets one signed evidence
+bundle that an auditor can verify offline.
+
+The CLI and schedule intake channels work with the operator source in this
+binary. The signed webhook additionally needs a provider *intake* source adapter
+registered for the configured kind; the GitHub adapter in this tree is the
+delivery adapter, so the webhook refuses to start until that intake adapter
+ships. See [ADR 0011](adr/0011-forge-connector-and-ingress.md).
+
+Every shipping surface is **disabled by default**. `[lifecycle]`, `[forge]`,
+the GitHub/CI/outbox/merge-executor adapters, `[chat.teams]`, the deploy targets
+and `[evidence]` each read no credential and open no external surface until the
+operator enables them. Production deploy enablement and promotion are follow-up
+work; local conformance evidence is not production qualification. The
+[operator guide](operator-guide.md) has the ordered enablement path.
+
+This phase supersedes the deferred
+[production-infrastructure plan](plans/2026-11-07-2254-feat-esf-production-infrastructure-plan.md)
+on its product boundary. That plan's "ESF never merges" decision, its
+deploy-and-release exclusion and its API/SDK-first product shape no longer
+describe the product; its signed change-evidence direction, its top-level
+work-item workflow with the existing run as a child, and its pull-request
+acceptance surface are preserved.
 
 ## Why the boundaries are where they are
 
@@ -38,6 +73,10 @@ product surface. See [ADR 0008](adr/0008-remove-machinist.md).
 | Workflow state is durable | Temporal; workflow code performs no I/O |
 | Evidence is durable | `internal/factoryartifacts` on the factory host — never only inside a microVM |
 | Deterministic tools decide | `internal/verification` reads exit codes only; the model never declares success |
+| Risk is operator policy | `internal/factory/policy.go` reads the patch and the policy, never a forge label, title or author |
+| Approvals are provider facts | A durable approval is written only from a verified forge or Teams human with the required repository permission |
+| External effects are receipted | A deterministic operation id, a receipt written before dispatch, and a factory observation for every merge, deploy and rollback |
+| Evidence is portable | One canonical Ed25519-signed bundle per terminal change, verifiable offline |
 | Security from day one | Structured argv, allowlists, redaction, a microVM the agent cannot escape |
 | Every run is reproducible | Exact revision, baseline SHA, task hash, harness, template and gate results recorded |
 
@@ -94,7 +133,14 @@ make integration-test         # Cube + Temporal integration suites
 
 # ── Run the factory ─────────────────────────────────────────────────────────
 make factory-worker           # start the Temporal worker
-make factory-run-demo         # the Phase 1 acceptance test, end to end
+make factory-run-demo         # the existing direct-run acceptance test, end to end
+
+# ── Operate the lifecycle (disabled until configured) ───────────────────────
+./bin/factory intake status
+./bin/factory intake submit --work-item WI-42 --work-item-revision rev-7 \
+  --title "Fix the flaky retry test" --body "The helper loops forever."
+./bin/factory describe change <change-id>
+./bin/factory lifecycle --help
 ```
 
 ## Running one task
@@ -152,7 +198,20 @@ Changes are stored beside the runs, not inside them:
 
 ```
 .factory/changes/<change-id>.json   identity, activations, lineage, aggregates
+.factory/changes/<change-id>.audit.jsonl  append-only change audit trail
+changes/triage/<change-id>.json     provisional/enforced risk tier, policy and spec digests
+changes/specs/<change-id>/          versioned, deterministic spec artifacts
+changes/approvals/<change-id>/      durable single-use approval records and markers
+changes/merge/, changes/deploy/     merge/deploy/rollback operation receipts
+changes/evidence/<change-id>.json   signed change evidence bundle
 ```
+
+The signed bundle is the change-level record. It links the work item, task and
+spec hashes, baseline and result commits, gate and CI results, policy digest,
+approvals, merge, deploy and rollback receipts, stage timestamps, non-claims and
+attachment digests. It is written after the durable terminal transition and can
+be verified with `factory evidence verify <bundle> --public-key <path>` on a
+machine that has no factory, Temporal, Cube or provider access.
 
 ## Resources and the work item
 
@@ -176,6 +235,13 @@ URLs are published (or `preview_result = SKIPPED` explains why they were not),
 and a timeout is recorded as `timeout` rather than implied. Rejection notes are
 redacted into the manifest and carried to the durable change as its rework note.
 Attach and preview are default closed and audited.
+
+The forge-native lifecycle does not reuse that run-level gate. It disables the
+child run's review gate and applies its own provider-verified, digest-bound
+approval at `REVIEW`; a `system:risk-policy` auto-approval is recorded for a
+tier the operator policy permits to act unattended, and no human actor is
+invented. The lifecycle can complete `DEPLOYED` only through its own verified
+merge and deploy receipts.
 
 ## Security model in one table
 
@@ -215,10 +281,12 @@ the posture. See [`adr/0007-defense-in-depth.md`](adr/0007-defense-in-depth.md).
 | Document | Contents |
 | --- | --- |
 | [`upstream.md`](upstream.md) | Fork history, attribution and retained upstream notice |
-| [`architecture/target-state.md`](architecture/target-state.md) | The architecture this project implements, and its Phase 2 seams |
+| [`architecture/target-state.md`](architecture/target-state.md) | The architecture this project implements, and its later-track seams |
 | [`adr/`](adr/) | Architecture decision records, including defense in depth (0007), Machinist removal (0008) and Harness2 PoC removal (0009) |
 | [`operator-guide.md`](operator-guide.md) | Run, inspect, cancel, harden, extend, and troubleshoot |
-| [`backlog/phase-2.md`](backlog/phase-2.md) | The prioritised Phase 2 backlog |
+| [`operator-guide.md#change-lifecycle`](operator-guide.md#change-lifecycle) | Lifecycle enablement, forge/CI/Teams/deploy/evidence configuration and operator actions |
+| [`backlog/phase-2.md`](backlog/phase-2.md) | Deferred speculative-execution backlog (not the current Phase 2 scope) |
+| [`adr/0010`](adr/0010-change-lifecycle-and-shipping-authority.md)–[`0013`](adr/0013-signed-change-evidence.md) | Lifecycle, forge connector, risk/approval and signed-evidence decisions |
 
 ## A required credential
 

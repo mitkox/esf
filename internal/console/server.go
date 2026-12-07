@@ -189,6 +189,12 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /api/v1/console/runs/{id}/artifacts", s.requireAuth(http.HandlerFunc(s.handleRunArtifact)))
 	mux.Handle("GET /api/v1/console/changes", s.requireAuth(http.HandlerFunc(s.handleChanges)))
 	mux.Handle("GET /api/v1/console/changes/{id}", s.requireAuth(http.HandlerFunc(s.handleChangeDetail)))
+	// Lifecycle views are registered without a method so every mutating verb
+	// reaches the handler and is refused with 405 instead of falling through to
+	// the JSON 404. The console owns no mutating route.
+	mux.Handle("/api/v1/console/lifecycle", s.requireAuth(http.HandlerFunc(s.getOnly(s.handleLifecycleList))))
+	mux.Handle("/api/v1/console/lifecycle/{id}", s.requireAuth(http.HandlerFunc(s.getOnly(s.handleLifecycleDetail))))
+	mux.Handle("/api/v1/console/lifecycle/{id}/evidence", s.requireAuth(http.HandlerFunc(s.getOnly(s.handleLifecycleEvidence))))
 	mux.Handle("GET /api/v1/console/reviews", s.requireAuth(http.HandlerFunc(s.handleReviews)))
 	mux.Handle("GET /api/v1/console/security", s.requireAuth(http.HandlerFunc(s.handleSecurity)))
 	mux.Handle("GET /api/v1/console/operations", s.requireAuth(http.HandlerFunc(s.handleOperations)))

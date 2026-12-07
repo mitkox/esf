@@ -3,6 +3,7 @@ package factory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -15,7 +16,11 @@ import (
 	"go.temporal.io/sdk/worker"
 
 	"github.com/mitkox/esf/internal/agentharness"
+	"github.com/mitkox/esf/internal/chat"
+	"github.com/mitkox/esf/internal/deploy"
+	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/factoryartifacts"
+	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/repository"
 	"github.com/mitkox/esf/internal/sandbox"
 	"github.com/mitkox/esf/internal/sandbox/cube"
@@ -140,6 +145,220 @@ func (r *Runtime) Activities() (*Activities, error) {
 	})
 }
 
+// LifecycleActivities builds the change lifecycle activity set for this runtime.
+//
+// The lifecycle activities are deliberately separate from the run activities:
+// they are registered on the lifecycle worker's queue only, so the factory
+// queue never executes a lifecycle transition and the lifecycle queue never
+// creates a sandbox.
+func (r *Runtime) LifecycleActivities(signaler LifecycleSignaler) (*ChangeLifecycleActivities, error) {
+	delivery, err := lifecycleDeliveryFromConfig(r.Config, r.Artifacts.Root())
+	if err != nil {
+		return nil, err
+	}
+	return r.lifecycleActivitiesWithDelivery(signaler, delivery)
+}
+
+// lifecycleActivitiesWithDelivery builds the activity set around an already
+// built delivery surface. The worker builds one delivery so the scheduled
+// outbox drain and the activities share exactly one queue and one adapter set.
+func (r *Runtime) lifecycleActivitiesWithDelivery(signaler LifecycleSignaler, delivery LifecycleDeliveryOptions) (*ChangeLifecycleActivities, error) {
+	changes, err := NewChangeStore(r.Config.Storage.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("build lifecycle change store: %w", err)
+	}
+	actions, err := NewLifecycleActionStore(r.Config.Storage.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("build lifecycle action store: %w", err)
+	}
+	return NewChangeLifecycleActivities(ChangeLifecycleActivitiesOptions{
+		Changes:   changes,
+		Actions:   actions,
+		Artifacts: r.Artifacts,
+		Redactor:  r.Redactor,
+		Delivery:  delivery,
+		Signaler:  signaler,
+	})
+}
+
+// lifecycleDeliveryFromConfig builds the optional forge, CI, outbox and Teams
+// adapters. It is fail-closed: a configured adapter that cannot be built stops
+// the lifecycle worker instead of degrading to a lifecycle that publishes
+// nothing. A disabled section is never built and reads no credential file.
+func lifecycleDeliveryFromConfig(cfg Config, artifactRoot string) (LifecycleDeliveryOptions, error) {
+	var delivery LifecycleDeliveryOptions
+	if !cfg.Lifecycle.Enabled {
+		return delivery, nil
+	}
+	if cfg.ForgeConnector.GitHub.Enabled {
+		github, err := forge.NewGitHub(cfg.ForgeConnector.GitHub)
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle github adapter: %w", err)
+		}
+		delivery.Forge = github
+		delivery.StatusContext = github.StatusContext()
+		delivery.RequiredPermission = github.RepositoryPermission()
+		// Publication builds the review commit on the host: the sandbox head
+		// exists only inside the disposable clone. The forge-write credential is
+		// read from its owner-only file per publication.
+		committer, err := NewGitPublicationCommitter(PublicationCommitConfig{
+			TokenFile: cfg.ForgeConnector.GitHub.TokenFile,
+		})
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle publication committer: %w", err)
+		}
+		delivery.CommitPublisher = committer
+		resolver, err := forge.NewGitHubRepositoryResolver(
+			cfg.ForgeConnector.GitHub.APIBaseURL, cfg.ForgeConnector.RepositorySlug)
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle repository resolver: %w", err)
+		}
+		delivery.Repositories = resolver
+	}
+	if cfg.ForgeConnector.CI.Enabled {
+		ciConfig := cfg.ForgeConnector.CI.CIConfig
+		ciConfig.ArtifactRoot = artifactRoot
+		ingester, err := forge.NewCIIngester(ciConfig)
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle CI ingester: %w", err)
+		}
+		delivery.CI = ingester
+		delivery.CIReader = ingester
+		delivery.CheckContext = strings.TrimSpace(cfg.ForgeConnector.CI.CheckContext)
+	}
+	if cfg.ForgeConnector.MergeExecutor.Enabled {
+		// The signed executor replaces only the merge effect. The first-party
+		// adapter still publishes and still supplies the pre-merge candidate
+		// read the gate verifies, so a merge executor without it is refused by
+		// configuration validation.
+		if delivery.Forge == nil {
+			return delivery, errors.New("build lifecycle merge executor: forge.github is required for the merge candidate read")
+		}
+		candidateReader, ok := delivery.Forge.(forge.MergeCandidateReader)
+		if !ok {
+			return delivery, errors.New("build lifecycle merge executor: the configured forge adapter cannot report a merge candidate")
+		}
+		executor, err := forge.NewHTTPMergeExecutor(cfg.ForgeConnector.MergeExecutor)
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle merge executor: %w", err)
+		}
+		signingKey, err := forge.LoadMergeSigningKey(cfg.ForgeConnector.MergeExecutor.SigningKeyFile)
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle signed merge adapter: %w", err)
+		}
+		delivery.Forge = WithMergeAdapter(delivery.Forge, NewSignedMergeAdapter(executor, candidateReader, signingKey))
+	}
+	if cfg.ForgeConnector.Outbox.Enabled {
+		outbox, err := forge.NewOutbox(cfg.ForgeConnector.Outbox.forgeConfig(forge.ProviderGitHub, artifactRoot))
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle status outbox: %w", err)
+		}
+		delivery.Outbox = outbox
+	}
+	if cfg.Chat.Teams.Enabled {
+		teams, err := chat.NewTeams(cfg.Chat.Teams.TeamsConfig)
+		if err != nil {
+			return delivery, fmt.Errorf("build lifecycle teams adapter: %w", err)
+		}
+		delivery.Chat = teams
+		delivery.TeamsConversationID = strings.TrimSpace(cfg.Chat.Teams.ConversationID)
+	}
+	deploySurface, err := buildLifecycleDeployOptions(cfg, artifactRoot)
+	if err != nil {
+		return delivery, err
+	}
+	delivery.Deploy = deploySurface
+	evidenceSurface, err := buildLifecycleEvidenceOptions(cfg, artifactRoot)
+	if err != nil {
+		return delivery, err
+	}
+	delivery.Evidence = evidenceSurface
+	return delivery, nil
+}
+
+// buildLifecycleEvidenceOptions builds the signed-evidence surface. It is
+// fail-closed: when the operator enables evidence, an unreadable, non-owner-only
+// or non-Ed25519 signing key stops the lifecycle worker instead of silently
+// completing changes without a bundle. A disabled section reads no key and
+// creates no directory.
+func buildLifecycleEvidenceOptions(cfg Config, artifactRoot string) (*LifecycleEvidenceOptions, error) {
+	if !cfg.Lifecycle.Enabled || !cfg.Evidence.Enabled {
+		return nil, nil
+	}
+	if _, err := evidence.LoadSigningKey(cfg.Evidence.SigningKeyFile); err != nil {
+		return nil, fmt.Errorf("build lifecycle evidence signer: %w", err)
+	}
+	directory, err := ChangeEvidenceDir(artifactRoot, true)
+	if err != nil {
+		return nil, fmt.Errorf("build lifecycle evidence store: %w", err)
+	}
+	return &LifecycleEvidenceOptions{
+		SigningKeyFile: strings.TrimSpace(cfg.Evidence.SigningKeyFile),
+		KeyRef:         strings.TrimSpace(cfg.Evidence.KeyRef),
+		Directory:      directory,
+		RetentionDays:  cfg.Evidence.RetentionDays,
+		// The same operator-registered secrets the redactor uses also scrub
+		// free text in a bundle; the list is held in memory only.
+		Secrets: collectSecrets(cfg, nil),
+	}, nil
+}
+
+// buildLifecycleDeployOptions builds one runtime binding per enabled deploy
+// target. A disabled target is skipped and reads no file; an enabled target with
+// a deploy step builds the generic HTTP adapter from its validated section,
+// which reads the owner-only credential exactly once. Deploy is disabled by
+// default and this binary never enables a target.
+func buildLifecycleDeployOptions(cfg Config, artifactRoot string) (*LifecycleDeployOptions, error) {
+	if !cfg.Lifecycle.Enabled || len(cfg.Deploy) == 0 {
+		return nil, nil
+	}
+	targets := map[string]LifecycleDeployTarget{}
+	for name, targetConfig := range cfg.Deploy {
+		if !targetConfig.Enabled {
+			continue
+		}
+		target, err := targetConfig.target(name)
+		if err != nil {
+			return nil, fmt.Errorf("build deploy target %q: %w", name, err)
+		}
+		if err := target.Validate(); err != nil {
+			return nil, fmt.Errorf("build deploy target %q: %w", name, err)
+		}
+		binding := LifecycleDeployTarget{Target: target, Baseline: targetConfig.baseline()}
+		if target.HasDeployStep() {
+			adapter, err := deploy.NewHTTP(targetConfig.httpConfig())
+			if err != nil {
+				return nil, fmt.Errorf("build deploy target %q: %w", name, err)
+			}
+			binding.Deployer = adapter
+		}
+		targets[name] = binding
+	}
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	store, err := NewDeploymentReceiptStore(artifactRoot)
+	if err != nil {
+		return nil, fmt.Errorf("build deployment receipt store: %w", err)
+	}
+	timeout := cfg.Lifecycle.DeployTimeout.Std()
+	if timeout <= 0 {
+		timeout = DefaultLifecycleDeployTimeout
+	}
+	return &LifecycleDeployOptions{Targets: targets, Store: store, Timeout: timeout}, nil
+}
+
+// lifecycleWorkerSettings reports the queue of the optional lifecycle worker.
+//
+// A disabled lifecycle section starts no worker at all: that is what keeps
+// lifecycle-disabled operation identical to the direct run path.
+func lifecycleWorkerSettings(cfg Config) (queue string, enabled bool) {
+	if !cfg.Lifecycle.Enabled {
+		return "", false
+	}
+	return cfg.Lifecycle.TaskQueue, true
+}
+
 // TemporalClient dials Temporal. The caller must Close the returned client.
 func (r *Runtime) TemporalClient() (client.Client, error) {
 	return NewTemporalClient(r.Config, r.Log)
@@ -223,10 +442,7 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 	w := worker.New(temporalClient, r.Config.Temporal.TaskQueue, worker.Options{
 		Identity: workerIdentity(r.Config.Temporal.IdentityPrefix),
 		OnFatalError: func(err error) {
-			select {
-			case fatalErrors <- err:
-			default:
-			}
+			notifyFatalError(fatalErrors, err)
 		},
 		WorkerStopTimeout:                      stopTimeout,
 		MaxConcurrentActivityExecutionSize:     concurrency,
@@ -237,6 +453,45 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 
 	// RegisterActivity panics on a bad method set, so it has no error return.
 	w.RegisterActivity(acts)
+
+	// The lifecycle worker is a second poller on its own queue. Only the
+	// lifecycle workflow and its activities are registered on it; the factory
+	// queue keeps the run workflow and run activities untouched. Both workers
+	// share one fatal-error channel so either failure stops the process.
+	lifecycleQueue, lifecycleEnabled := lifecycleWorkerSettings(r.Config)
+	var lifecycleWorker worker.Worker
+	if lifecycleEnabled {
+		delivery, err := lifecycleDeliveryFromConfig(r.Config, r.Artifacts.Root())
+		if err != nil {
+			return err
+		}
+		lifecycleActs, err := r.lifecycleActivitiesWithDelivery(temporalClient, delivery)
+		if err != nil {
+			return err
+		}
+		lifecycleWorker = worker.New(temporalClient, lifecycleQueue, worker.Options{
+			Identity: workerIdentity(r.Config.Temporal.IdentityPrefix),
+			OnFatalError: func(err error) {
+				notifyFatalError(fatalErrors, fmt.Errorf("lifecycle worker: %w", err))
+			},
+			WorkerStopTimeout:                      stopTimeout,
+			MaxConcurrentActivityExecutionSize:     concurrency,
+			MaxConcurrentWorkflowTaskExecutionSize: concurrency,
+		})
+		lifecycleWorker.RegisterWorkflowWithOptions(ChangeLifecycleWorkflow, lifecycleWorkflowRegistrationOptions())
+		lifecycleWorker.RegisterActivity(lifecycleActs)
+		// A failed status writeback must not wait for the next publication. The
+		// bounded drain retries the durable outbox on its own schedule; it is
+		// tied to the worker context and does nothing while the lifecycle or the
+		// outbox is disabled.
+		if delivery.Outbox != nil && delivery.Forge != nil {
+			interval := r.Config.ForgeConnector.Outbox.drainInterval()
+			if startLifecycleOutboxDrain(ctx, r.Log, delivery.Outbox, delivery.Forge, interval) {
+				r.Log.Info("lifecycle status-drain loop starting",
+					slog.Duration("interval", interval))
+			}
+		}
+	}
 
 	// Verify Cube is reachable before declaring the worker ready. A worker that
 	// accepts work it cannot execute is worse than one that fails loudly.
@@ -259,12 +514,92 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 		return fmt.Errorf("temporal worker stopped: %w", err)
 	}
 	defer w.Stop()
+	if lifecycleWorker != nil {
+		if err := lifecycleWorker.Start(); err != nil {
+			return fmt.Errorf("lifecycle temporal worker stopped: %w", err)
+		}
+		defer lifecycleWorker.Stop()
+		r.Log.Info("lifecycle worker starting",
+			slog.String("task_queue", lifecycleQueue),
+			slog.String("temporal.address", r.Config.Temporal.HostPort),
+			slog.String("temporal.namespace", r.Config.Temporal.Namespace),
+		)
+	}
 	select {
 	case <-ctx.Done():
 		return nil
 	case err := <-fatalErrors:
 		return fmt.Errorf("temporal worker fatal error: %w", err)
 	}
+}
+
+// notifyFatalError reports a worker failure without blocking a worker goroutine.
+func notifyFatalError(fatalErrors chan<- error, err error) {
+	select {
+	case fatalErrors <- err:
+	default:
+	}
+}
+
+// lifecycleOutboxDrainTimeout bounds one scheduled drain.
+const lifecycleOutboxDrainTimeout = 30 * time.Second
+
+// runLifecycleOutboxDrain retries pending status writebacks on a bounded
+// schedule. It is a no-op when there is no queue or publisher, and returns as
+// soon as the worker context is cancelled.
+func runLifecycleOutboxDrain(ctx context.Context, log *slog.Logger, outbox *forge.Outbox, publisher forge.StatusPublisher, interval time.Duration) {
+	if outbox == nil || publisher == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = DefaultForgeOutboxDrainInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			delivered, err := drainLifecycleOutbox(ctx, outbox, publisher)
+			switch {
+			case err != nil:
+				// DeliverDue reports only already-redacted, bounded diagnostics.
+				// Keep the log line content-free.
+				log.Warn("lifecycle status-writeback drain did not complete",
+					slog.Int("delivered", delivered))
+			case delivered > 0:
+				log.Info("lifecycle status-writeback drain delivered pending writes",
+					slog.Int("delivered", delivered))
+			}
+		}
+	}
+}
+
+// startLifecycleOutboxDrain starts the scheduled drain when both a durable
+// queue and a publisher are configured, and reports whether it started. The
+// loop is tied to ctx.
+func startLifecycleOutboxDrain(ctx context.Context, log *slog.Logger, outbox *forge.Outbox, publisher forge.StatusPublisher, interval time.Duration) bool {
+	if outbox == nil || publisher == nil {
+		return false
+	}
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	go runLifecycleOutboxDrain(ctx, log, outbox, publisher, interval)
+	return true
+}
+
+// drainLifecycleOutbox performs one bounded retry pass over the durable status
+// outbox. It is the scheduled counterpart of the in-line drain a publication
+// performs.
+func drainLifecycleOutbox(ctx context.Context, outbox *forge.Outbox, publisher forge.StatusPublisher) (int, error) {
+	if outbox == nil || publisher == nil {
+		return 0, nil
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, lifecycleOutboxDrainTimeout)
+	defer cancel()
+	return outbox.DeliverDue(drainCtx, publisher)
 }
 
 // collectSecrets gathers the values that must never appear in evidence.
@@ -316,6 +651,42 @@ func collectSecrets(cfg Config, harnesses *agentharness.Registry) []string {
 			if data, err := os.ReadFile(source); err == nil {
 				secrets = append(secrets, jsonLeafStrings(data)...)
 			}
+		}
+	}
+	// Forge delivery credentials never enter a payload or a sandbox, but a
+	// provider error or a spooled diagnostic could still echo one. Seed the
+	// redactor with the configured values so no delivery secret can be
+	// persisted into change evidence or workflow history.
+	deliverySecrets := map[string]string{}
+	if cfg.ForgeConnector.GitHub.Enabled {
+		deliverySecrets["github token"] = cfg.ForgeConnector.GitHub.TokenFile
+	}
+	if cfg.ForgeConnector.CI.Enabled {
+		deliverySecrets["ci signing key"] = cfg.ForgeConnector.CI.SigningKeyFile
+	}
+	if cfg.ForgeConnector.MergeExecutor.Enabled {
+		deliverySecrets["merge executor signing key"] = cfg.ForgeConnector.MergeExecutor.SigningKeyFile
+	}
+	if cfg.Chat.Teams.Enabled {
+		deliverySecrets["teams credential"] = cfg.Chat.Teams.CredentialFile
+		deliverySecrets["teams inbound credential"] = cfg.Chat.Teams.InboundCredentialFile
+		deliverySecrets["teams signing key"] = cfg.Chat.Teams.SigningKeyFile
+	}
+	// A deploy credential never enters a sandbox, a workflow payload or a
+	// provider request body, but an adapter diagnostic could echo it. Seed the
+	// redactor with each enabled target's value so no deploy secret can be
+	// persisted into change evidence or workflow history.
+	for name, target := range cfg.Deploy {
+		if target.Enabled {
+			deliverySecrets["deploy credential "+name] = target.TokenFile
+		}
+	}
+	for _, path := range deliverySecrets {
+		if strings.TrimSpace(path) == "" {
+			continue
+		}
+		if value, err := readCredentialFile(path); err == nil {
+			secrets = append(secrets, value)
 		}
 	}
 	_ = harnesses

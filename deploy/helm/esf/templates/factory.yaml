@@ -1,10 +1,26 @@
 {{- if .Values.factory.enabled }}
 {{- $name := include "esf.name" . -}}
 {{- $config := required "factory.configSecret is required" .Values.factory.configSecret -}}
+{{- if .Values.factory.lifecycle.enabled }}
+{{- if not .Values.factory.lifecycle.taskQueue }}
+{{- fail "factory.lifecycle.taskQueue is required when the lifecycle is enabled" }}
+{{- end }}
+{{- if eq (toString .Values.factory.lifecycle.taskQueue) (toString .Values.factory.taskQueue) }}
+{{- fail "factory.lifecycle.taskQueue must differ from factory.taskQueue: the lifecycle workflow and the direct-run workflow never share a queue" }}
+{{- end }}
+{{- end }}
+{{- if and .Values.factory.lifecycle.credentialSecret (not .Values.factory.lifecycle.enabled) }}
+{{- fail "factory.lifecycle.credentialSecret is configured while factory.lifecycle.enabled is false" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ $name }}-factory
+  {{- if .Values.factory.lifecycle.enabled }}
+  annotations:
+    esf.io/lifecycle-enabled: "true"
+    esf.io/lifecycle-task-queue: {{ .Values.factory.lifecycle.taskQueue | quote }}
+  {{- end }}
 spec:
   replicas: 1
   strategy: {type: Recreate}
@@ -25,8 +41,9 @@ spec:
         runAsGroup: 10001
         fsGroup: 10001
         seccompProfile: {type: RuntimeDefault}
-      {{- if .Values.factory.credentialSecret }}
+      {{- if or .Values.factory.credentialSecret .Values.factory.lifecycle.credentialSecret }}
       initContainers:
+        {{- if .Values.factory.credentialSecret }}
         - name: private-credentials
           image: {{ include "esf.image" .Values.factory.image | quote }}
           command: ["/usr/local/bin/factory"]
@@ -41,6 +58,23 @@ spec:
           volumeMounts:
             - {name: credentials-source, mountPath: /credential-source, readOnly: true}
             - {name: credentials, mountPath: /credential-stage}
+        {{- end }}
+        {{- if .Values.factory.lifecycle.credentialSecret }}
+        - name: lifecycle-credentials
+          image: {{ include "esf.image" .Values.factory.image | quote }}
+          command: ["/usr/local/bin/factory"]
+          args: ["credentials", "stage", "--source", "/credential-source", "--destination", "/credential-stage/lifecycle"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: lifecycle-credentials-source, mountPath: /credential-source, readOnly: true}
+            - {name: lifecycle-credentials, mountPath: /credential-stage}
+        {{- end }}
       {{- end }}
       containers:
         - name: factory
@@ -70,6 +104,9 @@ spec:
             {{- if .Values.factory.credentialSecret }}
             - {name: credentials, mountPath: /etc/esf/credentials, subPath: private, readOnly: true}
             {{- end }}
+            {{- if .Values.factory.lifecycle.credentialSecret }}
+            - {name: lifecycle-credentials, mountPath: /etc/esf/lifecycle-credentials, subPath: lifecycle, readOnly: true}
+            {{- end }}
             {{- if .Values.factory.agentClaim }}
             - {name: agents, mountPath: /opt/esf/agents, readOnly: true}
             {{- end }}
@@ -85,6 +122,12 @@ spec:
         - name: credentials-source
           secret: {secretName: {{ .Values.factory.credentialSecret | quote }}, defaultMode: 0440}
         - name: credentials
+          emptyDir: {medium: Memory, sizeLimit: 2Mi}
+        {{- end }}
+        {{- if .Values.factory.lifecycle.credentialSecret }}
+        - name: lifecycle-credentials-source
+          secret: {secretName: {{ .Values.factory.lifecycle.credentialSecret | quote }}, defaultMode: 0440}
+        - name: lifecycle-credentials
           emptyDir: {medium: Memory, sizeLimit: 2Mi}
         {{- end }}
         {{- if .Values.factory.agentClaim }}
