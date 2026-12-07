@@ -1,0 +1,81 @@
+[Unit]
+# Isolated lifecycle worker for operators who want the lifecycle poller and the
+# lifecycle child runs in their own process.
+#
+# The default topology is the single factory-worker.service process: with
+# [lifecycle] enabled = true, `factory worker` starts the lifecycle poller on
+# [lifecycle] task_queue as a second poller and serves the direct run queue
+# exactly as before. This unit is for a separate process and requires a
+# lifecycle-specific configuration file:
+#
+#   /etc/factory/factory-lifecycle.toml
+#     [temporal]  task_queue = "factory-lifecycle-runs"  # distinct from the
+#                                                        # direct-run worker's
+#     [lifecycle] enabled = true
+#                 task_queue = "factory-lifecycle"       # shared with intake
+#
+# Both workers must share storage.data_dir on the same host: the durable change
+# store is local state, not a shared database. Do not run this unit on another
+# host or against a copied data directory. Intake and the operator CLI must load
+# the same lifecycle configuration so they start the workflow on the same
+# lifecycle task queue; the chart (deploy/helm/esf) deliberately keeps one pod.
+Description=Factory Temporal lifecycle worker
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=factory
+Group=factory
+WorkingDirectory=/var/lib/factory
+StateDirectory=factory
+StateDirectoryMode=0750
+# Optional environment file; the configuration and credentials are the
+# authority, so a missing env file must not stop the worker.
+EnvironmentFile=-/etc/factory/lifecycle-worker.env
+ExecStart=/usr/local/bin/factory worker --config /etc/factory/factory-lifecycle.toml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=120
+KillSignal=SIGTERM
+UMask=0027
+MemoryMax=2G
+TasksMax=512
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/factory
+
+# Lifecycle credentials. systemd exposes each file at
+# /run/credentials/factory-lifecycle-worker.service/<credential-id>; reference
+# that path in factory-lifecycle.toml. Uncomment only after provisioning every
+# file: LoadCredential fails the unit when a source is missing, which is the
+# intended fail-closed behavior.
+#
+# LoadCredential=forge-write.token:/etc/factory/secrets/forge-write.token
+# LoadCredential=forge-webhook.secret:/etc/factory/secrets/forge-webhook.secret
+# LoadCredential=ci-result.key:/etc/factory/secrets/ci-result.key
+# LoadCredential=teams-bot.token:/etc/factory/secrets/teams-bot.token
+# LoadCredential=teams-ingress.token:/etc/factory/secrets/teams-ingress.token
+# LoadCredential=teams-card.key:/etc/factory/secrets/teams-card.key
+# LoadCredential=teams-links.json:/etc/factory/secrets/teams-links.json
+# LoadCredential=deploy.token:/etc/factory/secrets/deploy.token
+# LoadCredential=evidence-signing-key.pem:/etc/factory/secrets/evidence-signing-key.pem
+# LoadCredential=evidence-public-keys.pem:/etc/factory/secrets/evidence-public-keys.pem
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
