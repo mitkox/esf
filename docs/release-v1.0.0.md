@@ -181,7 +181,7 @@ Updated 2026-12-11. This is a readiness record, not a qualification claim.
 | Kubernetes/Helm | Worker deployed and one run passed; production probes need the agent payload |
 | Performance | Not run |
 | Restore, replay, migration | Not run |
-| Security, SBOM, licenses | Partial; per-image and license evidence outstanding |
+| Security, SBOM, licenses | Failing: CI reports GO-2026-7037 in Go 1.27.4 and PYSEC-2026-4403/4404/4405/4406 in orjson 3.13.0; per-image and license evidence also outstanding |
 | Agent acceptance | Blocked by the missing `opencode2` payload on the local host |
 | Signed webhook intake | Blocked: no production `Source` adapter; CLI and scheduled intake work |
 | Independent final review | Not run |
