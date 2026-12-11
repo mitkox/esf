@@ -1,5 +1,10 @@
 # ESF 0.6.0 candidate and production qualification
 
+> **Historical:** this guide documents the 0.6.0 qualification. It is not the
+> 1.0.0 acceptance program, and its 0.5.0 performance, upgrade, and rollback
+> baselines do not apply to the 1.0.0 product. Use
+> [the 1.0.0 GA acceptance program](release-v1.0.0.md) for the current candidate.
+
 0.6.0 remains a candidate until every gate below has retained evidence for the
 exact final source commit and built assets. Candidate builds do not publish a
 release. The deployment model has one authority, local or block-backed SQLite,

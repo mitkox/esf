@@ -49,7 +49,8 @@ class QualificationBoundaryTests(unittest.TestCase):
                      "baseline_peak_worker_rss_bytes": 100, "candidate_peak_worker_rss_bytes": 120}
             gates["performance"]["targets"] = {target: {c: copy.deepcopy(trial) for c in ("1", "4", "8")}
                                                for target in TARGETS}
-            good = {"schema": "esf-qualification/v1", "release": "v0.6.0", "commit": commit,
+            good = {"schema": "esf-qualification/v1", "release": "v0.6.0",
+                    "baseline_release": "v0.6.0-rc.1", "commit": commit,
                     "inventory_sha256": sha256(root / "release/inventory.json"),
                     "artifacts": {file.name: sha256(file) for file in assets.iterdir()},
                     "evidence": {refs[0]: sha256(root / refs[0])}, "gates": gates,
@@ -81,6 +82,8 @@ class QualificationBoundaryTests(unittest.TestCase):
                 self.assertEqual(bundle.extractfile(refs[0]).read(), (root / refs[0]).read_bytes())
             mutations = {
                 "stale source": lambda m: m.update(commit="0" * 40),
+                "wrong baseline": lambda m: m.update(baseline_release="v0.5.0"),
+                "other release baseline": lambda m: m.update(baseline_release="v0.7.0-rc.1"),
                 "missing gate": lambda m: m["gates"].pop("vm"),
                 "pending gate": lambda m: m["gates"]["security"].update(status="pending"),
                 "short soak": lambda m: m["gates"]["soak_24h"]["targets"]["vm"].update(duration_seconds=86399),

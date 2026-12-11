@@ -39,6 +39,12 @@ def verify_qualification(root: Path, inventory: dict, manifest_path: Path,
                 "qualification source checkout is not clean")
         require(manifest.get("schema") == "esf-qualification/v1", "unsupported qualification schema")
         require(manifest.get("release") == inventory["release"], "qualification release mismatch")
+        # A final release is qualified against an RC of the same product
+        # generation. A historical baseline such as 0.5.0 is not accepted.
+        baseline = manifest.get("baseline_release", "")
+        require(isinstance(baseline, str) and re.fullmatch(
+                    re.escape(inventory["release"]) + r"-rc\.[1-9][0-9]*", baseline),
+                "qualification baseline must be an RC of this release")
         require(manifest.get("commit") == commit, "qualification source commit mismatch")
         require(manifest.get("inventory_sha256") == sha256(root / "release/inventory.json"),
                 "qualification inventory checksum mismatch")

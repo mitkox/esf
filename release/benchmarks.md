@@ -1,5 +1,9 @@
 # v0.5.0 benchmark record
 
+> **Historical:** these are v0.5.0 measurements. They are not a baseline or
+> comparison for 1.0.0. The 1.0.0 performance baseline is `v1.0.0-rc.5`; see
+> [the 1.0.0 GA acceptance program](../docs/release-v1.0.0.md).
+
 Local measurements on 26 September 2026 use the pinned Go 1.27.1 and Vite
 8.3.1 toolchains. The release archives came from `v0.5.0-test6`; they are
 unqualified dry-run artifacts. Sizes are bytes unless stated otherwise.

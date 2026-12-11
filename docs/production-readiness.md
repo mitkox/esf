@@ -4,6 +4,15 @@ Reviewed on 2026-09-19. This review improves the implementation; it does not
 certify a deployment. The bundled Temporal stack and host-specific Cube settings
 are development configuration.
 
+> **Update 2026-12-11:** ESF 1.0.0-rc.5 is the current release candidate. The
+> product now includes the forge-native change lifecycle, risk policy,
+> provider-verified approvals, forge delivery, deploy and rollback receipts,
+> signed change evidence, and the lifecycle console and CLI. Acceptance for
+> 1.0.0 is defined in [the 1.0.0 GA acceptance program](release-v1.0.0.md) and
+> uses rc.5 as its baseline. The 0.5.0 benchmark, upgrade, and acceptance paths
+> are historical and do not apply to this product generation. Production
+> qualification is still outstanding.
+
 > **Update 2026-10-27:** ESF 0.6.2 removed the Machinist CLI, control plane and
 > web UI. Machinist and frontend items in this historical review describe the
 > pre-removal candidate and no longer apply. The factory validation below
