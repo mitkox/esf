@@ -214,3 +214,20 @@ func TestOrderVerifyOffline(t *testing.T) {
 	b.Candidate = seal("candidate", c)
 	verify(encode(), pub, false)
 }
+
+func TestOrderTeamExport(t *testing.T) {
+	file, _, key := cliEvidenceKeys(t, 8)
+	src := forge.TeamInput{Order: "meter", Project: "power", Team: "product", Owner: "ana", Requester: "tom", Sponsor: "bob", Source: "contract", Revision: 1, Classification: "private", Statements: []forge.Statement{{ID: "reading", Text: "Persist each event once", Mandatory: true}}}
+	in, err := json.Marshal(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := executeFactoryCommand(t, "order", "sign-input", writeIngressFile(t, t.TempDir(), "team.json", string(in)), file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := map[string]forge.TeamPolicy{"product": {Owner: "ana", Requester: "tom", Sponsor: "bob", PublicKey: key.Public().(ed25519.PublicKey), MaxAgeSeconds: 3600}}
+	if _, err = forge.ImportTeam([]byte(out), "meter", "power", policy, nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}

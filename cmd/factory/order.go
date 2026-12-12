@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/factory"
@@ -17,6 +18,19 @@ import (
 
 func newOrderCommand(path *string) *cobra.Command {
 	root := &cobra.Command{Use: "order", Short: "Prepare and inspect protected work orders"}
+	root.AddCommand(&cobra.Command{Use: "sign-input FILE TEAM_KEY", Short: "Sign an offline planning team submission", Args: cobra.ExactArgs(2), RunE: signOrderInput})
+	root.AddCommand(&cobra.Command{Use: "harness-digest NAME", Short: "Print the SHA-256 pin for a configured harness", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := loadConfig(*path)
+		if err != nil {
+			return err
+		}
+		hash, err := cfg.OrderHarnessDigest(args[0])
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(cmd.OutOrStdout(), hash)
+		return err
+	}})
 	root.AddCommand(&cobra.Command{Use: "import ORDER FILE", Short: "Import a signed team revision", Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := loadConfig(*path)
 		if err != nil {
@@ -234,4 +248,28 @@ func readOrderFile(path string, limit int64) ([]byte, error) {
 		return nil, errors.New("oversized order input")
 	}
 	return raw, nil
+}
+
+func signOrderInput(cmd *cobra.Command, args []string) error {
+	var src forge.TeamInput
+	if err := readOrderDecision(args[0], &src); err != nil {
+		return err
+	}
+	if src.Digest != "" || len(src.Signature) > 0 || src.Version > 1 || src.Version < 0 {
+		return errors.New("need an unsigned v1 team submission")
+	}
+	key, err := evidence.LoadSigningKey(args[1])
+	if err != nil {
+		return err
+	}
+	src.SignedAt = time.Now().UTC()
+	if err = src.Sign(key); err != nil {
+		return err
+	}
+	b, err := json.Marshal(src)
+	if err != nil || len(b) > forge.MaxTeamInputBytes {
+		return errors.New("invalid or oversized signed input")
+	}
+	_, err = cmd.OutOrStdout().Write(b)
+	return err
 }

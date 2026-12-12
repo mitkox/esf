@@ -133,11 +133,19 @@ func (d *OrderDesk) readAttempt(s WorkOrder, hash string) (orderAttempt, error) 
 	return a, err
 }
 
+func (c Config) OrderHarnessDigest(name string) (string, error) {
+	h, ok := c.Harnesses[name]
+	if !ok {
+		return "", errors.New("unknown harness")
+	}
+	return digestOf(h), nil
+}
+
 func (d *OrderDesk) runTask(ctx context.Context, r *Runtime, s WorkOrder, t spec.Task) error {
 	p := d.policy.Runtime
 	h, err := r.Harnesses.Resolve(p.Harness)
-	hc, ok := r.Config.Harnesses[p.Harness]
-	if err != nil || !ok || digestOf(hc) != p.HarnessDigest || p.Model == "" {
+	pin, pinErr := r.Config.OrderHarnessDigest(p.Harness)
+	if err != nil || pinErr != nil || pin != p.HarnessDigest || p.Model == "" {
 		return errors.New("unapproved harness")
 	}
 	if v, ok := h.(agentharness.ModelValidator); ok {
