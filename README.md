@@ -56,8 +56,14 @@ evidence are disabled by default and enabled deliberately by operator
 configuration. Production deploy enablement and promotion are follow-up work,
 and local conformance evidence is not production qualification.
 
+[Industrial work orders](docs/industrial-work-orders.md) add an opt-in
+path from signed team requirements to a verified package. People authorize
+the specification and decide on the finished artifact. ESF repeats all
+active checks after a return. Keep protected workers disabled until the
+[site exercises](docs/order-qualification.md) pass.
+
 [ESF 1.0.0-rc.5](docs/release-v1.0.0-rc.5.md) is the published baseline.
-The [rc.6 changes](docs/release-v1.0.0-rc.6.md) address approval, recovery,
+The published [rc.6 changes](docs/release-v1.0.0-rc.6.md) address approval, recovery,
 evidence and deployment issues and update the component set. Follow the
 [GA acceptance program](docs/release-v1.0.0.md) before production use.
 Signed webhook intake lacks a provider Source. Private cloning and optional

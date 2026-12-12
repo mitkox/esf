@@ -2,27 +2,37 @@
 
 Use `factory --config /etc/esf/factory.toml order …` on a trusted operator
 host. Keep the order store, audit volume, policy and command output private.
+Start with the [project setup and worked example](industrial-work-orders.md).
 The [console access protocol](order-access.md) covers reviewer access.
 
 ## Prepare and inspect
 
 | Command | Result |
 | --- | --- |
+| `order sign-input FILE TEAM_KEY` | On the team's signing host, timestamp and sign an unsigned JSON export. Write the signed bytes to stdout without a final newline. |
+| `order harness-digest NAME` | Hash the named harness configuration from this config file for `Runtime.HarnessDigest`. Pin the template and executable separately. |
 | `order import ORDER FILE` | Verify a signed team export and report the current revision, missing inputs and stale inputs. |
 | `order plan ORDER` | Compile the current inputs using the configured planner in a protected Cube. |
 | `order show ORDER` | Read the current review record as JSON, including outstanding questions, blockers and proof references. |
 
-Use the journal public key for reads. Import, planning and decision recording
-also require the private signing key. Keep those permissions separate from
-the accounts running read-only commands.
+The unsigned export and private key must be owner-only regular files. Supply
+an absolute path to the team's Ed25519 PKCS#8 PEM key. Keep both unsigned
+and signed exports within 1 MiB each. Preserve the signed bytes exactly.
+Only import verifies the team mapping and revision chain.
+
+Use the journal public key for reads. Import, planning, challenge issuance,
+decision recording, stop and reconciliation also require the journal signing
+key. Keep those permissions separate from the accounts running read-only
+commands.
 
 ## Record a human decision
 
 Set `orders.permission_token_file` to an absolute, owner-only file holding a
 dedicated GitHub token for collaborator permission reads. Configure the
 provider endpoint under `[forge.github]`. The order commands never fall back
-to the delivery credential. Keep both decision inputs in regular owner-only
-files of at most 1 MiB each.
+to the delivery credential. The [Teams gateway and proof service](order-decisions.md)
+must be active. Keep both decision inputs in regular owner-only files of
+at most 1 MiB each.
 
 1. Run `order challenge ORDER REVIEWER ROLE CONTENT` for one registered
    person and role. `CONTENT` holds a JSON answer object. Use `{}` for an
@@ -39,10 +49,47 @@ files of at most 1 MiB each.
    decision was saved but dispatch is unavailable, restore Temporal access
    and run `order resume ORDER`. Keep the original decision in place.
 
+For the example project's initial review, prepare a challenge for `lead`.
+Send the resulting file and answer to the trusted gateway. Run the final
+command only after receiving its confirmed response.
+
+```sh
+umask 077
+printf '%s\n' '{}' > answer.json
+factory --config /etc/esf/factory.toml order challenge meter lead owner answer.json > challenge.json
+# Wait for the gateway to deliver response.json.
+factory --config /etc/esf/factory.toml order decide meter response.json
+```
+
+For the final review use `qa review` in place of `lead owner` and prepare
+fresh files. For an attestation set `Answers` to an object mapping the ID
+of each manual check assigned to this role to `true`, including manual
+returns. Omit automated checks. A negative
+assessment calls for a return or rejection.
+
 Run `order worker coordinator` and `order worker execution` as separate
 long-running processes with their respective operator configurations.
 `order resume ORDER` reads the existing authorization and requires Temporal
 access. It cannot grant an approval.
+
+## Stop and reconcile
+
+1. Stop submitting new inputs or decisions. Run `order stop ORDER` on each
+   affected open order. ESF writes a `Held` record before it requests
+   cancellation of a granted workflow. Check `order show ORDER` even if
+   the Temporal call failed. A hold fences further joins. Work already in
+   progress may still consume resources.
+2. Verify planner exit and workflow termination, reconcile all outstanding
+   [meter reservations](order-meter.md) and check `factory sandboxes` against
+   the order's Cube records. Resolve only the resources owned by this order.
+   Preserve the signed journal, checkpoints, claims, blobs and usage records.
+3. After recovery, run `order reconcile ORDER` with Temporal and Cube access.
+   For a granted order the command checks that the workflow has stopped or
+   is absent. It also checks for live Cubes with matching `order_id`. These
+   checks cannot settle a bill or establish why a workflow is missing.
+4. Confirm a new `Draft` revision, inspect outstanding feedback and refresh
+   stale inputs. Plan again and obtain fresh authorization. Use `resume`
+   only for an existing `Running` authorization.
 
 ## Verify the reviewed bytes offline
 
