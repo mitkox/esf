@@ -55,6 +55,7 @@ type WorkOrder struct {
 	Updated                    time.Time
 }
 type OrderDesk struct {
+ attempt *orderAttempt
 	journal orderJournal
 	policy  OrderPolicy
 	cfg     Config

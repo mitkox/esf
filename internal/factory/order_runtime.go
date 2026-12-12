@@ -22,7 +22,7 @@ type OrderRuntime struct {
 	AllowOut                                       []string
 	ObserverKey                                    []byte
 	Planner, Builder, Installer, Verifier          OrderProgram
-	Model, Harness, PromptVersion                  string
+	Model, Harness, HarnessDigest, PromptVersion   string
 }
 
 func (p OrderProgram) run(ctx context.Context, sb sandbox.Sandbox, input any) (string, error) {
@@ -100,5 +100,18 @@ func (d *OrderDesk) withCube(ctx context.Context, provider sandbox.Provider, id,
 	if err = orderPublish(dir, fmt.Sprintf("%s.json", record.Report.Attempt), raw); err != nil {
 		return err
 	}
-	return run(ctx, sb)
+	if d.attempt == nil {
+		return run(ctx, sb)
+	}
+	a := d.attempt
+	if _, _, err = d.resolve(a.Job); err != nil {
+		return err
+	}
+	limit := d.limitFor(purpose)
+	usage, err := r.Meter(ctx, sb.ID(), a.Job.Token+"/"+purpose, r.Model, limit, func(ctx context.Context) error { return run(ctx, sb) })
+	if err != nil {
+		return err
+	}
+	a.Observations[purpose] = orderObservation{record, usage}
+	return nil
 }
