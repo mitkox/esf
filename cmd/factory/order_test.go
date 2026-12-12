@@ -1,8 +1,21 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/mitkox/esf/internal/evidence"
+	"github.com/mitkox/esf/internal/factory"
+	"github.com/mitkox/esf/internal/forge"
 )
 
 func TestOrderImportHasNoExecutionSelectors(t *testing.T) {
@@ -18,4 +31,186 @@ func TestOrderImportHasNoExecutionSelectors(t *testing.T) {
 	if e = c.Args(c, []string{"order"}); e == nil || !strings.Contains(e.Error(), "2") {
 		t.Fatal("import needs order and file")
 	}
+}
+
+func TestOrderCommands(t *testing.T) {
+	for name, n := range map[string]int{"show": 1, "export": 1, "challenge": 4, "decide": 2, "resume": 1, "worker": 1, "verify": 2} {
+		cmd, _, err := rootCommand().Find([]string{"order", name})
+		if err != nil || cmd.Name() != name || cmd.Args == nil || cmd.Args(cmd, make([]string, n-1)) == nil || cmd.Args(cmd, make([]string, n+1)) == nil {
+			t.Errorf("order %s must require exactly %d arguments", name, n)
+			continue
+		}
+		if name == "worker" {
+			if cmd.Args(cmd, []string{"coordinator"}) != nil || cmd.Args(cmd, []string{"execution"}) != nil || cmd.Args(cmd, []string{"unknown"}) == nil {
+				t.Error("worker must select a specific order queue")
+			}
+		}
+	}
+}
+
+func TestOrderShowWithoutSigningKey(t *testing.T) {
+	dir := t.TempDir()
+	private, public, _ := cliEvidenceKeys(t, 3)
+	team, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := json.Marshal(factory.OrderPolicy{Project: "power", Teams: map[string]forge.TeamPolicy{
+		"product": {Owner: "ana", Requester: "tom", Sponsor: "bob", MaxAgeSeconds: 3600, PublicKey: team},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, audit := filepath.Join(dir, "root"), filepath.Join(dir, "audit")
+	for _, path := range []string{root, audit} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := writeIngressFile(t, dir, "factory.toml", fmt.Sprintf(`[orders]
+mode = "protected"
+repositories = ["https://github.com/acme/meter"]
+queue = "meter"
+root = %q
+audit_root = %q
+key_file = %q
+public_key = %q
+policy_file = %q
+`, root, audit, private, public, writeIngressFile(t, dir, "policy.json", string(policy))))
+	src := forge.TeamInput{Order: "meter", Project: "power", Team: "product", Owner: "ana", Requester: "tom", Sponsor: "bob",
+		Source: "contract", Revision: 1, SignedAt: time.Now().UTC(), Classification: "private",
+		Statements: []forge.Statement{{ID: "reading", Text: "private statement", Mandatory: true}}}
+	if err := src.Sign(key); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executeFactoryCommand(t, "--config", config, "order", "import", "meter", writeIngressFile(t, dir, "team.json", string(raw))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executeFactoryCommand(t, "--config", config, "order", "challenge", "meter", "ana", "owner", writeIngressFile(t, dir, "content.json", "{}")); err == nil || !strings.Contains(err.Error(), "permission_token_file") {
+		t.Fatalf("missing dedicated token did not block challenge: %v", err)
+	}
+	if err := os.Remove(private); err != nil {
+		t.Fatal(err)
+	}
+	out, err := executeFactoryCommand(t, "--config", config, "order", "show", "meter")
+	var v factory.OrderView
+	if err != nil || json.Unmarshal([]byte(out), &v) != nil || v.ID != "meter" || v.Stage != "Draft" || v.Subject == "" || strings.Contains(out, "private statement") {
+		t.Fatalf("unexpected order view: %v %s", err, out)
+	}
+	if _, err := executeFactoryCommand(t, "--config", config, "order", "export", "meter"); err == nil {
+		t.Fatal("exported a draft without a candidate")
+	}
+}
+
+func TestOrderPermissionReaderUsesDedicatedCredential(t *testing.T) {
+	token := strings.Repeat("a", 48)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/repos/acme/meter/collaborators/ana/permission" || r.Header.Get("Authorization") != "Bearer "+token {
+			t.Error("unexpected permission request")
+		}
+		fmt.Fprint(w, `{"permission":"write","user":{"login":"ana","type":"User"}}`)
+	}))
+	defer server.Close()
+	cfg := factory.Default()
+	cfg.ForgeConnector.GitHub.APIBaseURL = server.URL
+	cfg.ForgeConnector.GitHub.TokenFile = writeIngressFile(t, t.TempDir(), "legacy", strings.Repeat("b", 48))
+	if _, err := orderPermissionReader(cfg); err == nil {
+		t.Fatal("accepted the legacy token")
+	}
+	cfg.Orders.PermissionTokenFile = writeIngressFile(t, t.TempDir(), "reader", token)
+	reader, err := orderPermissionReader(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fact, err := reader.ReadPermission(t.Context(), forge.PermissionQuery{Repository: "acme/meter", Actor: "ana", MinimumPermission: "write"})
+	if err != nil || !fact.Verified || !fact.MeetsRequirement {
+		t.Fatalf("permission: %v, %v", fact, err)
+	}
+}
+
+func TestOrderDecisionRequiresPrivateObject(t *testing.T) {
+	path := writeIngressFile(t, t.TempDir(), "answer.json", `{"Reason":"try another fixture"}`)
+	var answer factory.OrderAnswer
+	if err := readOrderDecision(path, &answer); err != nil || answer.Reason != "try another fixture" {
+		t.Fatalf("valid answer: %v", err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := readOrderDecision(path, &answer); err == nil {
+		t.Fatal("public decision accepted")
+	}
+	for _, raw := range []string{`null`, `{}{}`, `{"grant":true}`, `{"Reason":"yes","Reason":"no"}`} {
+		if err := readOrderDecision(writeIngressFile(t, t.TempDir(), "bad.json", raw), &answer); err == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+}
+
+func TestOrderVerifyOffline(t *testing.T) {
+	_, pub, key := cliEvidenceKeys(t, 11)
+	_, other, _ := cliEvidenceKeys(t, 12)
+	seal := func(kind string, value any) evidence.OrderSeal {
+		t.Helper()
+		out, err := evidence.SealOrder(kind, value, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	details := json.RawMessage(`{"source":"private"}`)
+	proof := []byte("passed")
+	b := evidence.OrderBundle{
+		Scope:       seal("scope", evidence.OrderScope{OrderID: "meter", Revision: 1, Criteria: []evidence.OrderCondition{{ID: "once"}}, Details: details}),
+		Attachments: map[string][]byte{"proof": proof},
+	}
+	c := evidence.OrderCandidate{ScopeDigest: b.Scope.Digest, Generation: 1, Details: details,
+		Manifest: map[string]string{"proof": fmt.Sprintf("sha256:%x", sha256.Sum256(proof))},
+		Results:  []evidence.OrderResult{{ID: "once", Status: "PASS", Proof: "proof"}}}
+	b.Candidate = seal("candidate", c)
+	path := filepath.Join(t.TempDir(), "bundle.json")
+	verify := func(data string, keys string, wantOK bool) string {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := executeFactoryCommand(t, "--config", path+".absent", "order", "verify", path, keys)
+		if (err == nil) != wantOK || strings.Contains(out, "private") {
+			t.Fatalf("unexpected verification result %s %v", out, err)
+		}
+		return out
+	}
+	encode := func() string {
+		t.Helper()
+		data, err := json.Marshal(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data) + "\n"
+	}
+	raw := encode()
+	var verdict evidence.OrderVerdict
+	if err := json.Unmarshal([]byte(verify(raw, pub, true)), &verdict); err != nil || !verdict.Integrity || !verdict.MachineReady ||
+		verdict.Attested || verdict.Freshness != "unknown" || verdict.Revocation != "unknown" {
+		t.Fatalf("offline verdict = %+v, %v", verdict, err)
+	}
+	verify(raw, other, false)
+	verify(raw+"{}", pub, false)
+	verify(`{"scope":{},`+raw[1:], pub, false)
+	verify(`{"extra":true,`+raw[1:], pub, false)
+	b.Receipt = seal("receipt", evidence.OrderReceipt{OrderID: "meter", Revision: 1, Generation: 1, CandidateDigest: b.Candidate.Digest, Decision: "attest", Details: details})
+	if err := json.Unmarshal([]byte(verify(encode(), pub, true)), &verdict); err != nil || !verdict.Attested {
+		t.Fatal("signed human receipt missing")
+	}
+	b.Attachments["proof"] = []byte("substituted")
+	verify(encode(), pub, false)
+	b.Attachments["proof"] = proof
+	b.Receipt = evidence.OrderSeal{}
+	c.Results[0].Status = "FAIL"
+	b.Candidate = seal("candidate", c)
+	verify(encode(), pub, false)
 }
