@@ -51,29 +51,32 @@ func orderSubject(s WorkOrder) string {
 func summary(s WorkOrder) OrderView {
 	return OrderView{ID: s.ID, Stage: s.Stage, Revision: s.Revision, Generation: s.Generation, Updated: s.Updated, Subject: orderSubject(s)}
 }
-func (d *OrderDesk) Index() ([]OrderView, error) {
+
+// Index pages the sorted order directories before replaying their journals.
+func (d *OrderDesk) Index(offset, limit int) ([]OrderView, int, error) {
 	views := []OrderView{}
 	entries, err := os.ReadDir(d.journal.root)
 	if errors.Is(err, os.ErrNotExist) {
-		return views, nil
+		return views, 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
+	entries = slices.DeleteFunc(entries, func(e os.DirEntry) bool { return !e.IsDir() })
+	total := len(entries)
+	offset = min(max(offset, 0), total)
+	count := min(max(limit, 0), total-offset)
+	for _, entry := range entries[offset : offset+count] {
 		var s WorkOrder
 		if _, err = d.journal.load(entry.Name(), &s); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if s.ID != entry.Name() || s.Project != d.policy.Project {
-			return nil, errors.New("mismatched order project")
+			return nil, 0, errors.New("mismatched order project")
 		}
 		views = append(views, summary(s))
 	}
-	return views, nil
+	return views, total, nil
 }
 func (d *OrderDesk) Attachment(id, name, subject string) ([]byte, error) {
 	var s WorkOrder
@@ -102,6 +105,11 @@ func (d *OrderDesk) Attachment(id, name, subject string) ([]byte, error) {
 	return d.blob(s, c.Manifest[name])
 }
 func orderRows(seal evidence.OrderSeal) map[string]evidence.OrderResult {
+	rows, _ := candidateRows(seal)
+	return rows
+}
+
+func candidateRows(seal evidence.OrderSeal) (map[string]evidence.OrderResult, map[string]string) {
 	var c evidence.OrderCandidate
 	rows := map[string]evidence.OrderResult{}
 	if json.Unmarshal(seal.Payload, &c) == nil {
@@ -109,17 +117,17 @@ func orderRows(seal evidence.OrderSeal) map[string]evidence.OrderResult {
 			rows[r.ID] = r
 		}
 	}
-	return rows
+	return rows, c.Manifest
 }
 
-type measuredValue struct{ Actual, Unit, FixtureDigest, PackageDigest, ToolDigest string }
+type measuredValue struct{ Actual, Unit, FixtureDigest, PackageDigest, ToolDigest, ProofDigest string }
 
-func observed(r evidence.OrderResult) string {
+func observed(r evidence.OrderResult) measuredValue {
 	var v measuredValue
 	if json.Unmarshal(r.Details, &v) != nil {
-		return ""
+		return measuredValue{}
 	}
-	return v.Actual
+	return v
 }
 func (d *OrderDesk) View(id string) (OrderView, error) {
 	return d.ViewFor(id, "", "")
@@ -161,7 +169,7 @@ func (d *OrderDesk) ViewFor(id, user, role string) (OrderView, error) {
 	for _, t := range s.Draft.Graph {
 		v.Tasks = append(v.Tasks, map[string]any{"id": t.ID, "repository": t.Repository, "depends": t.Depends, "paths": t.Paths})
 	}
-	current := orderRows(s.Candidate)
+	current, manifest := candidateRows(s.Candidate)
 	var previous map[string]evidence.OrderResult
 	if n := len(s.Prior); n > 0 {
 		prior := s.Prior[n-1]
@@ -203,9 +211,12 @@ func (d *OrderDesk) ViewFor(id, user, role string) (OrderView, error) {
 				optionDigest = digestOf([]any{f.Option, def})
 			}
 		}
+		actual, prior := observed(r), observed(previous[id])
 		v.Criteria = append(v.Criteria, map[string]any{
 			"id": id, "sources": sources, "items": c.Items, "requirement": c.Requirement, "given": c.Given, "when": c.When,
-			"check": c.Check, "expected": c.Expected, "unit": c.Unit, "actual": observed(r), "status": r.Status, "previous": observed(previous[id]),
+			"check": c.Check, "expected": c.Expected, "unit": c.Unit,
+			"actual": actual.Actual, "actual_unit": actual.Unit, "status": r.Status,
+			"previous": prior.Actual, "previous_unit": prior.Unit, "previous_status": previous[id].Status,
 			"proof": r.Proof, "option": f.Option, "option_digest": optionDigest, "feedback": f.Text, "rubric": rubric, "manual_role": role,
 		})
 	}
@@ -218,15 +229,19 @@ func (d *OrderDesk) ViewFor(id, user, role string) (OrderView, error) {
 		add(f.ID, byID[f.Criterion], f)
 	}
 	verified := s.Stage != "ArtifactReady"
-	addArtifact := func(name string, b []byte) {
-		v.Artifacts = append(v.Artifacts, map[string]any{"name": name, "digest": digestOfBytes(b), "size": len(b)})
+	addArtifact := func(name, digest string, size int) {
+		v.Artifacts = append(v.Artifacts, map[string]any{"name": name, "digest": digest, "size": size})
 	}
-	addArtifact("sources.json", orderJSON(s.Inputs))
+	addJSON := func(name string, value any) {
+		b := orderJSON(value)
+		addArtifact(name, digestOfBytes(b), len(b))
+	}
+	addJSON("sources.json", s.Inputs)
 	if !s.Scope.IsZero() {
-		addArtifact("scope.json", orderJSON(s.Scope))
+		addJSON("scope.json", s.Scope)
 	}
 	if !s.Candidate.IsZero() {
-		addArtifact("candidate.json", orderJSON(s.Candidate))
+		addJSON("candidate.json", s.Candidate)
 		b, err := d.bundle(s)
 		if err != nil {
 			v.Blockers = append(v.Blockers, "missing or altered evidence")
@@ -237,16 +252,20 @@ func (d *OrderDesk) ViewFor(id, user, role string) (OrderView, error) {
 					v.Blockers = append(v.Blockers, "candidate verification failed")
 				}
 			}
+			// bundle already checked every blob against the signed manifest.
 			for _, name := range slices.Sorted(maps.Keys(b.Attachments)) {
-				addArtifact(name, b.Attachments[name])
+				addArtifact(name, manifest[name], len(b.Attachments[name]))
 			}
 		}
 	}
 	if !s.Receipt.IsZero() {
-		addArtifact("receipt.json", orderJSON(s.Receipt))
+		addJSON("receipt.json", s.Receipt)
 	}
 	prefix := d.policy.Approvals.ReviewPath
 	eligible := d.Reader(user, role, s.Project) && d.policy.Approvals.reviewers(s)[user] != ""
+	if s.Stage == "Draft" {
+		eligible = eligible && d.ownsQuestion(s, user, "")
+	}
 	if _, _, roles, err := d.decisionSubject(s); err == nil && eligible && roles[role] > 0 && strings.HasPrefix(prefix, "/") && !strings.HasPrefix(prefix, "//") && verified && d.reviewPolicy(s) == nil {
 		v.DecisionURL = strings.TrimSuffix(prefix, "/") + "/" + url.PathEscape(id) + "?subject=" + url.QueryEscape(v.Subject)
 	}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useReducer, useState } from "react";
 import { Download, ExternalLink, GitBranch, ListChecks, PackageCheck, TriangleAlert } from "lucide-react";
 import { ErrorPanel } from "@/components/flows/error-panel";
 import { Notice } from "@/components/flows/notice";
@@ -8,15 +8,22 @@ import { Button } from "@/components/ui/button";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { formatBytes, formatDateTime } from "@/lib/format";
-import { decisionLink, orderStage, readOrderArtifact, reviewRows } from "@/lib/orders";
+import { createOrderDownloads, decisionLink, orderStage, reviewRows } from "@/lib/orders";
 
 export function OrderDetail({ orderID, data, error, onRetry }) {
   const [failedRead, setFailedRead] = useState(null);
   const status = error?.status || failedRead?.status;
   const denied = status === 401 || status === 403;
+  const available = !error && !denied && data?.id === orderID;
+  const [, updateButtons] = useReducer((version) => version + 1, 0);
+  const downloads = useMemo(() => createOrderDownloads(orderID, data?.subject, downloadBlob, updateButtons, setFailedRead),
+    [orderID, data?.subject]);
+  useLayoutEffect(() => {
+    if (available) return downloads.abort;
+  }, [available, downloads]);
   // useApi retains earlier data on refresh errors. Never display that snapshot
   // or its actions after losing project access.
-  if (error || denied || data?.id !== orderID) {
+  if (!available) {
     const message = denied
       ? "Sign in through the identity gateway with read access to this project and revision."
       : "Refresh the work order to check availability and project access.";
@@ -36,7 +43,7 @@ export function OrderDetail({ orderID, data, error, onRetry }) {
     for (const id of row.items || []) taskCriteria.get(id)?.push(row.id);
   }
   const download = (file) => (
-    <Attachment key={file.digest} orderID={orderID} file={file} onError={setFailedRead} />
+    <Attachment file={file} downloads={downloads} />
   );
   return (
     <div className="space-y-4 text-xs leading-relaxed">
@@ -147,7 +154,7 @@ export function OrderDetail({ orderID, data, error, onRetry }) {
 
 function Criterion({ row, taskCriteria, download }) {
   const tone = row.blocked ? "danger" : row.passed ? "success" : row.status === "SUPERSEDED" ? "muted" : "warning";
-  const measure = (value) => value === undefined || value === null || value === "" ? "Not recorded" : `${value} ${row.unit || ""}`.trim();
+  const measure = (value, unit) => value === undefined || value === null || value === "" ? "Not recorded" : `${value} ${unit || ""}`.trim();
   return (
     <article id={`criterion-${row.id}`} tabIndex={-1} className="scroll-mt-24 space-y-3 px-4 py-4 focus:bg-muted/50 sm:px-5">
       <div className="flex flex-wrap items-center gap-2">
@@ -165,9 +172,9 @@ function Criterion({ row, taskCriteria, download }) {
         </dl>
       ) : null}
       <dl className="grid grid-cols-1 gap-2 rounded-lg bg-muted/60 p-3 sm:grid-cols-3">
-        <Field label="Expected">{measure(row.expected)}</Field>
-        <Field label="Actual">{measure(row.actual)}</Field>
-        <Field label="Previous">{measure(row.previous)}</Field>
+        <Field label="Expected">{measure(row.expected, row.unit)}</Field>
+        <Field label="Actual">{measure(row.actual, row.actual_unit)}</Field>
+        <Field label="Previous">{measure(row.previous, row.previous_unit)}{row.previous_status ? ` · ${row.previous_status}` : ""}</Field>
       </dl>
       {row.feedback ? <p className="whitespace-pre-wrap"><strong>Feedback</strong> · {row.feedback}</p> : null}
       {row.rubric ? <p className="whitespace-pre-wrap"><strong>Review question</strong> · {row.rubric}</p> : null}
@@ -206,28 +213,11 @@ function Jump({ to, id }) {
   );
 }
 
-function Attachment({ orderID, file, onError }) {
-  const [busy, setBusy] = useState(false);
-  const pending = useRef(null);
-  useEffect(() => () => pending.current?.abort(), []);
-
-  async function download() {
-    const controller = new AbortController();
-    pending.current = controller;
-    setBusy(true);
-    try {
-      const blob = await readOrderArtifact(orderID, file, controller.signal);
-      if (!controller.signal.aborted) downloadBlob(file.name, blob);
-    } catch (error) {
-      if (!controller.signal.aborted) onError(error);
-    } finally {
-      setBusy(false);
-    }
-  }
-
+function Attachment({ file, downloads }) {
+  const busy = downloads.busy(file);
   return (
     <button type="button" className="flex min-w-0 items-center gap-1.5 text-left font-semibold text-primary hover:underline disabled:opacity-60"
-      onClick={download} disabled={busy} aria-busy={busy} aria-label={`Download ${file.name}`}>
+      onClick={() => downloads.start(file)} disabled={busy} aria-busy={busy} aria-label={`Download ${file.name}`}>
       <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
       {file.name}
     </button>

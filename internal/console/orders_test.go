@@ -151,10 +151,16 @@ func TestOrderGatewayReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(server.Close)
+	var displayed []string
 	serve := func(path string, want int, assertions ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "https://console.example"+path, nil)
 		req.Header.Set("Authorization", "Bearer "+testToken)
+		if strings.Contains(path, "/artifacts/") {
+			for _, subject := range displayed {
+				req.Header.Add("X-ESF-Order-Subject", subject)
+			}
+		}
 		for _, assertion := range assertions {
 			req.Header.Add("X-ESF-Order-Identity", assertion)
 		}
@@ -210,6 +216,12 @@ func TestOrderGatewayReads(t *testing.T) {
 	if current.ID != "meter" || current.Subject != subject {
 		t.Fatal("detail did not match the authorized index row")
 	}
+	serve(sourcesPath, http.StatusForbidden, download)
+	displayed = []string{"sha256:" + strings.Repeat("0", 64)}
+	serve(sourcesPath, http.StatusForbidden, download)
+	displayed = []string{subject, subject}
+	serve(sourcesPath, http.StatusForbidden, download)
+	displayed = []string{subject}
 	proof := serve(sourcesPath, http.StatusOK, download)
 	if proof.Header().Get("Content-Type") != "application/octet-stream" ||
 		proof.Header().Get("Content-Disposition") != "attachment; filename=sources.json" ||
@@ -268,6 +280,24 @@ func TestOrderGatewayReads(t *testing.T) {
 	for _, secret := range []string{detail, download, testToken, "Private meter contract", cfg.Orders.Root, "sources.json"} {
 		if strings.Contains(log.String(), secret) {
 			t.Error("order credential or evidence in access log")
+		}
+	}
+}
+
+func TestOrderIndexPages(t *testing.T) {
+	now := time.Now().UTC()
+	cfg, _, _ := orderReaderFixture(t, now)
+	server := newTestServer(t, cfg.Storage.DataDir, &testClock{current: now}, func(c *Config) { c.Factory = cfg })
+	for _, cursor := range []string{"0", "1"} {
+		status, body, _ := request(t, server, http.MethodGet, ordersPath+"?limit=1&cursor="+cursor, testToken)
+		var result struct {
+			Orders []factory.OrderView
+			Page   PageMeta
+		}
+		decode(t, body, &result)
+		if status != http.StatusOK || result.Page.Total != 1 || result.Page.Limit != 1 || result.Page.NextCursor != "" ||
+			result.Orders == nil || result.Page.Offset != parseOffset(cursor) || len(result.Orders) != 1-result.Page.Offset {
+			t.Errorf("unexpected order page for cursor %s: %d %s", cursor, status, body)
 		}
 	}
 }

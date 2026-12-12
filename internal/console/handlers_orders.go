@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -16,6 +17,36 @@ const ordersRoute = "/api/v1/console/orders"
 
 func denyOrderRead(w http.ResponseWriter) {
 	writeError(w, http.StatusForbidden, "order_access_denied", "A current project role and gateway identity are required for this work order.")
+}
+
+func (s *Server) handleOrderIndex(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	offset := parseOffset(query.Get("cursor"))
+	limit := parseInt(query.Get("limit"), defaultPageLimit, maxPageLimit)
+	rows, total := []factory.OrderView{}, 0
+	if mode := s.cfg.Factory.Orders.Mode; mode != "" && mode != "disabled" {
+		desk, err := factory.OpenOrderDesk(s.cfg.Factory, false)
+		if err == nil {
+			rows, total, err = desk.Index(offset, limit)
+		}
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "order_index_unavailable", "The work order index is unavailable.")
+			return
+		}
+	}
+	// Preserve the original array shape for clients requesting the first page.
+	if !query.Has("limit") && !query.Has("cursor") {
+		writeJSON(w, http.StatusOK, rows)
+		return
+	}
+	page := PageMeta{Limit: limit, Offset: min(offset, total), Total: total}
+	if end := page.Offset + len(rows); end < total {
+		page.NextCursor = strconv.Itoa(end)
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Orders []factory.OrderView `json:"orders"`
+		Page   PageMeta            `json:"page"`
+	}{rows, page})
 }
 
 func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request) {
@@ -30,24 +61,13 @@ func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	if id == "" && (s.cfg.Factory.Orders.Mode == "" || s.cfg.Factory.Orders.Mode == "disabled") {
-		writeJSON(w, http.StatusOK, []factory.OrderView{})
+	if id == "" {
+		s.handleOrderIndex(w, r)
 		return
 	}
 	// Reopen on every request so a role revocation or gateway key rotation
 	// also takes effect on previously issued attachment URLs.
 	desk, err := factory.OpenOrderDesk(s.cfg.Factory, false)
-	if id == "" {
-		if err == nil {
-			rows, indexErr := desk.Index()
-			if indexErr == nil {
-				writeJSON(w, http.StatusOK, rows)
-				return
-			}
-		}
-		writeError(w, http.StatusServiceUnavailable, "order_index_unavailable", "The work order index is unavailable.")
-		return
-	}
 	if err != nil {
 		denyOrderRead(w)
 		return
@@ -68,7 +88,9 @@ func (s *Server) handleOrders(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, view)
 		return
 	}
-	if name == "." || name == ".." || strings.ContainsAny(name, "/\\:") ||
+	subjects := r.Header.Values("X-ESF-Order-Subject")
+	if len(subjects) != 1 || subjects[0] != reader.Subject ||
+		name == "." || name == ".." || strings.ContainsAny(name, "/\\:") ||
 		!utf8.ValidString(name) || strings.IndexFunc(name, unicode.IsControl) != -1 {
 		denyOrderRead(w)
 		return

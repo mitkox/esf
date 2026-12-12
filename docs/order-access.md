@@ -5,9 +5,22 @@ credential. Local `--no-auth` evaluation leaves work orders inaccessible.
 
 | GET path | Access | Response |
 | --- | --- | --- |
-| `/api/v1/console/orders` | Console bearer | Array of `id`, `stage`, `revision`, `generation`, `updated` and `subject`. Disabled orders return `[]`. |
+| `/api/v1/console/orders` | Console bearer | First page as an array of `id`, `stage`, `revision`, `generation`, `updated` and `subject`. Disabled orders return `[]`. |
 | `/api/v1/console/orders/{id}` | Bearer and gateway assertion | Current reviewer view. An eligible reader may see a link to the separate decision channel. |
-| `/api/v1/console/orders/{id}/artifacts/{name}` | Bearer and separate gateway assertion | Download as `application/octet-stream`. Encode each identifier as one path segment. Use the base filename from the authorized view. |
+| `/api/v1/console/orders/{id}/artifacts/{name}` | Bearer, separate gateway assertion and `X-ESF-Order-Subject` | Download as `application/octet-stream`. Encode each identifier as one path segment. Use the base filename from the authorized view. |
+
+## Browse the order index
+
+The index lists orders by ID, 25 per page by default and at most 100 per
+request. Start with `/api/v1/console/orders?limit=25`. Supplying `limit` or
+`cursor` returns an object containing the `orders` array and `page` metadata.
+Pass `page.next_cursor` as the next request's `cursor` until the field is
+absent. The console filters the displayed page by ID or stage. Reload the
+first page to pick up orders added before the current cursor.
+
+The detail view stays on the loaded subject until the reader refreshes.
+Each observation has its own unit and status. A draft decision link requires
+an eligible reviewer who owns a source of an unresolved question.
 
 ## Configure the operator gateway
 
@@ -31,9 +44,13 @@ credential. Local `--no-auth` evaluation leaves work orders inaccessible.
 ## Sign the request
 
 Read the current `subject` digest for the order from the index. Use that exact
-digest for the detail view. For an attachment, bind the assertion to the
-subject being reviewed and the specific download path. If the order has
-advanced, reload the detail before downloading the new proof.
+digest for the detail view. Each attachment request must carry one
+`X-ESF-Order-Subject` header with the subject displayed in that tab.
+Compare this precondition with the current digest before signing. Reject
+missing, duplicate or stale values and ask the reader to refresh the detail.
+Forward the original value and bind the assertion to that same subject and
+the exact download path. The console checks all three values again against
+the order record. The browser verifies the size and digest before saving.
 
 Encode these nine fields in this order as compact UTF-8 JSON, using Go
 `encoding/json.Marshal` string escaping, with no trailing newline.

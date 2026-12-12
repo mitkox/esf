@@ -1,6 +1,7 @@
 import { ChevronRight, ListChecks } from "lucide-react";
 import { useState } from "react";
 import { ErrorPanel } from "@/components/flows/error-panel";
+import { Pagination, useCursorPager } from "@/components/flows/pagination";
 import { RefreshControl } from "@/components/flows/refresh-control";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -17,8 +18,11 @@ import { OrderDetail } from "./order-detail";
 
 export function OrdersPage({ orderID }) {
   const { autoRefresh, refreshNonce } = useWorkspace();
+  const pager = useCursorPager("orders");
   const { data, error, loading, updatedAt, refresh } = useApi(orderID ? `/orders/${encodeURIComponent(orderID)}` : "/orders", {
-    pollMs: autoRefresh ? 30000 : 0,
+    params: orderID ? {} : { limit: 25, cursor: pager.cursor },
+    // A detail refresh verifies the full evidence bundle. Keep that explicit.
+    pollMs: !orderID && autoRefresh ? 30000 : 0,
     deps: [refreshNonce],
   });
   return (
@@ -38,13 +42,13 @@ export function OrdersPage({ orderID }) {
       ) : orderID ? (
         <OrderDetail key={data?.subject} orderID={orderID} data={data} error={error} onRetry={refresh} />
       ) : (
-        <OrderList data={data} error={error} onRetry={refresh} />
+        <OrderList data={data?.orders} page={data?.page} pager={pager} error={error} onRetry={refresh} />
       )}
     </div>
   );
 }
 
-export function OrderList({ data, error, onRetry }) {
+export function OrderList({ data, page, pager, error, onRetry }) {
   const [query, setQuery] = useState("");
   if (error?.status === 404) {
     return <EmptyState icon={<ListChecks />} title="Work orders are disabled" description="This console has no work order reader configured." />;
@@ -55,13 +59,14 @@ export function OrderList({ data, error, onRetry }) {
   if (error || !Array.isArray(data)) {
     return <ErrorPanel title="Work orders unavailable" error={{ status: error?.status, message: "The order index could not be read." }} onRetry={onRetry} />;
   }
-  if (!data.length) return <EmptyState icon={<ListChecks />} title="No work orders yet" />;
+  if (!data.length && !pager?.canPrev) return <EmptyState icon={<ListChecks />} title="No work orders yet" />;
 
-  const orders = data.filter(({ id, stage }) => `${id} ${orderStage(stage)}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const filter = query.trim().toLowerCase();
+  const orders = filter ? data.filter(({ id, stage }) => `${id} ${orderStage(stage)}`.toLowerCase().includes(filter)) : data;
   return (
     <Card>
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border p-3">
-        <SearchInput className="w-full sm:w-72" placeholder="Search by order ID or stage…" value={query} onChange={(event) => setQuery(event.target.value)} />
+        <SearchInput className="w-full sm:w-72" placeholder="Filter this page by ID or stage…" value={query} onChange={(event) => setQuery(event.target.value)} />
         <span className="tabular text-xs text-muted-foreground" aria-live="polite">{orders.length} of {data.length} orders</span>
       </div>
       <ul className="divide-y divide-border">
@@ -80,6 +85,12 @@ export function OrderList({ data, error, onRetry }) {
         ))}
       </ul>
       {!orders.length ? <EmptyState compact title="No matching work orders" /> : null}
+      {page?.next_cursor || pager?.canPrev ? (
+        <Pagination page={page} itemCount={data.length} noun="orders"
+          pageIndex={pager.pageIndex} pageCount={Math.ceil(page.total / page.limit)}
+          onPrev={pager.goPrev} onNext={() => pager.goNext(page.next_cursor)}
+          prevDisabled={!pager.canPrev} nextDisabled={!page.next_cursor} />
+      ) : null}
     </Card>
   );
 }

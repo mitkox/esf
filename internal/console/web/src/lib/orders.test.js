@@ -27,6 +27,7 @@ const row = {
   given: "A duplicate batch", when: "Restart the service", check: "fixture-replay",
   sources: [{ team: "Product", id: "P7", text: "Deduplicate site readings" }],
   items: ["W2"], expected: "1000", previous: "999", actual: "1000", unit: "rows",
+  actual_unit: "rows", previous_unit: "rows", previous_status: "FAIL",
   status: "PASS", proof: artifact.name, feedback: "Report each site", option: "OPT-B",
 };
 const order = {
@@ -45,9 +46,26 @@ test("the shared list links to review records without exposing private fields", 
   assert.doesNotMatch(html, /current-digest|Product|Deduplicate|team\/meter|review\/meter-3/);
   assert.match(render(OrderList, { error: { status: 404 } }), /disabled/i);
   assert.match(render(OrderList, { data: [] }), /no work orders/i);
+  const page = { limit: 1, total: 2, offset: 0, next_cursor: "1" };
+  const paged = render(OrderList, { data: [order], page, pager: { canPrev: false, pageIndex: 1 } });
+  assert.match(paged, /Next page/);
+  assert.match(paged, /Page 1 \/ 2/);
+  assert.match(paged, /this page/i);
   const denied = render(OrderList, { data: [order], error: { status: 403 } });
   assert.match(denied, /access required/i);
   assert.doesNotMatch(denied, /meter-3/);
+});
+
+test("changed results distinguish observed units and statuses even when the value is identical", () => {
+  const same = { ...row, previous: row.actual, previous_status: row.status };
+  assert.doesNotMatch(detail({ criteria: [same] }), />Changed</);
+  const units = detail({ criteria: [{ ...same, actual_unit: "events", previous_unit: "batches" }] });
+  for (const text of ["1000 rows", "1000 events", "1000 batches", ">Changed<"]) assert.ok(units.includes(text), text);
+  const status = detail({ criteria: [{ ...same, previous_status: "FAIL" }] });
+  assert.match(status, /FAIL/);
+  assert.match(status, />Changed</);
+  const missing = detail({ criteria: [{ ...same, actual_unit: "", previous_unit: "" }] });
+  assert.equal(missing.match(/1000 rows/g)?.length, 1);
 });
 
 test("the detail connects the original source and work to both observations, feedback and proof", () => {
@@ -134,17 +152,67 @@ test("proof retrieval uses authenticated GET, a single encoded segment and the d
   t.after(() => { clearToken(); globalThis.window = saved; });
   setToken("read-only");
   const fetch = t.mock.method(globalThis, "fetch", async () => new Response("abc"));
-  const blob = await readOrderArtifact(order.id, artifact);
+  const subject = "sha256:" + "1".repeat(64);
+  const next = "sha256:" + "2".repeat(64);
+  const blob = await readOrderArtifact(order.id, artifact, subject);
   assert.equal(await blob.text(), "abc");
   const [url, options] = fetch.mock.calls[0].arguments;
   assert.equal(url, "/api/v1/console/orders/meter-3/artifacts/site%20A%231.patch");
   assert.equal(options.method, "GET");
   assert.equal(options.headers.Authorization, "Bearer read-only");
+  assert.equal(options.headers["X-ESF-Order-Subject"], subject);
   assert.equal(options.cache, "no-store");
   for (const name of [".", "..", "p/q", "p\\q", "dir:file", "bad\u007f"]) {
-    await assert.rejects(readOrderArtifact(order.id, { ...artifact, name }));
+    await assert.rejects(readOrderArtifact(order.id, { ...artifact, name }, subject));
   }
+  await assert.rejects(readOrderArtifact(order.id, artifact, ""));
   assert.equal(fetch.mock.callCount(), 1);
+  await readOrderArtifact(order.id, artifact, next);
+  assert.equal(fetch.mock.calls[1].arguments[1].headers["X-ESF-Order-Subject"], next);
+  fetch.mock.mockImplementation(async () => new Response("", { status: 403 }));
+  await assert.rejects(readOrderArtifact(order.id, artifact, subject), { status: 403 });
+  assert.equal(fetch.mock.calls[2].arguments[1].headers["X-ESF-Order-Subject"], subject);
   fetch.mock.mockImplementation(async () => new Response("abd"));
-  await assert.rejects(readOrderArtifact(order.id, artifact), /digest/i);
+  await assert.rejects(readOrderArtifact(order.id, artifact, next), /digest/i);
+});
+
+test("proof and artifact controls share a single download and discard results on subject change", async (t) => {
+  const { createOrderDownloads } = await import("./orders.js");
+  const saved = globalThis.window;
+  globalThis.window = { location: { origin: "https://console.example" } };
+  t.after(() => { clearToken(); globalThis.window = saved; });
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("abc"));
+  const save = t.mock.fn();
+  const downloads = createOrderDownloads(order.id, "sha256:" + "1".repeat(64), save, () => {}, assert.fail);
+  const proof = downloads.start(artifact);
+  assert.equal(downloads.busy({ ...artifact }), true);
+  await Promise.all([proof, downloads.start({ ...artifact })]);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(save.mock.callCount(), 1);
+  assert.equal(downloads.busy(artifact), false);
+  const pending = downloads.start(artifact);
+  downloads.abort();
+  await pending;
+  assert.equal(fetch.mock.calls[1].arguments[1].signal.aborted, true);
+  assert.equal(save.mock.callCount(), 1);
+});
+
+test("access loss aborts other proof requests before they can save bytes", async (t) => {
+  const { createOrderDownloads } = await import("./orders.js");
+  const saved = globalThis.window;
+  globalThis.window = { location: { origin: "https://console.example" } };
+  t.after(() => { globalThis.window = saved; });
+  const late = Promise.withResolvers();
+  const fetch = t.mock.method(globalThis, "fetch", async (url) =>
+    url.endsWith("denied") ? new Response("", { status: 403 }) : late.promise);
+  const save = t.mock.fn();
+  const denied = t.mock.fn();
+  const downloads = createOrderDownloads(order.id, "sha256:" + "1".repeat(64), save, () => {}, denied);
+  const pending = downloads.start(artifact);
+  await downloads.start({ ...artifact, name: "denied" });
+  assert.equal(denied.mock.calls[0].arguments[0].status, 403);
+  assert.equal(fetch.mock.calls[0].arguments[1].signal.aborted, true);
+  late.resolve(new Response("abc"));
+  await pending;
+  assert.equal(save.mock.callCount(), 0);
 });
