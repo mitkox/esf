@@ -14,14 +14,21 @@ import (
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/secretfile"
+	"github.com/mitkox/esf/internal/spec"
 )
 
 // OrderPolicy is supplied by the operator, never by an author or planner.
 type OrderPolicy struct {
-	Project string
-	Teams   map[string]forge.TeamPolicy
+	Catalog      spec.Catalog
+	ContextBytes int
+	Runtime      OrderRuntime
+	Project      string
+	Teams        map[string]forge.TeamPolicy
 }
 type WorkOrder struct {
+	Draft                      spec.Draft
+	ContextDigest              string
+	Choices                    map[string]string
 	ID, Project, Stage, Policy string
 	Revision, Generation       uint64
 	Inputs                     map[string]forge.TeamInput
@@ -142,6 +149,9 @@ func (d *OrderDesk) Import(id string, data []byte) (ImportReport, error) {
 	}
 	state.Revision++
 	state.Stage = "Draft"
+	state.Draft = spec.Draft{}
+	state.Choices = nil
+	state.ContextDigest = ""
 	state.Policy = digestOf(d.policy)
 	state.Updated = now
 	r.Stage, r.Revision = state.Stage, state.Revision

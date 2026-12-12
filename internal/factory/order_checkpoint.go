@@ -98,7 +98,7 @@ func orderPublish(dir, name string, b []byte) error {
 
 func orderFilename(seq uint64) string { return fmt.Sprintf("%020d.json", seq) }
 
-func (j orderJournal) read(id string) (orderEntry, string, error) {
+func (j orderJournal) read(id string, seen map[string]bool) (orderEntry, string, error) {
 	var current orderEntry
 	var previous string
 	var count int
@@ -119,7 +119,6 @@ func (j orderJournal) read(id string) (orderEntry, string, error) {
 			return current, "", errors.New("order requires checkpoint reconciliation")
 		}
 	}
-	seen := map[string]bool{}
 	for i := 1; i <= count; i++ {
 		name := orderFilename(uint64(i))
 		raw, err := secretfile.Read(filepath.Join(j.root, id, name), 32<<20)
@@ -150,7 +149,7 @@ func (j orderJournal) load(id string, dst any) (uint64, error) {
 		return 0, err
 	}
 	defer unlock()
-	e, _, err := j.read(id)
+	e, _, err := j.read(id, map[string]bool{})
 	if err != nil {
 		return 0, err
 	}
@@ -179,7 +178,8 @@ func (j orderJournal) append(id string, seq uint64, action string, state any) er
 			return err
 		}
 	}
-	prior, digest, err := j.read(id)
+	seen := map[string]bool{}
+	prior, digest, err := j.read(id, seen)
 	if err != nil {
 		return err
 	}
@@ -189,15 +189,8 @@ func (j orderJournal) append(id string, seq uint64, action string, state any) er
 	if prior.Sequence != seq {
 		return errors.New("stale order transition")
 	}
-	for i := uint64(1); i <= seq; i++ {
-		old, err := secretfile.Read(filepath.Join(j.root, id, orderFilename(i)), 32<<20)
-		if err != nil {
-			return err
-		}
-		var header struct{ Action string }
-		if json.Unmarshal(old, &header) != nil || action == header.Action {
-			return errors.New("order action already consumed")
-		}
+	if seen[action] {
+		return errors.New("order action already consumed")
 	}
 	entry := orderEntry{id, seq + 1, digest, action, payload}
 	raw, err := json.Marshal(entry)

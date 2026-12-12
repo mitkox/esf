@@ -4,11 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/mitkox/esf/internal/forge"
 	"net"
 	"net/url"
 	"path/filepath"
 	"strings"
+
+	"github.com/mitkox/esf/internal/forge"
 )
 
 // Recheck the persisted identity on resumed legacy activities. Those activity
@@ -26,6 +27,14 @@ func (a *Activities) allowLegacyRun(runID string) error {
 		return err
 	}
 	return a.cfg.AllowLegacy(task.Repository, "")
+}
+
+func (a *ChangeLifecycleActivities) allowLegacyChange(id string) error {
+	if len(a.cfg.Orders.Repositories) == 0 {
+		return nil
+	}
+	_, err := a.loadChange(id)
+	return err
 }
 
 // Enrollment is independent of the worker switch. Turning the worker off
@@ -48,7 +57,7 @@ func orderRepository(source string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return "local:" + filepath.Clean(resolved), nil
+		return "local:" + resolved, nil
 	}
 	host, slug, ok := forge.ParseProviderCloneURL(source)
 	if !ok {

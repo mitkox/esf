@@ -32,6 +32,26 @@ func newOrderCommand(path *string) *cobra.Command {
 		}
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
 	}})
+	root.AddCommand(&cobra.Command{Use: "plan ORDER", Short: "Compile team submissions in a protected Cube", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := loadConfig(*path)
+		if err != nil {
+			return err
+		}
+		desk, err := factory.OpenOrderDesk(cfg, true)
+		if err != nil {
+			return err
+		}
+		runtime, err := factory.NewRuntime(cmd.Context(), factory.RuntimeOptions{Config: cfg})
+		if err != nil {
+			return err
+		}
+		defer runtime.Close(cmd.Context())
+		draft, err := desk.Plan(cmd.Context(), runtime.Provider, args[0])
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(draft)
+	}})
 	return root
 }
 func readOrderFile(path string, limit int64) ([]byte, error) {

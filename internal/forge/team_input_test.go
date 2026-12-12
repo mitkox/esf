@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -89,6 +90,7 @@ func TestTeamImportRejectsInvalidManifest(t *testing.T) {
 		"missing predecessor":    func(in *TeamInput) { in.Supersedes = 6 },
 		"no statements":          func(in *TeamInput) { in.Statements = nil },
 		"blank statement":        func(in *TeamInput) { in.Statements[0].Text = " " },
+		"oversized export":       func(in *TeamInput) { in.Statements[0].Text = strings.Repeat("x", 1<<20) },
 		"duplicate section":      func(in *TeamInput) { in.Statements = append(in.Statements, in.Statements[0]) },
 		"absolute path":          func(in *TeamInput) { in.Attachments[0].Path = "/tmp/x.json" },
 		"path traversal":         func(in *TeamInput) { in.Attachments[0].Path = "data/../x.json" },
@@ -110,7 +112,26 @@ func TestTeamImportRejectsInvalidManifest(t *testing.T) {
 	}
 }
 
-func TestTeamImportRejectsReplaysAndBrokenSignatures(t *testing.T) {
+func TestTeamImportAuthenticatesBeforeIndexing(t *testing.T) {
+	in, key, teams := teamFixture(t)
+	raw := teamBytes(t, in, key)
+	_, unregistered, _ := teamFixture(t)
+	for name, data := range map[string][]byte{
+		"wrong key":             teamBytes(t, in, unregistered),
+		"changed bytes":         bytes.Replace(raw, []byte("one"), []byte("two"), 1),
+		"changed serialization": append(bytes.Clone(raw), '\n'),
+		"selector":              bytes.Replace(raw, []byte("{"), []byte(`{"harness":"shell",`), 1),
+		"shadowed field":        bytes.Replace(raw, []byte("{"), []byte(`{"team":"other",`), 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ImportTeam(data, in.Order, in.Project, teams, nil, in.SignedAt); err == nil {
+				t.Fatal("admitted unauthenticated input")
+			}
+		})
+	}
+}
+
+func TestTeamImportRejectsConflictingRevisions(t *testing.T) {
 	in, key, teams := teamFixture(t)
 	raw := teamBytes(t, in, key)
 	accepted, err := ImportTeam(raw, in.Order, in.Project, teams, nil, in.SignedAt)
@@ -118,26 +139,18 @@ func TestTeamImportRejectsReplaysAndBrokenSignatures(t *testing.T) {
 		t.Fatal(err)
 	}
 	previous := map[string]TeamInput{in.Team: accepted}
-	_, unregistered, _ := teamFixture(t)
 	collision, rollback, gap, switched := in, in, in, in
 	collision.Statements = []Statement{{ID: "reading", Text: "Different text"}}
 	rollback.Revision = 6
 	gap.Revision, gap.Supersedes = 9, 8
 	switched.Source, switched.Revision, switched.Supersedes = "different", 8, 7
-	for name, data := range map[string][]byte{
-		"wrong key":             teamBytes(t, in, unregistered),
-		"changed bytes":         bytes.Replace(raw, []byte("one"), []byte("two"), 1),
-		"changed serialization": append(bytes.Clone(raw), '\n'),
-		"selector":              bytes.Replace(raw, []byte("{"), []byte(`{"harness":"shell",`), 1),
-		"shadowed field":        bytes.Replace(raw, []byte("{"), []byte(`{"team":"other",`), 1),
-		"collision":             teamBytes(t, collision, key),
-		"older revision":        teamBytes(t, rollback, key),
-		"wrong predecessor":     teamBytes(t, gap, key),
-		"different source":      teamBytes(t, switched, key),
+	for name, change := range map[string]TeamInput{
+		"collision": collision, "older revision": rollback,
+		"wrong predecessor": gap, "different source": switched,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := ImportTeam(data, in.Order, in.Project, teams, previous, in.SignedAt); err == nil {
-				t.Fatal("admitted changed or unauthenticated input")
+			if _, err := ImportTeam(teamBytes(t, change, key), in.Order, in.Project, teams, previous, in.SignedAt); err == nil {
+				t.Fatal("admitted conflicting revision")
 			}
 		})
 	}
