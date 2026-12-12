@@ -87,6 +87,15 @@ factory_result      = VERIFICATION_FAILED
 
 An agent saying it succeeded is never enough.
 
+## Protected work orders
+
+[ADR 0014](docs/adr/0014-industrial-work-orders.md) separates package
+review from shipping. The specification compiler translates signed team
+inputs and a planner proposal into a graph. A dedicated Temporal coordinator
+reserves work after human authorization. Child workflows use a separate
+execution queue. The coordinator seals measured results for a second human
+decision. Attestation ends the order without a provider write.
+
 ## Shipping authority
 
 The factory decides whether a change may ship; the forge, CI system and deploy

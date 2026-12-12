@@ -173,6 +173,7 @@ func (r *Runtime) lifecycleActivitiesWithDelivery(signaler LifecycleSignaler, de
 	}
 	return NewChangeLifecycleActivities(ChangeLifecycleActivitiesOptions{
 		Changes:   changes,
+		Config:    r.Config,
 		Actions:   actions,
 		Artifacts: r.Artifacts,
 		Redactor:  r.Redactor,

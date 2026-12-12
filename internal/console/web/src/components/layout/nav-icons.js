@@ -2,6 +2,7 @@ import {
   ClipboardCheck,
   GitBranch,
   LayoutDashboard,
+  ListChecks,
   Play,
   Send,
   Server,
@@ -13,6 +14,7 @@ import {
 // dependency-free; this map is the single place that resolves them to JSX.
 export const NAV_ICONS = {
   LayoutDashboard,
+  ListChecks,
   Play,
   Send,
   GitBranch,

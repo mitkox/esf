@@ -9,6 +9,7 @@ export const NAV_GROUPS = [
       { id: "dispatch", label: "Dispatch", icon: "Send" },
       { id: "runs", label: "Runs", icon: "Play" },
       { id: "changes", label: "Changes", icon: "GitBranch" },
+      { id: "orders", label: "Work orders", icon: "ListChecks" },
       { id: "reviews", label: "Reviews", icon: "ClipboardCheck" },
       { id: "lifecycle", label: "Lifecycle", icon: "GitBranch" },
     ],
@@ -43,12 +44,14 @@ export function routeFromHash(hash = "") {
   }
   if (head === "runs") return { view: validDetailID(id) ? "run" : "runs", id: validDetailID(id) ? id : "" };
   if (head === "changes") return { view: validDetailID(id) ? "change" : "changes", id: validDetailID(id) ? id : "" };
+  if (head === "orders") return validDetailID(id) ? { view: "order", id } : { view: "orders", id: "" };
   return { view: PAGES.has(head) ? head : "overview", id: "" };
 }
 
 export function hrefFor(view, id = "") {
   if (view === "run") return `#/runs/${encodeURIComponent(id)}`;
   if (view === "change") return `#/changes/${encodeURIComponent(id)}`;
+  if (view === "order") return `#/orders/${encodeURIComponent(id)}`;
   return `#/${view}`;
 }
 
@@ -60,5 +63,6 @@ export function navigate(view, id = "") {
 export function activeNavItem(view) {
   if (view === "run") return "runs";
   if (view === "change") return "changes";
+  if (view === "order") return "orders";
   return view;
 }

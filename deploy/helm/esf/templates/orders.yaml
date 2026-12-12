@@ -1,0 +1,160 @@
+{{- if eq .Values.orders.enabled true }}
+{{- $orders := .Values.orders -}}
+{{- $factory := .Values.factory -}}
+{{- $base := include "esf.name" . -}}
+{{- $app := printf "%s-order" $base -}}
+{{- $image := include "esf.image" $factory.image -}}
+{{- $roles := list "coordinator" "execution" -}}
+{{- $queue := required "orders.taskQueue is required" $orders.taskQueue -}}
+{{- range $id := list $orders.project $queue }}
+{{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$" $id) }}
+{{- fail "orders.project and orders.taskQueue must be valid work order identifiers" }}
+{{- end }}
+{{- end }}
+{{- $legacyQueues := list $factory.taskQueue $factory.lifecycle.taskQueue -}}
+{{- if or (has $queue $legacyQueues) (has (printf "%s-execution" $queue) $legacyQueues) }}
+{{- fail "both work order queues must differ from the factory and lifecycle queues" }}
+{{- end }}
+{{- $secrets := list $factory.configSecret $factory.credentialSecret $factory.lifecycle.credentialSecret -}}
+{{- range $role := $roles }}
+{{- range $key := list "configSecret" "credentialSecret" }}
+{{- $secret := required (printf "orders.%s.%s is required" $role $key) (index $orders $role $key) -}}
+{{- if has $secret $secrets }}{{ fail "work order Secrets must be distinct from each other and from factory Secrets" }}{{ end }}
+{{- $secrets = append $secrets $secret }}
+{{- end }}
+{{- end }}
+{{- $claims := list $factory.agentClaim (default (printf "%s-factory" $base) $factory.storage.existingClaim) -}}
+{{- range $claim := list $orders.dataClaim $orders.auditClaim $orders.execution.observerClaim }}
+{{- if or (empty $claim) (has $claim $claims) }}
+{{- fail "work orders require separate data, audit and observer claims independent of factory storage" }}
+{{- end }}
+{{- $claims = append $claims $claim }}
+{{- end }}
+{{- range $role := $roles }}
+{{- $worker := index $orders $role -}}
+{{- $execution := eq $role "execution" -}}
+{{- $name := printf "%s-%s" $app $role }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+automountServiceAccountToken: false
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: {{ $app }}, app.kubernetes.io/component: {{ $role }}}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    {{- range $worker.egress }}
+    - to:
+        - ipBlock:
+            cidr: {{ required "work order egress needs a CIDR" .cidr | quote }}
+      ports:
+        {{- range required "work order egress needs explicit TCP ports" .ports }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  annotations:
+    esf.io/order-task-queue: {{ ternary (printf "%s-execution" $queue) $queue $execution | quote }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: {{ $app }}, app.kubernetes.io/component: {{ $role }}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: {{ $app }}, app.kubernetes.io/component: {{ $role }}}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 150
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/hostname: {{ required "orders.nodeHostname is required" $orders.nodeHostname | quote }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: private-credentials
+          image: {{ $image | quote }}
+          command: ["/usr/local/bin/factory"]
+          args: ["credentials", "stage", "--source", "/credential-source", "--destination", "/credential-stage/private"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: credentials-source, mountPath: /credential-source, readOnly: true}
+            - {name: credentials, mountPath: /credential-stage}
+      containers:
+        - name: order-{{ $role }}
+          image: {{ $image | quote }}
+          command: ["/usr/local/bin/factory"]
+          args: ["--config", "/etc/esf/factory.toml", "order", "worker", {{ $role | quote }}]
+          env:
+            - {name: ESF_EXPECT_ORDER_QUEUE, value: {{ $queue | quote }}}
+            - {name: ESF_EXPECT_ORDER_PROJECT, value: {{ $orders.project | quote }}}
+          resources:
+            {{- toYaml $factory.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/esf/factory.toml, subPath: factory.toml, readOnly: true}
+            - {name: credentials, mountPath: /etc/esf/credentials, subPath: private, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+            - {name: data, mountPath: /var/lib/esf/orders, readOnly: {{ $execution }}}
+            - {name: audit, mountPath: /var/lib/esf/order-audit, readOnly: {{ $execution }}}
+            {{- if $execution }}
+            {{- range $dir := list "blobs" "claims" "isolation" }}
+            {{- $sub := printf "private/%s/%s" $orders.project $dir }}
+            - {name: data, mountPath: /var/lib/esf/orders/{{ $sub }}, subPath: {{ $sub }}}
+            {{- end }}
+            - {name: observer, mountPath: /run/esf-observer, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: config
+          secret: {secretName: {{ $worker.configSecret | quote }}, defaultMode: 0440}
+        - name: credentials-source
+          secret: {secretName: {{ $worker.credentialSecret | quote }}, defaultMode: 0440}
+        - name: credentials
+          emptyDir: {medium: Memory, sizeLimit: 2Mi}
+        - name: tmp
+          emptyDir: {sizeLimit: 512Mi}
+        - name: data
+          persistentVolumeClaim: {claimName: {{ $orders.dataClaim | quote }}}
+        - name: audit
+          persistentVolumeClaim: {claimName: {{ $orders.auditClaim | quote }}, readOnly: {{ $execution }}}
+        {{- if $execution }}
+        - name: observer
+          persistentVolumeClaim: {claimName: {{ $worker.observerClaim | quote }}, readOnly: true}
+        {{- end }}
+{{- end }}
+{{- end }}

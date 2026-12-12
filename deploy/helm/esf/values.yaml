@@ -30,6 +30,25 @@ factory:
     limits: {cpu: "2", memory: 2Gi}
   nodeSelector: {kubernetes.io/os: linux}
 
+# Protected workers use the same qualified factory image, independent
+# configuration and credentials, and their own egress allowlists.
+orders:
+  enabled: false
+  project: "" # must match the operator policy Project
+  taskQueue: factory-orders # [orders].queue, execution adds -execution
+  nodeHostname: "" # node for both RWO claims and the observer socket
+  dataClaim: ""
+  auditClaim: ""
+  coordinator:
+    configSecret: ""
+    credentialSecret: ""
+    egress: []
+  execution:
+    configSecret: ""
+    credentialSecret: ""
+    observerClaim: "" # pre-provisioned socket volume, mounted read-only
+    egress: []
+
 networkPolicy:
   enabled: true
   # Explicit control/data/Temporal/OTLP CIDRs and ports are required for a

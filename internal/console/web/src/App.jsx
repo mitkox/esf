@@ -14,6 +14,7 @@ const RunsPage = React.lazy(() => import("./pages/runs").then((module) => ({ def
 const RunDetailPage = React.lazy(() => import("./pages/run-detail").then((module) => ({ default: module.RunDetailPage })));
 const ChangesPage = React.lazy(() => import("./pages/changes").then((module) => ({ default: module.ChangesPage })));
 const ChangeDetailPage = React.lazy(() => import("./pages/change-detail").then((module) => ({ default: module.ChangeDetailPage })));
+const OrdersPage = React.lazy(() => import("./pages/orders").then((module) => ({ default: module.OrdersPage })));
 const ReviewsPage = React.lazy(() => import("./pages/reviews").then((module) => ({ default: module.ReviewsPage })));
 const LifecyclePage = React.lazy(() => import("./pages/lifecycle").then((module) => ({ default: module.LifecyclePage })));
 const SecurityPage = React.lazy(() => import("./pages/security").then((module) => ({ default: module.SecurityPage })));
@@ -27,6 +28,8 @@ const TITLES = {
   run: "Run detail",
   changes: "Changes",
   change: "Change detail",
+  orders: "Work orders",
+  order: "Work order detail",
   reviews: "Reviews",
   lifecycle: "Lifecycle",
   security: "Security",
@@ -47,6 +50,9 @@ function Page({ route }) {
       return <ChangesPage />;
     case "change":
       return <ChangeDetailPage changeID={route.id} />;
+    case "orders":
+    case "order":
+      return <OrdersPage orderID={route.id} />;
     case "reviews":
       return <ReviewsPage />;
     case "lifecycle":

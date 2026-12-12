@@ -488,6 +488,9 @@ func (a *Activities) ValidateRequest(ctx context.Context, in ValidateInput) (Val
 	defer span.End()
 
 	req := in.Request
+	if err := a.cfg.AllowLegacy(req.Repository, req.LocalPath); err != nil {
+		return ValidateOutput{}, err
+	}
 	if err := req.Validate(); err != nil {
 		return ValidateOutput{}, err
 	}
@@ -607,6 +610,9 @@ func (a *Activities) ValidateRequest(ctx context.Context, in ValidateInput) (Val
 
 // CreateSandbox creates the run's isolated microVM.
 func (a *Activities) CreateSandbox(ctx context.Context, in CreateSandboxInput) (CreateSandboxOutput, error) {
+	if err := a.allowLegacyRun(in.RunID); err != nil {
+		return CreateSandboxOutput{}, err
+	}
 	ctx, span := a.telemetry.Tracer().Start(ctx, SpanCubeCreate)
 	defer span.End()
 
@@ -775,6 +781,9 @@ func (a *Activities) PrepareRepository(ctx context.Context, in PrepareRepository
 		return PrepareRepositoryOutput{}, err
 	}
 
+	if err := a.cfg.AllowLegacy(in.Request.Repository, in.Request.LocalPath); err != nil {
+		return PrepareRepositoryOutput{}, err
+	}
 	kind := in.Request.RepositoryKind
 	if kind == "" {
 		if in.Request.LocalPath != "" {
@@ -942,6 +951,9 @@ func (a *Activities) ApplyRuntimeNetwork(ctx context.Context, in ApplyRuntimeNet
 // Temporal's attempt number is recorded so that a retried agent run is visible
 // in evidence as a distinct attempt rather than silently overwriting the first.
 func (a *Activities) RunAgent(ctx context.Context, in RunAgentInput) (RunAgentOutput, error) {
+	if err := a.allowLegacyRun(in.RunID); err != nil {
+		return RunAgentOutput{}, err
+	}
 	stopHeartbeat := startActivityHeartbeat(ctx)
 	defer stopHeartbeat()
 	attempt := int32(attemptFromContext(ctx))

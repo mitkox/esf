@@ -19,6 +19,7 @@ import (
 // here. Workflow code only decides which activity to run next, which keeps it
 // deterministic and replayable.
 type ChangeLifecycleActivities struct {
+	cfg       Config
 	changes   *ChangeStore
 	actions   *LifecycleActionStore
 	artifacts artifacts.Factory
@@ -35,6 +36,7 @@ type ChangeLifecycleActivities struct {
 
 // ChangeLifecycleActivitiesOptions wires the lifecycle activity set.
 type ChangeLifecycleActivitiesOptions struct {
+	Config Config
 	// Changes is the durable change store.
 	Changes *ChangeStore
 	// Actions is the durable lifecycle action store.
@@ -125,6 +127,7 @@ func NewChangeLifecycleActivities(opts ChangeLifecycleActivitiesOptions) (*Chang
 	}
 	return &ChangeLifecycleActivities{
 		changes:   opts.Changes,
+		cfg:       opts.Config,
 		actions:   opts.Actions,
 		artifacts: opts.Artifacts,
 		redactor:  redactor,
@@ -439,6 +442,9 @@ func (a *ChangeLifecycleActivities) loadChange(changeID string) (Change, error) 
 	change, err := a.changes.Load(changeID)
 	if err != nil {
 		return Change{}, fmt.Errorf("lifecycle: load change %s: %w", changeID, err)
+	}
+	if err := a.cfg.AllowLegacy(change.Repository, ""); err != nil {
+		return Change{}, err
 	}
 	if !change.HasLifecycle() {
 		return Change{}, fmt.Errorf("lifecycle: change %s has no lifecycle record", changeID)

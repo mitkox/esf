@@ -12,6 +12,10 @@ as described in the [rc.1 migration notes](release-v1.0.0-rc.1.md).
 
 ---
 
+For multi-team planning and review of installable packages, see
+[industrial work orders](industrial-work-orders.md). Enroll repositories on
+all workers before enabling the protected queues. Attestation is terminal.
+
 ## 1. What the factory discovers and configures
 
 The factory **consumes** an existing CubeSandbox installation. It never installs,

@@ -126,6 +126,9 @@ func newBlockingProvider() *blockingProvider {
 		destroyed:  make(chan string, 8),
 	}
 	fake.ExecuteFunc = func(cmd sandbox.Command) (sandbox.Execution, error) {
+		if cmd.Description == GateIntegrityScriptDescription {
+			return gateScriptExecute(cmd.Script), nil
+		}
 		line := strings.Join(cmd.Argv, " ")
 		if strings.Contains(line, "agent run") {
 			// Hold the agent open until the test releases it or cancellation
@@ -379,6 +382,9 @@ func TestWorkflowTimeoutCleansUp(t *testing.T) {
 	bp := newBlockingProvider()
 	// Make the agent exceed a very short timeout.
 	bp.Fake.ExecuteFunc = func(cmd sandbox.Command) (sandbox.Execution, error) {
+		if cmd.Description == GateIntegrityScriptDescription {
+			return gateScriptExecute(cmd.Script), nil
+		}
 		line := strings.Join(cmd.Argv, " ")
 		if strings.Contains(line, "agent run") {
 			return sandbox.Execution{
@@ -499,4 +505,36 @@ func TestLongAgentHeartbeat(t *testing.T) {
 	if len(bp.Live()) != 0 {
 		t.Fatal("sandbox leaked")
 	}
+}
+
+// TestOrderTemporal exercises the production registrations and both queues
+// against the Temporal service. Identities and guest programs are fixtures.
+func TestOrderTemporal(t *testing.T) {
+	c := temporalClientForTest(t)
+	runOrderIntegration(t, false, func(d *OrderDesk, r *Runtime, ref OrderRef) {
+		q := fmt.Sprintf("order-test-%d", time.Now().UnixNano())
+		exec := *d
+		exec.journal.key = nil
+		for i, a := range []*orderActivities{{desk: d}, {desk: &exec, runtime: r}} {
+			queue := q
+			if i == 1 {
+				queue += "-execution"
+			}
+			w := worker.New(c, queue, worker.Options{})
+			a.register(w, i == 0)
+			if err := w.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer w.Stop()
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: orderFlowID(ref), TaskQueue: q}, OrderWorkflow, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = run.Get(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

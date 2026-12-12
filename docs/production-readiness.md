@@ -4,7 +4,9 @@ Reviewed on 2026-09-19. This review improves the implementation; it does not
 certify a deployment. The bundled Temporal stack and host-specific Cube settings
 are development configuration.
 
-> **December 12, 2026.** [rc.6](release-v1.0.0-rc.6.md) is in preparation. The
+> **December 12, 2026.** [rc.6](release-v1.0.0-rc.6.md) was published.
+> The [proposed successor](release-v1.0.0-rc.7.md) adds protected work
+> orders, disabled until [site qualification](order-qualification.md). The
 > product now includes the forge-native change lifecycle, risk policy,
 > provider-verified approvals, forge delivery, deploy and rollback receipts,
 > signed change evidence, and the lifecycle console and CLI. Acceptance for

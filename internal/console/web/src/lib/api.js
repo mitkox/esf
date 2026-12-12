@@ -88,8 +88,9 @@ async function request(path, { params, method = "GET", signal, text = false, tok
 // requestBlob fetches raw bytes for deliverable downloads. Decoding a patch as
 // text and re-encoding it would silently replace invalid UTF-8 byte sequences,
 // changing the artifact an operator is about to apply.
-async function requestBlob(path, { params, signal } = {}) {
+async function requestBlob(path, { params, signal, orderSubject } = {}) {
   const headers = { Accept: "application/octet-stream" };
+  if (orderSubject) headers["X-ESF-Order-Subject"] = orderSubject;
   const bearer = getToken();
   if (bearer) headers.Authorization = `Bearer ${bearer}`;
   let response;

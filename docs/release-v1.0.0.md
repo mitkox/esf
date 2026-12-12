@@ -10,7 +10,7 @@ or migration source for 1.0.0.
 
 | Item | Value |
 | --- | --- |
-| Proposed distribution | `v1.0.0-rc.6`, subject to freeze and release approval |
+| Proposed distribution | `v1.0.0-rc.7`, subject to freeze and release approval |
 | Candidate commit | Unassigned until the reviewed master tree passes CI |
 | Baseline commit | `7caa2deff7b15293ff4bab30bfed3fa6239df02a` |
 | Embedded version | `1.0.0` in RC and stable binaries. RC filenames carry the prerelease suffix. |
@@ -20,8 +20,10 @@ or migration source for 1.0.0.
 The product today is the forge-native change factory: a durable change
 lifecycle, risk-tiered policy and approvals, GitHub delivery, a merge gate,
 receipted deploy and rollback, signed change evidence, the lifecycle console
-and CLI, and the existing direct-run factory. The acceptance below tests that
-product. It does not re-run a 0.5.0 feature set.
+and CLI, and the existing direct-run factory. The proposed candidate adds
+[protected work orders](industrial-work-orders.md) as a separate opt-in
+path that ends at human attestation. Complete the [site exercises](order-qualification.md)
+before enabling it. Track them separately from release qualification.
 
 Every comparison uses the `v1.0.0-rc.5` baseline:
 
@@ -206,8 +208,10 @@ python3 scripts/verify-release-inventory.py --require-qualified \
 
 ## December 12 readiness
 
-**Hold 1.0.0.** The [preparation record](../release/qualification/v1.0.0-rc.6.md)
-covers the proposed inputs. No frozen candidate has passed the matrix.
+**Hold 1.0.0.** The [rc.6 record](../release/qualification/v1.0.0-rc.6.md)
+covers the preceding release candidate. Rebuild and repeat qualification
+on the [proposed rc.7](release-v1.0.0-rc.7.md) commit. No frozen candidate
+has passed the matrix.
 
 | Area | Evidence and remaining work |
 | --- | --- |

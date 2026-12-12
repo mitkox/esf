@@ -84,6 +84,7 @@ verification, one verified patch out.`,
 		newDoctorCommand(&configPath),
 		newIdentityCommand(&configPath),
 		newIntakeCommand(&configPath),
+		newOrderCommand(&configPath),
 		newCICommand(&configPath),
 		newTeamsCommand(&configPath),
 		newEvidenceCommand(&configPath),
@@ -220,6 +221,9 @@ execute an arbitrary program.`,
 			}
 			if agentTO > 0 {
 				req.AgentTimeout = agentTO
+			}
+			if err := cfg.AllowLegacy(req.Repository, req.LocalPath); err != nil {
+				return err
 			}
 			if req.SandboxTemplate == "" {
 				req.SandboxTemplate = cfg.Cube.TemplateID
