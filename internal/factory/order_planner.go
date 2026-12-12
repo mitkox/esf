@@ -83,6 +83,9 @@ func (d *OrderDesk) Plan(ctx context.Context, p sandbox.Provider, id string) (sp
 	s.ContextDigest = digestOfBytes(raw)
 	s.Updated = time.Now().UTC()
 	if len(draft.Blockers) == 0 && d.cfg.Orders.Mode == "protected" {
+		if err = d.freeze(&s); err != nil {
+			return draft, err
+		}
 		s.Stage = "SpecReview"
 	}
 	return draft, d.journal.append(id, seq, "plan:"+digestOf(s), s)

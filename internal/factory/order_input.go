@@ -19,13 +19,30 @@ import (
 
 // OrderPolicy is supplied by the operator, never by an author or planner.
 type OrderPolicy struct {
-	Catalog      spec.Catalog
-	ContextBytes int
-	Runtime      OrderRuntime
-	Project      string
-	Teams        map[string]forge.TeamPolicy
+	Repositories  map[string]OrderRepository
+	Approvals     OrderApprovals
+	Limits        OrderLimits
+	Options       map[string]string
+	ReadPublicKey []byte
+	MaxRisk       RiskTier
+	Supersessions []evidence.OrderSupersession
+	Catalog       spec.Catalog
+	ContextBytes  int
+	Runtime       OrderRuntime
+	Project       string
+	Teams         map[string]forge.TeamPolicy
 }
 type WorkOrder struct {
+	Scope, Candidate, Receipt  evidence.OrderSeal
+	History                    []evidence.OrderSeal
+	Audit, Grant               []OrderVote
+	Expires                    time.Time
+	Review                     ReviewWindow
+	Feedback                   []OrderFeedback
+	Prior                      []evidence.OrderSeal
+	Hold                       string
+	Repairs, Attempts          int
+	Spent                      int64
 	Draft                      spec.Draft
 	ContextDigest              string
 	Choices                    map[string]string
@@ -149,7 +166,7 @@ func (d *OrderDesk) Import(id string, data []byte) (ImportReport, error) {
 	}
 	state.Revision++
 	state.Stage = "Draft"
-	state.Draft = spec.Draft{}
+	state.resetDraft()
 	state.Choices = nil
 	state.ContextDigest = ""
 	state.Policy = digestOf(d.policy)
