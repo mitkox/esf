@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/mitkox/esf/internal/agentharness"
@@ -147,14 +149,32 @@ func (c Config) OrderHarnessDigest(name string) (string, error) {
 	if !ok {
 		return "", errors.New("unknown harness")
 	}
+	// Orders use a preinstalled, non-root adapter with external workload
+	// identity. Never stage host binaries, environment or provider sessions.
+	if h.Type != "generic" || !strings.HasPrefix(h.Executable, "/opt/") || filepath.Clean(h.Executable) != h.Executable ||
+		h.Binary != "" || h.BinarySHA256 != "" || h.Preinstalled || len(h.Packages) > 0 || len(h.PassEnv) > 0 ||
+		len(h.ProviderFiles) > 0 || h.CatalogCache != "" || h.APIKeyEnv != "" || h.APIKeyFile != "" || h.CredentialMode != "" ||
+		h.PromptMode != string(agentharness.PromptStdinFile) || strings.TrimSpace(h.Model) == "" ||
+		!slices.Contains(h.Args, "{{model}}") && !(h.ModelFlag != "" && slices.Contains(h.Args, agentharness.ModelArgsPlaceholder)) {
+		return "", errors.New("protected work requires an installed generic stdin harness with explicit model selection and no host credentials")
+	}
 	return digestOf(h), nil
+}
+
+func (p OrderRuntime) agentProgram(cfg Config) (OrderProgram, error) {
+	pin, err := cfg.OrderHarnessDigest(p.Harness)
+	h := cfg.Harnesses[p.Harness]
+	if err != nil || pin != p.HarnessDigest || p.Model == "" || h.Model != p.Model || !evidenceDigestShapePattern.MatchString(p.AgentDigest) {
+		return OrderProgram{}, errors.New("unapproved protected harness, agent digest or model")
+	}
+	return OrderProgram{Path: h.Executable, Digest: p.AgentDigest}, nil
 }
 
 func (d *OrderDesk) runTask(ctx context.Context, r *Runtime, s WorkOrder, t spec.Task) error {
 	p := d.policy.Runtime
 	h, err := r.Harnesses.Resolve(p.Harness)
-	pin, pinErr := r.Config.OrderHarnessDigest(p.Harness)
-	if err != nil || pinErr != nil || pin != p.HarnessDigest || p.Model == "" {
+	program, pinErr := p.agentProgram(r.Config)
+	if err != nil || pinErr != nil {
 		return errors.New("unapproved harness")
 	}
 	if v, ok := h.(agentharness.ModelValidator); ok {
@@ -165,6 +185,9 @@ func (d *OrderDesk) runTask(ctx context.Context, r *Runtime, s WorkOrder, t spec
 	repo := d.policy.Repositories[t.Repository]
 	const dest = "/workspace/repo"
 	return d.withCube(ctx, r.Provider, s.ID, "agent", func(ctx context.Context, sb sandbox.Sandbox) error {
+		if err := program.verify(ctx, sb); err != nil {
+			return err
+		}
 		req := repository.Request{Kind: repository.SourceRemote, URL: repo.Source, Revision: repo.Base, DestDir: dest}
 		baseline, err := r.Repos.Prepare(ctx, sb, req)
 		if err != nil || baseline.SHA != repo.Base || baseline.Status != "" {

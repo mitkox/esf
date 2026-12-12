@@ -195,7 +195,12 @@ func (p *qualificationProvider) Create(ctx context.Context, spec sandbox.Spec) (
 				return out("204 1")
 			}
 			return sandbox.Execution{ExitCode: 7, Stdout: "000 0"}, nil
+		case "/opt/fixture":
+			return sandbox.Execution{}, runFixtureAgent(ctx, g, cmd)
 		case "sha256sum":
+			if cmd.Argv[2] == "/opt/fixture" {
+				return out(strings.TrimPrefix(digestOf("agent"), "sha256:") + "  /opt/fixture")
+			}
 			for _, program := range []OrderProgram{r.Builder, r.Installer, r.Verifier, r.Planner} {
 				if cmd.Argv[2] == program.Path {
 					return out(strings.TrimPrefix(program.Digest, "sha256:") + "  " + program.Path)

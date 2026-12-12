@@ -82,7 +82,7 @@ func TestOrderMeteredPlan(t *testing.T) {
 			p.ContextBytes = 64 << 10
 			p.PlanningMicros = 100
 			p.MaxPlans = 1
-			p.Runtime = OrderRuntime{Template: "trusted", UID: 1000, TimeoutSeconds: 10, AllowOut: []string{"approved.test"}, ObserverKey: pub, SocketPath: filepath.Join(dir, "observer.sock"), ControlURL: "https://allowed.test/health", PolicyDigest: digestOf("policy"), Model: "model", PromptVersion: "v1", Builder: OrderProgram{"/opt/build", digestOf("build")}, Installer: OrderProgram{"/opt/install", digestOf("install")}, Planner: OrderProgram{"/opt/plan", digestOf("plan")}, Verifier: OrderProgram{"/opt/verify", digestOf("verify")}}
+			p.Runtime = OrderRuntime{Template: "trusted", UID: 1000, TimeoutSeconds: 10, AllowOut: []string{"approved.test"}, ObserverKey: pub, SocketPath: filepath.Join(dir, "observer.sock"), ControlURL: "https://allowed.test/health", PolicyDigest: digestOf("policy"), Model: "fixture-v1", Harness: "fixture", AgentDigest: digestOf("agent"), HarnessDigest: digestOf(orderHarnessFixture()), PromptVersion: "v1", Builder: OrderProgram{"/opt/build", digestOf("build")}, Installer: OrderProgram{"/opt/install", digestOf("install")}, Planner: OrderProgram{"/opt/plan", digestOf("plan")}, Verifier: OrderProgram{"/opt/verify", digestOf("verify")}}
 			c := p.Catalog.Checks["store"]
 			c.Expected = "PRIVATE-ORACLE"
 			c.PublicExpected = "example"
@@ -190,5 +190,48 @@ func TestOrderPlannerCarriesReviewGuidance(t *testing.T) {
 	input := d.planContext(s)
 	if len(input.Revisions) != 1 || input.Revisions[0] != "use the existing interface" || len(input.Returns) != 1 || input.Returns[0] != s.Feedback[1] {
 		t.Fatal("omitted reason or incorrect obligations", input)
+	}
+}
+
+func TestOrderProtectedAgent(t *testing.T) {
+	h := orderHarnessFixture()
+	cfg := Default()
+	cfg.Harnesses = map[string]HarnessConfig{"fixture": h}
+	if _, err := cfg.BuildHarnesses(); err != nil {
+		t.Fatal(err)
+	}
+	profile := OrderRuntime{Harness: "fixture", Model: h.Model, HarnessDigest: digestOf(h), AgentDigest: digestOf("agent")}
+	program, err := profile.agentProgram(cfg)
+	if err != nil || program.Path != h.Executable {
+		t.Fatal(program, err)
+	}
+	p := sandbox.NewFake()
+	sb, err := p.Create(t.Context(), sandbox.Spec{Template: "trusted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if program.verify(t.Context(), sb) == nil {
+		t.Fatal("missing binary matched")
+	}
+	for _, change := range []func(*HarnessConfig){
+		func(c *HarnessConfig) { c.PassEnv = []string{"TOKEN"} },
+		func(c *HarnessConfig) { c.CredentialMode = "environment" },
+		func(c *HarnessConfig) { c.CredentialMode = "cube_egress" },
+		func(c *HarnessConfig) { c.ProviderFiles = map[string]string{"dst": "src"} },
+		func(c *HarnessConfig) { c.APIKeyFile = "/token" },
+		func(c *HarnessConfig) { c.Binary = "/host/agent" },
+		func(c *HarnessConfig) { c.Executable = "/opt/../workspace/agent" },
+		func(c *HarnessConfig) { c.Type = "opencode" },
+		func(c *HarnessConfig) { c.Args = nil },
+		func(c *HarnessConfig) { c.PromptMode = "argv" },
+		func(c *HarnessConfig) { c.Model = "other" },
+	} {
+		bad := h
+		change(&bad)
+		cfg.Harnesses["fixture"] = bad
+		profile.HarnessDigest = digestOf(bad)
+		if _, err = profile.agentProgram(cfg); err == nil {
+			t.Fatal("unsafe protected agent accepted", bad)
+		}
 	}
 }

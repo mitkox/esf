@@ -169,6 +169,9 @@ func RunOrderWorker(ctx context.Context, cfg Config, role string) error {
 	q := cfg.Orders.Queue
 	if !writer {
 		q += "-execution"
+		if _, err = desk.policy.Runtime.agentProgram(cfg); err != nil {
+			return err
+		}
 		a.runtime, err = NewRuntime(ctx, RuntimeOptions{Config: cfg})
 		if err != nil {
 			return err

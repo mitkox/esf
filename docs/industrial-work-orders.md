@@ -68,8 +68,33 @@ Replace all placeholders and example identities. Public keys in JSON use
 standard base64 of the raw 32 Ed25519 public bytes. Use separate keys for
 each team, the observer, console access and Teams events. Replace each
 `sha256:<…>` with the full lowercase digest including its prefix. Run
-`factory --config /etc/esf/execution.toml order harness-digest opencode2`
-against the actual execution configuration.
+the following adapter as the non-root agent in the execution template.
+This example requires a site-provided program that accepts the task on
+standard input, changes only the authorized paths in the current Git
+directory and connects to the model through the external metered gateway.
+
+```toml
+[harnesses.order-agent]
+type = "generic"
+executable = "/opt/esf/order-agent"
+args = ["--model", "{{model}}"]
+model = "<approved model>"
+prompt_mode = "stdin_file"
+timeout = "15m"
+```
+
+Run `factory --config /etc/esf/execution.toml order harness-digest order-agent`.
+Use the result for `HarnessDigest`. Set `AgentDigest` to the SHA-256 of
+the executable inside the immutable template. ESF verifies it before
+checkout. Keep the executable and its dependencies read-only.
+
+Protected work uses this generic interface. The direct-run OpenCode profile
+expects different credentials and home-directory access. The protected
+worker does not use direct-run credential injection. Leave `binary`,
+`binary_sha256`, `preinstalled`, `credential_mode`, `pass_env`, provider files,
+keys, package installation and catalog staging unset. Keep credentials
+and private fixtures outside the guest. The gateway must authenticate the
+workload independently and enforce the approved model and spend limit.
 
 ```json
 {
@@ -105,7 +130,7 @@ against the actual execution configuration.
     "SocketPath":"/run/esf-observer/observer.sock",
     "ObserverKey":"<observer-key>", "PolicyDigest":"sha256:<effective-network-policy>",
     "Model":"<approved model>", "PromptVersion":"v1",
-    "Harness":"opencode2", "HarnessDigest":"sha256:<harness>",
+    "Harness":"order-agent", "HarnessDigest":"sha256:<harness>", "AgentDigest":"sha256:<agent>",
     "Planner":{"Path":"/opt/plan","Digest":"sha256:<planner>"},
     "Builder":{"Path":"/opt/build","Digest":"sha256:<builder>"},
     "Installer":{"Path":"/opt/install","Digest":"sha256:<installer>"},
@@ -238,6 +263,7 @@ and compare the subject with an independently retained checkpoint.
 
 ## Monitor and roll back
 
+[Poll for problems](order-cli.md#poll-for-problems) on each open order.
 Track every page of the [console index](order-access.md) and inspect
 `order show` for blockers, the last update, generation and reserved budget.
 Alert on stalled queues, expiring decisions, denied access, missing proof,

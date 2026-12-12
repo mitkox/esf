@@ -26,6 +26,10 @@ func grantFixture(t *testing.T) (*OrderDesk, ed25519.PrivateKey, *testAccess) {
 	d.policy.ReadPublicKey = d.journal.pub
 	d.policy.MaxRisk = RiskTierHigh
 	d.policy.Limits = OrderLimits{LifetimeSeconds: 3600, Parallel: 2, Repairs: 3, MaxAttempts: 10, MaxCostMicros: 1000, AttemptMicros: 50, VerificationMicros: 100}
+	d.policy.Runtime.Model = "fixture-v1"
+	d.policy.Runtime.Harness = "fixture"
+	d.policy.Runtime.AgentDigest = digestOf("agent")
+	d.policy.Runtime.HarnessDigest = digestOf(orderHarnessFixture())
 	d.policy.Runtime.Verifier.Digest = digestOf("verify")
 	d.policy.Runtime.Builder.Digest = digestOf("build")
 	d.policy.Runtime.Installer.Digest = digestOf("install")

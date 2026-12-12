@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mitkox/esf/internal/agentharness"
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/repository"
 	"github.com/mitkox/esf/internal/sandbox"
 	"github.com/mitkox/esf/internal/spec"
+	"github.com/mitkox/esf/internal/tomlx"
 )
 
 // Exercise the actual journal and execution path with synthetic identities,
@@ -36,13 +36,12 @@ func runOrderIntegration(t *testing.T, rework bool, dispatch func(*OrderDesk, *R
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
 
-	agent := orderFixtureAgent{}
-	registry := agentharness.NewRegistry()
-	if err = registry.Register(agent); err != nil {
+	hc := orderHarnessFixture()
+	d.cfg.Harnesses = map[string]HarnessConfig{"fixture": hc}
+	registry, err := d.cfg.BuildHarnesses()
+	if err != nil {
 		t.Fatal(err)
 	}
-	hc := HarnessConfig{Type: "generic", Executable: "/opt/fixture", Model: agent.Model()}
-	d.cfg.Harnesses = map[string]HarnessConfig{agent.Name(): hc}
 	observer, observerKey, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +49,7 @@ func runOrderIntegration(t *testing.T, rework bool, dispatch func(*OrderDesk, *R
 	d.policy.Runtime = OrderRuntime{
 		Template: "trusted", UID: 1000, TimeoutSeconds: 10, AllowOut: []string{"approved.test"},
 		ObserverKey: observer, SocketPath: filepath.Join(socketDir, "observer.sock"), ControlURL: "https://allowed.test/health", PolicyDigest: digestOf("policy"),
-		Model: agent.Model(), Harness: agent.Name(), HarnessDigest: digestOf(hc), PromptVersion: "v1",
+		Model: hc.Model, Harness: "fixture", AgentDigest: digestOf("agent"), HarnessDigest: digestOf(hc), PromptVersion: "v1",
 		Builder: OrderProgram{"/opt/build", digestOf("build")}, Installer: OrderProgram{"/opt/install", digestOf("install")}, Verifier: OrderProgram{"/opt/verify", digestOf("verify")},
 	}
 	d.policy.WorkType = "feature"
@@ -189,25 +188,31 @@ func runOrderIntegration(t *testing.T, rework bool, dispatch func(*OrderDesk, *R
 	}
 }
 
-type orderFixtureAgent struct{}
+func orderHarnessFixture() HarnessConfig {
+	return HarnessConfig{Type: "generic", Executable: "/opt/fixture", Args: []string{"--model", "{{model}}"}, PromptMode: "stdin_file", Model: "fixture-v1", Timeout: tomlx.Duration(10 * time.Second)}
+}
 
-func (orderFixtureAgent) Name() string                                     { return "fixture" }
-func (orderFixtureAgent) Model() string                                    { return "fixture-v1" }
-func (orderFixtureAgent) Provision(context.Context, sandbox.Sandbox) error { return nil }
-func (h orderFixtureAgent) Run(ctx context.Context, sb sandbox.Sandbox, task agentharness.Task) (agentharness.Result, error) {
+func runFixtureAgent(ctx context.Context, sb sandbox.Sandbox, cmd sandbox.Command) error {
+	if len(cmd.Argv) != 3 || cmd.Argv[1] != "--model" || cmd.Argv[2] != "fixture-v1" || len(cmd.Env) != 0 || cmd.Dir != "/workspace/repo" {
+		return errors.New("unapproved agent invocation")
+	}
+	raw, err := sb.ReadFile(ctx, cmd.StdinPath)
+	if err != nil {
+		return err
+	}
 	var packet orderPacket
-	if err := decodeOrder([]byte(task.Prompt), &packet); err != nil || packet.Item.ID != "storage" || len(packet.Criteria) == 0 || packet.Criteria[0].ID != "unique" || packet.InputTree == "" || packet.Scope == "" || task.Model != h.Model() {
-		return agentharness.Result{}, errors.New("incorrect work packet")
+	if err := decodeOrder(raw, &packet); err != nil || packet.Item.ID != "storage" || len(packet.Criteria) == 0 || packet.Criteria[0].ID != "unique" || packet.InputTree == "" || packet.Scope == "" || packet.Model != "fixture-v1" {
+		return errors.New("incorrect work packet")
 	}
 	if packet.Criteria[0].Expected != "" || packet.Generation > 1 && (len(packet.Returns) < 1 || packet.Returns[0].Option != "B") {
-		return agentharness.Result{}, errors.New("private expectation or missing option")
+		return errors.New("private expectation or missing option")
 	}
 	for _, row := range packet.Previous {
 		if len(row.Details) > 0 {
-			return agentharness.Result{}, errors.New("private observation")
+			return errors.New("private observation")
 		}
 	}
-	return agentharness.Result{Harness: h.Name(), Model: h.Model()}, sb.WriteFile(ctx, task.RepositoryDir+"/service.go", []byte("A,B\n"))
+	return sb.WriteFile(ctx, cmd.Dir+"/service.go", []byte("A,B\n"))
 }
 
 // Each guest starts one signed meter session after its isolation proof.

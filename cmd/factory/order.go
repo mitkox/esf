@@ -75,6 +75,7 @@ func newOrderCommand(path *string) *cobra.Command {
 		count      int
 	}{
 		{"show ORDER", "Show the current review record", 1},
+		{"health ORDER STALE_AFTER", "Check one order for operator alerts after a duration such as 30m", 2},
 		{"export ORDER", "Write the protected review bundle to stdout", 1},
 		{"stop ORDER", "Fence an order and request cancellation", 1},
 		{"reconcile ORDER", "Verify a held order has drained and return to planning", 1},
@@ -119,6 +120,22 @@ func runOrderCommand(cmd *cobra.Command, cfg factory.Config, args []string) erro
 	}
 	out := json.NewEncoder(cmd.OutOrStdout())
 	switch cmd.Name() {
+	case "health":
+		threshold, err := time.ParseDuration(args[1])
+		if err != nil || threshold <= 0 {
+			return errors.New("need a positive staleness duration")
+		}
+		health, err := desk.Health(id, threshold)
+		if err != nil {
+			return err
+		}
+		if err = out.Encode(health); err != nil {
+			return err
+		}
+		if len(health.Alerts) != 0 {
+			return errors.New("work order needs attention")
+		}
+		return nil
 	case "show":
 		view, err := desk.View(id)
 		if err != nil {

@@ -114,6 +114,7 @@ func feedbackCheck(checks map[string]spec.Check, f OrderFeedback) (returnedCheck
 }
 
 type orderScopeDetails struct {
+	Harness, Model, AgentDigest, HarnessDigest     string
 	BuilderDigest, InstallerDigest, VerifierDigest string
 	Project, Policy, Context, RiskPolicyDigest     string
 	Inputs                                         map[string]forge.TeamInput
@@ -130,6 +131,9 @@ func (d *OrderDesk) freeze(s *WorkOrder) error {
 	p := d.policy
 	if len(s.Draft.Graph) == 0 || len(s.Draft.Blockers) > 0 || s.ContextDigest == "" {
 		return errors.New("incomplete specification")
+	}
+	if !orderName.MatchString(p.Runtime.Harness) || p.Runtime.Model == "" || !evidenceDigestShapePattern.MatchString(p.Runtime.AgentDigest) || !evidenceDigestShapePattern.MatchString(p.Runtime.HarnessDigest) {
+		return errors.New("missing protected agent pin")
 	}
 	for _, program := range []OrderProgram{p.Runtime.Builder, p.Runtime.Installer, p.Runtime.Verifier} {
 		if !evidenceDigestShapePattern.MatchString(program.Digest) {
@@ -178,6 +182,7 @@ func (d *OrderDesk) freeze(s *WorkOrder) error {
 	}
 	s.RiskDigest = risk.Digest
 	scope := evidence.OrderScope{OrderID: s.ID, Revision: s.Revision, Supersessions: d.supersessions(*s), Details: orderJSON(orderScopeDetails{
+		Harness: p.Runtime.Harness, Model: p.Runtime.Model, AgentDigest: p.Runtime.AgentDigest, HarnessDigest: p.Runtime.HarnessDigest,
 		BuilderDigest: p.Runtime.Builder.Digest, InstallerDigest: p.Runtime.Installer.Digest, VerifierDigest: p.Runtime.Verifier.Digest,
 		Project: s.Project, Policy: s.Policy, Context: s.ContextDigest, RiskPolicyDigest: s.RiskDigest, Inputs: s.Inputs, Draft: s.Draft,
 		Repositories: p.Repositories, Limits: p.Limits, Options: p.Options, Feedback: s.Feedback, Checks: p.Catalog.Checks, MaxRisk: p.MaxRisk,

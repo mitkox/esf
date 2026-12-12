@@ -10,9 +10,10 @@ The [console access protocol](order-access.md) covers reviewer access.
 | Command | Result |
 | --- | --- |
 | `order sign-input FILE TEAM_KEY` | On the team's signing host, timestamp and sign an unsigned JSON export. Write the signed bytes to stdout without a final newline. |
-| `order harness-digest NAME` | Hash the named harness configuration from this config file for `Runtime.HarnessDigest`. Pin the template and executable separately. |
+| `order harness-digest NAME` | Validate the protected generic interface and hash its settings for `Runtime.HarnessDigest`. Pin the template and the executable in `Runtime.AgentDigest` separately. |
 | `order import ORDER FILE` | Verify a signed team export and report the current revision, missing inputs and stale inputs. |
 | `order plan ORDER` | Compile the current inputs using the configured planner in a protected Cube. |
+| `order health ORDER STALE_AFTER` | Emit a private health summary for an alert manager. For example, `order health meter 45m` flags an open order with no durable update for 45 minutes. |
 | `order show ORDER` | Read the current review record as JSON, including outstanding questions, blockers and proof references. |
 
 The unsigned export and private key must be owner-only regular files. Supply
@@ -71,6 +72,23 @@ Run `order worker coordinator` and `order worker execution` as separate
 long-running processes with their respective operator configurations.
 `order resume ORDER` reads the existing authorization and requires Temporal
 access. It cannot grant an approval.
+
+## Poll for problems
+
+Run `factory --config /etc/esf/reader.toml order health meter 45m` from a
+trusted scheduler and alert on nonzero exit, timeout or missing output.
+Choose a positive duration longer than the longest expected interval between
+journal updates, including time spent waiting for a reviewer. JSON contains
+the stage, last update, counts, reserved execution spend and alert codes.
+The probe reads the journal and rechecks the full evidence packet during
+`ArtifactReady`. Use an interval appropriate for the packet size.
+
+Investigate `held`, `grant_invalid`, `planning_limit`, `stale`,
+`review_expired`, `review_blocked`, `evidence_invalid`,
+`inputs_or_policy_invalid` or `unknown_stage` through `order show`. Closed
+orders leave the active alert set. Monitor live gateways, rejected attempts,
+meter sessions, cleanup, backups and archival integrity separately. A healthy
+probe grants no authorization.
 
 ## Stop and reconcile
 

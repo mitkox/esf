@@ -34,7 +34,7 @@ func TestOrderImportHasNoExecutionSelectors(t *testing.T) {
 }
 
 func TestOrderCommands(t *testing.T) {
-	for name, n := range map[string]int{"show": 1, "export": 1, "challenge": 4, "decide": 2, "resume": 1, "stop": 1, "reconcile": 1, "worker": 1, "verify": 2} {
+	for name, n := range map[string]int{"show": 1, "health": 2, "export": 1, "challenge": 4, "decide": 2, "resume": 1, "stop": 1, "reconcile": 1, "worker": 1, "verify": 2} {
 		cmd, _, err := rootCommand().Find([]string{"order", name})
 		if err != nil || cmd.Name() != name || cmd.Args == nil || cmd.Args(cmd, make([]string, n-1)) == nil || cmd.Args(cmd, make([]string, n+1)) == nil {
 			t.Errorf("order %s must require exactly %d arguments", name, n)
@@ -55,7 +55,7 @@ func TestOrderShowWithoutSigningKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy, err := json.Marshal(factory.OrderPolicy{Project: "power", Teams: map[string]forge.TeamPolicy{
+	policy, err := json.Marshal(factory.OrderPolicy{Project: "power", MaxPlans: 1, Teams: map[string]forge.TeamPolicy{
 		"product": {Owner: "ana", Requester: "tom", Sponsor: "bob", MaxAgeSeconds: 3600, PublicKey: team},
 	}})
 	if err != nil {
@@ -100,6 +100,13 @@ policy_file = %q
 	var v factory.OrderView
 	if err != nil || json.Unmarshal([]byte(out), &v) != nil || v.ID != "meter" || v.Stage != "Draft" || v.Subject == "" || strings.Contains(out, "private statement") {
 		t.Fatalf("unexpected order view: %v %s", err, out)
+	}
+	health, err := executeFactoryCommand(t, "--config", config, "order", "health", "meter", "1h")
+	if err != nil || !strings.Contains(health, `"alerts":[]`) || strings.Contains(health, "private statement") {
+		t.Fatalf("health %q %v", health, err)
+	}
+	if _, err := executeFactoryCommand(t, "--config", config, "order", "health", "meter", "1ns"); err == nil {
+		t.Fatal("stale order ignored")
 	}
 	if _, err := executeFactoryCommand(t, "--config", config, "order", "export", "meter"); err == nil {
 		t.Fatal("exported a draft without a candidate")
@@ -231,5 +238,20 @@ func TestOrderTeamExport(t *testing.T) {
 	policy := map[string]forge.TeamPolicy{"product": {Owner: "ana", Requester: "tom", Sponsor: "bob", PublicKey: key.Public().(ed25519.PublicKey), MaxAgeSeconds: 3600}}
 	if _, err = forge.ImportTeam([]byte(out), "meter", "power", policy, nil, time.Now()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOrderProtectedHarnessExample(t *testing.T) {
+	config := writeIngressFile(t, t.TempDir(), "factory.toml", `[harnesses.order-agent]
+type="generic"
+executable="/opt/esf/order-agent"
+args=["--model","{{model}}"]
+model="fixture-v1"
+prompt_mode="stdin_file"
+timeout="15m"
+`)
+	digest, err := executeFactoryCommand(t, "--config", config, "order", "harness-digest", "order-agent")
+	if err != nil || !strings.HasPrefix(digest, "sha256:") || len(strings.TrimSpace(digest)) != 71 {
+		t.Fatalf("example harness %s %v", digest, err)
 	}
 }

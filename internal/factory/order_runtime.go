@@ -17,21 +17,27 @@ import (
 // Content is delivered in a file and cannot affect command selection.
 type OrderProgram struct{ Path, Digest string }
 type OrderRuntime struct {
-	Template, PolicyDigest, ControlURL, SocketPath string
-	UID, TimeoutSeconds                            int
-	AllowOut                                       []string
-	ObserverKey                                    []byte
-	Planner, Builder, Installer, Verifier          OrderProgram
-	Model, Harness, HarnessDigest, PromptVersion   string
+	Template, PolicyDigest, ControlURL, SocketPath            string
+	UID, TimeoutSeconds                                       int
+	AllowOut                                                  []string
+	ObserverKey                                               []byte
+	Planner, Builder, Installer, Verifier                     OrderProgram
+	Model, Harness, HarnessDigest, PromptVersion, AgentDigest string
 }
 
-func (p OrderProgram) run(ctx context.Context, sb sandbox.Sandbox, input any) (string, error) {
+func (p OrderProgram) verify(ctx context.Context, sb sandbox.Sandbox) error {
 	if !strings.HasPrefix(p.Path, "/opt/") || filepath.Clean(p.Path) != p.Path || !evidenceDigestShapePattern.MatchString(p.Digest) {
-		return "", errors.New("invalid or unpinned work order tool")
+		return errors.New("invalid or unpinned work order tool")
 	}
 	ex, err := sb.Execute(ctx, sandbox.Command{Argv: []string{"sha256sum", "--", p.Path}})
 	if err != nil || !ex.Succeeded() || strings.TrimSpace(ex.Stdout) != strings.TrimPrefix(p.Digest, "sha256:")+"  "+p.Path {
-		return "", errors.New("order tool integrity check failed")
+		return errors.New("order tool integrity check failed")
+	}
+	return nil
+}
+func (p OrderProgram) run(ctx context.Context, sb sandbox.Sandbox, input any) (string, error) {
+	if err := p.verify(ctx, sb); err != nil {
+		return "", err
 	}
 	raw, err := json.Marshal(input)
 	if err != nil {
@@ -41,7 +47,7 @@ func (p OrderProgram) run(ctx context.Context, sb sandbox.Sandbox, input any) (s
 	if err = sb.WriteFile(ctx, file, raw); err != nil {
 		return "", err
 	}
-	ex, err = sb.Execute(ctx, sandbox.Command{Argv: []string{p.Path}, StdinPath: file, Dir: "/workspace"})
+	ex, err := sb.Execute(ctx, sandbox.Command{Argv: []string{p.Path}, StdinPath: file, Dir: "/workspace"})
 	if err != nil || !ex.Succeeded() {
 		return "", errors.New("trusted order tool failed")
 	}
