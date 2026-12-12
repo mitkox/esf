@@ -5,16 +5,10 @@ Everything an operator needs to run, inspect, and extend the factory.
 Before deployment, review [production readiness](production-readiness.md) for
 validated behavior, deployment boundaries, and live acceptance checks.
 
-The current candidate is ESF 1.0.0-rc.4; see
-the [1.0.0-rc.4 release notes](release-v1.0.0-rc.4.md) for release status and
-refreshed pins. The Harness2 improvement PoC removal and its operator migration
-steps remain recorded in the [1.0.0-rc.1 release notes](release-v1.0.0-rc.1.md).
-
-The forge-native change lifecycle in this tree is a branch candidate, not part
-of the published rc.4 assets. It is disabled by default, and its live staging
-acceptance remains outstanding; the
-[release note](release-v1.0.0-rc.4.md#forge-native-change-factory-unreleased-branch-candidate)
-records the local evidence and the blocker.
+The [rc.5 baseline](release-v1.0.0-rc.5.md) includes the change lifecycle.
+It defaults off. Follow the [candidate upgrade and recovery steps](release-v1.0.0-rc.6.md)
+before enabling it. For installations predating rc.1, remove obsolete settings
+as described in the [rc.1 migration notes](release-v1.0.0-rc.1.md).
 
 ---
 
@@ -32,7 +26,7 @@ or deletes templates.
 | Template | `cubemastercli tpl list`, pick a `READY` row | `tpl-your-ready-template` |
 | Proxy node | data-plane host for `Host: <port>-<id>.cube.app` | `192.0.2.10` |
 | Proxy port | `ss -tlnp` on the proxy node | `80` |
-| Version | `/usr/local/services/cubetoolbox/VERSION.txt` | `v0.8.0-amd64` |
+| Version | `/usr/local/services/cubetoolbox/VERSION.txt` | `v0.8.0-amd64` (existing host, candidate requires 0.9.0) |
 
 ```bash
 # Confirm the endpoint first: the SDK's default is port 3000, which is NOT this
@@ -520,12 +514,19 @@ identity, and no new authentication system is involved.
 | `factory lifecycle abandon <change> --reason <text> --confirm` | Closes a change that will not ship. | Never a merged or deployed change; cancel or roll back instead. |
 | `factory lifecycle cancel <change> --reason <text> --confirm` | Cancels the change's Temporal workflow, which reconciles any in-flight merge or deploy before recording `CANCELLED`. | An active (non-terminal) change only. |
 | `factory lifecycle merge <change> --confirm` | Evaluates the merge gate and dispatches the verified merge. | Requires `MERGE_READY` and a satisfied gate bound to the captured artifact and policy; refused when `dry_run = true`. |
-| `factory lifecycle deploy <change> --confirm` | Runs one deploy pass for a merged change. | Requires `MERGED` and a verified merge receipt; a deploy with no recorded rollback target is refused by the activity set. |
-| `factory lifecycle retry-deploy <change> [--operation <id>] --confirm` | Reconciles the recorded deploy operation by id, then re-dispatches it only when the target proves it never applied it. | Never a blind retry; a failed operation requires rollback, not a retry. |
+| `factory lifecycle deploy <change> --confirm` | Starts a deployment or recovers signed evidence. | A new deployment requires `MERGED`, a verified merge and a rollback target. With evidence enabled, `DEPLOYED` and `MERGED_NO_DEPLOY` only retry signing and forge writeback. |
+| `factory lifecycle retry-deploy <change> [--operation <id>] --confirm` | Reconciles the recorded operation before redispatch. Terminal recovery retries only evidence signing and configured forge writeback. | A new attempt requires proof that the target never applied the operation. Failed deployments require rollback. |
 | `factory lifecycle rollback <change> [--operation <id>] --reason <text> --confirm` | Rolls a recorded failed deployment back to the prior revision. | Requires an active deploy state (`DEPLOYING`, `POST_DEPLOY_VERIFY` or `RECONCILING`). Uses the recorded deployment receipt and the target's rollback class. A forward-only migration is never restored automatically. |
 | `factory lifecycle force-rollback <change> [--operation <id>] --reason <text> --confirm` | Rolls back a deployment whose operation was already verified (a deliberate operator rollback). | Same active deploy states as `rollback`. A `DEPLOYED` change is a completed deployment and a `ROLLBACK_FAILED` change is already an incident: neither can be force-rolled back. Restore the prior revision through the deploy target's own procedure and record the result as a new change, or reopen the change as a new audited activation. Still refuses a migration class that does not permit an automatic rollback. |
-| `factory lifecycle reconcile <change> --kind <merge\|deploy\|rollback> --operation <id> --confirm` | Resolves an ambiguous external operation by its durable operation id and records the classified outcome. | Requires `RECONCILING`; never dispatches a new operation. `--kind rollback` names the rollback operation id (not the failed deploy id) and records a verified rollback, the failed incident or the bounded unresolved outcome. |
+| `factory lifecycle reconcile <change> --kind <merge\|deploy\|rollback> --operation <id> --confirm` | Resolves an ambiguous external operation by its durable operation id and records the classified outcome. | Requires `RECONCILING` with `dry_run = false`. Recovery may redispatch the same operation or publish evidence. `--kind rollback` names the rollback operation id (not the failed deploy id) and records a verified rollback, the failed incident or the bounded unresolved outcome. |
 | `factory lifecycle verify-evidence <change> [--public-key <path>]` | Resolves the change's signed bundle and verifies it offline with the configured public key ring. | Read-only; fails closed without a key. Prints the same verdict as `factory evidence verify`. |
+
+With evidence enabled, `deploy` and `retry-deploy` on a `DEPLOYED` or
+`MERGED_NO_DEPLOY` change recover only the signed bundle and configured forge
+writeback. They use the current evidence configuration and retain the original
+deployment. Check signing keys, prior verification keys and provider access
+before retrying. In an active deployment, `retry-deploy` can finish a verified
+receipt without redispatch. Resolve a linked rollback first.
 
 Rollback accepts `--revert <commit>` or `--deploy-block <id>` to record the
 linked revert or durable deploy block that a `ROLLED_BACK` completion requires;
@@ -555,11 +556,9 @@ delivery, and `describe` labels it that way.
 Approvals stay on the provider-verified path. No command in this group can
 approve or reject a change, and none creates an `ApprovalRecord`.
 
-### Forge intake (signed webhook, schedule, CLI)
+### CLI and scheduled intake
 
-Work items enter through one connector contract. The signed webhook, a
-scheduled trigger and the CLI all normalize the work item the same way, then
-create the change at `INTAKE`, advance it through `TRIAGED` and `READY`, and
+The CLI and scheduler normalize the work item, create the change at `INTAKE`, advance it through `TRIAGED` and `READY`, and
 start `ChangeLifecycleWorkflow` on the lifecycle task queue. Intake is
 **disabled by default**, and enabling it requires the lifecycle workflow, so the
 direct `factory run` path is unchanged while either section is off.
@@ -662,13 +661,9 @@ gate flag):
   --work-item-revision 2026-12-07 --title "Nightly dependency refresh"
 ```
 
-Serve the signed webhook with `factory intake webhook`. This binary does not yet
-register a provider **intake** source adapter kind — the GitHub adapter in this
-tree is the delivery adapter (publication, reviews, status, merge, evidence
-writeback), not a `forge.Source` — so the listener refuses to start with an
-explicit "not implemented by this binary" error until an adapter registers the
-configured kind. The CLI and schedule channels use the operator source and work
-without one. The ingress, deduplication, actor-permission and sweep contracts
+Signed webhook intake is excluded from 1.0.0. The GitHub adapter supports
+delivery only. With no registered provider `forge.Source`, the webhook
+listener refuses startup. CLI and scheduled intake use the operator source. The ingress, deduplication, actor-permission and sweep contracts
 are already enforced by the connector, and `factory intake status` reports the
 source-adapter state. The reconciliation sweep (`internal/forge.Sweeper`) lists
 work items modified since a durable cursor minus a lookback. A transient
@@ -813,10 +808,13 @@ a superseded decision and a comment are all refused. A Microsoft Teams decision
 is verified by the Teams adapter for tenant and human identity and then resolved
 against the forge permission; `repository_permission_verified` from Teams is
 never trusted. Forge comments, labels and reactions are evidence only.
-The inbound Teams surface calls `chat.Teams.VerifyAction` and then the
-lifecycle's `RecordChatDecision` activity; that activity re-checks the card
-binding against the durable triage record and writes no approval until the
-forge adapter resolves the linked login's permission. When no separate Teams
+The inbound Teams surface uses `chat.Teams.VerifyAndRecordAction` with
+`RecordChatDecision` in its callback. The activity checks the binding against
+the durable triage record and resolves the linked login's repository permission.
+The adapter consumes the card after successful recording. Retry the identical
+action on a transient permission or signal failure within the card lifetime.
+Each card allows one decision. A different actor or choice requires a new card.
+When no separate Teams
 ingress service is deployed, the operator can deliver one verified card action
 with the CLI:
 
@@ -1150,14 +1148,16 @@ bundle is shown as unverified, never as valid.
   completion state and produces no bundle. A terminal success bundle requires a
   configured deploy target. A target with no deploy step completes
   `MERGED_NO_DEPLOY`, which is terminal and is bundled.
-- The first live staging change has not been run: no live forge, CI, Teams or
-  deploy credential is configured in this tree's acceptance evidence. The
-  phase is incomplete until one low-risk change is `DEPLOYED` with an
-  offline-verified bundle; fake-adapter acceptance is not live proof.
-- Evidence applies only to changes started after it is enabled; the
+- The rc.5 staging run demonstrated a GitHub change and an offline-verified
+  bundle with conformance and automatic approval. Repeat with a real task,
+  verified human approval, authenticated CI and workload health on the candidate.
+  Track Teams independently.
+- Automatic workflow evidence applies only to changes started after it is enabled. The
   replayable `evidence_enabled` workflow input carries the decision, so an
   execution started while it was disabled replays its earlier completion
-  commands. Drain in-flight lifecycles before a mixed-version worker rollout,
+  commands. Operator recovery with `deploy` or `retry-deploy` uses the current
+  evidence settings and can sign and write back without another deployment.
+  Drain in-flight lifecycles before a mixed-version worker rollout,
   as with the other lifecycle version insertions.
 
 ### Enabling the lifecycle end to end (disabled-by-default rollout)
@@ -1441,10 +1441,14 @@ Both are operator configuration. Neither is reachable from a request. When a
 provider file is configured, its contents are also registered with the redactor,
 so they cannot be persisted into evidence.
 
-> **Trade-off, stated plainly:** environment values and provisioned provider
-> files are readable by the agent. The `cube_egress` mode avoids that exposure.
-> It requires CubeEgress and its CA in the selected template; keep
-> `runtime_allow_out` minimal and monitor CubeEgress's metadata audit log.
+> The agent can read environment values and provisioned provider files.
+> The `cube_egress` mode keeps those credentials in the proxy and requires
+> CubeEgress and its CA in the selected template. Review both the selected
+> egress policy's `allow_out` and `sandbox.runtime_allow_out`. The agent
+> retains destinations from both lists after repository preparation. A
+> mirror allowed for setup remains reachable at runtime. For model-only
+> access, preinstall packages, leave both lists empty and verify the applied
+> rules and CubeEgress audit log on the target.
 
 To rotate a provisioned provider file, replace the host file and restart the
 worker; the new contents are staged on the next run and re-registered with the

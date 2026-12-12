@@ -2,9 +2,8 @@ package forge
 
 // The provider-agnostic CI result ingester.
 //
-// Results are authenticated by an HMAC over the canonical result (provider, run,
-// commit, check context, conclusion, actor and observed time) and attributed to
-// the reporting actor. A result is keyed by provider, run, commit and check
+// Results are authenticated by an HMAC over the canonical result and attributed
+// to the reporting actor. A result is keyed by provider, repository, run, commit and check
 // context: a replay of the same key converges, a different result for the same
 // key is refused rather than overwriting evidence, and a result for any revision
 // other than the expected pull-request head is stale. The record path is claimed
@@ -124,19 +123,30 @@ type CIExpectation struct {
 	CheckContext string `json:"check_context,omitempty"`
 }
 
-// CIResultKey is the provider, run, commit and check-context identity of one
-// result. It is the ingestion key, so a replay converges on the same record.
+// CIResultKey identifies one check within a provider repository. Run IDs and
+// commits can coincide across repositories, including forks.
 type CIResultKey struct {
 	Provider     string `json:"provider"`
+	Repository   string `json:"repository"`
 	RunID        string `json:"run_id"`
 	Commit       string `json:"commit"`
 	CheckContext string `json:"check_context"`
+}
+
+func (r CIResult) key() CIResultKey {
+	return CIResultKey{
+		Provider: r.Provider, Repository: r.Repository, RunID: r.RunID,
+		Commit: r.Commit, CheckContext: r.CheckContext,
+	}
 }
 
 // Validate rejects a key that cannot address one stored result.
 func (k CIResultKey) Validate() error {
 	var problems []string
 	if _, err := ValidateSelectorValue("provider", k.Provider); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if _, err := validateRepository(k.Repository); err != nil {
 		problems = append(problems, err.Error())
 	}
 	if _, err := ValidateSelectorValue("run id", k.RunID); err != nil {
@@ -156,7 +166,7 @@ func (k CIResultKey) Validate() error {
 
 // recordName is the deterministic owner-only file name for one key.
 func (k CIResultKey) recordName() string {
-	sum := sha256.Sum256([]byte("esf-forge-ci-result\x00" + k.Provider + "\x00" + k.RunID + "\x00" + k.Commit + "\x00" + k.CheckContext))
+	sum := sha256.Sum256([]byte("esf-forge-ci-result\x00" + k.Provider + "\x00" + k.Repository + "\x00" + k.RunID + "\x00" + k.Commit + "\x00" + k.CheckContext))
 	return hex.EncodeToString(sum[:]) + ".json"
 }
 
@@ -402,9 +412,11 @@ func (c *CIIngester) Ingest(ctx context.Context, expected CIExpectation, signed 
 	if err != nil {
 		return CIResultRecord{}, err
 	}
-	key := CIResultKey{
-		Provider: result.Provider, RunID: result.RunID,
-		Commit: result.Commit, CheckContext: result.CheckContext,
+	key := result.key()
+	if legacy, err := c.lookupLegacy(key); err == nil {
+		return legacy.replay(digest)
+	} else if !errors.Is(err, ErrCIResultNotFound) {
+		return CIResultRecord{}, err
 	}
 	record := CIResultRecord{Result: result, IngestedAt: c.now(), ResultDigest: digest}
 	path := filepath.Join(c.dir, key.recordName())
@@ -422,13 +434,17 @@ func (c *CIIngester) Ingest(ctx context.Context, expected CIExpectation, signed 
 		if readErr != nil {
 			return CIResultRecord{}, readErr
 		}
-		if existing.ResultDigest == digest {
-			existing.Duplicate = true
-			return existing, nil
-		}
-		return CIResultRecord{}, fmt.Errorf("%w: a different result is already stored for run %q on %s (%q)", ErrCIConflict, result.RunID, result.Commit, result.CheckContext)
+		return existing.replay(digest)
 	}
 	return record, nil
+}
+
+func (r CIResultRecord) replay(digest string) (CIResultRecord, error) {
+	if r.ResultDigest != digest {
+		return CIResultRecord{}, fmt.Errorf("%w: a different result is already stored for run %q on %s (%q)", ErrCIConflict, r.Result.RunID, r.Result.Commit, r.Result.CheckContext)
+	}
+	r.Duplicate = true
+	return r, nil
 }
 
 // storeCIRecordExclusively claims one record path atomically.
@@ -499,6 +515,17 @@ func (c *CIIngester) readRecord(path string) (CIResultRecord, error) {
 	return record, nil
 }
 
+// Older filenames omitted the repository. Only the exact stored identity may
+// satisfy a lookup or claim an existing delivery under that name.
+func (c *CIIngester) lookupLegacy(k CIResultKey) (CIResultRecord, error) {
+	sum := sha256.Sum256([]byte("esf-forge-ci-result\x00" + k.Provider + "\x00" + k.RunID + "\x00" + k.Commit + "\x00" + k.CheckContext))
+	record, err := c.readRecord(filepath.Join(c.dir, hex.EncodeToString(sum[:])+".json"))
+	if err == nil && record.Result.key() != k {
+		return CIResultRecord{}, ErrCIResultNotFound
+	}
+	return record, err
+}
+
 // Lookup returns the stored result for one ingestion key.
 func (c *CIIngester) Lookup(key CIResultKey) (CIResultRecord, error) {
 	if c == nil || c.key == nil {
@@ -507,10 +534,20 @@ func (c *CIIngester) Lookup(key CIResultKey) (CIResultRecord, error) {
 	if err := key.Validate(); err != nil {
 		return CIResultRecord{}, err
 	}
-	return c.readRecord(filepath.Join(c.dir, key.recordName()))
+	if key.Provider != c.provider {
+		return CIResultRecord{}, ErrCIWrongProvider
+	}
+	record, err := c.readRecord(filepath.Join(c.dir, key.recordName()))
+	if errors.Is(err, ErrCIResultNotFound) {
+		return c.lookupLegacy(key)
+	}
+	if err == nil && record.Result.key() != key {
+		return CIResultRecord{}, ErrCIInvalidResult
+	}
+	return record, err
 }
 
-// ListRecords returns every stored result, ordered by provider, run, commit and
+// ListRecords returns every stored result, ordered by provider, repository, run, commit and
 // check context. It returns only the configured provider's records: one artifact
 // root may host several CI ingesters and an operator must not see another
 // provider's evidence as this provider's. It is the inspection surface.
@@ -543,6 +580,9 @@ func (c *CIIngester) ListRecords() ([]CIResultRecord, error) {
 		a, b := records[i].Result, records[j].Result
 		if a.Provider != b.Provider {
 			return a.Provider < b.Provider
+		}
+		if a.Repository != b.Repository {
+			return a.Repository < b.Repository
 		}
 		if a.RunID != b.RunID {
 			return a.RunID < b.RunID

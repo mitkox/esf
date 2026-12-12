@@ -841,9 +841,9 @@ type SandboxConfig struct {
 	// run's sandbox through the deployment ingress. Default closed.
 	AllowPreview bool `toml:"allow_preview"`
 
-	// RuntimeAllowOut lists additional destinations an agent may reach after
-	// repository preparation. Egress-managed harnesses otherwise receive only
-	// their configured model endpoint under a deny-by-default policy.
+	// RuntimeAllowOut adds destinations for egress-managed harnesses. The
+	// selected policy's allow_out remains in force after repository setup,
+	// even when this list is empty. The model uses a separate injection rule.
 	RuntimeAllowOut []string `toml:"runtime_allow_out"`
 }
 

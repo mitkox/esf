@@ -1,21 +1,21 @@
 # Extend an operator-selected, digest-pinned ESF template with the complete
-# Prime Agent 0.10.5 payload and a prewarmed Python kernel. Historical
+# Prime Agent 0.10.8 payload and a prewarmed Python kernel. Historical
 # templates and release inventories keep their original contents.
 ARG ESF_TEMPLATE_BASE
 FROM ${ESF_TEMPLATE_BASE} AS prime-template-v1
 
 ARG TARGETARCH
-ARG PRIME_VERSION=0.10.5
-ARG PRIME_ARCHIVE_SHA256=b9f653f4c32e83a2270f0b52edea6a72c7bdbd1f7b5c3e64c55e75157094f3b3
-ARG PRIME_BINARY_SHA256=610d957b4d5e8ff198e3b73eab85f3865fd1fccaf3483b825e130f06b2464da3
-ARG UV_VERSION=0.13.13
-ARG UV_ARCHIVE_SHA256=f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9
+ARG PRIME_VERSION=0.10.8
+ARG PRIME_ARCHIVE_SHA256=4d0ef734295b92b0929178862f549224ef8ad951f87f03fdae69a65ac893da56
+ARG PRIME_BINARY_SHA256=57ae4ad4051857eead6c441a00b69b13dc8a4ec8fb9aab5ab1384bc35512fe38
+ARG UV_VERSION=0.13.14
+ARG UV_ARCHIVE_SHA256=7102a7a85acbd33cd847451ead0b1e955ce28029e17ddb6bcc2bbc35f8fa2595
 
 # The archive is the Rust distribution, not the npm/TypeScript package. It
 # extracts flat: prime-agent, prime-agent-runtime/, models.bundled.json,
 # skills/, and the bundled license notices.
 ADD --checksum=sha256:${PRIME_ARCHIVE_SHA256} \
-    https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/releases/v${PRIME_VERSION}/prime-agent-${PRIME_VERSION}-linux-x64.tar.gz \
+    https://github.com/PrimeIntellect-ai/prime-agent/releases/download/v${PRIME_VERSION}/prime-agent-${PRIME_VERSION}-linux-x64.tar.gz \
     /tmp/prime-agent.tar.gz
 ADD --checksum=sha256:${UV_ARCHIVE_SHA256} \
     https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz \

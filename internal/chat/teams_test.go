@@ -784,7 +784,7 @@ func TestTeamsVerifyReplayIsRefusedAfterAdapterRestart(t *testing.T) {
 	}
 }
 
-func TestTeamsVerifyWrongTenantAndExpiryDoNotConsumeNonce(t *testing.T) {
+func TestTeamsVerifyWrongTenantDoesNotConsumeNonce(t *testing.T) {
 	f := newTeamsFixture(t)
 	action := f.signedAction(nil)
 	if _, err := f.verify(action, fixedBinding(), func(env *inboundActionEnvelope) {

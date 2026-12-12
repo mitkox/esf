@@ -202,7 +202,8 @@ func lifecycleDeliveryFromConfig(cfg Config, artifactRoot string) (LifecycleDeli
 		// exists only inside the disposable clone. The forge-write credential is
 		// read from its owner-only file per publication.
 		committer, err := NewGitPublicationCommitter(PublicationCommitConfig{
-			TokenFile: cfg.ForgeConnector.GitHub.TokenFile,
+			TokenFile:  cfg.ForgeConnector.GitHub.TokenFile,
+			APIBaseURL: cfg.ForgeConnector.GitHub.APIBaseURL,
 		})
 		if err != nil {
 			return delivery, fmt.Errorf("build lifecycle publication committer: %w", err)
@@ -293,10 +294,12 @@ func buildLifecycleEvidenceOptions(cfg Config, artifactRoot string) (*LifecycleE
 		return nil, fmt.Errorf("build lifecycle evidence store: %w", err)
 	}
 	return &LifecycleEvidenceOptions{
-		SigningKeyFile: strings.TrimSpace(cfg.Evidence.SigningKeyFile),
-		KeyRef:         strings.TrimSpace(cfg.Evidence.KeyRef),
-		Directory:      directory,
-		RetentionDays:  cfg.Evidence.RetentionDays,
+		SigningKeyFile:      strings.TrimSpace(cfg.Evidence.SigningKeyFile),
+		PublicKeyFiles:      append([]string(nil), cfg.Evidence.PublicKeyFiles...),
+		VerificationKeyFile: cfg.Evidence.VerificationKeyFile,
+		KeyRef:              strings.TrimSpace(cfg.Evidence.KeyRef),
+		Directory:           directory,
+		RetentionDays:       cfg.Evidence.RetentionDays,
 		// The same operator-registered secrets the redactor uses also scrub
 		// free text in a bundle; the list is held in memory only.
 		Secrets: collectSecrets(cfg, nil),
@@ -460,8 +463,9 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 	// share one fatal-error channel so either failure stops the process.
 	lifecycleQueue, lifecycleEnabled := lifecycleWorkerSettings(r.Config)
 	var lifecycleWorker worker.Worker
+	var delivery LifecycleDeliveryOptions
 	if lifecycleEnabled {
-		delivery, err := lifecycleDeliveryFromConfig(r.Config, r.Artifacts.Root())
+		delivery, err = lifecycleDeliveryFromConfig(r.Config, r.Artifacts.Root())
 		if err != nil {
 			return err
 		}
@@ -480,17 +484,6 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 		})
 		lifecycleWorker.RegisterWorkflowWithOptions(ChangeLifecycleWorkflow, lifecycleWorkflowRegistrationOptions())
 		lifecycleWorker.RegisterActivity(lifecycleActs)
-		// A failed status writeback must not wait for the next publication. The
-		// bounded drain retries the durable outbox on its own schedule; it is
-		// tied to the worker context and does nothing while the lifecycle or the
-		// outbox is disabled.
-		if delivery.Outbox != nil && delivery.Forge != nil {
-			interval := r.Config.ForgeConnector.Outbox.drainInterval()
-			if startLifecycleOutboxDrain(ctx, r.Log, delivery.Outbox, delivery.Forge, interval) {
-				r.Log.Info("lifecycle status-drain loop starting",
-					slog.Duration("interval", interval))
-			}
-		}
 	}
 
 	// Verify Cube is reachable before declaring the worker ready. A worker that
@@ -515,6 +508,13 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 	}
 	defer w.Stop()
 	if lifecycleWorker != nil {
+		// Restore one retry budget per startup before any lifecycle activity
+		// can dispatch a write. A scheduled drain never resets the budget.
+		if delivery.Outbox != nil {
+			if err := delivery.Outbox.RecoverExhausted(); err != nil {
+				return fmt.Errorf("recover exhausted lifecycle status writes: %w", err)
+			}
+		}
 		if err := lifecycleWorker.Start(); err != nil {
 			return fmt.Errorf("lifecycle temporal worker stopped: %w", err)
 		}
@@ -524,6 +524,17 @@ func (r *Runtime) RunWorker(ctx context.Context) error {
 			slog.String("temporal.address", r.Config.Temporal.HostPort),
 			slog.String("temporal.namespace", r.Config.Temporal.Namespace),
 		)
+	}
+	return r.waitForWorkerShutdown(ctx, fatalErrors, delivery)
+}
+
+// Both pollers are ready before the drain starts. On a fatal poller error
+// the caller's context can remain live, so stop and join the drain explicitly.
+func (r *Runtime) waitForWorkerShutdown(ctx context.Context, fatalErrors <-chan error, delivery LifecycleDeliveryOptions) error {
+	interval := r.Config.ForgeConnector.Outbox.drainInterval()
+	if stop := startLifecycleOutboxDrain(ctx, r.Log, delivery.Outbox, delivery.Forge, interval); stop != nil {
+		defer stop()
+		r.Log.Info("lifecycle status-drain loop starting", slog.Duration("interval", interval))
 	}
 	select {
 	case <-ctx.Done():
@@ -562,7 +573,11 @@ func runLifecycleOutboxDrain(ctx context.Context, log *slog.Logger, outbox *forg
 			return
 		case <-ticker.C:
 			delivered, err := drainLifecycleOutbox(ctx, outbox, publisher)
+			var exhausted *forge.OutboxExhaustedError
 			switch {
+			case errors.As(err, &exhausted):
+				log.Warn("lifecycle status-writeback retries exhausted",
+					slog.String("entry_id", exhausted.ID), slog.Int("delivered", delivered))
 			case err != nil:
 				// DeliverDue reports only already-redacted, bounded diagnostics.
 				// Keep the log line content-free.
@@ -576,18 +591,25 @@ func runLifecycleOutboxDrain(ctx context.Context, log *slog.Logger, outbox *forg
 	}
 }
 
-// startLifecycleOutboxDrain starts the scheduled drain when both a durable
-// queue and a publisher are configured, and reports whether it started. The
-// loop is tied to ctx.
-func startLifecycleOutboxDrain(ctx context.Context, log *slog.Logger, outbox *forge.Outbox, publisher forge.StatusPublisher, interval time.Duration) bool {
+// startLifecycleOutboxDrain returns a function that cancels and joins the
+// scheduled drain, or nil if no drain is configured.
+func startLifecycleOutboxDrain(ctx context.Context, log *slog.Logger, outbox *forge.Outbox, publisher forge.StatusPublisher, interval time.Duration) func() {
 	if outbox == nil || publisher == nil {
-		return false
+		return nil
 	}
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	go runLifecycleOutboxDrain(ctx, log, outbox, publisher, interval)
-	return true
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runLifecycleOutboxDrain(ctx, log, outbox, publisher, interval)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // drainLifecycleOutbox performs one bounded retry pass over the durable status

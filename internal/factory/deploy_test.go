@@ -410,9 +410,7 @@ func newDeployFixtureWith(t *testing.T, changeID, runID string, rollbackClass de
 }
 
 // newMergedDeployFixture drives the real merge activities to MERGED so a deploy
-// activity test starts from durable verified-merge truth. The deploy mapping is
-// recorded after the merge, which keeps the pre-existing approval and merge
-// evidence exactly as U7 produced it.
+// activity test starts from durable verified-merge truth.
 func newMergedDeployFixture(t *testing.T, changeID, runID string) (*deployFixture, *fakeDeployer) {
 	t.Helper()
 	return newMergedDeployFixtureWith(t, changeID, runID, deploy.RollbackSafe, nil)
@@ -422,9 +420,9 @@ func newMergedDeployFixtureWith(t *testing.T, changeID, runID string, rollbackCl
 	t.Helper()
 	base, _ := newMergeForgeFixture(t, changeID, runID)
 	fixture, fake := attachDeploySurface(t, base, rollbackClass, mutate)
+	fixture.allowAutoDeploy(t)
 	fixture.driveToMerged(t)
 	setDeployTarget(t, fixture)
-	fixture.allowAutoDeploy(t)
 	return fixture, fake
 }
 
@@ -436,11 +434,16 @@ func newMergedDeployFixtureWith(t *testing.T, changeID, runID string, rollbackCl
 func (f *deployFixture) allowAutoDeploy(t *testing.T) {
 	t.Helper()
 	f.writeTriage(t, func(triage *RiskTriageRecord) {
-		tier := enforcedRiskTier(*triage)
-		triage.Policy.AutoDeploy = []string{string(tier)}
-		// Configuration validation requires a listed tier to be at or below the
-		// policy ceiling; model that contract rather than an invalid policy.
-		triage.Policy.Ceiling = string(tier)
+		cfg := riskTestConfig()
+		cfg.Storage.DataDir = f.root
+		policy := cfg.Policies[triage.PolicyName]
+		policy.AutoDeploy = []string{"low", "human-approval"}
+		policy.Ceiling = "human-approval"
+		cfg.Policies[triage.PolicyName] = policy
+		registerOperatorRiskPolicies(cfg)
+		f.policy = cfg.RiskPolicySnapshot(triage.PolicyName)
+		triage.Policy = f.policy.Policy
+		triage.PolicyDigest = f.policy.Digest
 	})
 }
 
@@ -820,6 +823,33 @@ func (f *deployFixture) preparedDispatch(t *testing.T) LifecycleDeployPrepareOut
 	return prepared
 }
 
+func TestDeployRechecksPolicyAfterMerge(t *testing.T) {
+	for _, phase := range []string{"prepare", "dispatch"} {
+		t.Run(phase, func(t *testing.T) {
+			f, adapter := newMergedDeployFixture(t, "change-policy-reload", "run-policy-reload")
+			prepared := f.preparedDispatch(t)
+			cfg := riskTestConfig()
+			cfg.Storage.DataDir = f.root
+			registerOperatorRiskPolicies(cfg)
+			if phase == "prepare" {
+				out, err := f.acts.PrepareDeployment(t.Context(), LifecycleDeployPrepareInput{ChangeID: f.changeID})
+				if err != nil || out.Outcome != DeployOutcomeAutoDeployRequired {
+					t.Fatalf("automatic preparation with stale policy: %+v, %v", out, err)
+				}
+			} else {
+				f.advanceToDeploying(t)
+				out, err := f.acts.DeployMergedChange(t.Context(), LifecycleDeployInput{ChangeID: f.changeID, OperationID: prepared.OperationID})
+				if err != nil || out.Outcome != DeployOutcomeRefused {
+					t.Fatalf("automatic dispatch with stale policy: %+v, %v", out, err)
+				}
+			}
+			if calls, _, _, effects := adapter.counts(); calls != 0 || effects != 0 {
+				t.Fatalf("stale policy allowed %d calls, %d effects", calls, effects)
+			}
+		})
+	}
+}
+
 func (f *deployFixture) advanceToDeploying(t *testing.T) {
 	t.Helper()
 	if _, err := f.acts.AdvanceLifecycle(context.Background(), LifecycleAdvanceInput{
@@ -1149,6 +1179,7 @@ func TestDeployAutoDeployTierGateStopsAtMerged(t *testing.T) {
 	}
 	fixture.advanceToDeploying(t)
 	dispatched, err := fixture.acts.DeployMergedChange(context.Background(), LifecycleDeployInput{
+		Operator:        true,
 		ChangeID:        fixture.changeID,
 		OperationID:     prepared.OperationID,
 		PriorRevision:   prepared.PriorRevision,
@@ -1533,9 +1564,26 @@ func TestDeployCredentialRefusalBlocksWithoutRollback(t *testing.T) {
 
 func TestDeployConcurrentDuplicatesToOneTargetSerialize(t *testing.T) {
 	fixture, fake := newMergedDeployFixture(t, "change-deploy-concurrent", "run-deploy-concurrent")
+	fixture.dispatchConcurrently(t)
+	if calls, _, _, effects := fake.counts(); calls != 1 || effects != 1 {
+		t.Fatalf("concurrent duplicates dispatched %d times with %d effects", calls, effects)
+	}
+}
+
+func TestDeployConcurrentRetriesHonorFailedReceipt(t *testing.T) {
+	fixture, fake := newMergedDeployFixture(t, "change-deploy-concurrent-fail", "run-deploy-concurrent-fail")
+	fake.setDeployFn(failedDeployment)
+	fixture.dispatchConcurrently(t)
+	if calls, _, _, _ := fake.counts(); calls != 1 {
+		t.Fatalf("concurrent retry dispatched a failed operation %d times", calls)
+	}
+}
+
+func (fixture *deployFixture) dispatchConcurrently(t *testing.T) {
+	t.Helper()
 	prepared := fixture.preparedDispatch(t)
 	fixture.advanceToDeploying(t)
-	fake.setDeployDelay(20 * time.Millisecond)
+	fixture.fake.setDeployDelay(20 * time.Millisecond)
 
 	var wg sync.WaitGroup
 	results := make([]LifecycleDeployOutput, 2)
@@ -1556,11 +1604,8 @@ func TestDeployConcurrentDuplicatesToOneTargetSerialize(t *testing.T) {
 			t.Fatalf("concurrent deploy %d: %v", index, err)
 		}
 	}
-	if fake.peakDeployConcurrency() != 1 {
-		t.Fatalf("two deploys to one target ran concurrently (peak %d)", fake.peakDeployConcurrency())
-	}
-	if calls, _, _, effects := fake.counts(); calls != 1 || effects != 1 {
-		t.Fatalf("concurrent duplicates dispatched %d times with %d effects", calls, effects)
+	if fixture.fake.peakDeployConcurrency() != 1 {
+		t.Fatalf("two deploys to one target ran concurrently (peak %d)", fixture.fake.peakDeployConcurrency())
 	}
 	records := fixture.deployReceipts(t)
 	if len(records) != 1 {
@@ -1587,7 +1632,7 @@ func saveVerifiedDeploymentForAnotherChange(t *testing.T, fixture *deployFixture
 		EvidenceDigest: digest("b"),
 		PolicyDigest:   digest("c"),
 		OperationID:    deploy.DeployOperationID("staging", revision),
-		Prior:          deploy.DeploymentBaseline{Revision: testDeployPriorSHA, Generation: 4},
+		Prior:          deploy.DeploymentBaseline{Revision: testDeployPriorSHA, Generation: generation - 1},
 		RollbackClass:  deploy.RollbackSafe,
 		RequestedAt:    now,
 	}

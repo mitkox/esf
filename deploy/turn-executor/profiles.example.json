@@ -3,7 +3,7 @@
     "template": "REPLACE_WITH_READY_TEMPLATE_ID",
     "command": ["/tmp/esf-harness", "-p", "--verbose", "--output-format", "stream-json", "--permission-mode", "default", "--setting-sources", "", "--model", "minimax-m3"],
     "harness": "claude-code",
-    "harness_artifact": {"file": "/opt/esf/claude/2.1.337/claude", "sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282"},
+    "harness_artifact": {"file": "/opt/esf/claude/2.1.346/claude", "sha256": "b76dfbed1b73751a5485bb8d44ea15325854909ac82010a77143b6210c220d06"},
     "model_base_url": "https://opencode.ai/inference/go",
     "env_refs": {"ANTHROPIC_API_KEY": "OPENCODE_GO_API_KEY"},
     "network": {"allow_internet": true},

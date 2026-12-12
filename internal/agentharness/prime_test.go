@@ -3,6 +3,7 @@ package agentharness
 import (
 	"context"
 	"encoding/json"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,9 @@ func TestPrimeHarnessRunsHeadlessWithStdinPrompt(t *testing.T) {
 	}
 	fake := sandbox.NewFake()
 	fake.ExecuteFunc = func(cmd sandbox.Command) (sandbox.Execution, error) {
+		if cmd.Argv[0] == testPrimeKernel {
+			return sandbox.Execution{Stdout: "agent_end\n"}, nil
+		}
 		if cmd.Argv[0] == "tail" {
 			if strings.HasSuffix(cmd.Argv[len(cmd.Argv)-1], "stderr.log") {
 				return sandbox.Execution{ExitCode: 0}, nil
@@ -73,8 +77,8 @@ func TestPrimeHarnessRunsHeadlessWithStdinPrompt(t *testing.T) {
 	}
 
 	commands := fake.Commands(sb.ID())
-	if len(commands) != 3 {
-		t.Fatalf("commands = %d, want 3", len(commands))
+	if len(commands) != 4 {
+		t.Fatalf("commands = %d, want 4", len(commands))
 	}
 	command := commands[0]
 	wantArgv := []string{
@@ -311,12 +315,32 @@ func TestPrimeRejectsMismatchedEndpointCredential(t *testing.T) {
 
 func TestPrimeSucceededRequiresTerminalEvent(t *testing.T) {
 	t.Parallel()
+	h, err := NewPrime(PrimeOptions{
+		BinarySHA256: testPrimeSHA256, Preinstalled: true,
+		Model: "deepseek-v4.1-flash", KernelPython: testPrimeKernel,
+		BaseURL: "https://opencode.ai/zen/go/v1", EgressManaged: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const terminal = "{\"type\":\"agent_end\"}\n"
+	const prefix = `{"type":"message_update","text":"`
+	const suffix = "\"}\n" + terminal
+	// Align the diagnostic tail exactly with the start of a valid event.
+	aligned := prefix + strings.Repeat("x", primeTailBytes-len(prefix)-len(suffix)) + suffix
 	cases := []struct {
 		name   string
 		output string
 		want   bool
 	}{
-		{"terminal event", "{\"type\":\"agent_end\"}\n", true},
+		{"terminal event", terminal, true},
+		{"tail starts mid-event", prefix + strings.Repeat("x", primeTailBytes) + suffix, true},
+		{"error before tail", "{\"type\":\"error\"}\n" + aligned, false},
+		{"partial event after terminal", terminal + `{"type":`, false},
+		{"missing event type", terminal + `{}`, false},
+		{"blank event type", terminal + `{"type":" "}`, false},
+		{"malformed retry", "{\"type\":\"auto_retry_end\",\"success\":\"false\"}\n" + terminal, false},
+		{"invalid JSON number", terminal + `{"value":NaN}`, false},
 		{"empty output", "", false},
 		{"truncated output", "{\"type\":\"agent_start\"}\n{\"type\":", false},
 		{"error event", "{\"type\":\"error\"}\n", false},
@@ -329,8 +353,41 @@ func TestPrimeSucceededRequiresTerminalEvent(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := primeSucceeded(tc.output); got != tc.want {
-				t.Fatalf("primeSucceeded(%q) = %v, want %v", tc.output, got, tc.want)
+			tail := tc.output[max(0, len(tc.output)-primeTailBytes):]
+			fake := sandbox.NewFake()
+			fake.ExecuteFunc = func(cmd sandbox.Command) (sandbox.Execution, error) {
+				switch cmd.Argv[0] {
+				case "tail":
+					if cmd.Argv[len(cmd.Argv)-1] == primeStdoutPath {
+						return sandbox.Execution{Stdout: tail}, nil
+					}
+				case testPrimeKernel:
+					if cmd.StdinPath != primeStdoutPath {
+						t.Fatalf("validator stdin = %q", cmd.StdinPath)
+					}
+					check := exec.CommandContext(t.Context(), "python3", cmd.Argv[1:]...)
+					check.Stdin = strings.NewReader(tc.output)
+					out, err := check.Output()
+					if err != nil && check.ProcessState == nil {
+						t.Fatal(err)
+					}
+					return sandbox.Execution{Stdout: string(out), ExitCode: check.ProcessState.ExitCode()}, nil
+				}
+				return sandbox.Execution{}, nil
+			}
+			sb, err := fake.Create(t.Context(), sandbox.Spec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := h.Run(t.Context(), sb, Task{Prompt: "task", RepositoryDir: "/repo"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Stdout != tail {
+				t.Errorf("stdout did not retain the last %d diagnostic bytes", len(tail))
+			}
+			if (result.ExitCode == 0) != tc.want {
+				t.Fatalf("exit code = %d, want success = %v", result.ExitCode, tc.want)
 			}
 		})
 	}

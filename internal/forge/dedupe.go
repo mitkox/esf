@@ -1,6 +1,7 @@
 package forge
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -58,6 +60,32 @@ func NewDedupeStore(artifactRoot string) (*DedupeStore, error) {
 // Root returns the forge state directory.
 func (s *DedupeStore) Root() string { return s.root }
 
+// lockRevision serializes all intake channels across processes sharing the
+// store. The lock survives a delivery claim being removed and is released on
+// process exit. Never unlink the lock file while another caller may wait on it.
+func (s *DedupeStore) lockRevision(ctx context.Context, changeID string) (func(), error) {
+	path := filepath.Join(s.root, "intakes", keyHash("lock", changeID)+".lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("forge dedupe: open revision lock: %w", err)
+	}
+	for ctx.Err() == nil {
+		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = file.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			_ = file.Close()
+			return nil, fmt.Errorf("forge dedupe: lock revision: %w", err)
+		}
+		if err := sleepContext(ctx, 10*time.Millisecond); err != nil {
+			break
+		}
+	}
+	_ = file.Close()
+	return nil, ctx.Err()
+}
+
 // LookupIntake returns the accepted change for a work-item revision, if any.
 func (s *DedupeStore) LookupIntake(source, workItemID, workItemRevision string) (IntakeRecord, bool, error) {
 	var record IntakeRecord
@@ -100,15 +128,24 @@ func (s *DedupeStore) RecordIntake(record IntakeRecord) error {
 
 // DeliverySeen reports whether this provider delivery was already accepted.
 func (s *DedupeStore) DeliverySeen(source, deliveryID string) (bool, error) {
+	_, seen, err := s.lookupDelivery(source, deliveryID)
+	return seen, err
+}
+
+func (s *DedupeStore) lookupDelivery(source, deliveryID string) (Delivery, bool, error) {
 	path := filepath.Join(s.root, "deliveries", keyHash("delivery", source, deliveryID)+".json")
-	_, err := os.Stat(path)
-	if err == nil {
-		return true, nil
-	}
+	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return Delivery{}, false, nil
 	}
-	return false, fmt.Errorf("forge dedupe: stat delivery: %w", err)
+	if err != nil {
+		return Delivery{}, false, fmt.Errorf("forge dedupe: read delivery: %w", err)
+	}
+	var delivery Delivery
+	if err := json.Unmarshal(data, &delivery); err != nil {
+		return Delivery{}, false, fmt.Errorf("forge dedupe: decode delivery: %w", err)
+	}
+	return delivery, true, nil
 }
 
 // RecordDelivery claims a provider delivery. ErrDeliveryReplay is returned when

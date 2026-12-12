@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -211,6 +212,10 @@ type LifecyclePublicationRecord struct {
 	CapturedHead      string `json:"captured_head,omitempty"`
 	ArtifactDigest    string `json:"artifact_digest"`
 	RunEvidenceDigest string `json:"run_evidence_digest"`
+	// A required check stays bound to this review across worker restarts.
+	// Older publications have neither field and use the configured check.
+	CIProvider     string `json:"ci_provider,omitempty"`
+	CICheckContext string `json:"ci_check_context,omitempty"`
 	// RefusalReason is the redacted reason automatic publication last refused
 	// this review target. It is durable evidence for the eventual NEEDS_HUMAN
 	// outcome; a later successful publication clears it.
@@ -463,6 +468,21 @@ func (a *ChangeLifecycleActivities) ciCheckContext() string {
 	return a.statusContext()
 }
 
+// publicationCI refuses a worker configuration that would drop or replace
+// the authenticated check required when the review was published.
+func (a *ChangeLifecycleActivities) publicationCI(publication LifecyclePublicationRecord) (LifecycleCIReader, error) {
+	reader := a.ciReader()
+	if publication.CIProvider != "" || publication.CICheckContext != "" {
+		if reader == nil || publication.CIProvider != reader.Name() || publication.CICheckContext != a.ciCheckContext() {
+			return nil, fmt.Errorf("required CI check %q from %q is no longer configured", publication.CICheckContext, publication.CIProvider)
+		}
+	}
+	if reader == nil && a.delivery.CI != nil {
+		return nil, errors.New("the configured CI provider has no result reader")
+	}
+	return reader, nil
+}
+
 // requireForgeOperation refuses an operation whose capability the configured
 // adapter does not declare. It fails closed instead of silently skipping the
 // publication the lifecycle promised.
@@ -642,6 +662,14 @@ func (a *ChangeLifecycleActivities) PublishReviewSurface(ctx context.Context, in
 		}
 	default:
 		return output, recordErr
+	}
+	reader, err := a.publicationCI(record)
+	if err != nil {
+		return output, fmt.Errorf("lifecycle publication: %w", err)
+	}
+	if reader != nil {
+		record.CIProvider = reader.Name()
+		record.CICheckContext = a.ciCheckContext()
 	}
 	// Refuse a capture that cannot be proven identical to what the gates
 	// verified. The stored patch has been through the redactor, so it may be a
@@ -952,14 +980,10 @@ type LifecycleCIReadOutput struct {
 }
 
 // ReadCIResult reads the accepted CI results for the required check on the
-// current head. A result for another commit is stale; a missing result is
-// pending; a check that is not configured is unavailable.
+// current published head. A missing required check cannot become optional
+// when a different worker takes over.
 func (a *ChangeLifecycleActivities) ReadCIResult(_ context.Context, in LifecycleCIReadInput) (LifecycleCIReadOutput, error) {
-	output := LifecycleCIReadOutput{State: LifecycleCIStateUnconfigured}
-	reader := a.ciReader()
-	if reader == nil {
-		return output, nil
-	}
+	var output LifecycleCIReadOutput
 	triageStore, err := NewRiskTriageStore(a.artifacts.Root())
 	if err != nil {
 		return output, err
@@ -968,44 +992,62 @@ func (a *ChangeLifecycleActivities) ReadCIResult(_ context.Context, in Lifecycle
 	if err != nil {
 		return output, fmt.Errorf("lifecycle ci: load risk triage: %w", err)
 	}
-	head := strings.TrimSpace(triage.Head)
-	if head == "" {
-		return output, errors.New("lifecycle ci: the captured run does not record a head")
+	publication, err := readLifecyclePublication(a.artifacts.Root(), in.ChangeID)
+	if err != nil {
+		return output, fmt.Errorf("lifecycle ci: load published review: %w", err)
 	}
-	checkContext := a.ciCheckContext()
+	if triage.PublishedRevision != "" && publication.Revision != triage.PublishedRevision {
+		return output, errors.New("lifecycle ci: the published review revision is not current")
+	}
+	return a.readPublishedCI(publication, strings.TrimSpace(triage.Head))
+}
+
+// checkRequiredCI re-reads the same evidence during gate evaluation and
+// dispatch. The workflow's earlier success can be superseded during review.
+func (a *ChangeLifecycleActivities) checkRequiredCI(publication LifecyclePublicationRecord, head string) error {
+	read, err := a.readPublishedCI(publication, head)
+	if err != nil {
+		return err
+	}
+	switch read.State {
+	case LifecycleCIStateSuccess, LifecycleCIStateUnconfigured:
+		return nil
+	default:
+		return fmt.Errorf("required CI check %q did not clear the merge gate: %s", read.CheckContext, firstNonEmptyTrimmed(read.Detail, read.Conclusion, read.State))
+	}
+}
+
+func (a *ChangeLifecycleActivities) readPublishedCI(publication LifecyclePublicationRecord, head string) (LifecycleCIReadOutput, error) {
+	output := LifecycleCIReadOutput{Commit: head, CheckContext: publication.CICheckContext}
+	reader, err := a.publicationCI(publication)
+	if err != nil {
+		output.State = LifecycleCIStateUnavailable
+		output.Detail = err.Error()
+		return output, nil
+	}
+	if reader == nil {
+		return LifecycleCIReadOutput{State: LifecycleCIStateUnconfigured}, nil
+	}
 	output.Configured = true
-	output.CheckContext = checkContext
-	output.Commit = head
+	output.CheckContext = a.ciCheckContext()
+	if head == "" || publication.Repository == "" || publication.HeadSHA != head {
+		output.State = LifecycleCIStateStale
+		output.Detail = "the published review does not identify the current repository and head"
+		return output, nil
+	}
 
 	records, err := reader.ListRecords()
 	if err != nil {
 		return output, fmt.Errorf("lifecycle ci: list results: %w", err)
 	}
-	var current *forge.CIResultRecord
-	var staleCommit string
-	for index := range records {
-		record := records[index]
-		if record.Result.Provider != reader.Name() {
-			continue
-		}
-		if strings.TrimSpace(checkContext) != "" && record.Result.CheckContext != checkContext {
-			continue
-		}
-		if record.Result.Commit != head {
-			if staleCommit == "" || record.Result.Commit > staleCommit {
-				staleCommit = record.Result.Commit
-			}
-			continue
-		}
-		if current == nil || record.Result.ObservedAt.After(current.Result.ObservedAt) {
-			copy := record
-			current = &copy
-		}
-	}
+	match := selectCIResult(records, reader.Name(), forge.CIExpectation{
+		Repository: publication.Repository, Commit: head, CheckContext: output.CheckContext,
+	})
+	current := match.current
 	if current == nil {
-		if staleCommit != "" {
+		if match.staleCommit != "" {
 			output.State = LifecycleCIStateStale
-			output.Detail = fmt.Sprintf("the recorded CI result is for commit %s, not the current head %s", staleCommit, head)
+			output.Detail = fmt.Sprintf("the recorded CI result is for commit %s, not the current head %s", match.staleCommit, head)
 			return output, nil
 		}
 		output.State = LifecycleCIStatePending
@@ -1025,6 +1067,41 @@ func (a *ChangeLifecycleActivities) ReadCIResult(_ context.Context, in Lifecycle
 		output.Detail = fmt.Sprintf("the required check concluded %q, which does not clear the gate", current.Result.Conclusion)
 	}
 	return output, nil
+}
+
+type ciResultMatch struct {
+	current           *forge.CIResultRecord
+	staleCommit       string
+	foreignRepository string
+}
+
+// Review, merge and signed evidence must select the same authenticated check.
+// The provider timestamp orders runs. Tied observations cannot prove success
+// when any of them reports a non-passing conclusion.
+func selectCIResult(records []forge.CIResultRecord, provider string, expected forge.CIExpectation) ciResultMatch {
+	var match ciResultMatch
+	for index := range records {
+		r := records[index].Result
+		if r.Provider != provider || r.CheckContext != expected.CheckContext {
+			continue
+		}
+		if r.Repository != expected.Repository {
+			if r.Commit == expected.Commit {
+				match.foreignRepository = r.Repository
+			}
+			continue
+		}
+		if r.Commit != expected.Commit {
+			match.staleCommit = max(match.staleCommit, r.Commit)
+			continue
+		}
+		current := match.current
+		if current == nil || r.ObservedAt.After(current.Result.ObservedAt) ||
+			(r.ObservedAt.Equal(current.Result.ObservedAt) && current.Result.Conclusion == forge.CIConclusionSuccess && r.Conclusion != forge.CIConclusionSuccess) {
+			match.current = &records[index]
+		}
+	}
+	return match
 }
 
 // LifecycleCIIngestInput is the ingestion seam the operator/CI surface calls
@@ -1120,9 +1197,8 @@ type LifecycleDecisionPollOutput struct {
 	Refusals    []string `json:"refusals,omitempty"`
 }
 
-// PollReviewDecisions reads provider reviews for the published pull request and
-// maps only a provider-verified human decision with a forge-resolved repository
-// permission onto a durable, digest-bound ApprovalRecord.
+// PollReviewDecisions recovers unsignaled Teams decisions and reads provider
+// reviews for the published pull request.
 func (a *ChangeLifecycleActivities) PollReviewDecisions(ctx context.Context, in LifecycleDecisionPollInput) (LifecycleDecisionPollOutput, error) {
 	output := LifecycleDecisionPollOutput{}
 	if a.delivery.Forge == nil {
@@ -1168,6 +1244,30 @@ func (a *ChangeLifecycleActivities) PollReviewDecisions(ctx context.Context, in 
 			fmt.Sprintf("the review-surface head %q is not the published head %q; no provider decision is read", publication.HeadSHA, triage.Head))
 		return output, nil
 	}
+	approvals, err := NewApprovalStore(a.artifacts.Root())
+	if err != nil {
+		return output, err
+	}
+	now := time.Now().UTC()
+	// A Teams decision already has a verified permission and a durable
+	// binding. Deliver its ID even if the optional Temporal signal was lost
+	// or the forge cannot currently list reviews. ApplyLifecycleDecision
+	// rechecks the binding under the change lock before accepting it.
+	if publication.TeamsNonce != "" {
+		record, err := findTeamsApproval(approvals, in.ChangeID, publication.TeamsNonce)
+		if err != nil && !errors.Is(err, ErrApprovalNotFound) {
+			return output, err
+		}
+		if err == nil && !containsAcceptedApproval(triage.AcceptedApprovals, record.ApprovalID) {
+			state, _, err := approvals.State(in.ChangeID, record.ApprovalID, now)
+			if err != nil {
+				return output, err
+			}
+			if state == ApprovalStateCurrent || state == ApprovalStateConsumed {
+				output.ApprovalIDs = append(output.ApprovalIDs, record.ApprovalID)
+			}
+		}
+	}
 	requiredPermission := a.requiredPermission()
 	reviews, err := a.delivery.Forge.ReadReviews(ctx, forge.ReviewQuery{
 		Repository:        publication.Repository,
@@ -1176,13 +1276,12 @@ func (a *ChangeLifecycleActivities) PollReviewDecisions(ctx context.Context, in 
 		MinimumPermission: requiredPermission,
 	})
 	if err != nil {
+		if len(output.ApprovalIDs) > 0 {
+			output.Refusals = append(output.Refusals, "provider reviews unavailable: "+a.redactReason(err.Error()))
+			return output, nil
+		}
 		return output, fmt.Errorf("lifecycle decisions: read provider reviews: %s", a.redactReason(err.Error()))
 	}
-	approvals, err := NewApprovalStore(a.artifacts.Root())
-	if err != nil {
-		return output, err
-	}
-	now := time.Now().UTC()
 	for _, review := range reviews {
 		if !review.Decision.Decides() || review.Superseded {
 			continue
@@ -1377,14 +1476,44 @@ func identityActorForProvider(actor string) identity.Actor {
 // lifecycleApprovalID derives the deterministic approval identity for one
 // provider fact.
 func lifecycleApprovalID(channel, changeID, actor, factID, decision string) string {
+	// Both buttons and all recipients share one Teams card nonce. Using only
+	// that fact lets ApprovalStore.Append atomically claim the card across
+	// workers, including when the adapter's nonce cache is process-local.
+	if channel == LifecycleApprovalChannelTeams {
+		actor, decision = "", ""
+	}
 	sum := sha256.Sum256([]byte("esf-lifecycle-approval\x00" + channel + "\x00" + changeID + "\x00" + actor + "\x00" + factID + "\x00" + decision))
 	return "approval-" + hex.EncodeToString(sum[:12])
 }
 
+// Earlier approval IDs also included the actor and decision. Those records
+// still consume the original card, even when expired or already applied.
+func findTeamsApproval(store *ApprovalStore, changeID, nonce string) (ApprovalRecord, error) {
+	record, err := store.Load(changeID, lifecycleApprovalID(LifecycleApprovalChannelTeams, changeID, "", nonce, ""))
+	if !errors.Is(err, ErrApprovalNotFound) {
+		return record, err
+	}
+	records, err := store.List(changeID)
+	if err != nil {
+		return ApprovalRecord{}, err
+	}
+	for _, prior := range records {
+		if prior.Channel == LifecycleApprovalChannelTeams && prior.Nonce == nonce {
+			if record.ApprovalID != "" {
+				return ApprovalRecord{}, errors.New("lifecycle chat decision: multiple approvals exist for the same Teams card")
+			}
+			record = prior
+		}
+	}
+	if record.ApprovalID != "" {
+		return record, nil
+	}
+	return ApprovalRecord{}, ErrApprovalNotFound
+}
+
 // LifecycleChatDecisionInput is the Teams decision seam. The inbound HTTP
-// surface verifies the card and tenant with chat.Teams.VerifyAction and passes
-// the verified decision here; this activity resolves repository permission
-// through the forge adapter before any approval record exists.
+// surface passes the verified card to this activity in the VerifyAndRecordAction
+// callback. Repository permission is resolved before recording the decision.
 type LifecycleChatDecisionInput struct {
 	ChangeID string                `json:"change_id"`
 	Decision chat.VerifiedDecision `json:"decision"`
@@ -1427,6 +1556,9 @@ func (a *ChangeLifecycleActivities) RecordChatDecision(ctx context.Context, in L
 	if !strings.EqualFold(strings.TrimSpace(decision.AccountType), chat.AccountTypeUser) {
 		return refuse("the Teams decision actor is not a human account")
 	}
+	if strings.TrimSpace(decision.Nonce) == "" {
+		return refuse("the Teams decision does not identify a card")
+	}
 	now := time.Now().UTC()
 	if !decision.ExpiresAt.IsZero() && !now.Before(decision.ExpiresAt) {
 		return refuse("the Teams card has expired")
@@ -1441,18 +1573,29 @@ func (a *ChangeLifecycleActivities) RecordChatDecision(ctx context.Context, in L
 	// re-signaled: the durable record is written before the transport signal,
 	// so a first attempt whose signal failed must not leave the workflow
 	// waiting for a decision the store already holds.
-	if _, err := approvals.Load(in.ChangeID, approvalID); err == nil {
+	if existing, err := findTeamsApproval(approvals, in.ChangeID, decision.Nonce); err == nil {
+		if existing.Actor.ID != decision.Actor.ID || existing.Decision != mapChatDecision(decision.Decision) ||
+			existing.Channel != decision.Channel || existing.Nonce != decision.Nonce ||
+			existing.ChangeID != decision.Binding.ChangeID || existing.ArtifactDigest != decision.Binding.ArtifactDigest ||
+			existing.ApprovedHead != decision.Binding.ApprovedHead || existing.PolicyDigest != decision.Binding.PolicyDigest ||
+			existing.SpecHash != decision.Binding.SpecHash || existing.DeploymentTarget != decision.Binding.DeploymentTarget {
+			return refuse("the Teams card was already used for a different decision")
+		}
+		approvalID = existing.ApprovalID
 		output.Recorded = true
 		output.ApprovalID = approvalID
-		// A decision the workflow already consumed has left REVIEW. Re-signaling
-		// a closed execution is not needed and its transport error must not turn
-		// a successful decision into a failure.
+		// A multi-approval review can still be open after consuming this
+		// decision. Only wake the workflow for an unconsumed, current record.
 		change, err := a.loadChange(in.ChangeID)
 		if err != nil {
 			return output, err
 		}
 		if change.Lifecycle.State != LifecycleReview {
 			return output, nil
+		}
+		state, _, err := approvals.State(in.ChangeID, approvalID, now)
+		if err != nil || state != ApprovalStateCurrent {
+			return output, err
 		}
 		if err := a.signaler.SignalWorkflow(
 			ctx,
@@ -1501,7 +1644,14 @@ func (a *ChangeLifecycleActivities) RecordChatDecision(ctx context.Context, in L
 	if strings.TrimSpace(publication.HeadSHA) != strings.TrimSpace(triage.Head) {
 		return refuse("the published review head is not the current review target")
 	}
+	if publication.TeamsNonce != decision.Nonce {
+		return refuse("the Teams decision does not match the published card")
+	}
 	requiredPermission := a.requiredPermission()
+	policyPermission := firstNonEmptyTrimmed(triage.Policy.RequiredPermission, DefaultRiskPolicyPermission)
+	if repositoryPermissionRank(policyPermission) > repositoryPermissionRank(requiredPermission) {
+		requiredPermission = policyPermission
+	}
 	fact, err := a.delivery.Forge.ReadPermission(ctx, forge.PermissionQuery{
 		// The provider repository slug, not the intake clone URL, is the
 		// identity a permission read is keyed by.
@@ -1512,7 +1662,8 @@ func (a *ChangeLifecycleActivities) RecordChatDecision(ctx context.Context, in L
 	if err != nil {
 		return refuse("provider permission read failed: " + a.redactReason(err.Error()))
 	}
-	if !fact.Verified || !fact.MeetsRequirement || !strings.EqualFold(strings.TrimSpace(fact.AccountType), ApprovalAccountUser) ||
+	if fact.Provider != a.delivery.Forge.Name() || fact.Repository != publication.Repository || fact.Actor != decision.Actor.ID ||
+		!fact.Verified || !fact.MeetsRequirement || !strings.EqualFold(strings.TrimSpace(fact.AccountType), ApprovalAccountUser) ||
 		!forge.MeetsRepositoryPermission(fact.Permission, requiredPermission) {
 		return refuse(fmt.Sprintf("the linked login %q does not hold the required repository permission %q", decision.Actor.ID, requiredPermission))
 	}
@@ -1540,6 +1691,11 @@ func (a *ChangeLifecycleActivities) RecordChatDecision(ctx context.Context, in L
 		CreatedAt:          now,
 		ApprovedAt:         approvedAt,
 		ExpiresAt:          decision.ExpiresAt.UTC(),
+	}
+	// Appending claims the card for every recipient. Reject an ineligible
+	// actor before that claim, then recheck on apply under the change lock.
+	if problem, _ := approvalBindingProblem(record, change, triage, time.Now().UTC()); problem != "" {
+		return refuse(problem)
 	}
 	submitted, err := SubmitLifecycleApproval(ctx, approvals, a.signaler, record)
 	if err != nil {
@@ -1897,6 +2053,15 @@ func (r DeploymentOperationRecord) Validate() error {
 		if r.Receipt.Status != deploy.StatusDeployed {
 			return fmt.Errorf("deploy operation: verified receipt status is %q, not deployed", r.Receipt.Status)
 		}
+		if r.Receipt.OperationID != r.OperationID || r.Receipt.Provider != r.Provider ||
+			r.Receipt.Target != r.Target || r.Receipt.Environment != r.Environment ||
+			r.Receipt.Revision != r.Revision || r.Receipt.PriorRevision != r.PriorRevision ||
+			r.Receipt.PriorGeneration != r.PriorGeneration || r.Receipt.RollbackClass != r.RollbackClass ||
+			r.Receipt.ArtifactDigest != r.ArtifactDigest || r.Receipt.EvidenceDigest != r.EvidenceDigest ||
+			r.Receipt.PolicyDigest != r.PolicyDigest || r.Receipt.Approver != r.Approver ||
+			r.Receipt.ExternalDeployID != r.ExternalDeployID {
+			return errors.New("deploy operation: verified receipt does not match the recorded operation")
+		}
 	}
 	if r.State == DeployOperationDryRun && !r.DryRun {
 		return errors.New("deploy operation: a dry-run record must be marked dry_run")
@@ -1970,6 +2135,15 @@ func (r RollbackOperationRecord) Validate() error {
 		if r.Receipt.Status != deploy.StatusRolledBack {
 			return fmt.Errorf("rollback operation: verified receipt status is %q, not rolled-back", r.Receipt.Status)
 		}
+		if r.Receipt.OperationID != r.OperationID || r.Receipt.FailedOperationID != r.FailedOperationID ||
+			r.Receipt.FailedRevision != r.FailedRevision || r.Receipt.FailedGeneration != r.FailedGeneration ||
+			r.Receipt.Target != r.Target || r.Receipt.Environment != r.Environment ||
+			r.Receipt.ObservedRevision != r.Revision || r.Receipt.PriorRevision != r.PriorRevision ||
+			r.Receipt.PriorGeneration != r.PriorGeneration || r.Receipt.RollbackClass != r.RollbackClass ||
+			r.Receipt.ArtifactDigest != r.ArtifactDigest || r.Receipt.EvidenceDigest != r.EvidenceDigest ||
+			r.Receipt.PolicyDigest != r.PolicyDigest {
+			return errors.New("rollback operation: verified receipt does not match the recorded operation")
+		}
 	}
 	return nil
 }
@@ -2002,6 +2176,12 @@ type DeploymentRevertRecord struct {
 // DeploymentRevertAttestationOperator labels a linked revert or deploy block
 // the operator declared. The value is deliberately not "verified".
 const DeploymentRevertAttestationOperator = "operator-attested"
+
+// MatchesRollback compares the change and operation bindings of two validated records.
+func (r DeploymentRevertRecord) MatchesRollback(rollback RollbackOperationRecord) bool {
+	return r.ChangeID == rollback.ChangeID && r.RollbackOperationID == rollback.OperationID &&
+		r.Target == rollback.Target.Name && r.Revision == rollback.Revision && r.PriorRevision == rollback.PriorRevision
+}
 
 // Validate rejects a revert record that does not link one durable completion
 // condition.
@@ -2223,7 +2403,29 @@ func (s *DeploymentReceiptStore) ReadDeployment(changeID, operationID string) (D
 	if err := readDeployRecord(path, &record); err != nil {
 		return DeploymentOperationRecord{}, err
 	}
+	if record.State == DeployOperationVerified {
+		if record.ChangeID != changeID || record.OperationID != operationID {
+			return DeploymentOperationRecord{}, errors.New("deploy store: verified deployment does not match the requested change and operation")
+		}
+		if err := record.Validate(); err != nil {
+			return DeploymentOperationRecord{}, err
+		}
+	}
 	return record, nil
+}
+
+// A deployment receipt remains verified as a historical observation after
+// rollback starts. It can no longer authorize a retry or certify live state.
+func (s *DeploymentReceiptStore) readActiveDeployment(changeID, operationID string) (DeploymentOperationRecord, error) {
+	rollback, err := s.ReadRollback(changeID, deploy.RollbackOperationID(operationID))
+	if err == nil {
+		return DeploymentOperationRecord{}, fmt.Errorf("deployment %s has a recorded rollback %s (%s); reconcile the rollback instead",
+			operationID, rollback.OperationID, rollback.State)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return DeploymentOperationRecord{}, fmt.Errorf("check deployment rollback: %w", err)
+	}
+	return s.ReadDeployment(changeID, operationID)
 }
 
 // ListDeployments reads every deploy operation record for one change, oldest
@@ -2290,6 +2492,14 @@ func (s *DeploymentReceiptStore) ReadRollback(changeID, operationID string) (Rol
 	var record RollbackOperationRecord
 	if err := readDeployRecord(path, &record); err != nil {
 		return RollbackOperationRecord{}, err
+	}
+	if record.State == RollbackOperationVerified {
+		if record.ChangeID != changeID || record.OperationID != operationID {
+			return RollbackOperationRecord{}, errors.New("deploy store: verified rollback does not match the requested change and operation")
+		}
+		if err := record.Validate(); err != nil {
+			return RollbackOperationRecord{}, err
+		}
 	}
 	return record, nil
 }
@@ -2361,6 +2571,12 @@ func (s *DeploymentReceiptStore) LoadRevert(changeID string) (DeploymentRevertRe
 		}
 		return DeploymentRevertRecord{}, err
 	}
+	if err := record.Validate(); err != nil {
+		return DeploymentRevertRecord{}, fmt.Errorf("deploy store: invalid revert: %w", err)
+	}
+	if record.ChangeID != changeID {
+		return DeploymentRevertRecord{}, errors.New("deploy store: revert belongs to another change")
+	}
 	return record, nil
 }
 
@@ -2421,48 +2637,57 @@ func readDeployRecord(path string, out interface{}) error {
 	return nil
 }
 
-// CurrentDeployment reads the target's current verified deployment from the
-// stored receipts. The newest verified deploy that is not the change being
-// deployed is the actual prior baseline; a target with no stored receipt falls
-// back to the operator-recorded baseline.
-func (s *DeploymentReceiptStore) CurrentDeployment(target, excludeChangeID string) (deploy.DeploymentReceipt, bool, error) {
-	dir, err := s.subdir(false, "receipts")
-	if err != nil {
-		return deploy.DeploymentReceipt{}, false, err
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return deploy.DeploymentReceipt{}, false, nil
+// CurrentDeployment uses the newest verified observation for this target and
+// environment. A rollback can restore an old revision at a new generation.
+func (s *DeploymentReceiptStore) CurrentDeployment(binding LifecycleDeployTarget, excludeChangeID string) (deploy.DeploymentBaseline, error) {
+	baseline := binding.Baseline
+	var latest time.Time
+	consider := func(target deploy.Target, finished time.Time, revision string, generation int64) {
+		if target.Name == binding.Target.Name && target.Environment == binding.Target.Environment && finished.After(latest) {
+			latest = finished
+			baseline = deploy.DeploymentBaseline{Revision: revision, Generation: generation}
 		}
-		return deploy.DeploymentReceipt{}, false, fmt.Errorf("deploy store: list receipts: %w", err)
 	}
-	var (
-		latest deploy.DeploymentReceipt
-		found  bool
-	)
-	for _, changeEntry := range entries {
-		if !changeEntry.IsDir() || changeEntry.Name() == excludeChangeID {
+	for _, kind := range []string{"receipts", "rollbacks"} {
+		dir, err := s.subdir(false, kind)
+		if err != nil {
+			return deploy.DeploymentBaseline{}, err
+		}
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		records, err := s.ListDeployments(changeEntry.Name())
 		if err != nil {
-			return deploy.DeploymentReceipt{}, false, err
+			return deploy.DeploymentBaseline{}, fmt.Errorf("deploy store: list %s: %w", kind, err)
 		}
-		for _, record := range records {
-			if record.State != DeployOperationVerified || record.Receipt == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() || entry.Name() == excludeChangeID {
 				continue
 			}
-			receipt := *record.Receipt
-			if receipt.Target.Name != target || receipt.Status != deploy.StatusDeployed {
+			if kind == "receipts" {
+				records, err := s.ListDeployments(entry.Name())
+				if err != nil {
+					return deploy.DeploymentBaseline{}, err
+				}
+				for _, record := range records {
+					if r := record.Receipt; record.State == DeployOperationVerified {
+						consider(r.Target, r.FinishedAt, r.ObservedRevision, r.ObservedGeneration)
+					}
+				}
 				continue
 			}
-			if !found || receipt.FinishedAt.After(latest.FinishedAt) {
-				latest, found = receipt, true
+			records, err := s.ListRollbacks(entry.Name())
+			if err != nil {
+				return deploy.DeploymentBaseline{}, err
+			}
+			for _, record := range records {
+				if r := record.Receipt; record.State == RollbackOperationVerified {
+					consider(r.Target, r.FinishedAt, r.ObservedRevision, r.ObservedGeneration)
+				}
 			}
 		}
 	}
-	return latest, found, nil
+	return baseline, nil
 }
 
 // acquireDeployTargetLock takes the durable per-target deploy lock. The lock is
@@ -2572,6 +2797,8 @@ type LifecycleDeployInput struct {
 	ChangeID    string `json:"change_id"`
 	OperationID string `json:"operation_id"`
 	DryRun      bool   `json:"dry_run,omitempty"`
+	// Operator is set only by an explicitly confirmed CLI deployment.
+	Operator bool `json:"operator,omitempty"`
 	// PriorRevision and PriorGeneration are the prepared prior deployment the
 	// operation must replace. The dispatch activity re-reads them under the
 	// per-target lock and refuses a superseded baseline.
@@ -2680,6 +2907,7 @@ type LifecycleDeploymentBlockOutput struct {
 type LifecycleRollbackInput struct {
 	ChangeID    string `json:"change_id"`
 	OperationID string `json:"operation_id,omitempty"`
+	Force       bool   `json:"force,omitempty"`
 	// FailureClass and Reason preserve why the deploy failed.
 	FailureClass string `json:"failure_class,omitempty"`
 	Reason       string `json:"reason,omitempty"`
@@ -2783,7 +3011,7 @@ func (a *ChangeLifecycleActivities) loadDeployFacts(changeID string) (deployFact
 	if err != nil {
 		return deployFacts{}, fmt.Errorf("%w: merge receipt unavailable", errDeployNoMergeEvidence)
 	}
-	if mergeRecord.State != MergeOperationMerged || mergeRecord.Receipt == nil {
+	if !mergeRecord.VerifiedMerge() {
 		return deployFacts{}, fmt.Errorf("%w: merge operation %s is %q, not a verified merge",
 			errDeployNoMergeEvidence, mergeRecord.OperationID, mergeRecord.State)
 	}
@@ -3082,7 +3310,7 @@ func (a *ChangeLifecycleActivities) PrepareDeployment(_ context.Context, in Life
 			output.RollbackClass = rollback.RollbackClass
 			output.Reason = "the deployment was rolled back and waits for a linked revert or durable deploy block before completion"
 			return output, nil
-		case RollbackOperationAmbiguous, RollbackOperationPending, RollbackOperationUnverified:
+		case RollbackOperationPrepared, RollbackOperationAmbiguous, RollbackOperationPending, RollbackOperationUnverified:
 			output.Outcome = DeployOutcomeAlreadyComplete
 			output.Reason = "the rollback result is unresolved; operator reconciliation is required"
 			return output, nil
@@ -3091,6 +3319,8 @@ func (a *ChangeLifecycleActivities) PrepareDeployment(_ context.Context, in Life
 			output.Reason = "the rollback ended without a verified restore; operator review is required"
 			return output, nil
 		}
+	} else if !errors.Is(err, ErrDeploymentRecordNotFound) {
+		return output, fmt.Errorf("deploy prepare: %w", err)
 	}
 
 	records, err := store.ListDeployments(in.ChangeID)
@@ -3215,14 +3445,9 @@ func (a *ChangeLifecycleActivities) PrepareDeployment(_ context.Context, in Life
 		output.Reason = a.redactReason(err.Error())
 		return output, nil
 	}
-	baseline := binding.Baseline
-	if receipt, found, lookupErr := store.CurrentDeployment(targetName, in.ChangeID); lookupErr != nil {
-		return output, lookupErr
-	} else if found {
-		baseline = deploy.DeploymentBaseline{
-			Revision:   firstNonEmptyTrimmed(receipt.ObservedRevision, receipt.Revision),
-			Generation: receipt.ObservedGeneration,
-		}
+	baseline, err := store.CurrentDeployment(binding, in.ChangeID)
+	if err != nil {
+		return output, err
 	}
 	if err := baseline.Validate(); err != nil {
 		output.Outcome = DeployOutcomeRefused
@@ -3243,7 +3468,7 @@ func (a *ChangeLifecycleActivities) PrepareDeployment(_ context.Context, in Life
 	// operator deploy action is the only way to dispatch it. dry_run records an
 	// intent and dispatches nothing, so it is not gated here.
 	if !in.Operator {
-		if reason := autoDeployRefusal(facts.triage); reason != "" {
+		if reason := a.autoDeployRefusal(facts.triage); reason != "" {
 			tier := enforcedRiskTier(facts.triage)
 			output.Outcome = DeployOutcomeAutoDeployRequired
 			output.Reason = fmt.Sprintf("%s; the change stays MERGED until an operator runs `factory lifecycle deploy %s --confirm`", reason, in.ChangeID)
@@ -3276,7 +3501,10 @@ func enforcedRiskTier(triage RiskTriageRecord) RiskTier {
 }
 
 // autoDeployRefusal reports why the change may not deploy automatically.
-func autoDeployRefusal(triage RiskTriageRecord) string {
+func (a *ChangeLifecycleActivities) autoDeployRefusal(triage RiskTriageRecord) string {
+	if problem := policyChangeProblem(a.artifacts.Root(), triage); problem != "" {
+		return a.redactReason(problem)
+	}
 	if strings.TrimSpace(triage.PolicyFailClosed) != "" {
 		return "the risk policy failed closed (" + strings.TrimSpace(triage.PolicyFailClosed) + "), so no automatic deploy is permitted"
 	}
@@ -3288,15 +3516,41 @@ func autoDeployRefusal(triage RiskTriageRecord) string {
 }
 
 // deploymentRefusalClass reports whether a recorded failure happened before any
-// external effect (a credential or endpoint refusal), so the rollback path must
-// not run.
+// external effect, so the rollback path must not run. In particular, restoring
+// the prior baseline after supersession would overwrite a newer deployment.
 func deploymentRefusalClass(failureClass string) bool {
 	switch failureClass {
-	case deploy.FailureUnauthorized, deploy.FailureRefused, deploy.FailureRequestRejected:
+	case deploy.FailureUnauthorized, deploy.FailureRefused, deploy.FailureRequestRejected, deploy.FailureSuperseded:
 		return true
 	default:
 		return false
 	}
+}
+
+// recordedDispatchOutcome classifies receipts both before and after waiting
+// for the target lock. Only an unresolved attempt may need a provider read
+// before dispatching.
+func recordedDispatchOutcome(record DeploymentOperationRecord) string {
+	switch record.State {
+	case DeployOperationVerified:
+		return DeployOutcomeDeployed
+	case DeployOperationDryRun:
+		return DeployOutcomeDryRun
+	case DeployOperationFailed:
+		if deploymentRefusalClass(record.FailureClass) {
+			return DeployOutcomeRefused
+		}
+		return DeployOutcomeRollback
+	case DeployOperationPending, DeployOperationUnverified:
+		return DeployOutcomeVerify
+	case DeployOperationAmbiguous:
+		return DeployOutcomeReconcile
+	case DeployOperationNotApplied, DeployOperationPrepared, DeployOperationDispatched:
+		if record.Attempts >= maxDeployDispatchAttempts {
+			return DeployOutcomeReconcile
+		}
+	}
+	return ""
 }
 
 // DeployMergedChange dispatches one deploy operation under the durable
@@ -3337,35 +3591,20 @@ func (a *ChangeLifecycleActivities) DeployMergedChange(ctx context.Context, in L
 		return output, err
 	}
 	var record *DeploymentOperationRecord
-	if existing, readErr := store.ReadDeployment(in.ChangeID, operationID); readErr == nil {
-		record = &existing
-		output = deployOutputFromRecord(existing, "", existing.Detail)
-		switch existing.State {
-		case DeployOperationVerified:
-			output.Outcome = DeployOutcomeDeployed
-			return output, nil
-		case DeployOperationDryRun:
-			output.Outcome = DeployOutcomeDryRun
-			return output, nil
-		case DeployOperationFailed:
-			if deploymentRefusalClass(existing.FailureClass) {
-				output.Outcome = DeployOutcomeRefused
-			} else {
-				output.Outcome = DeployOutcomeRollback
-			}
-			return output, nil
-		case DeployOperationPending, DeployOperationUnverified:
-			output.Outcome = DeployOutcomeVerify
-			return output, nil
-		case DeployOperationAmbiguous:
-			output.Outcome = DeployOutcomeReconcile
-			return output, nil
-		case DeployOperationNotApplied:
-			if existing.Attempts >= maxDeployDispatchAttempts {
-				output.Outcome = DeployOutcomeReconcile
-				return output, nil
-			}
+	expectedID := deploy.DeployOperationID(strings.TrimSpace(facts.triage.DeploymentTarget), facts.deployRevision())
+	if operationID != expectedID {
+		output.Outcome = DeployOutcomeRefused
+		output.FailureClass = deploy.FailureRequestRejected
+		output.Reason = "the operation does not match the authorized target and merged revision"
+		return output, nil
+	}
+	if existing, readErr := store.readActiveDeployment(in.ChangeID, operationID); readErr == nil {
+		if outcome := recordedDispatchOutcome(existing); outcome != "" {
+			return deployOutputFromRecord(existing, outcome, existing.Detail), nil
 		}
+		record = &existing
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return output, fmt.Errorf("deploy dispatch: %w", readErr)
 	}
 
 	targetName := strings.TrimSpace(facts.triage.DeploymentTarget)
@@ -3394,14 +3633,9 @@ func (a *ChangeLifecycleActivities) DeployMergedChange(ctx context.Context, in L
 		output.Reason = fmt.Sprintf("the recorded deploy target %q no longer matches the configured target", targetName)
 		return output, nil
 	}
-	baseline := binding.Baseline
-	if receipt, found, lookupErr := store.CurrentDeployment(binding.Target.Name, in.ChangeID); lookupErr != nil {
-		return output, lookupErr
-	} else if found {
-		baseline = deploy.DeploymentBaseline{
-			Revision:   firstNonEmptyTrimmed(receipt.ObservedRevision, receipt.Revision),
-			Generation: receipt.ObservedGeneration,
-		}
+	baseline, err := store.CurrentDeployment(binding, in.ChangeID)
+	if err != nil {
+		return output, err
 	}
 	request := deploy.DeployRequest{
 		Target:         binding.Target,
@@ -3435,11 +3669,13 @@ func (a *ChangeLifecycleActivities) DeployMergedChange(ctx context.Context, in L
 	defer lock()
 
 	// Re-read under the lock: another process may have completed it.
-	if current, readErr := store.ReadDeployment(in.ChangeID, operationID); readErr == nil {
-		if current.State == DeployOperationVerified {
-			return deployOutputFromRecord(current, DeployOutcomeDeployed, "the deployment is already recorded as verified"), nil
+	if current, readErr := store.readActiveDeployment(in.ChangeID, operationID); readErr == nil {
+		if outcome := recordedDispatchOutcome(current); outcome != "" {
+			return deployOutputFromRecord(current, outcome, current.Detail), nil
 		}
 		record = &current
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return output, fmt.Errorf("deploy dispatch: %w", readErr)
 	}
 	now := time.Now().UTC()
 
@@ -3481,18 +3717,25 @@ func (a *ChangeLifecycleActivities) DeployMergedChange(ctx context.Context, in L
 		// dispatching the same operation id is a reconciled retry.
 	}
 
+	// Recover an existing effect above, but require current authority before
+	// making a new attempt, including a retry after a worker restart.
+	if !in.Operator {
+		if reason := a.autoDeployRefusal(facts.triage); reason != "" {
+			output.OperationID = operationID
+			output.Outcome = DeployOutcomeRefused
+			output.FailureClass = deploy.FailureRefused
+			output.Reason = reason
+			return output, nil
+		}
+	}
+
 	// Re-read the prior-deployment baseline under the per-target lock. The
 	// operation was prepared from an earlier read; another change that deployed
 	// in between makes this operation superseded, and dispatching it would
 	// replace a deployment the operation never named.
-	lockedBaseline := binding.Baseline
-	if receipt, found, lookupErr := store.CurrentDeployment(binding.Target.Name, in.ChangeID); lookupErr != nil {
-		return output, lookupErr
-	} else if found {
-		lockedBaseline = deploy.DeploymentBaseline{
-			Revision:   firstNonEmptyTrimmed(receipt.ObservedRevision, receipt.Revision),
-			Generation: receipt.ObservedGeneration,
-		}
+	lockedBaseline, err := store.CurrentDeployment(binding, in.ChangeID)
+	if err != nil {
+		return output, err
 	}
 	preparedBaseline := request.Prior
 	if record == nil && strings.TrimSpace(in.PriorRevision) != "" {
@@ -3697,7 +3940,7 @@ func (a *ChangeLifecycleActivities) VerifyDeployment(ctx context.Context, in Lif
 	if err != nil {
 		return output, err
 	}
-	record, err := store.ReadDeployment(in.ChangeID, in.OperationID)
+	record, err := store.readActiveDeployment(in.ChangeID, in.OperationID)
 	if err != nil {
 		return output, fmt.Errorf("deploy verify: %w", err)
 	}
@@ -3722,11 +3965,12 @@ func (a *ChangeLifecycleActivities) VerifyDeployment(ctx context.Context, in Lif
 	defer lock()
 
 	// Re-read under the lock so a concurrent verification converges.
-	if current, readErr := store.ReadDeployment(in.ChangeID, in.OperationID); readErr == nil {
-		if current.State == DeployOperationVerified {
-			return deployOutputFromRecord(current, DeployOutcomeDeployed, "the deployment is already verified"), nil
-		}
-		record = current
+	record, err = store.readActiveDeployment(in.ChangeID, in.OperationID)
+	if err != nil {
+		return output, fmt.Errorf("deploy verify: %w", err)
+	}
+	if record.State == DeployOperationVerified {
+		return deployOutputFromRecord(record, DeployOutcomeDeployed, "the deployment is already verified"), nil
 	}
 	return a.verifyDeploymentRecord(ctx, store, record, binding)
 }
@@ -3825,7 +4069,7 @@ func (a *ChangeLifecycleActivities) ReconcileDeployment(ctx context.Context, in 
 	if err != nil {
 		return output, err
 	}
-	record, err := store.ReadDeployment(in.ChangeID, in.OperationID)
+	record, err := store.readActiveDeployment(in.ChangeID, in.OperationID)
 	if err != nil {
 		return output, fmt.Errorf("deploy reconcile: %w", err)
 	}
@@ -3856,11 +4100,12 @@ func (a *ChangeLifecycleActivities) ReconcileDeployment(ctx context.Context, in 
 		return output, err
 	}
 	defer lock()
-	if current, readErr := store.ReadDeployment(in.ChangeID, in.OperationID); readErr == nil {
-		record = current
-		if record.State == DeployOperationVerified {
-			return deployOutputFromRecord(record, DeployOutcomeDeployed, "the operation is already verified"), nil
-		}
+	record, err = store.readActiveDeployment(in.ChangeID, in.OperationID)
+	if err != nil {
+		return output, fmt.Errorf("deploy reconcile: %w", err)
+	}
+	if record.State == DeployOperationVerified {
+		return deployOutputFromRecord(record, DeployOutcomeDeployed, "the operation is already verified"), nil
 	}
 	now := time.Now().UTC()
 	observation, observeErr := binding.Deployer.Status(ctx, deploy.StatusQuery{Target: record.Target, OperationID: record.OperationID})
@@ -3950,41 +4195,48 @@ func (a *ChangeLifecycleActivities) ReconcileRollback(ctx context.Context, in Li
 		}
 		return output, fmt.Errorf("rollback reconcile: %w", err)
 	}
-	output = rollbackOutputFromRecord(record, record.Detail)
-	output.State = change.Lifecycle.State
-	switch record.State {
-	case RollbackOperationVerified:
-		output.Outcome = RollbackOutcomeRolledBack
-		output.Reason = "the rollback operation is already verified"
-		return output, nil
-	case RollbackOperationFailed:
-		output.Outcome = RollbackOutcomeFailed
-		if err := a.alertRollbackFailureOnce(ctx, in.ChangeID, record, output.Detail); err != nil {
-			return output, err
+	// Dispatch may have persisted a definitive answer while reconciliation
+	// was waiting for the target lock. Classify both reads identically.
+	classify := func(record RollbackOperationRecord) (LifecycleRollbackOutput, error) {
+		result := rollbackOutputFromRecord(record, record.Detail)
+		result.State = change.Lifecycle.State
+		switch record.State {
+		case RollbackOperationVerified:
+			result.Outcome = RollbackOutcomeRolledBack
+			result.Reason = "the rollback operation is already verified"
+		case RollbackOperationFailed:
+			result.Outcome = RollbackOutcomeFailed
+			return result, a.alertRollbackFailureOnce(ctx, in.ChangeID, record, result.Detail)
+		case RollbackOperationRefused:
+			switch {
+			case record.FailureClass == deploy.FailureSuperseded:
+				result.Outcome = RollbackOutcomeSuperseded
+			case strings.TrimSpace(record.MigrationOutcome) != "":
+				result.Outcome = RollbackOutcomeNotSafe
+			default:
+				result.Outcome = RollbackOutcomeRefused
+			}
 		}
-		return output, nil
-	case RollbackOperationRefused:
-		switch {
-		case record.FailureClass == deploy.FailureSuperseded:
-			output.Outcome = RollbackOutcomeSuperseded
-		case strings.TrimSpace(record.MigrationOutcome) != "":
-			output.Outcome = RollbackOutcomeNotSafe
-		default:
-			output.Outcome = RollbackOutcomeRefused
-		}
-		return output, nil
-	case RollbackOperationPending:
-		output.Outcome = RollbackOutcomePending
-		return output, nil
-	case RollbackOperationAmbiguous:
-		output.Outcome = RollbackOutcomeAmbiguous
-		return output, nil
-	case RollbackOperationUnverified:
-		output.Outcome = RollbackOutcomeUnverified
-		return output, nil
+		return result, nil
+	}
+	if output, err = classify(record); err != nil || output.Outcome != "" {
+		return output, err
 	}
 
-	binding, ok := a.deployTargetBinding(record.Target.Name)
+	target := record.Target.Name
+	unlock, err := acquireDeployTargetLock(ctx, a.artifacts.Root(), target)
+	if err != nil {
+		return output, err
+	}
+	defer unlock()
+	record, err = store.ReadRollback(in.ChangeID, record.OperationID)
+	if err != nil {
+		return output, fmt.Errorf("rollback reconcile: %w", err)
+	}
+	if output, err = classify(record); err != nil || output.Outcome != "" {
+		return output, err
+	}
+	binding, ok := a.deployTargetBinding(target)
 	if !ok || binding.Deployer == nil || binding.Target != record.Target {
 		output.Outcome = RollbackOutcomeUnverified
 		output.Reason = "the recorded rollback target is no longer configured with the same adapter; operator reconciliation is required"
@@ -3995,27 +4247,6 @@ func (a *ChangeLifecycleActivities) ReconcileRollback(ctx context.Context, in Li
 		output.Outcome = RollbackOutcomeUnverified
 		output.Reason = a.redactReason("the recorded rollback request is not valid for an observation: " + err.Error())
 		return output, nil
-	}
-	lock, err := acquireDeployTargetLock(ctx, a.artifacts.Root(), binding.Target.Name)
-	if err != nil {
-		return output, err
-	}
-	defer lock()
-	if current, readErr := store.ReadRollback(in.ChangeID, record.OperationID); readErr == nil {
-		record = current
-		switch record.State {
-		case RollbackOperationVerified:
-			output = rollbackOutputFromRecord(record, "the rollback operation is already verified")
-			output.Outcome = RollbackOutcomeRolledBack
-			return output, nil
-		case RollbackOperationFailed:
-			output = rollbackOutputFromRecord(record, record.Detail)
-			output.Outcome = RollbackOutcomeFailed
-			if err := a.alertRollbackFailureOnce(ctx, in.ChangeID, record, output.Detail); err != nil {
-				return output, err
-			}
-			return output, nil
-		}
 	}
 	observed, err := a.observeAndRecordRollback(ctx, store, record, binding, request, time.Now().UTC())
 	observed.State = change.Lifecycle.State
@@ -4047,19 +4278,14 @@ func (a *ChangeLifecycleActivities) RollbackDeployment(ctx context.Context, in L
 	if err != nil {
 		return output, err
 	}
-	var failedRecord DeploymentOperationRecord
-	if operationID := strings.TrimSpace(in.OperationID); operationID != "" {
-		failedRecord, err = store.ReadDeployment(in.ChangeID, operationID)
-		if err != nil {
-			return output, fmt.Errorf("rollback: %w", err)
-		}
-	} else {
-		failedRecord, err = store.LatestDeployment(in.ChangeID)
-		if err != nil {
-			return output, fmt.Errorf("rollback: %w", err)
-		}
+	failedRecord, err := store.LatestDeployment(in.ChangeID)
+	if err != nil {
+		return output, fmt.Errorf("rollback: %w", err)
 	}
-	if failedRecord.Revision != facts.deployRevision() ||
+	if (in.OperationID != "" && failedRecord.OperationID != in.OperationID) ||
+		failedRecord.OperationID != deploy.DeployOperationID(facts.triage.DeploymentTarget, facts.deployRevision()) ||
+		failedRecord.EvidenceDigest != facts.publication.RunEvidenceDigest ||
+		failedRecord.Revision != facts.deployRevision() ||
 		failedRecord.ArtifactDigest != facts.triage.ArtifactDigest ||
 		failedRecord.PolicyDigest != facts.triage.PolicyDigest {
 		output.Outcome = RollbackOutcomeRefused
@@ -4077,9 +4303,9 @@ func (a *ChangeLifecycleActivities) RollbackDeployment(ctx context.Context, in L
 		RollbackClass:     failedRecord.RollbackClass,
 	}
 	binding, ok := a.deployTargetBinding(failedRecord.Target.Name)
-	if !ok {
+	if !ok || binding.Target != failedRecord.Target || binding.Target.Environment != failedRecord.Environment {
 		output.Outcome = RollbackOutcomeRefused
-		output.Reason = "the recorded deploy target is no longer configured; an operator must restore the prior deployment"
+		output.Reason = "the recorded deploy target or environment has changed; operator review is required"
 		return output, nil
 	}
 	if binding.Deployer == nil {
@@ -4088,6 +4314,55 @@ func (a *ChangeLifecycleActivities) RollbackDeployment(ctx context.Context, in L
 		return output, nil
 	}
 	output.RollbackClass = binding.Target.RollbackClass
+	rollbackOperationID := deploy.RollbackOperationID(failedRecord.OperationID)
+	unlock, err := acquireDeployTargetLock(ctx, a.artifacts.Root(), binding.Target.Name)
+	if err != nil {
+		return output, err
+	}
+	// A receipt is written before the external call. Even a prepared rollback
+	// may already have taken effect. Reconcile it under its own lock.
+	_, readErr := store.ReadRollback(in.ChangeID, rollbackOperationID)
+	if readErr == nil {
+		unlock()
+		return a.ReconcileRollback(ctx, LifecycleRollbackReconcileInput{
+			ChangeID: in.ChangeID, OperationID: rollbackOperationID,
+		})
+	}
+	defer unlock()
+	if !errors.Is(readErr, os.ErrNotExist) {
+		return output, fmt.Errorf("rollback: %w", readErr)
+	}
+	// Completion and rollback dispatch share the target lock. Completion
+	// may have closed the change while this request was waiting.
+	change, err = a.loadChange(in.ChangeID)
+	if err != nil {
+		return output, err
+	}
+	switch change.Lifecycle.State {
+	case LifecycleDeploying, LifecyclePostDeployVerify, LifecycleReconciling:
+	default:
+		output.Outcome = RollbackOutcomeRefused
+		output.Reason = "the change left the active deployment phase before rollback dispatch"
+		return output, nil
+	}
+	current, err := store.LatestDeployment(in.ChangeID)
+	if err != nil {
+		return output, fmt.Errorf("rollback: %w", err)
+	}
+	if current.OperationID != failedRecord.OperationID || current.Target != binding.Target ||
+		current.Revision != failedRecord.Revision || current.PriorRevision != failedRecord.PriorRevision ||
+		current.PriorGeneration != failedRecord.PriorGeneration || current.EvidenceDigest != failedRecord.EvidenceDigest ||
+		current.ArtifactDigest != failedRecord.ArtifactDigest || current.PolicyDigest != failedRecord.PolicyDigest {
+		output.Outcome = RollbackOutcomeRefused
+		output.Reason = "the deployment changed before rollback dispatch"
+		return output, nil
+	}
+	if current.State == DeployOperationVerified && !in.Force {
+		output.Outcome = RollbackOutcomeRefused
+		output.Reason = "a verified deployment requires an explicit force-rollback"
+		return output, nil
+	}
+	failedRecord = current
 	now := time.Now().UTC()
 
 	rollbackClass := binding.Target.RollbackClass
@@ -4137,7 +4412,6 @@ func (a *ChangeLifecycleActivities) RollbackDeployment(ctx context.Context, in L
 	}
 
 	prior := deploy.DeploymentBaseline{Revision: failedRecord.PriorRevision, Generation: failedRecord.PriorGeneration}
-	rollbackOperationID := deploy.RollbackOperationID(failedRecord.OperationID)
 	request := deploy.RollbackRequest{
 		Target:            binding.Target,
 		FailedOperationID: failedRecord.OperationID,
@@ -4173,14 +4447,6 @@ func (a *ChangeLifecycleActivities) RollbackDeployment(ctx context.Context, in L
 		return output, nil
 	}
 
-	// An already-verified rollback converges without a second effect.
-	if existing, readErr := store.ReadRollback(in.ChangeID, rollbackOperationID); readErr == nil {
-		output = rollbackOutputFromRecord(existing, existing.Detail)
-		if existing.State == RollbackOperationVerified {
-			output.Outcome = RollbackOutcomeRolledBack
-			return output, nil
-		}
-	}
 	bindingCaps := binding.Deployer.Capabilities()
 	if !bindingCaps.Rollback {
 		output.Outcome = RollbackOutcomeFailed
@@ -4189,23 +4455,9 @@ func (a *ChangeLifecycleActivities) RollbackDeployment(ctx context.Context, in L
 		return output, nil
 	}
 
-	lock, err := acquireDeployTargetLock(ctx, a.artifacts.Root(), binding.Target.Name)
-	if err != nil {
-		return output, err
-	}
-	defer lock()
-	if current, readErr := store.ReadRollback(in.ChangeID, rollbackOperationID); readErr == nil && current.State == RollbackOperationVerified {
-		output = rollbackOutputFromRecord(current, current.Detail)
-		output.Outcome = RollbackOutcomeRolledBack
-		return output, nil
-	}
-	attempts := 1
-	if existing, readErr := store.ReadRollback(in.ChangeID, rollbackOperationID); readErr == nil {
-		attempts = existing.Attempts + 1
-	}
 	record := RollbackOperationRecord{
 		ChangeID: in.ChangeID, Stage: DeployStage, OperationID: rollbackOperationID,
-		State: RollbackOperationPrepared, Attempts: attempts,
+		State: RollbackOperationPrepared, Attempts: 1,
 		FailedOperationID: failedRecord.OperationID, Repository: failedRecord.Repository,
 		Target: binding.Target, Environment: failedRecord.Environment,
 		FailedRevision: failedRecord.Revision, FailedGeneration: request.FailedGeneration,
@@ -4280,31 +4532,22 @@ func (a *ChangeLifecycleActivities) recordRollbackResult(ctx context.Context, st
 	}
 
 	// A definitive refusal: the rollback did not happen.
-	switch {
-	case errors.Is(dispatchErr, deploy.ErrSuperseded):
+	if errors.Is(dispatchErr, deploy.ErrSuperseded) {
 		record.State = RollbackOperationRefused
 		record.FailureClass = deploy.FailureSuperseded
 		record.MigrationOutcome = "a newer deployment superseded the recorded prior revision; the rollback was refused"
-		output.Outcome = RollbackOutcomeSuperseded
-	case errors.Is(dispatchErr, deploy.ErrUnauthorized), errors.Is(dispatchErr, deploy.ErrRefused),
-		errors.Is(dispatchErr, deploy.ErrInvalidRequest), errors.Is(dispatchErr, deploy.ErrCapabilityUnavailable):
+	} else {
 		record.State = RollbackOperationFailed
 		record.FailureClass = deploymentFailureClassFor(adapterReceipt.Status, adapterReceipt.FailureClass, dispatchErr)
-		output.Outcome = RollbackOutcomeFailed
-	default:
-		record.State = RollbackOperationFailed
-		record.FailureClass = deploy.FailureRollbackFailed
-		output.Outcome = RollbackOutcomeFailed
 	}
-	if dispatchErr != nil {
-		record.Detail = a.redactReason(truncateForError(dispatchErr.Error(), maxDeployDetailBytes))
-	}
+	record.Detail = a.redactReason(truncateForError(dispatchErr.Error(), maxDeployDetailBytes))
 	record.UpdatedAt, record.FinishedAt = at, timePointer(at)
 	if err := store.SaveRollback(record); err != nil {
 		return output, err
 	}
 	output = rollbackOutputFromRecord(record, record.Detail)
-	if output.Outcome == RollbackOutcomeSuperseded {
+	if record.State == RollbackOperationRefused {
+		output.Outcome = RollbackOutcomeSuperseded
 		if err := a.appendDeployAudit(record.ChangeID, record.OperationID, AuditRollback, "REFUSED", map[string]any{
 			"target": record.Target.Name, "failed_operation_id": record.FailedOperationID,
 			"failure_class": record.FailureClass,
@@ -4313,6 +4556,7 @@ func (a *ChangeLifecycleActivities) recordRollbackResult(ctx context.Context, st
 		}
 		return output, nil
 	}
+	output.Outcome = RollbackOutcomeFailed
 	a.alertRollbackFailure(ctx, record, output.Reason)
 	return output, nil
 }
@@ -4498,15 +4742,27 @@ func (a *ChangeLifecycleActivities) alertRollbackFailure(ctx context.Context, re
 // change and advances POST_DEPLOY_VERIFY to DEPLOYED. Only a factory-verified
 // receipt whose binding still matches the captured artifact and policy can
 // complete the change.
-func (a *ChangeLifecycleActivities) RecordVerifiedDeployment(_ context.Context, in LifecycleDeployCompletionInput) (LifecycleDeployCompletionOutput, error) {
+func (a *ChangeLifecycleActivities) RecordVerifiedDeployment(ctx context.Context, in LifecycleDeployCompletionInput) (LifecycleDeployCompletionOutput, error) {
 	output := LifecycleDeployCompletionOutput{ChangeID: in.ChangeID, OperationID: in.OperationID}
 	store, err := a.deployStore()
 	if err != nil {
 		return output, err
 	}
-	record, err := store.ReadDeployment(in.ChangeID, in.OperationID)
+	initial, err := store.ReadDeployment(in.ChangeID, in.OperationID)
 	if err != nil {
 		return output, fmt.Errorf("deployment completion: %w", err)
+	}
+	unlock, err := acquireDeployTargetLock(ctx, a.artifacts.Root(), initial.Target.Name)
+	if err != nil {
+		return output, err
+	}
+	defer unlock()
+	record, err := store.readActiveDeployment(in.ChangeID, in.OperationID)
+	if err != nil {
+		return output, fmt.Errorf("deployment completion: %w", err)
+	}
+	if record.Target != initial.Target {
+		return output, errors.New("deployment completion: the target changed before completion")
 	}
 	if record.State != DeployOperationVerified || record.Receipt == nil {
 		return output, fmt.Errorf("deployment completion: operation %s is %q, not a factory-verified deployment", in.OperationID, record.State)
@@ -4623,11 +4879,9 @@ func (a *ChangeLifecycleActivities) RecordDryRunDeployment(_ context.Context, in
 	if !ok || !binding.Target.HasDeployStep() {
 		return output, fmt.Errorf("dry-run deploy: no deploy-step target is configured for the change")
 	}
-	baseline := binding.Baseline
-	if receipt, found, lookupErr := store.CurrentDeployment(binding.Target.Name, in.ChangeID); lookupErr != nil {
-		return output, lookupErr
-	} else if found {
-		baseline = deploy.DeploymentBaseline{Revision: firstNonEmptyTrimmed(receipt.ObservedRevision, receipt.Revision), Generation: receipt.ObservedGeneration}
+	baseline, err := store.CurrentDeployment(binding, in.ChangeID)
+	if err != nil {
+		return output, err
 	}
 	now := time.Now().UTC()
 	request := deploy.DeployRequest{
@@ -4752,6 +5006,10 @@ func (a *ChangeLifecycleActivities) completeVerifiedRollback(ctx context.Context
 		}
 		return output, err
 	}
+	if !revert.MatchesRollback(rollback) {
+		output.Reason = "the linked revert or deploy block does not match the current rollback"
+		return output, nil
+	}
 	output.RevertRevision = revert.RevertRevision
 	output.DeployBlockID = revert.DeployBlockID
 	if change.Lifecycle.State == LifecycleRolledBack {
@@ -4826,12 +5084,14 @@ func (a *ChangeLifecycleActivities) RecordDeploymentRevert(ctx context.Context, 
 		CreatedAt:      now,
 		Attestation:    DeploymentRevertAttestationOperator,
 	}
-	if rollback, rollbackErr := store.LatestRollback(in.ChangeID); rollbackErr == nil {
-		record.Target = rollback.Target.Name
-		record.Revision = rollback.Revision
-		record.PriorRevision = rollback.PriorRevision
-		record.RollbackOperationID = rollback.OperationID
+	rollback, err := store.LatestRollback(in.ChangeID)
+	if err != nil {
+		return output, fmt.Errorf("record deployment revert: %w", err)
 	}
+	record.Target = rollback.Target.Name
+	record.Revision = rollback.Revision
+	record.PriorRevision = rollback.PriorRevision
+	record.RollbackOperationID = rollback.OperationID
 	if err := store.SaveRevert(record); err != nil {
 		return output, err
 	}
@@ -4905,6 +5165,15 @@ func (s *ChangeStore) RecordVerifiedDeployment(changeID, operationID, target, en
 		switch lifecycle.State {
 		case LifecycleDeployed:
 			return nil
+		case LifecycleReconciling:
+			// Cancellation may interrupt the return from reconciliation at
+			// either transition. Normalize the verified state atomically with
+			// recording the receipt, without dispatching the operation again.
+			if err := lifecycle.Advance(LifecycleDeploying, LifecycleSystemActor,
+				"reconciled verified deployment "+operationID, now); err != nil {
+				return err
+			}
+			fallthrough
 		case LifecycleDeploying:
 			if err := lifecycle.Advance(LifecyclePostDeployVerify, LifecycleSystemActor,
 				"deploy operation "+operationID+" was verified independently", now); err != nil {
@@ -5007,6 +5276,9 @@ const (
 type LifecycleEvidenceOptions struct {
 	// SigningKeyFile is the absolute, owner-only Ed25519 PKCS#8 private key.
 	SigningKeyFile string
+	// Retain the verification keys for bundles signed before rotation.
+	PublicKeyFiles      []string
+	VerificationKeyFile string
 	// KeyRef is the operator's stable key label recorded in the signature.
 	KeyRef string
 	// Directory is the absolute bundle directory.
@@ -5155,81 +5427,28 @@ func (a *ChangeLifecycleActivities) FinalizeChangeEvidence(ctx context.Context, 
 	output := LifecycleEvidenceOutput{ChangeID: strings.TrimSpace(in.ChangeID)}
 	options := a.delivery.Evidence
 	if options == nil {
-		return output, nil
+		return output, errors.New("signed change evidence is required but the worker has no evidence configuration")
 	}
 	output.Configured = true
 	if output.ChangeID == "" {
 		return output, errors.New("change evidence: change id is required")
 	}
+	// Serialize file publication with the change reference and any reopen.
+	// Release the change lock before contacting the forge.
+	unlock, err := a.changes.lockChange(output.ChangeID)
+	if err != nil {
+		return output, fmt.Errorf("change evidence: lock change: %w", err)
+	}
 	change, err := a.loadChange(output.ChangeID)
 	if err != nil {
+		unlock()
 		return output, fmt.Errorf("change evidence: %w", err)
 	}
 	state := change.Lifecycle.State
-	if !state.Terminal() {
-		return output, fmt.Errorf("change evidence: change %s is %q, not a terminal state", output.ChangeID, state)
-	}
-	bundlePath, err := options.bundlePath(output.ChangeID)
-	if err != nil {
-		return output, fmt.Errorf("change evidence: %w", err)
-	}
-	output.BundlePath = bundlePath
-
-	// A retried activity converges on the recorded bundle: the file was
-	// published before the change record named it, so a present digest plus a
-	// present regular file is the durable evidence.
-	if change.Lifecycle.Evidence != nil && strings.TrimSpace(change.Lifecycle.Evidence.BundleDigest) != "" &&
-		bundleFileMatchesDigest(bundlePath, change.Lifecycle.Evidence.BundleDigest) {
-		output.AlreadyWritten = true
-		output.Written = true
-		output.BundleDigest = change.Lifecycle.Evidence.BundleDigest
-		output.KeyID = change.Lifecycle.Evidence.KeyID
-		output.KeyRef = change.Lifecycle.Evidence.KeyRef
-		if change.Lifecycle.Evidence.SignedAt != nil {
-			output.SignedAt = change.Lifecycle.Evidence.SignedAt.UTC()
-		}
-	} else {
-		bundle, err := a.buildChangeEvidence(output.ChangeID)
-		if err != nil {
-			// A terminal state reached before the post-gate artifact capture
-			// (deterministic verification failed, or the run was cancelled) has
-			// no complete bundle to sign. That limit must not fail the workflow
-			// after the durable terminal transition; record a durable
-			// no-bundle reason instead and document the limit.
-			if reason, limited := preCaptureEvidenceLimit(state, err); limited {
-				if auditErr := a.recordEvidenceSkipped(output.ChangeID, state, reason); auditErr != nil {
-					return output, auditErr
-				}
-				output.Skipped = true
-				output.SkipReason = reason
-				output.BundlePath = ""
-				return output, nil
-			}
-			return output, fmt.Errorf("change evidence: %w", err)
-		}
-		signature, err := evidence.SignAndWrite(bundlePath, bundle, evidence.SignOptions{
-			PrivateKeyPath: options.SigningKeyFile,
-			KeyRef:         options.KeyRef,
-			SignedAt:       time.Now().UTC(),
-			Secrets:        options.Secrets,
-		})
-		if err != nil {
-			return output, fmt.Errorf("change evidence: sign and write bundle: %w", err)
-		}
-		if _, err := a.changes.RecordChangeEvidence(output.ChangeID, signature.BundleDigest, bundlePath, signature.KeyID, signature.KeyRef, signature.SignedAt, time.Now().UTC()); err != nil {
-			return output, fmt.Errorf("change evidence: record bundle on the change: %w", err)
-		}
-		output.Written = true
-		output.BundleDigest = signature.BundleDigest
-		output.KeyID = signature.KeyID
-		output.KeyRef = signature.KeyRef
-		output.SignedAt = signature.SignedAt.UTC()
-		if err := a.appendEvidenceAudit(output.ChangeID, signature.BundleDigest, signature.KeyID, signature.KeyRef, state); err != nil {
-			return output, err
-		}
-	}
-	if output.BundleDigest == "" {
-		return output, errors.New("change evidence: the signed bundle digest is unavailable")
+	output, err = a.persistChangeEvidence(change, output)
+	unlock()
+	if err != nil || output.Skipped {
+		return output, err
 	}
 
 	// R36: the final signed-bundle digest is written back to the published
@@ -5258,12 +5477,111 @@ func (a *ChangeLifecycleActivities) FinalizeChangeEvidence(ctx context.Context, 
 	return output, nil
 }
 
+// persistChangeEvidence runs under the change lock.
+func (a *ChangeLifecycleActivities) persistChangeEvidence(change Change, output LifecycleEvidenceOutput) (LifecycleEvidenceOutput, error) {
+	options := a.delivery.Evidence
+	state := change.Lifecycle.State
+	if !state.Terminal() {
+		return output, fmt.Errorf("change evidence: change %s is %q, not a terminal state", output.ChangeID, state)
+	}
+	bundlePath, err := options.bundlePath(output.ChangeID)
+	if err != nil {
+		return output, fmt.Errorf("change evidence: %w", err)
+	}
+	output.BundlePath = bundlePath
+
+	if ref := change.Lifecycle.Evidence; ref != nil {
+		if ref.Path != "" && filepath.Clean(ref.Path) != bundlePath {
+			return output, errors.New("change evidence: recorded bundle path differs from the configured path")
+		}
+		result, err := options.verifyBundle(bundlePath)
+		if err != nil {
+			return output, fmt.Errorf("change evidence: verify recorded bundle: %w", err)
+		}
+		if err := VerifyChangeEvidenceBinding(change, result); err != nil {
+			return output, err
+		}
+		output.AlreadyWritten = true
+		output.Written = true
+		output.BundleDigest = result.BundleDigest
+		output.KeyID = result.KeyID
+		output.KeyRef = result.KeyRef
+		output.SignedAt = result.SignedAt
+		return output, nil
+	}
+	bundle, err := a.buildChangeEvidence(output.ChangeID)
+	if err != nil {
+		// A terminal state reached before the post-gate artifact capture
+		// (deterministic verification failed, or the run was cancelled) has
+		// no complete bundle to sign. That limit must not fail the workflow
+		// after the durable terminal transition; record a durable
+		// no-bundle reason instead and document the limit.
+		if reason, limited := preCaptureEvidenceLimit(state, err); limited {
+			if auditErr := a.recordEvidenceSkipped(output.ChangeID, state, reason); auditErr != nil {
+				return output, auditErr
+			}
+			output.Skipped = true
+			output.SkipReason = reason
+			output.BundlePath = ""
+			return output, nil
+		}
+		return output, fmt.Errorf("change evidence: %w", err)
+	}
+	document, signature, err := evidence.Sign(bundle, evidence.SignOptions{
+		PrivateKeyPath: options.SigningKeyFile,
+		KeyRef:         options.KeyRef,
+		SignedAt:       time.Now().UTC(),
+		Secrets:        options.Secrets,
+	})
+	if err != nil {
+		return output, fmt.Errorf("change evidence: sign bundle: %w", err)
+	}
+	if _, err := os.Lstat(bundlePath); err == nil {
+		existing, err := options.verifyBundle(bundlePath)
+		if err != nil {
+			return output, fmt.Errorf("change evidence: verify existing bundle: %w", err)
+		}
+		if existing.BundleDigest == signature.BundleDigest {
+			// A crash can leave the signed document durable just before its
+			// reference. Only recover it when the complete rebuilt body agrees.
+			output.AlreadyWritten = true
+			signature.KeyID, signature.KeyRef, signature.SignedAt = existing.KeyID, existing.KeyRef, existing.SignedAt
+		} else if err := options.archivePriorEvidence(change, bundlePath, existing); err != nil {
+			return output, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return output, fmt.Errorf("change evidence: inspect bundle: %w", err)
+	}
+	if !output.AlreadyWritten {
+		if err := evidence.WriteFile(bundlePath, document); err != nil {
+			return output, fmt.Errorf("change evidence: write bundle: %w", err)
+		}
+	}
+	if _, err := a.changes.recordChangeEvidenceLocked(change, signature.BundleDigest, bundlePath, signature.KeyID, signature.KeyRef, signature.SignedAt, time.Now().UTC()); err != nil {
+		return output, fmt.Errorf("change evidence: record bundle on the change: %w", err)
+	}
+	output.Written = true
+	output.BundleDigest = signature.BundleDigest
+	output.KeyID = signature.KeyID
+	output.KeyRef = signature.KeyRef
+	output.SignedAt = signature.SignedAt.UTC()
+	if err := a.appendEvidenceAudit(output.ChangeID, signature.BundleDigest, signature.KeyID, signature.KeyRef, state); err != nil {
+		return output, err
+	}
+	return output, nil
+}
+
+var errArtifactNotCaptured = errors.New("the captured artifact digest is not recorded")
+
 // preCaptureEvidenceLimit reports whether a terminal state was reached before
 // the post-gate artifact capture, so a complete bundle cannot be built. The
 // limitation applies only to the bundle build: the signed-write path still
 // fails closed, and every non-pre-capture terminal state still requires its
 // bundle.
 func preCaptureEvidenceLimit(state ChangeState, buildErr error) (string, bool) {
+	if !errors.Is(buildErr, errArtifactNotCaptured) {
+		return "", false
+	}
 	switch state {
 	case LifecycleVerificationFailed, LifecycleCancelled:
 	default:
@@ -5345,27 +5663,121 @@ func (a *ChangeLifecycleActivities) recordEvidenceSkipped(changeID string, state
 	return AppendChangeAudit(a.artifacts.Root(), changeID, entry, a.redactor)
 }
 
-// bundleFileMatchesDigest reports whether path is an existing signed document
-// whose signature block records exactly the digest stored on the change. A
-// replaced or truncated file is re-signed instead of trusted by path.
-func bundleFileMatchesDigest(path, digest string) bool {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > evidence.MaxBundleBytes {
-		return false
+// VerifyChangeEvidenceBinding checks an already signature-verified bundle
+// against the authoritative lifecycle record. Older records can lack key
+// metadata, but every recorded field must agree with the signed document.
+func VerifyChangeEvidenceBinding(change Change, result evidence.VerifyResult) error {
+	if !change.HasLifecycle() {
+		return errors.New("change evidence: missing lifecycle record")
 	}
-	data, err := os.ReadFile(path)
+	l := change.Lifecycle
+	if err := verifyEvidenceReference(change.ChangeID, l.State, l.Evidence, result); err != nil {
+		return err
+	}
+	differs := func(recorded, signed string) bool { return recorded != "" && recorded != signed }
+	if m := l.Merge; m != nil && (differs(m.OperationID, result.MergeOperationID) ||
+		differs(m.Commit, result.MergeCommit) || differs(m.Revision, result.MergeRevision)) {
+		return errors.New("change evidence: signed bundle disagrees with the merge receipt")
+	}
+	if d := l.Deploy; d != nil {
+		if l.State == LifecycleMergedNoDeploy {
+			// This completion records the target and merged revision on the
+			// change but has no deployment receipt in the signed document.
+			if d.OperationID != "" || differs(d.Revision, result.MergeCommit) {
+				return errors.New("change evidence: signed bundle disagrees with the no-deploy completion")
+			}
+		} else if differs(d.OperationID, result.DeployOperationID) || differs(d.Target, result.DeployTarget) ||
+			differs(d.Environment, result.DeployEnvironment) || differs(d.Revision, result.DeployRevision) ||
+			differs(d.PriorRevision, result.DeployPriorRevision) || differs(d.Generation, strconv.FormatInt(result.DeployGeneration, 10)) {
+			return errors.New("change evidence: signed bundle disagrees with the deployment receipt")
+		}
+	}
+	if r := l.Rollback; r != nil && (differs(r.OperationID, result.RollbackOperationID) ||
+		differs(r.TargetRevision, result.RollbackRevision) || differs(r.Class, string(result.RollbackClass))) {
+		return errors.New("change evidence: signed bundle disagrees with the rollback receipt")
+	}
+	return nil
+}
+
+func verifyEvidenceReference(id string, state ChangeState, ref *ChangeEvidence, result evidence.VerifyResult) error {
+	switch {
+	case ref == nil || ref.BundleDigest == "":
+		return errors.New("change evidence: missing signed bundle reference")
+	case id != result.ChangeID:
+		return errors.New("change evidence: signed bundle names a different change ID")
+	case string(state) != string(result.FinalState):
+		return errors.New("change evidence: signed bundle final state differs from the recorded state")
+	case ref.BundleDigest != result.BundleDigest:
+		return errors.New("change evidence: signed bundle digest differs from the recorded digest")
+	case ref.KeyID != "" && ref.KeyID != result.KeyID, ref.KeyRef != "" && ref.KeyRef != result.KeyRef:
+		return errors.New("change evidence: signing key differs from the recorded key")
+	case ref.SignedAt != nil && !ref.SignedAt.Equal(result.SignedAt):
+		return errors.New("change evidence: signature time differs from the recorded time")
+	}
+	return nil
+}
+
+func (o *LifecycleEvidenceOptions) verifyBundle(path string) (evidence.VerifyResult, error) {
+	info, err := os.Lstat(path)
 	if err != nil {
-		return false
+		return evidence.VerifyResult{}, err
 	}
-	var document struct {
-		Signature struct {
-			BundleDigest string `json:"bundle_digest"`
-		} `json:"signature"`
+	if !info.Mode().IsRegular() {
+		return evidence.VerifyResult{}, errors.New("change evidence: signed bundle is not a regular file")
 	}
-	if err := json.Unmarshal(data, &document); err != nil {
-		return false
+	config := EvidenceConfig{PublicKeyFiles: o.PublicKeyFiles, VerificationKeyFile: o.VerificationKeyFile}
+	keys, problems := config.verificationKeys()
+	if len(problems) != 0 {
+		return evidence.VerifyResult{}, errors.New(strings.Join(problems, "; "))
 	}
-	return document.Signature.BundleDigest == digest
+	if len(keys) == 0 {
+		// A configuration without a retained ring trusts only its active key.
+		key, err := evidence.LoadSigningKey(o.SigningKeyFile)
+		if err != nil {
+			return evidence.VerifyResult{}, err
+		}
+		keys = []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}
+	}
+	return evidence.VerifyFile(path, evidence.VerifyOptions{PublicKeys: keys})
+}
+
+// ArchivedChangeEvidencePath locates a prior activation by its verified digest.
+func ArchivedChangeEvidencePath(path, digest string) string {
+	if !lifecycleDigestPattern.MatchString(digest) {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(path), "archive", strings.TrimPrefix(digest, "sha256:")+".json")
+}
+
+// Archive only a verified document named in the change history. The next
+// atomic rename replaces the canonical path without replacing the archive.
+func (o *LifecycleEvidenceOptions) archivePriorEvidence(change Change, path string, existing evidence.VerifyResult) error {
+	for _, transition := range change.Lifecycle.History {
+		ref := transition.PriorEvidence
+		if ref == nil || ref.BundleDigest != existing.BundleDigest {
+			continue
+		}
+		if err := verifyEvidenceReference(change.ChangeID, transition.From, ref, existing); err != nil {
+			return err
+		}
+		archive := ArchivedChangeEvidencePath(path, existing.BundleDigest)
+		dir := filepath.Dir(archive)
+		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("change evidence: create archive directory: %w", err)
+		}
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			return errors.New("change evidence: invalid archive directory")
+		}
+		if err := os.Link(path, archive); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("change evidence: archive prior bundle: %w", err)
+		}
+		verified, err := o.verifyBundle(archive)
+		if err != nil {
+			return fmt.Errorf("change evidence: verify archived bundle: %w", err)
+		}
+		return verifyEvidenceReference(change.ChangeID, transition.From, ref, verified)
+	}
+	return errors.New("change evidence: refusing to replace a bundle absent from the change history")
 }
 
 // appendEvidenceAudit records the bundle digest and signing key on the
@@ -5396,6 +5808,22 @@ func (a *ChangeLifecycleActivities) appendEvidenceAudit(changeID, bundleDigest, 
 // identity on the lifecycle record. It refuses to replace a different digest,
 // so a replayed activity can only converge on the bundle it already published.
 func (s *ChangeStore) RecordChangeEvidence(changeID, bundleDigest, path, keyID, keyRef string, signedAt, now time.Time) (Change, error) {
+	unlock, err := s.lockChange(changeID)
+	if err != nil {
+		return Change{}, err
+	}
+	defer unlock()
+	change, err := s.Load(changeID)
+	if err != nil {
+		return Change{}, err
+	}
+	if !change.HasLifecycle() {
+		return Change{}, fmt.Errorf("change store: change %s has no lifecycle record", changeID)
+	}
+	return s.recordChangeEvidenceLocked(change, bundleDigest, path, keyID, keyRef, signedAt, now)
+}
+
+func (s *ChangeStore) recordChangeEvidenceLocked(change Change, bundleDigest, path, keyID, keyRef string, signedAt, now time.Time) (Change, error) {
 	bundleDigest = strings.TrimSpace(bundleDigest)
 	path = strings.TrimSpace(path)
 	keyID = strings.TrimSpace(keyID)
@@ -5415,28 +5843,31 @@ func (s *ChangeStore) RecordChangeEvidence(changeID, bundleDigest, path, keyID, 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	return s.updateLifecycle(changeID, now, func(lifecycle *ChangeLifecycle) error {
-		at := signedAt.UTC()
-		if lifecycle.Evidence != nil && strings.TrimSpace(lifecycle.Evidence.BundleDigest) != "" &&
-			lifecycle.Evidence.BundleDigest != bundleDigest {
-			return fmt.Errorf("change store: change %s already records evidence bundle %s", changeID, lifecycle.Evidence.BundleDigest)
-		}
-		evidence := ChangeEvidence{BundleDigest: bundleDigest, Path: path, SignedAt: &at}
-		if lifecycle.Evidence != nil {
-			// A retried activity keeps the key identity it already recorded;
-			// this also lets an older record gain one when it is re-signed.
-			evidence.KeyID = lifecycle.Evidence.KeyID
-			evidence.KeyRef = lifecycle.Evidence.KeyRef
-		}
-		if keyID != "" {
-			evidence.KeyID = keyID
-		}
-		if keyRef != "" {
-			evidence.KeyRef = keyRef
-		}
-		lifecycle.Evidence = &evidence
-		return nil
-	})
+	lifecycle := change.Lifecycle
+	at := signedAt.UTC()
+	if lifecycle.Evidence != nil && strings.TrimSpace(lifecycle.Evidence.BundleDigest) != "" &&
+		lifecycle.Evidence.BundleDigest != bundleDigest {
+		return Change{}, fmt.Errorf("change store: change %s already records evidence bundle %s", change.ChangeID, lifecycle.Evidence.BundleDigest)
+	}
+	evidence := ChangeEvidence{BundleDigest: bundleDigest, Path: path, SignedAt: &at}
+	if lifecycle.Evidence != nil {
+		// A retried activity keeps the key identity it already recorded;
+		// this also lets an older record gain one when it is re-signed.
+		evidence.KeyID = lifecycle.Evidence.KeyID
+		evidence.KeyRef = lifecycle.Evidence.KeyRef
+	}
+	if keyID != "" {
+		evidence.KeyID = keyID
+	}
+	if keyRef != "" {
+		evidence.KeyRef = keyRef
+	}
+	lifecycle.Evidence = &evidence
+	change.UpdatedAt = now.UTC()
+	if err := s.save(change); err != nil {
+		return Change{}, err
+	}
+	return change, nil
 }
 
 // buildChangeEvidence projects the durable lifecycle records into the v1
@@ -5470,11 +5901,11 @@ func (a *ChangeLifecycleActivities) buildChangeEvidence(changeID string) (eviden
 	if triage.Enforced != nil {
 		decision = *triage.Enforced
 	}
+	if strings.TrimSpace(triage.ArtifactDigest) == "" {
+		return evidence.Bundle{}, errArtifactNotCaptured
+	}
 	if decision.RequiresSpec && strings.TrimSpace(triage.SpecDigest) == "" {
 		return evidence.Bundle{}, errors.New("the policy requires a spec but no approved spec digest is recorded")
-	}
-	if strings.TrimSpace(triage.ArtifactDigest) == "" {
-		return evidence.Bundle{}, errors.New("the captured artifact digest is not recorded")
 	}
 	runID := change.LastRunID
 	if runID == "" && len(change.Activations) > 0 {
@@ -5522,7 +5953,7 @@ func (a *ChangeLifecycleActivities) buildChangeEvidence(changeID string) (eviden
 	if err != nil {
 		return evidence.Bundle{}, err
 	}
-	approvals, err := a.lifecycleApprovalEvidence(changeID)
+	approvals, err := a.lifecycleApprovalEvidence(changeID, triage)
 	if err != nil {
 		return evidence.Bundle{}, err
 	}
@@ -5621,7 +6052,7 @@ func (a *ChangeLifecycleActivities) lifecycleMergeEvidence(change Change, triage
 	if err != nil {
 		return nil, fmt.Errorf("read the verified merge receipt: %w", err)
 	}
-	if record.State != MergeOperationMerged || record.Receipt == nil {
+	if !record.VerifiedMerge() {
 		return nil, fmt.Errorf("merge operation %s is %q, not a verified merge", record.OperationID, record.State)
 	}
 	if recorded := strings.TrimSpace(change.Lifecycle.Merge.Commit); recorded != "" && recorded != record.MergeCommit {
@@ -5749,11 +6180,22 @@ func lifecycleEvidenceGateName(value string) string {
 	return name
 }
 
-// lifecycleCIEvidence projects the authenticated CI results for the exact
-// reviewed head. Results for another commit or check context are not current
-// evidence and are omitted; a result naming another repository fails closed.
+// lifecycleCIEvidence projects the required check for the exact reviewed
+// head. Another repository's result can never supply missing evidence.
 func (a *ChangeLifecycleActivities) lifecycleCIEvidence(change Change, triage RiskTriageRecord, repositoryIdentity string) ([]evidence.CIResult, error) {
-	reader := a.ciReader()
+	publication, err := readLifecyclePublication(a.artifacts.Root(), change.ChangeID)
+	if errors.Is(err, ErrLifecyclePublicationNotFound) && change.Lifecycle != nil && change.Lifecycle.Merge == nil {
+		// Pre-publication failures have no review target. An unrelated CI run
+		// with the same commit cannot establish or invalidate their evidence.
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	reader, err := a.publicationCI(publication)
+	if err != nil {
+		return nil, err
+	}
 	if reader == nil {
 		return nil, nil
 	}
@@ -5766,70 +6208,55 @@ func (a *ChangeLifecycleActivities) lifecycleCIEvidence(change Change, triage Ri
 	if err != nil {
 		return nil, fmt.Errorf("list authenticated CI results: %w", err)
 	}
-	latest := map[string]forge.CIResultRecord{}
-	for _, record := range records {
-		if record.Result.Provider != reader.Name() {
-			continue
+	match := selectCIResult(records, reader.Name(), forge.CIExpectation{
+		Repository: repositoryIdentity, Commit: head, CheckContext: checkContext,
+	})
+	record := match.current
+	if record == nil {
+		if match.foreignRepository != "" {
+			return nil, fmt.Errorf("the authenticated CI result for %s names repository %q, not the change repository", checkContext, match.foreignRepository)
 		}
-		if checkContext != "" && record.Result.CheckContext != checkContext {
-			continue
+		if publication.CIProvider != "" && change.Lifecycle != nil && change.Lifecycle.Merge != nil {
+			return nil, errors.New("the merged change has no authenticated result for the required CI check")
 		}
-		if record.Result.Commit != head {
-			continue
-		}
-		key := record.Result.CheckContext
-		if current, ok := latest[key]; !ok || record.Result.ObservedAt.After(current.Result.ObservedAt) {
-			latest[key] = record
-		}
+		return nil, nil
 	}
-	keys := make([]string, 0, len(latest))
-	for key := range latest {
-		keys = append(keys, key)
+	conclusion := evidence.CIConclusion(record.Result.Conclusion)
+	if !conclusion.Valid() {
+		return nil, fmt.Errorf("the authenticated CI result for %s has an unknown conclusion %q", checkContext, record.Result.Conclusion)
 	}
-	sort.Strings(keys)
-	out := make([]evidence.CIResult, 0, len(keys))
-	for _, key := range keys {
-		record := latest[key]
-		repository := strings.TrimSpace(record.Result.Repository)
-		if repository != "" && repository != repositoryIdentity && repository != change.Repository {
-			return nil, fmt.Errorf("the authenticated CI result for %s names repository %q, not the change repository", record.Result.CheckContext, repository)
-		}
-		conclusion := evidence.CIConclusion(record.Result.Conclusion)
-		if !conclusion.Valid() {
-			return nil, fmt.Errorf("the authenticated CI result for %s has an unknown conclusion %q", record.Result.CheckContext, record.Result.Conclusion)
-		}
-		out = append(out, evidence.CIResult{
-			Provider:     record.Result.Provider,
-			Repository:   repositoryIdentity,
-			RunID:        record.Result.RunID,
-			Commit:       record.Result.Commit,
-			CheckContext: record.Result.CheckContext,
-			Conclusion:   conclusion,
-			Actor:        record.Result.Actor,
-			ObservedAt:   record.Result.ObservedAt.UTC(),
-			ResultDigest: record.ResultDigest,
-		})
-	}
-	return out, nil
+	return []evidence.CIResult{{
+		Provider:     record.Result.Provider,
+		Repository:   record.Result.Repository,
+		RunID:        record.Result.RunID,
+		Commit:       record.Result.Commit,
+		CheckContext: record.Result.CheckContext,
+		Conclusion:   conclusion,
+		Actor:        record.Result.Actor,
+		ObservedAt:   record.Result.ObservedAt.UTC(),
+		ResultDigest: record.ResultDigest,
+	}}, nil
 }
 
-// lifecycleApprovalEvidence projects the provider-verified human decisions.
-// A record that is not a provider-verified human approval is not represented
-// in the approvals section: the schema allows only human decisions there, and
-// the append-only audit keeps every refused or non-human decision.
-func (a *ChangeLifecycleActivities) lifecycleApprovalEvidence(changeID string) ([]evidence.Approval, error) {
+// Only accepted decisions belong in approvals. The audit and attachment
+// digests preserve the other attempts, including repeat decisions.
+func (a *ChangeLifecycleActivities) lifecycleApprovalEvidence(changeID string, triage RiskTriageRecord) ([]evidence.Approval, error) {
 	store, err := newApprovalReader(a.artifacts.Root())
 	if err != nil {
 		return nil, err
 	}
-	records, err := store.List(changeID)
-	if err != nil {
-		return nil, fmt.Errorf("list the human approval records: %w", err)
-	}
-	out := make([]evidence.Approval, 0, len(records))
-	for _, record := range records {
+	out := make([]evidence.Approval, 0, len(triage.AcceptedApprovals))
+	for _, accepted := range triage.AcceptedApprovals {
+		record, err := store.Load(changeID, accepted.ApprovalID)
+		if err != nil {
+			return nil, fmt.Errorf("read accepted approval %s: %w", accepted.ApprovalID, err)
+		}
+		if record.ChangeID != changeID || record.ApprovalID != accepted.ApprovalID ||
+			record.Decision != accepted.Decision || normalizeApprovalSubject(record.Actor.ID) != normalizeApprovalSubject(accepted.Actor) {
+			return nil, fmt.Errorf("approval %s does not match the accepted decision", accepted.ApprovalID)
+		}
 		if !record.Actor.HumanApprovalEligible() || record.AccountType != ApprovalAccountUser {
-			continue
+			return nil, fmt.Errorf("accepted approval %s lacks a verified human actor", record.ApprovalID)
 		}
 		approval := evidence.Approval{
 			ApprovalID:         record.ApprovalID,
@@ -5850,13 +6277,22 @@ func (a *ChangeLifecycleActivities) lifecycleApprovalEvidence(changeID string) (
 			ApprovedAt:         record.ApprovedAt.UTC(),
 			ExpiresAt:          record.ExpiresAt.UTC(),
 		}
-		if invalidation, invalidated, invalidationErr := store.Invalidation(changeID, record.ApprovalID); invalidationErr == nil && invalidated {
+		invalidation, invalidated, err := store.Invalidation(changeID, record.ApprovalID)
+		if err != nil {
+			return nil, fmt.Errorf("read invalidation of approval %s: %w", record.ApprovalID, err)
+		}
+		if invalidated {
+			if invalidation.At.IsZero() {
+				return nil, fmt.Errorf("approval %s has an unreadable invalidation", record.ApprovalID)
+			}
 			at := invalidation.At.UTC()
 			approval.InvalidatedAt = &at
 			approval.InvalidationReason = firstNonEmptyTrimmed(invalidation.Kind, "invalidated")
 			if reason := strings.TrimSpace(invalidation.Reason); reason != "" {
 				approval.InvalidationReason += ": " + a.redactReason(reason)
 			}
+		} else if approval.Approve() && strings.TrimSpace(record.DeploymentTarget) != strings.TrimSpace(triage.DeploymentTarget) {
+			return nil, fmt.Errorf("approval %s does not match the triaged deployment target", record.ApprovalID)
 		}
 		out = append(out, approval)
 	}
@@ -5880,6 +6316,19 @@ func (a *ChangeLifecycleActivities) lifecycleDeployEvidence(change Change) (*evi
 		return nil, nil, nil
 	}
 	store := surface.Store
+	if final == evidence.FinalStateDeployed {
+		if change.Lifecycle.Deploy == nil {
+			return nil, nil, errors.New("the final state DEPLOYED requires a recorded deployment")
+		}
+		record, err := store.readActiveDeployment(change.ChangeID, change.Lifecycle.Deploy.OperationID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read the active deployment for DEPLOYED evidence: %w", err)
+		}
+		if record.State != DeployOperationVerified {
+			return nil, nil, errors.New("the final state DEPLOYED requires a verified deployment receipt")
+		}
+		return a.evidenceDeployRecord(record), nil, nil
+	}
 	var latestRollback *RollbackOperationRecord
 	if records, err := store.ListRollbacks(change.ChangeID); err == nil && len(records) > 0 {
 		copied := records[len(records)-1]
@@ -5911,9 +6360,6 @@ func (a *ChangeLifecycleActivities) lifecycleDeployEvidence(change Change) (*evi
 		return nil, nil, fmt.Errorf("deployment operation %s has no receipt", deployRecord.OperationID)
 	}
 	deploy := a.evidenceDeployRecord(deployRecord)
-	if final == evidence.FinalStateDeployed && deploy.Status != evidence.DeploymentDeployed {
-		return nil, nil, fmt.Errorf("the final state DEPLOYED carries a %q deployment receipt, not a verified deployment", deploy.Status)
-	}
 	var rollback *evidence.RollbackRecord
 	if latestRollback != nil && final.RollbackRequired() {
 		rollback = a.evidenceRollbackRecord(*latestRollback)
@@ -6145,6 +6591,9 @@ func (a *ChangeLifecycleActivities) lifecycleEvidenceAttachments(change Change, 
 			}
 		}
 	}
+	// A crash after publication can require rebuilding the exact canonical
+	// body to recover the reference. Map iteration order must not affect it.
+	sort.Slice(items, func(i, j int) bool { return items[i].Path < items[j].Path })
 	return items, nil
 }
 
@@ -6277,12 +6726,33 @@ func lifecycleWorkItemKind(kind string) evidence.WorkItemKind {
 // Path is relative to the artifact root, so a preview plan can be shown and
 // applied without trusting an absolute path.
 type ChangeEvidenceArtifact struct {
+	FileSHA256   string      `json:"file_sha256"`
 	ChangeID     string      `json:"change_id"`
 	State        ChangeState `json:"state"`
 	Path         string      `json:"path"`
 	Bytes        int64       `json:"bytes"`
 	SignedAt     time.Time   `json:"signed_at"`
 	BundleDigest string      `json:"bundle_digest,omitempty"`
+}
+
+// The bundle digest covers the signed payload. Retention must also bind
+// the signature and the exact file bytes shown in the preview.
+func retentionBundleHash(path string) (int64, string, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > evidence.MaxBundleBytes {
+		return 0, "", errors.New("invalid evidence file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	n, err := io.Copy(hash, io.LimitReader(file, evidence.MaxBundleBytes+1))
+	if err != nil || n != info.Size() {
+		return 0, "", errors.New("could not read complete evidence file")
+	}
+	return n, hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 // ScanExpiredChangeEvidence lists the signed bundles whose recorded signing
@@ -6305,7 +6775,7 @@ func ScanExpiredChangeEvidence(artifactRoot string, before time.Time) ([]ChangeE
 	}
 	items := make([]ChangeEvidenceArtifact, 0)
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
 		data, readErr := os.ReadFile(filepath.Join(changesDir, entry.Name()))
@@ -6323,30 +6793,23 @@ func ScanExpiredChangeEvidence(artifactRoot string, before time.Time) ([]ChangeE
 		if !change.Lifecycle.Evidence.SignedAt.Before(before) {
 			continue
 		}
-		absolute := strings.TrimSpace(change.Lifecycle.Evidence.Path)
-		if absolute == "" {
-			derived, deriveErr := ChangeEvidencePath(root, change.ChangeID)
-			if deriveErr != nil {
-				continue
-			}
-			absolute = derived
-		}
-		relative, relErr := filepath.Rel(root, absolute)
-		if relErr != nil || relative == "." || strings.HasPrefix(relative, "..") {
+		absolute, err := ChangeEvidencePath(root, change.ChangeID)
+		if err != nil || entry.Name() != filepath.Base(absolute) {
 			continue
 		}
-		if !strings.HasPrefix(filepath.ToSlash(relative), filepath.ToSlash(filepath.Join(ChangeDirName, ChangeEvidenceDirName))+"/") {
+		if path := change.Lifecycle.Evidence.Path; path != "" && path != absolute {
 			continue
 		}
-		info, statErr := os.Lstat(absolute)
-		if statErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > evidence.MaxBundleBytes {
+		size, digest, err := retentionBundleHash(absolute)
+		if err != nil {
 			continue
 		}
 		items = append(items, ChangeEvidenceArtifact{
 			ChangeID:     change.ChangeID,
 			State:        change.Lifecycle.State,
-			Path:         filepath.ToSlash(relative),
-			Bytes:        info.Size(),
+			Path:         filepath.ToSlash(filepath.Join(ChangeDirName, ChangeEvidenceDirName, entry.Name())),
+			Bytes:        size,
+			FileSHA256:   digest,
 			SignedAt:     change.Lifecycle.Evidence.SignedAt.UTC(),
 			BundleDigest: change.Lifecycle.Evidence.BundleDigest,
 		})
@@ -6364,34 +6827,63 @@ func ScanExpiredChangeEvidence(artifactRoot string, before time.Time) ([]ChangeE
 // It rechecks every candidate before removing any file, and removes only the
 // bundle: the change record and run evidence stay under their own retention.
 func ApplyExpiredChangeEvidence(artifactRoot string, items []ChangeEvidenceArtifact) error {
+	if len(items) == 0 {
+		return nil
+	}
 	root, err := filepath.Abs(artifactRoot)
 	if err != nil {
 		return err
 	}
-	evidenceRoot, err := ChangeEvidenceDir(root, false)
+	changes, err := NewChangeStore(root)
 	if err != nil {
 		return err
 	}
 	paths := make([]string, 0, len(items))
 	for _, item := range items {
-		if filepath.IsAbs(item.Path) || strings.Contains(item.Path, "..") {
-			return fmt.Errorf("change evidence retention: %q is not a store-relative bundle path", item.Path)
-		}
-		absolute := filepath.Join(root, filepath.FromSlash(item.Path))
-		relative, relErr := filepath.Rel(evidenceRoot, absolute)
-		if relErr != nil || relative == "." || strings.HasPrefix(relative, "..") {
+		absolute, err := ChangeEvidencePath(root, item.ChangeID)
+		if err != nil || item.Path != filepath.ToSlash(filepath.Join(ChangeDirName, ChangeEvidenceDirName, filepath.Base(absolute))) {
 			return fmt.Errorf("change evidence retention: %q is not a signed bundle path", item.Path)
 		}
-		info, statErr := os.Lstat(absolute)
-		if statErr != nil || !info.Mode().IsRegular() || info.Size() != item.Bytes {
-			return fmt.Errorf("change evidence retention candidate changed: %s", item.Path)
+		if err := checkRetentionCandidate(changes, item, absolute); err != nil {
+			return err
 		}
 		paths = append(paths, absolute)
 	}
-	for _, absolute := range paths {
-		if err := os.Remove(absolute); err != nil {
-			return fmt.Errorf("change evidence retention: remove %s: %w", absolute, err)
+	for i, item := range items {
+		// Finalization can reuse this path for a later activation. Repeat
+		// the preview checks under the same lock as publication and reopen.
+		unlock, err := changes.lockChange(item.ChangeID)
+		if err != nil {
+			return err
 		}
+		err = checkRetentionCandidate(changes, item, paths[i])
+		if err == nil {
+			err = os.Remove(paths[i])
+		}
+		unlock()
+		if err != nil {
+			return fmt.Errorf("change evidence retention: remove %s: %w", paths[i], err)
+		}
+	}
+	return nil
+}
+
+func checkRetentionCandidate(changes *ChangeStore, item ChangeEvidenceArtifact, absolute string) error {
+	change, err := changes.Load(item.ChangeID)
+	if err != nil {
+		return err
+	}
+	if change.ChangeID != item.ChangeID || !change.HasLifecycle() || change.Lifecycle.Evidence == nil {
+		return fmt.Errorf("change evidence retention: missing reference for %s", item.ChangeID)
+	}
+	ref := change.Lifecycle.Evidence
+	if ref.BundleDigest != item.BundleDigest || ref.SignedAt == nil || !ref.SignedAt.Equal(item.SignedAt) ||
+		(ref.Path != "" && ref.Path != absolute) {
+		return fmt.Errorf("change evidence retention: reference changed for %s", item.ChangeID)
+	}
+	size, digest, err := retentionBundleHash(absolute)
+	if err != nil || size != item.Bytes || digest != item.FileSHA256 {
+		return fmt.Errorf("change evidence retention candidate changed: %s", item.Path)
 	}
 	return nil
 }

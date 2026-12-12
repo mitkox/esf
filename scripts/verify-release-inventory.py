@@ -21,6 +21,8 @@ def main() -> int:
     gate.add_argument("--require-qualified", action="store_true")
     parser.add_argument("--qualification-manifest", type=Path)
     parser.add_argument("--artifact-dir", type=Path)
+    parser.add_argument("--distribution", help="expected immutable candidate tag")
+    parser.add_argument("--candidate-run-id", help="unpublished Release workflow run")
     args = parser.parse_args()
     inventory = json.loads((ROOT / "release/inventory.json").read_text())
     embedded_inventory = ROOT / "internal/releaseinfo/inventory.json"
@@ -65,7 +67,8 @@ def main() -> int:
         require(mise[tool] == inventory["toolchains"][key], f"mise {tool} differs from inventory")
     for workflow in ("ci", "images", "release"):
         source = (ROOT / f".github/workflows/{workflow}.yml").read_text()
-        require(re.search(rf"go-version: {re.escape(inventory['toolchains']['go'])}(?:\s|$)", source) is not None,
+        versions = re.findall(r"(?m)^\s+go-version: (\S+)", source)
+        require(versions and set(versions) == {inventory["toolchains"]["go"]},
                 f"{workflow} Go toolchain differs from inventory")
     ci = (ROOT / ".github/workflows/ci.yml").read_text()
     require(f"node-version: {inventory['toolchains']['node']}" in ci, "CI Node differs from inventory")
@@ -78,7 +81,29 @@ def main() -> int:
     intake = (ROOT / "deploy/images/Dockerfile.intake").read_text()
     require(f"uv=={inventory['toolchains']['uv']}" in intake, "intake uv differs from inventory")
     makefile = (ROOT / "Makefile").read_text()
-    require(f"PYTHON_VERSION ?= {inventory['toolchains']['python_optional']}" in makefile, "Makefile Python differs from inventory")
+    python_pin = inventory["toolchains"]["python_optional"]
+    require((ROOT / ".python-version").read_text().strip() == python_pin,
+            "local Python version differs from inventory")
+    require(f"PYTHON_VERSION ?= {python_pin}" in makefile and
+            re.search(r"sys\.version_info.*\$\(PYTHON_VERSION\)", makefile), "Makefile Python differs from inventory")
+    require(f"uv python install {python_pin} " in intake and f"uv sync --locked --python {python_pin} " in intake and
+            f"sys.version_info[:3] == ({python_pin.replace('.', ',')})" in intake, "intake Python differs from inventory")
+    catalog = "deploy/images/python-downloads.json"
+    require(f"UV_PYTHON_DOWNLOADS_JSON_URL: {catalog}" in ci and f"uv python install {python_pin}" in ci and
+            f"COPY {catalog} /opt/esf/python-downloads.json" in intake and
+            "UV_PYTHON_DOWNLOADS_JSON_URL=/opt/esf/python-downloads.json uv python install" in intake,
+            "CI and intake must use the pinned Python downloads")
+    downloads = json.loads((ROOT / catalog).read_text())
+    for arch in ("x86_64", "aarch64"):
+        entry = downloads.get(f"cpython-{python_pin}-linux-{arch}-gnu", {})
+        build = entry.get("build", "")
+        url = (f"https://github.com/astral-sh/python-build-standalone/releases/download/{build}/"
+               f"cpython-{python_pin}%2B{build}-{arch}-unknown-linux-gnu-install_only_stripped.tar.gz")
+        require(entry.get("arch", {}).get("family") == arch and
+                ".".join(str(entry.get(k)) for k in ("major", "minor", "patch")) == python_pin and
+                re.fullmatch(r"[0-9]{8}", build) is not None and entry.get("url") == url and
+                re.fullmatch(r"[a-f0-9]{64}", entry.get("sha256", "")) is not None,
+                f"missing or invalid Python download for {arch}")
     temporal_env = dict(line.split("=", 1) for line in (ROOT / "deployments/dev/temporal/.env.example").read_text().splitlines()
                         if line and not line.startswith("#") and "=" in line)
     for variable, key in (("TEMPORAL_VERSION", "server"), ("TEMPORAL_ADMINTOOLS_VERSION", "admin_tools"), ("TEMPORAL_UI_VERSION", "ui")):
@@ -106,6 +131,14 @@ def main() -> int:
     require(dependencies["opencode"]["linux_amd64_binary_sha256"] in template,
             "Cube template opencode linux_amd64_binary_sha256 differs from inventory")
     envd = dependencies["envd"]
+    require(envd["go"] == inventory["toolchains"]["go"], "envd Go version differs from inventory")
+    require(re.findall(r"golang.org/x/net@v([\d.]+)", template) == [dependencies["x_net"]],
+            "envd x/net differs from inventory")
+    require(f'ARG ENVD_BINARY_SHA256={envd["binary_sha256"]}\n' in template,
+            "envd digest argument differs from inventory")
+    for binary in ("/out/envd", "/usr/bin/envd"):
+        require(f"echo '{envd['binary_sha256']}  {binary}' | sha256sum -c -" in template,
+                f"envd checksum check for {binary} differs from inventory")
     for field in ("commit", "source_archive_sha256", "binary_sha256"):
         require(envd[field] in template, f"Cube template envd {field} differs from inventory")
     require(hashlib.sha256(template.encode()).hexdigest() == inventory["templates"]["recipe_sha256"], "Cube template recipe differs from inventory")
@@ -124,8 +157,6 @@ def main() -> int:
         require(inventory["qualification"].get("temporal_replay") == "passed", "Temporal history replay is not qualified")
     if args.require_qualified and inventory.get("qualification_mode") == "companion-manifest":
         require(args.qualification_manifest is not None, "--qualification-manifest is required for production qualification")
-        if args.qualification_manifest is not None:
-            issues.extend(verify_qualification(ROOT, inventory, args.qualification_manifest, args.artifact_dir))
     elif args.require_qualified:
         for name, status in inventory["qualification"].items():
             require(status == "passed", f"qualification {name} is {status}")
@@ -134,8 +165,11 @@ def main() -> int:
         require(inventory["templates"]["template_sha256"] is not None, "template identity is missing")
         require(inventory["templates"]["cube_template_id"] is not None and inventory["templates"]["qualification"] == "passed", "Cube template is not qualified")
         require(inventory["transitive_licenses"] == "reviewed", "transitive licenses are not reviewed")
-    if args.qualification_manifest is not None and not args.require_qualified:
-        issues.extend(verify_qualification(ROOT, inventory, args.qualification_manifest, args.artifact_dir))
+    if args.qualification_manifest is not None:
+        issues.extend(verify_qualification(
+            ROOT, inventory, args.qualification_manifest, args.artifact_dir,
+            expected_distribution=args.distribution, expected_run_id=args.candidate_run_id,
+        ))
     for issue in issues:
         print(f"inventory: {issue}", file=sys.stderr)
     if issues:

@@ -219,44 +219,40 @@ type LifecycleActionResult struct {
 // StartImplementation records the activation on the change and moves it from
 // READY to IMPLEMENTING.
 //
-// The activation is recorded before the transition because the change store
-// refuses an active state with no activation: a change record must not claim
-// work that never existed. The activity is idempotent by run id, so a retried
-// activity cannot double-count the activation.
+// Load and save under one change lock so a concurrent cancellation cannot
+// be overwritten by a stale activation. Save the activation and transition
+// together, accepting retries of a partially recorded start by run ID.
 func (a *ChangeLifecycleActivities) StartImplementation(_ context.Context, in LifecycleStartInput) (LifecycleStateOutput, error) {
+	unlock, err := a.changes.lockChange(in.ChangeID)
+	if err != nil {
+		return LifecycleStateOutput{}, fmt.Errorf("lifecycle start: lock change: %w", err)
+	}
+	defer unlock()
 	change, err := a.loadChange(in.ChangeID)
 	if err != nil {
 		return LifecycleStateOutput{}, err
 	}
-	now := time.Now().UTC()
-	reason := a.redactReason(in.Reason)
-	if reason == "" {
-		reason = "implementation activation started"
-	}
 	state := change.Lifecycle.State
-	switch state {
-	case LifecycleImplementing:
-		// Retry after a partial start: the transition may already be durable.
-		if !changeHasActivation(change, in.RunID) {
-			change = AppendActivation(change, in.RunID, "", ActivationInitial, in.Task, in.Scope, now)
-			if err := a.changes.Save(change); err != nil {
-				return LifecycleStateOutput{}, fmt.Errorf("lifecycle start: record activation: %w", err)
-			}
+	if state != LifecycleReady && state != LifecycleImplementing {
+		return LifecycleStateOutput{}, fmt.Errorf("lifecycle start: change %s is %q, want %q", in.ChangeID, state, LifecycleReady)
+	}
+	if state == LifecycleImplementing && changeHasActivation(change, in.RunID) {
+		return lifecycleStateOutput(change), nil
+	}
+	now := time.Now().UTC()
+	change = AppendActivation(change, in.RunID, "", ActivationInitial, in.Task, in.Scope, now)
+	if state == LifecycleReady {
+		reason := a.redactReason(in.Reason)
+		if reason == "" {
+			reason = "implementation activation started"
 		}
-	case LifecycleReady:
-		if !changeHasActivation(change, in.RunID) {
-			change = AppendActivation(change, in.RunID, "", ActivationInitial, in.Task, in.Scope, now)
-			if err := a.changes.Save(change); err != nil {
-				return LifecycleStateOutput{}, fmt.Errorf("lifecycle start: record activation: %w", err)
-			}
-		}
-		updated, err := a.changes.AdvanceLifecycle(in.ChangeID, LifecycleImplementing, LifecycleSystemActor, reason, now)
-		if err != nil {
+		if err := change.Lifecycle.Advance(LifecycleImplementing, LifecycleSystemActor, reason, now); err != nil {
 			return LifecycleStateOutput{}, fmt.Errorf("lifecycle start: %w", err)
 		}
-		change = updated
-	default:
-		return LifecycleStateOutput{}, fmt.Errorf("lifecycle start: change %s is %q, want %q", in.ChangeID, state, LifecycleReady)
+		change.UpdatedAt = now
+	}
+	if err := a.changes.save(change); err != nil {
+		return LifecycleStateOutput{}, fmt.Errorf("lifecycle start: save change: %w", err)
 	}
 	return lifecycleStateOutput(change), nil
 }

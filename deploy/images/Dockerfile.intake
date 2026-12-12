@@ -2,16 +2,16 @@
 #
 # Runtime base is a pinned distroless Debian image with no package manager and
 # no distribution Python packages. The interpreter is a uv-managed CPython
-# 3.15.2 download, which is glibc-linked: the earlier Alpine final stage copied
+# 3.15.3 download, which is glibc-linked: the earlier Alpine final stage copied
 # a glibc interpreter into a musl image, so the shipped venv could not execute.
 # The uv.lock closure is installed with --locked. pip and ensurepip are removed
 # from the shipped interpreter because the runtime has no package-install use
 # for them; that also removes the stale setuptools metadata pip vendors.
 # Keep the pinned uv version equal to release/inventory.json toolchains.uv.
-ARG GO_BUILDER=docker.io/library/golang@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5
+ARG GO_BUILDER=docker.io/library/golang@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
 # Build-only interpreter used to run uv; the shipped image does not contain it.
-ARG PYTHON_BUILDER=docker.io/library/python@sha256:011aa1ec1331c5ebb4a68eb52c64fe5c8d086f3cd7c2b3ea059cf73e17a7a054
-ARG RUNTIME_BASE=gcr.io/distroless/cc-debian13@sha256:2ff50a5ca32d33e00b1889977ea63e1baec14ae20cc6e0d4eb7559cf788934a0
+ARG PYTHON_BUILDER=docker.io/library/python@sha256:d7b6a37ac99f6b70421289ab39653d5afa3442dbf8da38fe9da1faed005561d8
+ARG RUNTIME_BASE=gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a
 FROM --platform=$BUILDPLATFORM ${GO_BUILDER} AS build
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -31,12 +31,13 @@ WORKDIR /opt/esf
 COPY pyproject.toml uv.lock ./
 COPY tools/intake tools/intake
 COPY tools/brief_lab tools/brief_lab
+COPY deploy/images/python-downloads.json /opt/esf/python-downloads.json
 ENV UV_PYTHON_INSTALL_DIR=/opt/python \
     UV_PYTHON_PREFERENCE=only-managed
-RUN python -m pip install --no-cache-dir uv==0.13.13 && \
-    uv python install 3.15.2 && \
-    uv sync --locked --python 3.15.2 --no-install-project && \
-    .venv/bin/python -c 'import sys; assert sys.version_info[:3] == (3,15,2), sys.version' && \
+RUN python -m pip install --no-cache-dir uv==0.13.14 && \
+    UV_PYTHON_DOWNLOADS_JSON_URL=/opt/esf/python-downloads.json uv python install 3.15.3 && \
+    uv sync --locked --python 3.15.3 --no-install-project && \
+    .venv/bin/python -c 'import sys; assert sys.version_info[:3] == (3,15,3), sys.version' && \
     rm -rf /opt/python/cpython-*/lib/python3.15/site-packages/pip \
            /opt/python/cpython-*/lib/python3.15/site-packages/pip-*.dist-info \
            /opt/python/cpython-*/lib/python3.15/ensurepip \
@@ -50,4 +51,5 @@ COPY --from=python-tools /opt/python /opt/python
 COPY --from=python-tools /opt/esf/.venv /opt/esf/.venv
 USER 65532:65532
 ENV PATH=/opt/esf/.venv/bin:/opt/python/bin:$PATH HOME=/tmp
+RUN ["/opt/esf/.venv/bin/python", "-B", "-c", "import dspy, os, tempfile; assert os.geteuid() == 65532; tempfile.TemporaryFile().close()"]
 ENTRYPOINT ["/usr/local/bin/factory"]

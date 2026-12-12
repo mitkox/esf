@@ -10,9 +10,7 @@ import (
 	"github.com/mitkox/esf/internal/sandbox"
 )
 
-// CubeAPI v1's create decoder reads only snake_case allow_internet_access,
-// while the 0.8.0 SDK sends camelCase allowInternetAccess. The provider must
-// send both spellings so the denial survives the API boundary.
+// Both spellings must survive SDK serialization across the 0.8 to 0.9 upgrade.
 func TestCreateSendsCamelCaseInternetDenial(t *testing.T) {
 	payloads := make(chan map[string]any, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

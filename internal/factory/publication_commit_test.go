@@ -206,6 +206,18 @@ func publicationRequest(changeID, runID, barePath, baseSHA string, capture publi
 	}
 }
 
+func TestPublicationCommitValidatesFallbackBranch(t *testing.T) {
+	path, base := publicationTestRepository(t)
+	req := publicationRequest("change-branch", "run-branch", path, base, capturePublicationPatch(t, path, base))
+	if err := req.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	req.BaseBranch = "-invalid"
+	if err := req.Validate(); err == nil || !strings.Contains(err.Error(), "base branch") {
+		t.Fatalf("invalid fallback branch accepted: %v", err)
+	}
+}
+
 func TestPublicationCommitAppliesAndPushesTheCapturedPatch(t *testing.T) {
 	barePath, baseSHA := publicationTestRepository(t)
 	capture := capturePublicationPatch(t, barePath, baseSHA)
@@ -265,27 +277,59 @@ func TestPublicationCommitAppliesAndPushesTheCapturedPatch(t *testing.T) {
 		t.Fatalf("published tree does not carry the change: %q", content)
 	}
 
-	// The credential never appears in an argv element; it reaches the git
-	// child only through its environment.
+	// A local mirror needs no provider credential, even if configured.
 	recorder.mu.Lock()
 	defer recorder.mu.Unlock()
 	for call, args := range recorder.args {
-		for _, arg := range args {
-			if strings.Contains(arg, token) {
-				t.Fatalf("forge-write credential appeared in argv of %v", args)
-			}
+		if strings.Contains(strings.Join(args, " "), token) || strings.Contains(strings.Join(recorder.envs[call], " "), token) {
+			t.Fatalf("local git %s received the provider credential", args[0])
 		}
-		tokenInEnv := false
-		for _, entry := range recorder.envs[call] {
+	}
+}
+
+func TestPublicationCommitBindsCredentialsToTheProvider(t *testing.T) {
+	bare, base := publicationTestRepository(t)
+	capture := capturePublicationPatch(t, bare, base)
+	request := publicationRequest("change-provider", "run-provider", bare, base, capture)
+	token := strings.Repeat("x", 36)
+	committer, err := NewGitPublicationCommitter(PublicationCommitConfig{TokenFile: writePublicationToken(t, token)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Substitute a local transport only after recording what each git child
+	// would receive. No request leaves the test workspace.
+	recorder := &recordingGitRunner{}
+	committer.run = recorder.wrap(func(ctx context.Context, dir string, env []string, stdin []byte, args ...string) (gitResult, error) {
+		if args[0] == "remote" {
+			args[len(args)-1] = bare
+		}
+		return runGitCommand(ctx, dir, env, stdin, args...)
+	})
+	for _, remote := range []string{"https://mirror.example/acme/service", "https://mirror.example/mirrors/acme/service"} {
+		request.CloneURL = remote
+		if _, err := committer.PublishChangeCommit(context.Background(), request); err == nil || len(recorder.args) != 0 {
+			t.Fatalf("publication started git against unverified remote %q", remote)
+		}
+	}
+	request.CloneURL = "https://github.com/acme/service.git"
+	if _, err := committer.PublishChangeCommit(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	for i, args := range recorder.args {
+		if strings.Contains(strings.Join(args, " "), token) {
+			t.Fatal("git argv contained a credential")
+		}
+		hasToken := false
+		for _, entry := range recorder.envs[i] {
 			if strings.Contains(entry, token) {
-				if !strings.HasPrefix(entry, "ESF_FORGE_WRITE_TOKEN=") {
-					t.Fatalf("forge-write credential appeared in a non-askpass environment entry")
+				if entry != "ESF_FORGE_WRITE_TOKEN="+token {
+					t.Fatal("credential outside askpass environment")
 				}
-				tokenInEnv = true
+				hasToken = true
 			}
 		}
-		if !tokenInEnv {
-			t.Fatalf("git command did not receive the credential through the askpass environment")
+		if hasToken != (args[0] == "push" || args[0] == "ls-remote") {
+			t.Fatalf("git %s received credential = %t", args[0], hasToken)
 		}
 	}
 }
@@ -381,6 +425,31 @@ func TestPublicationCommitRefusesAMovedDeterministicBranch(t *testing.T) {
 	}
 	if head := runPublicationGit(t, barePath, "rev-parse", "refs/heads/"+published.Branch); head != unrelatedSHA {
 		t.Fatalf("publication moved the published branch to %q", head)
+	}
+}
+
+func TestPublicationCommitRefusesToFastForwardAnExistingBranch(t *testing.T) {
+	bare, base := publicationTestRepository(t)
+	request := publicationRequest("change-lease", "run-lease", bare, base, capturePublicationPatch(t, bare, base))
+	committer, err := NewGitPublicationCommitter(PublicationCommitConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another writer creates the deterministic branch at its parent just
+	// before push. An ordinary fast-forward would silently overwrite it.
+	var ref string
+	committer.run = func(ctx context.Context, dir string, env []string, stdin []byte, args ...string) (gitResult, error) {
+		if args[0] == "push" {
+			ref = strings.TrimPrefix(args[len(args)-1], "HEAD:")
+			runPublicationGit(t, bare, "update-ref", ref, base)
+		}
+		return runGitCommand(ctx, dir, env, stdin, args...)
+	}
+	if _, err := committer.PublishChangeCommit(context.Background(), request); err == nil || !strings.Contains(err.Error(), "another commit") {
+		t.Fatalf("existing branch was not refused: %v", err)
+	}
+	if head := runPublicationGit(t, bare, "rev-parse", ref); head != base {
+		t.Fatalf("existing branch advanced to %s", head)
 	}
 }
 
@@ -786,10 +855,10 @@ func TestLifecycleOutboxDrainStartsOnlyWhenEnabled(t *testing.T) {
 	publisher := &fakeStatusPublisher{name: forge.ProviderGitHub}
 	log := slog.New(slog.DiscardHandler)
 	ctx := context.Background()
-	if startLifecycleOutboxDrain(ctx, log, nil, publisher, 10*time.Millisecond) {
+	if startLifecycleOutboxDrain(ctx, log, nil, publisher, 10*time.Millisecond) != nil {
 		t.Fatal("the drain started without a durable outbox")
 	}
-	if startLifecycleOutboxDrain(ctx, log, outbox, nil, 10*time.Millisecond) {
+	if startLifecycleOutboxDrain(ctx, log, outbox, nil, 10*time.Millisecond) != nil {
 		t.Fatal("the drain started without a status publisher")
 	}
 }
@@ -811,10 +880,11 @@ func TestLifecycleOutboxDrainStopsWhenCancelled(t *testing.T) {
 	publisher := &fakeStatusPublisher{name: forge.ProviderGitHub}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if !startLifecycleOutboxDrain(ctx, slog.New(slog.DiscardHandler), outbox, publisher, time.Millisecond) {
+	stop := startLifecycleOutboxDrain(ctx, slog.New(slog.DiscardHandler), outbox, publisher, time.Millisecond)
+	if stop == nil {
 		t.Fatal("the configured drain did not start")
 	}
-	time.Sleep(30 * time.Millisecond)
+	stop()
 	if published := publisher.published(); len(published) != 0 {
 		t.Fatalf("a cancelled drain published %d status write(s)", len(published))
 	}

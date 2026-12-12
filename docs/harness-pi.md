@@ -1,8 +1,8 @@
 # Pi harness v1 candidate
 
 Select Pi Durable explicitly with `factory run --agent pi-durable`. OpenCode remains the
-automatic default. Pi 1.8.0 has an experimental API; this adapter pins its
-published packages, dependency graph, ESF bundle, and Node 26.14.0 runtime.
+automatic default. Pi 1.10.0 has an experimental API; this adapter pins its
+published packages, dependency graph, ESF bundle, and Node 26.15.0 runtime.
 The candidate is opt-in until the model-backed acceptance matrix passes.
 
 ## Template and installation
@@ -26,7 +26,7 @@ factory run. For offline template staging,
 installs the verified Node binary and committed bundle.
 
 Rebuild the bundle and catalog in a Cube development microVM, using Node
-26.14.0 and the committed lockfile:
+26.15.0 and the committed lockfile:
 
 ```sh
 cd agents/pi
@@ -56,9 +56,9 @@ template in `[cube]`, and append:
 type = "pi"
 preinstalled = true
 binary = "/opt/esf/agents/pi-runner.mjs"
-binary_sha256 = "2e19e629f068b27ab46240e4ffe5f7de8fe026217fa1b5445f85f4bd290abefb"
+binary_sha256 = "e0d76f89df62dc72c5231593d5191196d455d3bd8b4e51ebcb58b61f8cfa2a76"
 runtime_binary = "/opt/esf/agents/node"
-runtime_sha256 = "d931c649850ffa7155b8ceffb400dc916ef325866e509cc52ae36e33e8fbb9a9"
+runtime_sha256 = "8d6c23efd53826dd23137d83c44b504c0909357067947bfc3245513ad42027c6"
 provider = "local"
 base_url = "http://192.168.0.14:8000/v1"
 model = "<operator-approved-model-id>"
@@ -70,7 +70,7 @@ timeout = "30m"
 ```
 
 `api` supports `openai-completions` (default for the local gateway) and
-`openai-responses`. A model in the embedded Pi 1.8.0 catalog can omit
+`openai-responses`. A model in the embedded Pi 1.10.0 catalog can omit
 `catalog_cache`; its provider, model ID, and API must match. Custom gateways
 must supply a strict offline JSON model definition with explicit context and
 output limits. Do not guess these limits from a model name.

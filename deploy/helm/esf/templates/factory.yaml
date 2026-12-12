@@ -81,6 +81,13 @@ spec:
           image: {{ include "esf.image" .Values.factory.image | quote }}
           imagePullPolicy: IfNotPresent
           args: ["worker", "--config", "/etc/esf/factory.toml"]
+          env:
+            - name: ESF_EXPECT_LIFECYCLE_ENABLED
+              value: {{ .Values.factory.lifecycle.enabled | quote }}
+            - name: ESF_EXPECT_TASK_QUEUE
+              value: {{ required "factory.taskQueue is required" .Values.factory.taskQueue | quote }}
+            - name: ESF_EXPECT_LIFECYCLE_TASK_QUEUE
+              value: {{ .Values.factory.lifecycle.taskQueue | default "" | quote }}
           resources:
             {{- toYaml .Values.factory.resources | nindent 12 }}
           securityContext:

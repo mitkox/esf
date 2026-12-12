@@ -1,5 +1,3 @@
-// Export the published, locked 1.8.0 catalog for pre-allocation Go validation.
-// No network refresh occurs at configuration or execution time.
 import { MODELS } from './node_modules/@earendil-works/pi-ai/dist/models.generated.js';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai/models';
 import * as fs from 'node:fs/promises';

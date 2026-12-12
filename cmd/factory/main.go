@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -628,6 +629,27 @@ func newLogsCommand(configPath *string) *cobra.Command {
 
 // ── worker ──────────────────────────────────────────────────────────────────
 
+// The chart declares what this pod should poll. Compare after configuration
+// overrides, before constructing a runtime that could register either worker.
+func checkWorkerDeployment(cfg factory.Config) (configured bool, err error) {
+	enabled, hasEnabled := os.LookupEnv("ESF_EXPECT_LIFECYCLE_ENABLED")
+	direct, hasDirect := os.LookupEnv("ESF_EXPECT_TASK_QUEUE")
+	lifecycle, hasLifecycle := os.LookupEnv("ESF_EXPECT_LIFECYCLE_TASK_QUEUE")
+	if !hasEnabled && !hasDirect && !hasLifecycle {
+		return false, nil
+	}
+	if !hasEnabled || enabled != strconv.FormatBool(cfg.Lifecycle.Enabled) {
+		return true, errors.New("lifecycle.enabled does not match ESF_EXPECT_LIFECYCLE_ENABLED")
+	}
+	if !hasDirect || direct != cfg.Temporal.TaskQueue {
+		return true, errors.New("temporal.task_queue does not match ESF_EXPECT_TASK_QUEUE")
+	}
+	if !hasLifecycle || lifecycle != cfg.Lifecycle.TaskQueue {
+		return true, errors.New("lifecycle.task_queue does not match ESF_EXPECT_LIFECYCLE_TASK_QUEUE")
+	}
+	return true, nil
+}
+
 func newWorkerCommand(configPath *string) *cobra.Command {
 	return &cobra.Command{
 		Use:          "worker",
@@ -637,6 +659,9 @@ func newWorkerCommand(configPath *string) *cobra.Command {
 			ctx := cmd.Context()
 			cfg, err := loadConfig(*configPath)
 			if err != nil {
+				return err
+			}
+			if _, err := checkWorkerDeployment(cfg); err != nil {
 				return err
 			}
 			runtime, err := factory.NewRuntime(ctx, factory.RuntimeOptions{Config: cfg})
@@ -744,14 +769,14 @@ func newDoctorCommand(configPath *string) *cobra.Command {
 
 			fmt.Println("Cube egress:")
 			egress := factory.CheckCubeEgress(ctx, factory.EgressCheckOptions{})
-			if !egress.Checked {
+			if !egress.Checked && len(egress.Warnings) == 0 {
 				fmt.Println("  [skip] no local CubeSandbox egress configuration")
 			} else {
 				for _, problem := range egress.Problems {
 					fmt.Printf("  [FAIL] %s\n", problem)
 					problems++
 				}
-				if len(egress.Problems) == 0 && len(egress.Warnings) == 0 {
+				if len(egress.Problems) == 0 && len(egress.Warnings) == 0 && len(egress.Notes) == 0 {
 					fmt.Println("  [ok]   marks, wrapper, unit and scoped rules are consistent")
 				}
 				for _, warning := range egress.Warnings {

@@ -2,6 +2,7 @@
 
 set -euo pipefail
 umask 022
+export TZ=UTC
 
 version=${1:-}
 output_dir=${2:-dist}
@@ -30,7 +31,8 @@ if [[ "$version" != *-test.* && -n $(git status --porcelain --untracked-files=no
 fi
 
 mkdir -p "$output_dir"
-if find "$output_dir" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+existing=$(find "$output_dir" -mindepth 1 -maxdepth 1 -print -quit)
+if [[ -n "$existing" ]]; then
   echo "release output directory must be empty: $output_dir" >&2
   exit 1
 fi

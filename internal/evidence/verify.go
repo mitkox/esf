@@ -48,11 +48,20 @@ type VerifyResult struct {
 	SignedAt            time.Time
 	Approvals           int
 	CurrentApprovals    int
+	MergeOperationID    string
+	MergeRevision       string
 	MergeCommit         string
+	DeployOperationID   string
 	DeployTarget        string
 	DeployEnvironment   string
+	DeployRevision      string
+	DeployPriorRevision string
+	DeployGeneration    int64
 	DeployedRevision    string
 	RolledBack          bool
+	RollbackOperationID string
+	RollbackRevision    string
+	RollbackClass       RollbackClass
 	Attachments         int
 	AttachmentsVerified int
 	NonClaims           []string
@@ -134,7 +143,8 @@ func Verify(data []byte, opts VerifyOptions) (VerifyResult, error) {
 	if err := decodeStrictBundle(bundleBytes, &bundle); err != nil {
 		return VerifyResult{}, fmt.Errorf("%w: %v", ErrInvalidBundle, err)
 	}
-	if err := bundle.Validate(); err != nil {
+	currentApprovals, err := bundle.validateAndCountApprovals()
+	if err != nil {
 		return VerifyResult{}, err
 	}
 
@@ -148,26 +158,32 @@ func Verify(data []byte, opts VerifyOptions) (VerifyResult, error) {
 		KeyRef:           signature.KeyRef,
 		SignedAt:         signature.SignedAt.UTC(),
 		Approvals:        len(bundle.Approvals),
-		CurrentApprovals: 0,
+		CurrentApprovals: currentApprovals,
 		RolledBack:       bundle.Change.FinalState == FinalStateRolledBack,
 		Attachments:      len(bundle.Attachments),
 		NonClaims:        append([]string(nil), bundle.NonClaims...),
 	}
-	for _, approval := range bundle.Approvals {
-		if countableApproval(approval) {
-			result.CurrentApprovals++
-		}
-	}
 	if bundle.Merge != nil {
+		result.MergeOperationID = bundle.Merge.OperationID
+		result.MergeRevision = bundle.Merge.Revision
 		result.MergeCommit = bundle.Merge.MergeCommit
 	}
 	if bundle.Deploy != nil {
+		result.DeployOperationID = bundle.Deploy.OperationID
 		result.DeployTarget = bundle.Deploy.Target
 		result.DeployEnvironment = bundle.Deploy.Environment
+		result.DeployRevision = bundle.Deploy.Revision
+		result.DeployPriorRevision = bundle.Deploy.PriorRevision
+		result.DeployGeneration = bundle.Deploy.ObservedGeneration
 		result.DeployedRevision = bundle.Deploy.ObservedRevision
 		if result.DeployedRevision == "" {
 			result.DeployedRevision = bundle.Deploy.Revision
 		}
+	}
+	if bundle.Rollback != nil {
+		result.RollbackOperationID = bundle.Rollback.OperationID
+		result.RollbackRevision = bundle.Rollback.RestoredRevision
+		result.RollbackClass = bundle.Rollback.RollbackClass
 	}
 	if opts.AttachmentRoot != "" {
 		verified, err := VerifyAttachments(bundle, opts.AttachmentRoot)

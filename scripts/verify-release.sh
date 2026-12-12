@@ -48,6 +48,11 @@ for target in "${targets[@]}"; do
   go version -m "$target_dir/factory" | grep -F "GOARCH=$goarch"
 
   if [[ "$target" == "$host_target" ]]; then
-    test "$("$target_dir/factory" version --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["release"])')" = "$binary_release"
+    "$target_dir/factory" version --json | python3 -c '
+import json, sys
+build = json.load(sys.stdin)
+if build["release"] != sys.argv[1] or build["commit"] != sys.argv[2]:
+    raise SystemExit("factory version or commit mismatch")
+' "$binary_release" "$commit"
   fi
 done

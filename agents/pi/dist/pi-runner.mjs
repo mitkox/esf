@@ -886,7 +886,7 @@ var init_telemetry = __esm({
 var PI_AI_VERSION;
 var init_version = __esm({
   "node_modules/@earendil-works/pi-ai/dist/utils/version.js"() {
-    PI_AI_VERSION = "1.8.0";
+    PI_AI_VERSION = "1.10.0";
   }
 });
 
@@ -1159,6 +1159,20 @@ function toToolDeclaration(tool) {
 }
 function declarationsEqual(left, right) {
   return JSON.stringify(toToolDeclaration(left)) === JSON.stringify(toToolDeclaration(right));
+}
+function getToolStateChanges(previous, current) {
+  const previousTools = new Map(previous.map((tool) => [tool.name, tool]));
+  const currentTools = new Map(current.map((tool) => [tool.name, tool]));
+  return {
+    toolsAdded: current.filter((tool) => {
+      const previousTool = previousTools.get(tool.name);
+      return previousTool === void 0 || !declarationsEqual(previousTool, tool);
+    }).map(toToolDeclaration),
+    toolsRemoved: previous.filter((tool) => {
+      const currentTool = currentTools.get(tool.name);
+      return currentTool === void 0 || !declarationsEqual(tool, currentTool);
+    }).map((tool) => ({ name: tool.name }))
+  };
 }
 function getDeclaredTools(messages) {
   const definitions = /* @__PURE__ */ new Map();
@@ -41590,7 +41604,13 @@ var NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
   "subscription_sharing_workplace_individual_usage_limit_exceeded",
   // Zhipu/Z.ai (open.bigmodel.cn) error code 1308: the plan's usage limit is
   // reached, sent as HTTP 429. It resets after hours, not seconds (#11537).
-  '"code"\\s*:\\s*"?1308(?![0-9])'
+  '"code"\\s*:\\s*"?1308(?![0-9])',
+  // Google AI Ultra plan: the monthly allowance shared by all plan models, and a model the plan does not
+  // include (a 429 with a limit of zero). The first is Google's own allowance text; the others are hints
+  // api/google-interactions-errors.ts adds to Google's text, which may read "429 ... rate limit exceeded".
+  "reached (?:your monthly|today's) .*?(?:allowance|limit)",
+  "Monthly Google AI Ultra allowance reached",
+  "is not available on the Google AI Ultra plan"
 ]);
 var RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
   // Generic provider load, HTTP status, and server-side transient failures.
@@ -42392,51 +42412,19 @@ ${text}
   }
   return desired;
 }
-function planSystemEntries(view2, desired, tools, timestamp) {
+function planSystemEntry(view2, desired, tools, timestamp) {
   const head = view2.head;
   if (head !== void 0 && !view2.entries.some((entry2) => SystemEntry.is(entry2) && entry2.id > head.id)) {
     const edits = view2.entries.filter((entry2) => SystemEntry.is(entry2)).map((entry2) => ({ target: entry2.id, action: "omit" }));
     const baseline = systemEntry(Object.fromEntries(desired), { toolsRemoved: [], toolsAdded: tools.map(toToolDeclaration) }, timestamp);
-    return [edits.length === 0 ? baseline : { ...baseline, edits }];
+    return edits.length === 0 ? baseline : { ...baseline, edits };
   }
   const sections = planSections(replaySections(view2.messages), desired);
-  const changes = planTools(getCurrentTools(view2.messages), tools);
-  if (changes.toolsRemoved.length === 0 && changes.toolsAdded.length === 0) {
-    return sections.map((patch) => systemEntry(patch, void 0, timestamp));
-  }
-  if (sections.length === 0)
-    return [systemEntry(void 0, changes, timestamp)];
-  return sections.map((patch, index) => systemEntry(patch, index === sections.length - 1 ? changes : void 0, timestamp));
-}
-function planTools(offered, desired) {
-  const wanted = new Map(desired.map((tool) => [tool.name, tool]));
-  const kept = offered.filter((tool) => {
-    const next = wanted.get(tool.name);
-    return next !== void 0 && declarationsEqual(tool, next);
-  });
-  const keptNames = new Set(kept.map((tool) => tool.name));
-  const added = desired.filter((tool) => !keptNames.has(tool.name));
-  const replayed = [...kept, ...added];
-  if (replayed.some((tool, index) => tool.name !== desired[index].name)) {
-    return {
-      toolsRemoved: offered.map((tool) => ({ name: tool.name })),
-      toolsAdded: desired.map(toToolDeclaration)
-    };
-  }
-  return {
-    toolsRemoved: offered.filter((tool) => !keptNames.has(tool.name)).map((tool) => ({ name: tool.name })),
-    toolsAdded: added.map(toToolDeclaration)
-  };
+  const changes = getToolStateChanges(getCurrentTools(view2.messages), tools);
+  const toolsChanged = changes.toolsRemoved.length > 0 || changes.toolsAdded.length > 0;
+  return sections === void 0 && !toolsChanged ? void 0 : systemEntry(sections, changes, timestamp);
 }
 function planSections(shown, desired) {
-  const patchedOrder = [
-    ...[...shown.keys()].filter((key) => desired.has(key)),
-    ...[...desired.keys()].filter((key) => !shown.has(key))
-  ];
-  const desiredOrder = [...desired.keys()];
-  if (patchedOrder.some((key, index) => key !== desiredOrder[index])) {
-    return [Object.fromEntries([...shown.keys()].map((key) => [key, null])), Object.fromEntries(desired)];
-  }
   const patch = {};
   for (const [key, value2] of shown) {
     const next = desired.get(key);
@@ -42446,15 +42434,15 @@ function planSections(shown, desired) {
   for (const [key, value2] of desired)
     if (!shown.has(key))
       patch[key] = value2;
-  return Object.keys(patch).length === 0 ? [] : [patch];
+  return Object.keys(patch).length === 0 ? void 0 : patch;
 }
 function systemEntry(sections, tools, timestamp) {
   const message = {
     role: "system",
     content: "",
     ...sections === void 0 ? {} : { sections },
-    ...tools === void 0 || tools.toolsRemoved.length === 0 ? {} : { toolsRemoved: tools.toolsRemoved },
-    ...tools === void 0 || tools.toolsAdded.length === 0 ? {} : { toolsAdded: tools.toolsAdded },
+    ...tools.toolsRemoved.length === 0 ? {} : { toolsRemoved: tools.toolsRemoved },
+    ...tools.toolsAdded.length === 0 ? {} : { toolsAdded: tools.toolsAdded },
     timestamp
   };
   return { model: [message] };
@@ -46369,6 +46357,19 @@ ${JSON.stringify(toolCall.arguments, null, 2)}`;
   throw new Error(errorMessage2);
 }
 
+// node_modules/@earendil-works/pi-codemode/dist/names.js
+function comparableName(name) {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+function findToolNamed(tools, name) {
+  const exact = tools.find((tool) => tool.name === name);
+  if (exact !== void 0)
+    return exact;
+  const wanted = comparableName(name);
+  const close = tools.filter((tool) => comparableName(tool.name) === wanted);
+  return close.length === 1 ? close[0] : void 0;
+}
+
 // node_modules/@earendil-works/pi-durable/dist/truncate.js
 var DEFAULT_MAX_LINES = 2e3;
 var DEFAULT_MAX_BYTES = 50 * 1024;
@@ -46458,6 +46459,26 @@ function truncateHeadOf(prefix, totals, options = {}) {
   };
 }
 
+// node_modules/@earendil-works/pi-durable/dist/harness/namespaces.js
+function declaredNamespaces(extensions) {
+  const byName = /* @__PURE__ */ new Map();
+  const declare = (namespace) => {
+    if (namespace !== void 0 && !byName.has(namespace.name))
+      byName.set(namespace.name, namespace);
+  };
+  for (const { namespace, namespaces, tools } of extensions) {
+    declare(namespace);
+    for (const declared of namespaces ?? [])
+      declare(declared);
+    for (const tool of tools ?? [])
+      declare(tool.namespace);
+  }
+  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+function pendingNamespaces(extensions) {
+  return declaredNamespaces(extensions).flatMap((namespace) => namespace.pending === true ? [namespace.name] : []);
+}
+
 // node_modules/@earendil-works/pi-durable/dist/harness/usage.js
 var UsageDoc = defineDoc({
   kind: "pi.usage",
@@ -46523,24 +46544,29 @@ var NestedCallDoc = defineDocFamily({
 });
 var ToolTask = defineTask({
   name: "pi.tool",
-  version: 4,
+  version: 5,
   initial: () => ({ phase: "call" }),
   // Version 1 had only model-issued calls, without `kind`; version 3 added `unoffered`, absent in version 2 inputs;
-  // version 4 added `parked` and the optional fields of `execute`, absent in older checkpoints.
+  // version 4 added `parked` and the optional fields of `execute`, absent in older checkpoints; version 5 added the
+  // nested input's `namespace` and the checkpoints' `tool`, absent in older ones.
   migrate: (input, checkpoint, fromVersion) => ({
     input: fromVersion === 1 ? { kind: "model", ...input } : input,
     checkpoint
   }),
   phases: {
     call: async (task, runtime, context) => {
-      const call = await readCall(runtime, task.input, context);
+      const made = await readCall(runtime, task.input, context);
       if (cutOffTooOften(task, runtime))
-        return endCutOff(runtime, task, call, context);
-      const tool = isUnoffered(task.input) ? void 0 : await resolveTool(runtime, task.input, call.name, context);
+        return endCutOff(runtime, task, made, context);
+      const tool = isUnoffered(task.input) ? void 0 : await resolveTool(runtime, task.input, made.name, context);
       if (tool === void 0) {
-        const error = harnessError("tool_unavailable", `Tool ${call.name} is not available`);
-        return reject(runtime, task.input, call, void 0, error, context);
+        const missing = await missingTool(runtime, task.input, made.name, context);
+        if (missing.kind === "wait")
+          return parkAtGate(runtime, task.input, made, void 0, { until: missing.until }, context);
+        const error = harnessError("tool_unavailable", missing.message);
+        return reject(runtime, task.input, made, void 0, error, context);
       }
+      const call = resolvedCall(made, tool.name, context);
       const prepared = prepare(tool, call.arguments);
       const checked = prepared.kind === "invalid" ? prepared : validate(tool, call, prepared.args);
       if (checked.kind === "invalid")
@@ -46575,7 +46601,13 @@ var ToolTask = defineTask({
       if (validated.kind === "invalid")
         return reject(runtime, task.input, call, tool, invalid(validated.error), context);
       const final = copyJson(validated.args, { omitUndefinedProperties: true });
-      await commitIntent(runtime, { phase: "execute", arguments: final, replay: tool.replay ?? "unsafe" }, context);
+      const intent = {
+        phase: "execute",
+        arguments: final,
+        replay: tool.replay ?? "unsafe",
+        ...renamed(task.input, call)
+      };
+      await commitIntent(runtime, intent, context);
       await run(runtime, task.input, call, tool, final, {}, context);
     },
     /**
@@ -46583,9 +46615,9 @@ var ToolTask = defineTask({
      * no longer resolves cannot run or clean up; the call ends `failed`, so what it owns is aborted.
      */
     parked: async (task, runtime, context) => {
-      const { arguments: args, checkpoint } = task.state.checkpoint;
+      const { arguments: args, checkpoint, tool: resolved } = task.state.checkpoint;
       const wake = task.state.wake;
-      const call = await readCall(runtime, task.input, context);
+      const call = resolvedCall(await readCall(runtime, task.input, context), resolved, context);
       if (cutOffTooOften(task, runtime))
         return endCutOff(runtime, task, call, context);
       const tool = await resolveTool(runtime, task.input, call.name, context);
@@ -46600,15 +46632,16 @@ var ToolTask = defineTask({
         arguments: args,
         replay: tool.replay ?? "unsafe",
         ...wake === void 0 ? {} : { wake },
-        ...checkpoint === void 0 ? {} : { checkpoint }
+        ...checkpoint === void 0 ? {} : { checkpoint },
+        ...resolved === void 0 ? {} : { tool: resolved }
       };
       await commitIntent(runtime, intent, context);
       await run(runtime, task.input, call, tool, args, { wake, checkpoint }, context);
     },
     /** Recovery after intent: rerun only when the stored and the current policy both say `safe`. */
     execute: async (task, runtime, context) => {
-      const { arguments: args, replay, wake, checkpoint } = task.state.checkpoint;
-      const call = await readCall(runtime, task.input, context);
+      const { arguments: args, replay, wake, checkpoint, tool: resolved } = task.state.checkpoint;
+      const call = resolvedCall(await readCall(runtime, task.input, context), resolved, context);
       if (cutOffTooOften(task, runtime))
         return endCutOff(runtime, task, call, context);
       const tool = await resolveTool(runtime, task.input, call.name, context);
@@ -46636,8 +46669,9 @@ var ToolTask = defineTask({
     }
   },
   abort: async (task, runtime, context) => {
-    const call = await readCall(runtime, task.input, context);
     const checkpoint = task.state.checkpoint;
+    const resolved = checkpoint.phase === "call" ? void 0 : checkpoint.tool;
+    const call = resolvedCall(await readCall(runtime, task.input, context), resolved, context);
     const [code, message] = isUnoffered(task.input) ? ["tool_unavailable", `Tool ${call.name} is not available`] : task.abortReason !== "restart" ? ["aborted", `Tool ${call.name} was aborted`] : checkpoint.phase === "execute" ? ["interrupted", `Tool ${call.name} was interrupted by a restart and may have partially run`] : checkpoint.phase === "parked" ? ["abandoned", `Tool ${call.name} was parked: its caller ended with a restart`] : ["abandoned", `Tool ${call.name} was not started: its caller ended with a restart`];
     const tool = await toolForLimits(runtime, task.input, call.name, context);
     if (checkpoint.phase === "parked" || checkpoint.phase === "execute" && checkpoint.wake !== void 0) {
@@ -46687,6 +46721,8 @@ async function commitIntent(runtime, intent, context) {
       found.slot.status = "running";
     if (found?.kind === "nested")
       found.slot.arguments = intent.arguments;
+    if (found?.kind === "nested" && intent.tool !== void 0)
+      found.slot.name = intent.tool;
     return void 0;
   }, context, PROGRESS_COMMIT);
   await runtime.commit(() => ({ status: "running", checkpoint: intent }), context);
@@ -46717,8 +46753,45 @@ function isUnoffered(input) {
 }
 async function resolveTool(runtime, input, name, context) {
   const agent = await runtime.agent(context);
-  return (input.kind === "model" ? agent.tools : agent.callable).find((tool) => tool.name === name);
+  if (input.kind === "model")
+    return agent.tools.find((tool) => tool.name === name);
+  if (input.namespace === void 0)
+    return agent.callable.find((tool) => tool.name === name);
+  return findToolNamed(toolsUnder(agent.callable, input.namespace), name);
 }
+function toolsUnder(tools, namespace) {
+  return tools.filter((tool) => tool.name.startsWith(`${namespace}__`));
+}
+function resolvedCall(call, tool, context) {
+  if (tool === void 0 || tool === call.name)
+    return call;
+  context.telemetry.setAttributes({ "tool.name": tool });
+  return { ...call, name: tool };
+}
+function renamed(input, call) {
+  return input.kind === "nested" && input.call.name !== call.name ? { tool: call.name } : {};
+}
+async function missingTool(runtime, input, name, context) {
+  const unavailable = `Tool ${name} is not available`;
+  if (input.kind !== "nested" || input.namespace === void 0)
+    return { kind: "unavailable", message: unavailable };
+  const namespace = input.namespace;
+  const agent = await runtime.agent(context);
+  if (pendingNamespaces(agent.extensions).includes(namespace)) {
+    const until = await runtime.memo(PENDING_UNTIL, runtime.now() + PENDING_TOOL_WAIT_MS, context);
+    if (runtime.now() < until)
+      return { kind: "wait", until };
+    return { kind: "unavailable", message: `${unavailable}: ${namespace} is still connecting after a minute` };
+  }
+  const tools = toolsUnder(agent.callable, namespace).map((tool) => tool.name);
+  if (tools.length === 0)
+    return { kind: "unavailable", message: `${unavailable}: ${namespace} has no tools` };
+  const listed = tools.slice(0, MISSING_TOOL_LIST).join(", ") + (tools.length > MISSING_TOOL_LIST ? ", ..." : "");
+  return { kind: "unavailable", message: `${unavailable}: ${namespace} has no such tool. Its tools: ${listed}` };
+}
+var PENDING_TOOL_WAIT_MS = 6e4;
+var PENDING_UNTIL = "pi.tool.pendingUntil";
+var MISSING_TOOL_LIST = 10;
 function outputLimits(tool) {
   return {
     maxBytes: tool?.outputLimits?.maxBytes ?? DEFAULT_MAX_BYTES,
@@ -46800,7 +46873,8 @@ async function run(runtime, input, call, tool, args, resumed, context) {
       ending = { status: "failed", message: `Tool ${call.name} returned an invalid park` };
     }
     const settled2 = await finalResult(runtime, input, call, tool, returned, attempt.reported, context);
-    await settle2(runtime, input, call, ending, settled2, context, measured);
+    const structured = tool.structuredOutputSchema !== void 0;
+    await settle2(runtime, input, call, ending, settled2, context, { measured, structured });
   } catch (error) {
     for (const waiter of pending)
       waiter.reject(error);
@@ -46933,7 +47007,7 @@ async function startAttempt(runtime, input, call, tool, resumed, context) {
         madeNestedMemo = void 0;
         throw error;
       });
-      const admission = madeNestedMemo.then(() => startNestedCall(runtime, call.id, name, toolArgs, { key, progress: options.progress, abandonOnRestart: !resumes }, callContext));
+      const admission = madeNestedMemo.then(() => startNestedCall(runtime, call.id, name, toolArgs, { key, progress: options.progress, namespace: options.namespace, abandonOnRestart: !resumes }, callContext));
       admissions.push(admission);
       const id = await admission;
       const nested = {
@@ -46978,7 +47052,8 @@ async function park(runtime, input, call, tool, args, returned, attempt, context
     phase: "parked",
     arguments: args,
     replay: tool.replay ?? "unsafe",
-    ...checkpoint === void 0 ? {} : { checkpoint }
+    ...checkpoint === void 0 ? {} : { checkpoint },
+    ...renamed(input, call)
   };
   const streams = input.kind === "model" || input.progress !== false;
   try {
@@ -47172,18 +47247,18 @@ function structuredOutputError(tool, result) {
   const path5 = first?.path.slice(1).split("/").map((segment) => segment.replace(/~1/g, "/").replace(/~0/g, "~")).join(".") || "root";
   return `Tool ${tool.name} returned structuredOutput that does not match its schema: ${path5}: ${first?.message ?? "invalid"}`;
 }
-async function settle2(runtime, input, call, ending, result, context, measured) {
+async function settle2(runtime, input, call, ending, result, context, executed) {
   const nestedIds = (await runtime.ownedTasks(context)).filter((record) => record.kind === ToolTask.definition.name && record.input.kind === "nested").map((record) => record.id);
   const madeNested = await runtime.memo(MADE_NESTED_CALLS, context) === true;
   await Promise.all(nestedIds.map((id) => runtime.abortOwned(id, context)));
   await runtime.commit(async (tx, current) => {
     const conversationId = runtime.conversationId;
-    const durationMs = current.startedAt === void 0 ? measured : runtime.now() - current.startedAt;
+    const durationMs = current.startedAt === void 0 ? executed?.measured : runtime.now() - current.startedAt;
     const live = await tx.doc(LiveDoc, conversationId);
     const found = findSlot(live, runtime.taskId);
     let settled2;
     if (input.kind === "nested") {
-      const nested = nestedResult(runtime.taskId, result, durationMs);
+      const nested = nestedResult(runtime.taskId, result, durationMs, executed?.structured === true);
       if (nested.usage !== void 0)
         await recordUsage(tx, conversationId, "tools", call.name, nested.usage);
       const state2 = await tx.doc(NestedCallDoc, input.parent, input.key, null);
@@ -47219,10 +47294,11 @@ async function settle2(runtime, input, call, ending, result, context, measured) 
     return { status: "terminal", outcome: { status: "completed", result: settled2 } };
   }, context);
 }
-function nestedResult(taskId, result, durationMs) {
+function nestedResult(taskId, result, durationMs, structured) {
   const nested = {
     taskId,
     structuredOutput: result.structuredOutput,
+    structured: structured ? true : void 0,
     isError: result.isError ?? false,
     details: result.details,
     diagnostics: result.diagnostics ?? [],
@@ -47261,7 +47337,8 @@ async function startNestedCall(runtime, parentCallId, name, args, options, conte
       parentCallId,
       key,
       call,
-      ...options.progress === false ? { progress: false } : {}
+      ...options.progress === false ? { progress: false } : {},
+      ...options.namespace === void 0 ? {} : { namespace: options.namespace }
     };
     const created = await tx.createTask(ToolTask, input, {
       ownership: { kind: "task", taskId: runtime.taskId },
@@ -47418,7 +47495,7 @@ var GenerationTask = defineTask({
   }),
   phases: {
     /**
-     * Render the system prompt and tool loadout and append the positional `pi.system` entries they need, then move to
+     * Render the system prompt and tool loadout and append the positional `pi.system` entry they need, then move to
      * `request`. The agent and settings resolved here are fixed for this request. Only the Harness writes model
      * context to a busy conversation, so the context read here is still current at the commit; display-only entries
      * may land meanwhile.
@@ -47464,8 +47541,8 @@ var GenerationTask = defineTask({
         kind: "extension",
         ...optionalExtension(sectionExtension(agent, section2.key))
       }), context);
-      const entries2 = planSystemEntries(view2, desired, agent.tools, runtime.now());
-      const threshold = compacted === void 0 ? thresholdCompaction(view2, entries2, resolved.contextWindow, compactionPolicy(settings, model2, agent.compaction)) : void 0;
+      const entry2 = planSystemEntry(view2, desired, agent.tools, runtime.now());
+      const threshold = compacted === void 0 ? thresholdCompaction(view2, entry2, resolved.contextWindow, compactionPolicy(settings, model2, agent.compaction)) : void 0;
       if (threshold === "blocking") {
         await runtime.commit(async (tx) => {
           const child = await createCompaction(tx, conversationId, { reason: "threshold" }, runtime.taskId);
@@ -47476,7 +47553,7 @@ var GenerationTask = defineTask({
       }
       await runtime.commit(async (tx) => {
         let cutoff = await tx.latestEntryId(conversationId);
-        for (const entry2 of entries2)
+        if (entry2 !== void 0)
           cutoff = (await tx.appendEntry(SystemEntry, conversationId, entry2)).id;
         if (threshold === "background" && (await tx.doc(LiveDoc, conversationId)).compactions === void 0) {
           await createCompaction(tx, conversationId, { reason: "threshold" });
@@ -47695,7 +47772,7 @@ function createToolTask(tx, runtime, assistant, callId, unoffered) {
 function thresholdCompaction(view2, planned, contextWindow, policy) {
   if (!policy.enabled || contextWindow <= 0)
     return void 0;
-  const tokens = estimateContext(view2, planned.flatMap((entry2) => entry2.model ?? []));
+  const tokens = estimateContext(view2, planned?.model ?? []);
   const blocking = contextWindow - policy.reserveTokens;
   const background = blocking - policy.backgroundTokens;
   const over = tokens > blocking ? "blocking" : policy.backgroundTokens > 0 && tokens > background ? "background" : void 0;
@@ -47729,7 +47806,8 @@ async function interrupted(runtime, checkpoint, context) {
   const { attempt, compacted } = checkpoint;
   const policy = runtime.settings.retry;
   const retry = policy.enabled && attempt <= policy.maxRetries;
-  const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
+  const from = runtime.now();
+  const until = retry ? from + retryDelayMs(policy, attempt) : 0;
   const polled = checkpoint.phase === "poll" ? checkpoint : void 0;
   const text = polled === void 0 ? `The host stopped while the model was answering, on attempt ${attempt}` : `The host stopped while the deferred answer was fetched, on attempt ${attempt}`;
   if (!retry && polled !== void 0)
@@ -47739,7 +47817,7 @@ async function interrupted(runtime, checkpoint, context) {
     const live = await tx.doc(LiveDoc, runtime.conversationId);
     await convertPartial(tx, live, runtime.conversationId);
     if (failure === void 0) {
-      live.generation = { attempt, retry: { at: until, error: text } };
+      live.generation = { attempt, retry: { from, at: until, error: text } };
       const poll = polled === void 0 ? {} : {
         poll: {
           model: polled.model,
@@ -47959,13 +48037,14 @@ async function classify(runtime, request2, message, context) {
   }
   const policy = settings.retry;
   const retry = message.stopReason === "error" && !overflow && isRetryableAssistantError(message) && policy.enabled && attempt <= policy.maxRetries;
-  const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
+  const from = runtime.now();
+  const until = retry ? from + retryDelayMs(policy, attempt) : 0;
   await runtime.commit(async (tx) => {
     const failure = retry ? void 0 : await prepareFailure(tx, runtime);
     const live = await tx.doc(LiveDoc, conversationId);
     await appendAssistant(tx, conversationId, message);
     if (failure === void 0) {
-      live.generation = { attempt, retry: { at: until, error: message.errorMessage ?? "" } };
+      live.generation = { attempt, retry: { from, at: until, error: message.errorMessage ?? "" } };
       const checkpoint = {
         phase: "retry",
         attempt,
@@ -48094,11 +48173,12 @@ function prepareHookTasks(runtime, requests, prepared) {
   for (const request2 of requests) {
     try {
       const name = request2.task.definition.name;
-      if (name.startsWith("pi."))
-        throw new Error(`A hook cannot start the built-in task ${name}`);
       const installed = runtime.registry.task(name);
       if (installed === void 0)
         throw new Error(`Task ${name} is not installed`);
+      if (installed === GenerationTask || installed === ToolTask || installed === CompactionTask) {
+        throw new Error(`A hook cannot start the built-in task ${name}`);
+      }
       const input = copyJson(request2.input, { omitUndefinedProperties: true });
       const definition = installed.definition;
       const checkpoint = copyJson(definition.initial(input), { omitUndefinedProperties: true });
@@ -48285,21 +48365,23 @@ function handOver(live, from, to) {
 // node_modules/@earendil-works/pi-durable/dist/harness/live.js
 var LiveDoc = defineDoc({
   kind: "pi.live",
-  version: 3,
+  version: 4,
   scope: "conversation",
   history: "latest",
   fork: "initial",
   initial: () => ({}),
   // Version 1 named a compaction's trigger `reason`, in `compactions` and `compactionFailure`. Versions 1 and 2 (as
   // builds before `run.turns` stored it) may lack `run.turns`: a run in flight across the upgrade counts its turns
-  // from 0. Version 2 already names the trigger `trigger`, so renaming leaves it alone.
+  // from 0. Version 2 already names the trigger `trigger`, so renaming leaves it alone. Versions 1 to 3 stored a
+  // retry backoff without its start `from`: a pending one gets `from = at`, a backoff of unknown length shown as due.
   migrate: (value2) => {
     const live = value2;
-    const { run: run2, compactions, compactionFailure: compactionFailure2 } = live;
+    const { run: run2, generation, compactions, compactionFailure: compactionFailure2 } = live;
     return {
       ...value2,
       ...run2 === void 0 ? {} : { run: { ...run2, turns: typeof run2.turns === "number" ? run2.turns : 0 } },
-      ...compactions === void 0 ? {} : { compactions: compactions.map(renameReason) },
+      ...generation === void 0 ? {} : { generation: startRetry(generation) },
+      ...compactions === void 0 ? {} : { compactions: compactions.map((status) => startRetry(renameReason(status))) },
       ...compactionFailure2 === void 0 ? {} : { compactionFailure: renameReason(compactionFailure2) }
     };
   },
@@ -48312,6 +48394,12 @@ var LiveDoc = defineDoc({
 });
 function renameReason(value2) {
   return Object.fromEntries(Object.entries(value2).map(([key, field]) => [key === "reason" ? "trigger" : key, field]));
+}
+function startRetry(value2) {
+  const retry = value2.retry;
+  if (retry === void 0)
+    return value2;
+  return { ...value2, retry: { from: retry.at, ...retry } };
 }
 var PROGRESS_COMMIT = { persistence: { kind: "deferred" } };
 var RUN_TASK_KINDS = /* @__PURE__ */ new Set(["pi.generation"]);
@@ -48609,8 +48697,8 @@ var SubmissionHandle = class {
 };
 function checkInputEntry(entry2) {
   const { kind } = entry2;
-  if (typeof kind !== "string" || kind.length === 0 || kind.startsWith("pi.")) {
-    throw new TypeError(`An input entry's kind must be a non-empty string not starting with "pi.", got ${String(kind)}`);
+  if (typeof kind !== "string" || kind.length === 0) {
+    throw new TypeError(`An input entry's kind must be a non-empty string, got ${String(kind)}`);
   }
 }
 async function admitSubmission(tx, conversationId, draft, now, queueModes, span) {
@@ -48823,7 +48911,8 @@ var CompactionTask = defineTask({
       const summary = summaryText(message);
       const policy = runtime.settings.retry;
       const retry = message.stopReason === "error" && isRetryableAssistantError(message) && policy.enabled && attempt <= policy.maxRetries;
-      const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
+      const from = runtime.now();
+      const until = retry ? from + retryDelayMs(policy, attempt) : 0;
       await runtime.commit(async (tx, current) => {
         await recordUsage(tx, runtime.conversationId, "models", `${message.provider}/${message.model}`, message.usage);
         const live = await tx.doc(LiveDoc, runtime.conversationId);
@@ -48832,7 +48921,7 @@ var CompactionTask = defineTask({
         if (retry) {
           const status = compactionStatus(live, runtime.taskId);
           if (status !== void 0)
-            status.retry = { at: until, error: message.errorMessage ?? "" };
+            status.retry = { from, at: until, error: message.errorMessage ?? "" };
           const checkpoint = { phase: "retry", ...request2, until };
           return { status: "sleeping", checkpoint, until };
         }
@@ -49100,7 +49189,6 @@ init_identity();
 init_dist();
 
 // node_modules/@earendil-works/pi-durable/dist/harness/registry.js
-var SECTION_KEY = /^[a-z][a-z0-9_-]*$/;
 var BUILTIN_TASKS = [GenerationTask, ToolTask, CompactionTask];
 var RegistryState = class {
   #extensions;
@@ -49171,6 +49259,7 @@ var RegistryImpl = class {
       listener();
   }
 };
+var TAG_KEY = /^[a-z][a-z0-9_-]*$/;
 function validateExtension(extension) {
   const tools = /* @__PURE__ */ new Set();
   for (const tool of extension.tools ?? []) {
@@ -49179,9 +49268,11 @@ function validateExtension(extension) {
     tools.add(tool.name);
   }
   const sections = /* @__PURE__ */ new Set();
-  for (const { key } of extension.sections ?? []) {
-    if (!SECTION_KEY.test(key))
-      throw new TypeError(`Section key ${JSON.stringify(key)} must match ${SECTION_KEY}`);
+  for (const { key, tag } of extension.sections ?? []) {
+    if (key === "")
+      throw new TypeError(`Extension ${extension.name} has a section with an empty key`);
+    if (tag !== false && !TAG_KEY.test(key))
+      throw new TypeError(`Tagged section key ${JSON.stringify(key)} must match ${TAG_KEY}`);
     if (key === INSTRUCTIONS_KEY)
       throw new Error(`Section key ${key} is reserved for the agent's instructions`);
     if (sections.has(key))
@@ -55317,7 +55408,7 @@ async function main() {
   const [major, minor] = process.versions.node.split(".").map(Number);
   if (major < 22 || major === 22 && minor < 19) throw new Error("Pi requires Node >=22.19");
   if (process.argv[2] === "--version") {
-    console.log(`esf-pi/1 pi-durable/1.8.0 node/${process.versions.node}`);
+    console.log(`esf-pi/1 pi-durable/1.10.0 node/${process.versions.node}`);
     return 0;
   }
   const request2 = await readRequest();

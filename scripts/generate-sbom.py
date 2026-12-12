@@ -51,6 +51,7 @@ def main():
         go_modules(),
         npm_packages("agents/opencode/package-lock.json"),
         npm_packages("agents/pi/package-lock.json"),
+        npm_packages("internal/console/web/package-lock.json"),
         python_packages(),
     )
     for source in sources:

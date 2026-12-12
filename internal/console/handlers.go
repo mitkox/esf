@@ -880,8 +880,8 @@ func (s *Server) changeEvidenceSummary(change factory.Change) *ChangeEvidenceSum
 		summary.VerificationError = evidence.RedactText(err.Error())
 		return summary
 	}
-	if result.BundleDigest != record.BundleDigest {
-		summary.VerificationError = "the signed bundle digest does not match the digest recorded on the change"
+	if err := factory.VerifyChangeEvidenceBinding(change, result); err != nil {
+		summary.VerificationError = evidence.RedactText(err.Error())
 		return summary
 	}
 	summary.Verified = true

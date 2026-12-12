@@ -1,12 +1,8 @@
 # Deploying the factory worker
 
-The 1.0.0-rc.4 candidate requires an attested companion qualification manifest
-for the exact source and built assets before production use. It is a release candidate: the
-outstanding GA gates in the
-[1.0.0-rc.4 release notes](release-v1.0.0-rc.4.md) remain open. This guide
-describes the deployment configuration; it does not qualify a deployment.
-Complete the live, security, backup, restore, migration, load and soak checks in
-those release notes. Input versions remain recorded in the
+Before production use, obtain the attested qualification manifest for the
+exact source and assets. See the [acceptance program](release-v1.0.0.md),
+[upgrade and recovery instructions](release-v1.0.0-rc.6.md) and
 [release inventory](../release/inventory.json).
 
 The target deployment uses an operator-managed Temporal cluster, CubeSandbox,
@@ -390,12 +386,8 @@ behind TLS, or let a reverse proxy terminate TLS; see the
 
 ## Production enablement boundary
 
-Deploying the worker is not production qualification. The 1.0.0-rc.4 release
-notes list the live, security, backup, restore, migration, load and soak gates
-that remain open, and production use requires the attested companion
-qualification manifest for the exact source and built assets.
-
-The forge-native change lifecycle adds its own boundary:
+The candidate requires separate live, security, restore, migration, load and
+soak evidence. The operator controls which features are enabled.
 
 - It ships **disabled by default**. Enabling it in staging is an operator
   decision after policy, credential, branch-protection and rollback-baseline
@@ -403,11 +395,10 @@ The forge-native change lifecycle adds its own boundary:
 - It adds no production deploy enablement and no promotion flow. A deploy
   target's environment is an operator decision, and production targets have
   their own approval and baseline work in a later phase.
-- The first live staging change has **not** been run in this tree's validation:
-  no live forge, CI, Teams or deploy credential is configured for acceptance.
-  The phase is incomplete until one low-risk change is `DEPLOYED` with an
-  offline-verified bundle; local conformance and the fake-adapter lifecycle
-  acceptance are not live proof.
+- A low-risk rc.5 conformance change exercised GitHub merge, deployment status
+  and evidence verification. Repeat the path with candidate images, a real
+  reviewer, authenticated CI and independent workload health observations.
+  Exercise rollback with a verified revert or durable deploy block.
 - Local conformance is not production qualification, and a signed evidence
   bundle records what this factory observed, not an independent security
   attestation.

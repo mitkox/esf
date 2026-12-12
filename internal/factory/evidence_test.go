@@ -230,6 +230,9 @@ func requireVerifiedBundle(t *testing.T, fixture *evidenceDeployFixture, change 
 	if verdict.BundleDigest != change.Lifecycle.Evidence.BundleDigest {
 		t.Fatalf("bundle digest %s != recorded %s", verdict.BundleDigest, change.Lifecycle.Evidence.BundleDigest)
 	}
+	if err := VerifyChangeEvidenceBinding(change, verdict); err != nil {
+		t.Fatalf("signed bundle does not describe the change: %v", err)
+	}
 	if verdict.KeyRef != "factory-evidence-test" {
 		t.Fatalf("bundle key ref = %q", verdict.KeyRef)
 	}
@@ -816,7 +819,18 @@ func TestScanExpiredChangeEvidencePreviewAndApply(t *testing.T) {
 	old := time.Now().AddDate(-2, 0, 0).UTC()
 	fresh := time.Now().UTC()
 	oldEvidence := writeChange("change-old-evidence", old)
-	writeChange("change-fresh-evidence", fresh)
+	freshEvidence := writeChange("change-fresh-evidence", fresh)
+	// An expired record must never authorize deletion of another bundle.
+	writeChange("change-misdirected", old)
+	record := filepath.Join(root, ChangeDirName, "change-misdirected.json")
+	raw, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(string(raw), "change-misdirected.json", filepath.Base(freshEvidence.path), 1)
+	if err := os.WriteFile(record, []byte(changed), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	// Run evidence must survive an evidence retention apply.
 	runDir := filepath.Join(root, "runs", "run-retention")
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
@@ -839,6 +853,12 @@ func TestScanExpiredChangeEvidencePreviewAndApply(t *testing.T) {
 	}
 
 	// A changed candidate invalidates the plan instead of deleting it.
+	if err := os.WriteFile(oldEvidence.path, []byte(`{"schema_version":"esf.change-evidence/v2"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyExpiredChangeEvidence(root, items); err == nil {
+		t.Fatal("same-size replacement was deleted")
+	}
 	if err := os.WriteFile(oldEvidence.path, []byte(`{"schema_version":"esf.change-evidence/v1","tampered":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}

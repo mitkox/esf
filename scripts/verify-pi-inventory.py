@@ -12,7 +12,7 @@ assert hashlib.sha256(lock_path.read_bytes()).hexdigest() == inventory["package_
 for name in ("pi-durable", "pi-ai", "chord"):
     package = lock["packages"]["node_modules/@earendil-works/" + name]
     assert package["version"] == inventory["pi_durable"]["version"] and package["integrity"].startswith("sha512-"), "Pi package not pinned"
-assert inventory["pi_durable"]["git_commit"] == "867444aa64f64a5dd69efe74a620530fa5fd37ea"
+assert inventory["pi_durable"]["git_commit"] == "23b38e60d3506a7fefc2b31db65e680f4d7a8350"
 assert hashlib.sha256((root / "internal/agentharness/pi-catalog.json").read_bytes()).hexdigest() == inventory["model_catalog_sha256"], "Pi catalog pin mismatch"
 digest = hashlib.sha256((root / "agents/pi/dist/pi-runner.mjs").read_bytes()).hexdigest()
 assert digest == inventory["runner"]["sha256"], "Pi runner inventory mismatch"

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
@@ -66,8 +67,15 @@ const (
 	// failing on a history that never contained the deploy commands.
 	lifecycleDeployVersionID = "change-lifecycle-deploy"
 	// lifecycleDeployVersion is the version that enables the deploy phase.
-	lifecycleDeployVersion = 3
+	lifecycleDeployVersion     = 3
+	lifecycleRecoveryVersionID = "change-lifecycle-deployment-recovery"
 )
+
+// Older histories may already have scheduled a terminal transition instead
+// of recovery. Check the version only where the next command changes.
+func lifecycleRecoveryEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, lifecycleRecoveryVersionID, workflow.DefaultVersion, 1) != workflow.DefaultVersion
+}
 
 // LifecycleWorkflowIDForChange derives the lifecycle workflow id for a change.
 //
@@ -429,7 +437,13 @@ func completeLifecycleMerge(ctx workflow.Context, acts *ChangeLifecycleActivitie
 		DryRun:   in.DryRun,
 	}).Get(ctx, &gate); err != nil {
 		if lifecycleCancelled(ctx) {
-			return finishLifecycleCancelled(ctx, acts, in, result, "cancelled while evaluating the merge gate")
+			const reason = "cancelled while evaluating the merge gate"
+			// A success status may already be visible even when the response
+			// never reached the workflow. Prior histories scheduled InspectRun.
+			if !in.DryRun && workflow.GetVersion(ctx, "change-lifecycle-merge-gate-cancellation", workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+				return finishMergePhaseCancelled(ctx, acts, in, result, "", reason)
+			}
+			return finishLifecycleCancelled(ctx, acts, in, result, reason)
 		}
 		return result, fmt.Errorf("evaluate merge gate: %w", err)
 	}
@@ -478,6 +492,12 @@ func completeLifecycleMerge(ctx workflow.Context, acts *ChangeLifecycleActivitie
 		return result, fmt.Errorf("dispatch merge operation %s: %w", gate.OperationID, err)
 	}
 
+	// Older histories may already have scheduled FinishLifecycle for a
+	// transient candidate read failure. New executions return to MERGE_READY.
+	if dispatched.Outcome == MergeGateCandidateUnavailable &&
+		workflow.GetVersion(ctx, "change-lifecycle-merge-candidate-unavailable", workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+		dispatched.Outcome = MergeOutcomeGateUnavailable
+	}
 	switch dispatched.Outcome {
 	case MergeOutcomeMerged:
 		return finishVerifiedMerge(ctx, acts, in, result, dispatched.OperationID, deployEnabled)
@@ -527,9 +547,12 @@ func completeLifecycleMerge(ctx workflow.Context, acts *ChangeLifecycleActivitie
 		result.Detail = dispatched.Reason
 		return result, nil
 	default:
+		reason := "the merge outcome could not be classified; operator review is required"
+		if dispatched.Outcome == MergeGatePolicyRefused || dispatched.Outcome == MergeGateStaleApproval {
+			reason = dispatched.Reason
+		}
 		human, err := recordLifecycleTerminalFrom(ctx, acts, in, result, []ChangeState{LifecycleMerging},
-			LifecycleNeedsHuman,
-			"the merge outcome could not be classified; operator review is required")
+			LifecycleNeedsHuman, reason)
 		if err != nil && lifecycleCancelled(ctx) {
 			return finishMergePhaseCancelled(ctx, acts, in, result, dispatched.OperationID,
 				"cancelled after an unclassified merge outcome")
@@ -801,17 +824,11 @@ func completeLifecycleDeploy(ctx workflow.Context, acts *ChangeLifecycleActiviti
 	case DeployOutcomeDeployed:
 		// A verified deployment is already recorded (workflow replay or a
 		// resumed execution): converge on it without dispatching again.
-		if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecyclePostDeployVerify,
-			"resuming the recorded verified deployment "+prepared.OperationID); err != nil {
-			return result, fmt.Errorf("resume deploy verification: %w", err)
-		}
-		return recordVerifiedDeploymentPhase(ctx, acts, in, result, prepared)
+		return runDeploymentVerification(ctx, acts, in, result, prepared,
+			"resuming the recorded verified deployment "+prepared.OperationID)
 	case DeployOutcomeVerify:
-		if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecyclePostDeployVerify,
-			"resuming the independent verification of deploy operation "+prepared.OperationID); err != nil {
-			return result, fmt.Errorf("resume deploy verification: %w", err)
-		}
-		return runDeploymentVerification(ctx, acts, in, result, prepared)
+		return runDeploymentVerification(ctx, acts, in, result, prepared,
+			"resuming the independent verification of deploy operation "+prepared.OperationID)
 	case DeployOutcomeReconcile:
 		return runDeploymentReconciliation(ctx, acts, in, result, prepared)
 	case DeployOutcomeRework:
@@ -844,6 +861,22 @@ func completeLifecycleDeploy(ctx workflow.Context, acts *ChangeLifecycleActiviti
 	}
 }
 
+// A retry after a lost activity response returns the next action from the
+// durable receipt. Follow the same path as the original provider result.
+func deployReceiptOutcome(ctx workflow.Context, outcome string) string {
+	switch outcome {
+	case DeployOutcomeReconcile:
+		if lifecycleRecoveryEnabled(ctx) {
+			return DeployOutcomeAmbiguous
+		}
+	case DeployOutcomeRollback:
+		if lifecycleRecoveryEnabled(ctx) {
+			return DeployOutcomeFailed
+		}
+	}
+	return outcome
+}
+
 // runDeploymentDispatch dispatches the deploy operation and maps its classified
 // outcome. A bounded re-dispatch is allowed only after reconciliation proved the
 // target never applied the operation.
@@ -870,19 +903,13 @@ func runDeploymentDispatch(ctx workflow.Context, acts *ChangeLifecycleActivities
 			return result, fmt.Errorf("dispatch deploy operation %s: %w", prepared.OperationID, err)
 		}
 		prepared = mergeDeployPreparation(prepared, dispatched)
-		switch dispatched.Outcome {
+		switch deployReceiptOutcome(ctx, dispatched.Outcome) {
 		case DeployOutcomeDeployed:
-			if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecyclePostDeployVerify,
-				"independently verifying deploy operation "+prepared.OperationID); err != nil {
-				return result, fmt.Errorf("advance lifecycle to post-deploy verification: %w", err)
-			}
-			return runDeploymentVerification(ctx, acts, in, result, prepared)
+			return runDeploymentVerification(ctx, acts, in, result, prepared,
+				"independently verifying deploy operation "+prepared.OperationID)
 		case DeployOutcomeVerify, DeployOutcomePending, DeployOutcomeUnverified:
-			if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecyclePostDeployVerify,
-				"waiting for an independent observation of deploy operation "+prepared.OperationID); err != nil {
-				return result, fmt.Errorf("advance lifecycle to post-deploy verification: %w", err)
-			}
-			return runDeploymentVerification(ctx, acts, in, result, prepared)
+			return runDeploymentVerification(ctx, acts, in, result, prepared,
+				"waiting for an independent observation of deploy operation "+prepared.OperationID)
 		case DeployOutcomeAmbiguous:
 			return runDeploymentReconciliation(ctx, acts, in, result, prepared)
 		case DeployOutcomeNotApplied:
@@ -916,7 +943,16 @@ func runDeploymentDispatch(ctx workflow.Context, acts *ChangeLifecycleActivities
 // observation of the deployed revision, an advanced generation and a healthy
 // target. A pending or unobservable target at the bound is a bounded blocked
 // state with an alert, never success (R40).
-func runDeploymentVerification(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, prepared LifecycleDeployPrepareOutput) (LifecycleResult, error) {
+func runDeploymentVerification(ctx workflow.Context, acts *ChangeLifecycleActivities, in LifecycleWorkflowInput, result LifecycleResult, prepared LifecycleDeployPrepareOutput, reason string) (LifecycleResult, error) {
+	if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecyclePostDeployVerify, reason); err != nil {
+		if lifecycleCancelled(ctx) && lifecycleRecoveryEnabled(ctx) {
+			return finishDeployPhaseCancelled(ctx, acts, in, result, prepared.OperationID, "cancelled while entering post-deploy verification")
+		}
+		return result, fmt.Errorf("advance lifecycle to post-deploy verification: %w", err)
+	}
+	if prepared.Outcome == DeployOutcomeDeployed {
+		return recordVerifiedDeploymentPhase(ctx, acts, in, result, prepared)
+	}
 	timeout := in.DeployTimeout
 	if timeout <= 0 {
 		timeout = DefaultLifecycleDeployTimeout
@@ -995,13 +1031,10 @@ func runDeploymentReconciliation(ctx workflow.Context, acts *ChangeLifecycleActi
 		return result, fmt.Errorf("reconcile deploy operation %s: %w", prepared.OperationID, err)
 	}
 	prepared = mergeDeployPreparation(prepared, reconciled)
-	switch reconciled.Outcome {
+	switch deployReceiptOutcome(ctx, reconciled.Outcome) {
 	case DeployOutcomeDeployed:
-		if _, err := advanceDeployPhase(ctx, acts, in, prepared.State, LifecyclePostDeployVerify,
-			"confirming the reconciled deployment "+prepared.OperationID); err != nil {
-			return result, fmt.Errorf("advance lifecycle to post-deploy verification: %w", err)
-		}
-		return runDeploymentVerification(ctx, acts, in, result, prepared)
+		return runDeploymentVerification(ctx, acts, in, result, prepared,
+			"confirming the reconciled deployment "+prepared.OperationID)
 	case DeployOutcomeNotApplied:
 		// The target never recorded the operation: one bounded re-dispatch of
 		// the same operation id is a reconciled retry, not a blind one.
@@ -1139,8 +1172,8 @@ func recordVerifiedDeploymentPhase(ctx workflow.Context, acts *ChangeLifecycleAc
 		ChangeID:    in.ChangeID,
 		OperationID: prepared.OperationID,
 	}).Get(ctx, &recorded); err != nil {
-		if lifecycleCancelled(ctx) {
-			return result, fmt.Errorf("record the verified deployment: %w", err)
+		if lifecycleCancelled(ctx) && lifecycleRecoveryEnabled(ctx) {
+			return finishDeployPhaseCancelled(ctx, acts, in, result, prepared.OperationID, "cancelled while recording the verified deployment")
 		}
 		return result, fmt.Errorf("record the verified deployment: %w", err)
 	}
@@ -1831,6 +1864,11 @@ func finalizeLifecycleEvidence(ctx workflow.Context, in LifecycleWorkflowInput, 
 	}).Get(actx, &written); err != nil {
 		return result, fmt.Errorf("write signed change evidence for %s: %w", in.ChangeID, err)
 	}
+	skippedBeforeCapture := written.Skipped && strings.TrimSpace(written.SkipReason) != "" &&
+		(result.State == LifecycleVerificationFailed || result.State == LifecycleCancelled)
+	if (!written.Configured || (!skippedBeforeCapture && !lifecycleDigestPattern.MatchString(written.BundleDigest))) && lifecycleRecoveryEnabled(ctx) {
+		return result, fmt.Errorf("signed change evidence for %s is required but the worker returned no signed bundle or audited pre-capture reason", in.ChangeID)
+	}
 	if written.Configured && written.BundleDigest != "" {
 		result.EvidenceDigest = written.BundleDigest
 		result.EvidencePath = written.BundlePath
@@ -2007,10 +2045,8 @@ func LifecycleRunIDForChange(changeID string) string {
 // exists only as the connector's entry. It is idempotent by change id: a
 // repeated delivery of the same work-item revision returns the existing change
 // and does not start a second lifecycle workflow (the deterministic workflow id
-// plus the duplicate-reject policy makes the start itself idempotent). A start
-// failure, or a deterministic workflow id whose prior execution is already
-// closed, is recorded on the change as FAILED with the redacted reason; the
-// entry never reports a workflow that was not started.
+// plus the duplicate-reject policy makes the start itself idempotent). A lost
+// response leaves the change retryable until Temporal confirms the outcome.
 func SubmitLifecycleIntake(ctx context.Context, cfg Config, changes *ChangeStore, starter LifecycleWorkflowStarter, in LifecycleIntakeRequest, now time.Time) (Change, error) {
 	if !cfg.Forge.Enabled {
 		return Change{}, ErrForgeIntakeDisabled
@@ -2102,7 +2138,7 @@ func SubmitLifecycleIntake(ctx context.Context, cfg Config, changes *ChangeStore
 	}
 
 	workflowID := LifecycleWorkflowIDForChange(change.ChangeID)
-	_, err = starter.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+	_, startErr := starter.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID:        workflowID,
 		TaskQueue: cfg.Lifecycle.TaskQueue,
 		// The lifecycle workflow id is deterministic per change, so a retried
@@ -2111,15 +2147,20 @@ func SubmitLifecycleIntake(ctx context.Context, cfg Config, changes *ChangeStore
 		WorkflowIDReusePolicy:                    enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
 		WorkflowExecutionErrorWhenAlreadyStarted: false,
 	}, ChangeLifecycleWorkflow, input)
-	if err != nil {
-		reason := NewRedactor().Redact(strings.TrimSpace(err.Error()))
+	// A timeout may follow acceptance. Look up the deterministic ID even when
+	// the response was lost. Absence alone cannot rule out a late acceptance.
+	status, err := describeLifecycleStatus(ctx, starter, workflowID)
+	var invalid *serviceerror.InvalidArgument
+	var missing *serviceerror.NotFound
+	if errors.As(startErr, &invalid) && errors.As(err, &missing) {
+		reason := NewRedactor().Redact(strings.TrimSpace(startErr.Error()))
 		if reason == "" {
 			reason = "workflow start failed"
 		}
 		// Record the failure on the change; never claim a started workflow.
 		updated, recordErr := changes.AdvanceLifecycle(change.ChangeID, LifecycleFailed, LifecycleSystemActor,
 			"lifecycle workflow start failed: "+reason, now)
-		auditErr := AppendChangeAudit(cfg.Storage.DataDir, change.ChangeID, intakeAuditEntry(in, "FAILED", reason, err))
+		auditErr := AppendChangeAudit(cfg.Storage.DataDir, change.ChangeID, intakeAuditEntry(in, "FAILED", reason, startErr))
 		if recordErr != nil {
 			return change, fmt.Errorf("lifecycle intake: start workflow: %s; record failure on change: %w", reason, recordErr)
 		}
@@ -2133,12 +2174,11 @@ func SubmitLifecycleIntake(ctx context.Context, cfg Config, changes *ChangeStore
 	// (the running case, which stays idempotent) and also for a workflow id
 	// whose prior execution is already closed. Observe the status so a closed
 	// prior run is recorded as FAILED instead of being reported as a start.
-	status, err := describeLifecycleStatus(ctx, starter, workflowID)
 	if err != nil {
-		// The start request succeeded but its durable status could not be
-		// observed. Do not claim FAILED: the execution may be running. Report the
-		// failure so the provider retries and the observation is repeated.
-		return change, fmt.Errorf("lifecycle intake: workflow start could not be verified: %w", err)
+		return change, fmt.Errorf("lifecycle intake: workflow start could not be verified: %s", NewRedactor().Redact(err.Error()))
+	}
+	if status == enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED {
+		return change, errors.New("lifecycle intake: workflow start could not be verified: unknown execution status")
 	}
 	if lifecycleExecutionClosed(status) {
 		reason := "the lifecycle workflow for this change is already closed"

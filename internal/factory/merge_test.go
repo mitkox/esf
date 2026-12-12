@@ -218,6 +218,11 @@ func newMergeForgeFixture(t *testing.T, changeID, runID string) (*lifecycleForge
 		t.Fatalf("load fixture triage: %v", err)
 	}
 	fake := newFakeMergeForge(base.forge, "acme/service", triage.Head)
+	if _, err := base.ci.Ingest(context.Background(), forge.CIExpectation{
+		Repository: base.repository, Commit: triage.Head, CheckContext: base.delivery.CheckContext,
+	}, base.signedCIResult(triage.Head, forge.CIConclusionSuccess)); err != nil {
+		t.Fatal(err)
+	}
 	base.delivery.Forge = fake
 	base.rebuildActs(t)
 	return base, fake
@@ -230,8 +235,20 @@ func (f *lifecycleForgeFixture) reachMergeReady(t *testing.T) ApprovalRecord {
 	t.Helper()
 	f.advanceToReview(t)
 	f.publish(t)
-	record := f.approvalRecord(t)
-	f.appendApproval(t, record)
+	return f.approveAndPromote(t)
+}
+
+func (f *lifecycleForgeFixture) approveAndPromote(t *testing.T) ApprovalRecord {
+	t.Helper()
+	f.forge.reviews = []forge.Review{f.reviewFor("bob", forge.ReviewApprove)}
+	poll, err := f.acts.PollReviewDecisions(context.Background(), LifecycleDecisionPollInput{ChangeID: f.changeID})
+	if err != nil || len(poll.ApprovalIDs) != 1 {
+		t.Fatalf("poll fixture review = %+v, error %v", poll, err)
+	}
+	record, err := f.approvals.Load(f.changeID, poll.ApprovalIDs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	applied, err := f.acts.ApplyLifecycleDecision(context.Background(), LifecycleDecisionInput{
 		ChangeID: f.changeID, ActionID: record.ApprovalID, ExpectedState: LifecycleReview,
 	})
@@ -388,6 +405,100 @@ func TestMergeGateRejectsAStaleApproval(t *testing.T) {
 	}
 }
 
+func TestMergeRechecksEachHumanAtGateAndDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*lifecycleForgeFixture)
+		want   string
+	}{
+		{"missing review", func(f *lifecycleForgeFixture) { f.forge.reviews = nil }, MergeGateStaleApproval},
+		{"dismissed review", func(f *lifecycleForgeFixture) {
+			f.forge.reviews[0].Decision = forge.ReviewDismissed
+			f.forge.reviews[0].Verified = false
+		}, MergeGateStaleApproval},
+		{"replacement review by same actor", func(f *lifecycleForgeFixture) {
+			f.forge.reviews[0].ReviewID = "another-review"
+		}, MergeGateStaleApproval},
+		{"superseded review", func(f *lifecycleForgeFixture) {
+			f.forge.reviews[0].Superseded = true
+			f.forge.reviews[0].Verified = false
+		}, MergeGateStaleApproval},
+		{"newer rejection", func(f *lifecycleForgeFixture) {
+			f.forge.reviews[0].Superseded = true
+			f.forge.reviews[0].Verified = false
+			rejection := f.reviewFor("bob", forge.ReviewReject)
+			rejection.ReviewID = "newer-rejection"
+			f.forge.reviews = append(f.forge.reviews, rejection)
+		}, MergeGatePolicyRefused},
+		{"forge approver downgraded", func(f *lifecycleForgeFixture) {
+			f.forge.permissions["bob"] = forge.PermissionFact{
+				Provider: forge.ProviderGitHub, Repository: f.repository, Actor: "bob",
+				AccountType: ApprovalAccountUser, Verified: true, Permission: forge.PermissionRead,
+			}
+		}, MergeGateStaleApproval},
+		{"Teams approver removed", func(f *lifecycleForgeFixture) {
+			f.forge.permissions["carol"] = forge.PermissionFact{
+				Provider: forge.ProviderGitHub, Repository: f.repository, Actor: "carol",
+				Verified: true, Permission: forge.PermissionNone,
+			}
+		}, MergeGateStaleApproval},
+		{"permission unavailable", func(f *lifecycleForgeFixture) {
+			f.forge.readPermissionErr = errors.New("provider unavailable")
+		}, MergeGateCandidateUnavailable},
+		{"reviews unavailable", func(f *lifecycleForgeFixture) {
+			f.forge.readReviewsErr = errors.New("provider unavailable")
+		}, MergeGateCandidateUnavailable},
+		{"missing review capability", func(f *lifecycleForgeFixture) {
+			f.forge.provider.ReadReviews = false
+		}, MergeGateCandidateUnavailable},
+		{"missing permission capability", func(f *lifecycleForgeFixture) {
+			f.forge.provider.ReadPermission = false
+		}, MergeGateCandidateUnavailable},
+	} {
+		for _, stage := range []string{"gate", "dispatch"} {
+			t.Run(stage+"/"+tc.name, func(t *testing.T) {
+				f, fake := newMergeForgeFixture(t, "change-current-human", "run-current-human")
+				f.advanceToReview(t)
+				f.publish(t)
+				f.writeTriage(t, func(triage *RiskTriageRecord) { triage.Enforced.RequiredApprovals = 2 })
+				chat, err := f.acts.RecordChatDecision(context.Background(), LifecycleChatDecisionInput{
+					ChangeID: f.changeID, Decision: f.chatDecision(t, "carol"),
+				})
+				if err != nil || !chat.Recorded {
+					t.Fatalf("record Teams approval = %+v, error %v", chat, err)
+				}
+				pending, err := f.acts.ApplyLifecycleDecision(context.Background(), LifecycleDecisionInput{
+					ChangeID: f.changeID, ActionID: chat.ApprovalID, ExpectedState: LifecycleReview,
+				})
+				if err != nil || !pending.Pending {
+					t.Fatalf("first approval = %+v, error %v", pending, err)
+				}
+				f.approveAndPromote(t)
+				if stage == "gate" {
+					tc.change(f)
+					gate, err := f.acts.EvaluateMergeGate(context.Background(), LifecycleMergeGateInput{ChangeID: f.changeID})
+					if err != nil || gate.Satisfied || gate.Outcome != tc.want || gate.Reason == "" {
+						t.Fatalf("gate = %+v, error %v, want %s", gate, err, tc.want)
+					}
+				} else {
+					gate := f.reachMerging(t)
+					tc.change(f)
+					dispatch, err := f.acts.MergeApprovedChange(context.Background(), LifecycleMergeDispatchInput{
+						ChangeID: f.changeID, OperationID: gate.OperationID,
+					})
+					if err != nil || dispatch.Outcome != tc.want || dispatch.Reason == "" {
+						t.Fatalf("dispatch = %+v, error %v, want %s", dispatch, err, tc.want)
+					}
+				}
+				statuses := fake.statusPublishes()
+				if fake.calls() != 0 || len(statuses) == 0 || statuses[len(statuses)-1].State == forge.StatusSuccess {
+					t.Fatalf("merge calls = %d, statuses = %+v", fake.calls(), statuses)
+				}
+			})
+		}
+	}
+}
+
 func TestMergeGateRejectsAVerifiedRevisionThatIsNotTheCandidateHead(t *testing.T) {
 	fixture, fake := newMergeForgeFixture(t, "change-gate-stale-head", "run-gate-stale-head")
 	fixture.reachMergeReady(t)
@@ -506,7 +617,7 @@ func TestMergeApprovedChangeDispatchesOnceAndDuplicateSignalReturnsTheReceipt(t 
 		t.Fatalf("merge calls = %d effects = %d, want one each", fake.calls(), fake.mergeEffects())
 	}
 	request := fake.requestedMerges()[0]
-	if request.OperationID != gate.OperationID || request.ApprovedHead != gate.Revision ||
+	if request.OperationID != gate.OperationID || request.ApprovedHead != gate.Revision || request.BaseSHA != gate.BaseSHA ||
 		request.ArtifactDigest != gate.ArtifactDigest || request.PolicyDigest != gate.PolicyDigest {
 		t.Fatalf("merge request = %+v, want the gate binding", request)
 	}
@@ -624,6 +735,8 @@ func TestMergeProviderErrorIsRecordedWithTheChangeStillMergeReady(t *testing.T) 
 	fixture, fake := newMergeForgeFixture(t, "change-provider-error", "run-provider-error")
 	fixture.reachMergeReady(t)
 	gate := fixture.reachMerging(t)
+	fixture.delivery.StatusContext = "different/after-restart"
+	fixture.rebuildActs(t)
 	fake.setMergeFn(func(forge.MergeRequest, *fakeMergeForge) (forge.MergeReceipt, error) {
 		return forge.MergeReceipt{}, &forge.HTTPStatusError{
 			Method: http.MethodPut, Path: "/merge", StatusCode: http.StatusForbidden,
@@ -651,7 +764,7 @@ func TestMergeProviderErrorIsRecordedWithTheChangeStillMergeReady(t *testing.T) 
 	// The gate turned the required status green before dispatch; a definitive
 	// provider refusal turns it red with the recorded reason.
 	statuses := fake.statusPublishes()
-	if len(statuses) == 0 || statuses[len(statuses)-1].State != forge.StatusFailure {
+	if len(statuses) == 0 || statuses[len(statuses)-1].State != forge.StatusFailure || statuses[len(statuses)-1].Context != gate.StatusContext {
 		t.Fatalf("the merge-gate status was not demoted after a refused merge: %+v", statuses)
 	}
 	if !strings.Contains(strings.ToLower(statuses[len(statuses)-1].Description), "provider") {
@@ -790,6 +903,7 @@ func TestMergeReconcileRetriesOnlyAfterTheProviderReportsNoMerge(t *testing.T) {
 	fixture, fake := newMergeForgeFixture(t, "change-reconcile-retry", "run-reconcile-retry")
 	fixture.reachMergeReady(t)
 	gate := fixture.reachMerging(t)
+	fake.requireGateStatusSuccess = true
 
 	var attempts int32
 	fake.setMergeFn(func(request forge.MergeRequest, fake *fakeMergeForge) (forge.MergeReceipt, error) {
@@ -804,6 +918,16 @@ func TestMergeReconcileRetriesOnlyAfterTheProviderReportsNoMerge(t *testing.T) {
 	if err != nil || dispatched.Outcome != MergeOutcomeAmbiguous {
 		t.Fatalf("dispatch = %+v err = %v, want ambiguous", dispatched, err)
 	}
+	// A temporary permission outage withdraws the original success. The
+	// next reconciliation must restore it before protected dispatch.
+	fixture.forge.readPermissionErr = errors.New("permission service unavailable")
+	refused, err := fixture.acts.ReconcileMergeOperation(t.Context(), LifecycleMergeReconcileInput{
+		ChangeID: fixture.changeID, OperationID: gate.OperationID,
+	})
+	if err != nil || refused.Outcome != MergeOutcomeRefused || fake.calls() != 1 || fake.hasGateSuccess(gate.Revision) {
+		t.Fatalf("permission outage = %+v, %v, statuses=%+v", refused, err, fake.statusPublishes())
+	}
+	fixture.forge.readPermissionErr = nil
 	// The provider reports an open pull request: the operation can be safely
 	// dispatched again under the same idempotency key.
 	reconciled, err := fixture.acts.ReconcileMergeOperation(context.Background(), LifecycleMergeReconcileInput{
@@ -814,6 +938,9 @@ func TestMergeReconcileRetriesOnlyAfterTheProviderReportsNoMerge(t *testing.T) {
 	}
 	if reconciled.Outcome != MergeOutcomeMerged {
 		t.Fatalf("reconcile = %+v, want merged after the reconcile read", reconciled)
+	}
+	if got := fake.requestedMerges()[1].BaseSHA; got != gate.BaseSHA {
+		t.Fatalf("retry sent base %q, want %q", got, gate.BaseSHA)
 	}
 	if fake.mergeEffects() != 1 {
 		t.Fatalf("merge effects = %d, want exactly one", fake.mergeEffects())
@@ -1878,9 +2005,15 @@ func TestSignedExecutorPreExistingReceiptIsAnExternalMerge(t *testing.T) {
 func TestMergeCancellationBeforeDispatchRecordsCancelled(t *testing.T) {
 	fixture, fake := newMergeForgeFixture(t, "change-cancel-before", "run-cancel-before")
 	fixture.reachMergeReady(t)
+	gate, err := fixture.acts.EvaluateMergeGate(context.Background(), LifecycleMergeGateInput{ChangeID: fixture.changeID})
+	if err != nil || !gate.Satisfied || gate.StatusState != string(forge.StatusSuccess) {
+		t.Fatalf("gate = %+v, err = %v", gate, err)
+	}
+	fixture.delivery.StatusContext = "different/after-restart"
+	fixture.rebuildActs(t)
 
 	out, err := fixture.acts.ReconcileMergeCancellation(context.Background(), LifecycleMergeCancelInput{
-		ChangeID: fixture.changeID, OperationID: MergeOperationID(fixture.changeID, testSHA),
+		ChangeID: fixture.changeID,
 	})
 	if err != nil {
 		t.Fatalf("ReconcileMergeCancellation: %v", err)
@@ -1890,6 +2023,347 @@ func TestMergeCancellationBeforeDispatchRecordsCancelled(t *testing.T) {
 	}
 	if fake.calls() != 0 {
 		t.Fatalf("the cancellation reconciliation dispatched %d merge(s)", fake.calls())
+	}
+	statuses := fake.statusPublishes()
+	last := statuses[len(statuses)-1]
+	if last.Context != gate.StatusContext || last.CommitSHA != gate.Revision || last.State != forge.StatusFailure {
+		t.Fatalf("cancelled gate left status %+v", last)
+	}
+}
+
+func TestMergeCancellationRechecksConcurrentDispatch(t *testing.T) {
+	f, fake := newMergeForgeFixture(t, "change-racing-dispatch", "run-racing-dispatch")
+	f.reachMergeReady(t)
+	gate := f.reachMerging(t)
+	fake.candidateErr = errors.New("provider cannot confirm the in-flight merge")
+	// Model the dispatch writer holding its change lock, just before it
+	// commits the claim. Cancellation can read the old state but must wait
+	// for this writer before it can persist a withdrawal.
+	unlock, err := f.changes.lockChange(f.changeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, done := make(chan struct{}), make(chan struct{})
+	var out LifecycleMergeCancelOutput
+	var cancelErr error
+	go func() {
+		defer close(done)
+		close(started)
+		out, cancelErr = f.acts.ReconcileMergeCancellation(t.Context(), LifecycleMergeCancelInput{
+			ChangeID: f.changeID, OperationID: gate.OperationID,
+		})
+	}()
+	<-started
+	time.Sleep(50 * time.Millisecond)
+	err = writeMergeOperation(f.root, MergeOperationRecord{
+		ChangeID: f.changeID, OperationID: gate.OperationID, Stage: MergeStage, State: MergeOperationDispatched,
+		Repository: f.repository, Revision: gate.Revision, CreatedAt: time.Now().UTC(), Attempts: 1,
+	})
+	unlock()
+	<-done
+	if err != nil || cancelErr != nil || out.Outcome != MergeOutcomeAmbiguous || out.State != LifecycleReconciling ||
+		fake.calls() != 0 || fake.hasGateSuccess(gate.Revision) {
+		t.Fatalf("concurrent dispatch = %v, cancellation = %+v, %v, statuses=%+v", err, out, cancelErr, fake.statusPublishes())
+	}
+}
+
+type mergeGateProbe struct {
+	*fakeMergeForge
+	onPermission func()
+	onSuccess    func()
+	onMerge      func(context.Context)
+}
+
+func (p *mergeGateProbe) ReadPermission(ctx context.Context, query forge.PermissionQuery) (forge.PermissionFact, error) {
+	if p.onPermission != nil {
+		p.onPermission()
+	}
+	return p.fakeMergeForge.ReadPermission(ctx, query)
+}
+
+func (p *mergeGateProbe) PublishStatus(ctx context.Context, publication forge.StatusPublication) (forge.StatusReceipt, error) {
+	if publication.State == forge.StatusSuccess && p.onSuccess != nil {
+		p.onSuccess()
+	}
+	return p.fakeMergeForge.PublishStatus(ctx, publication)
+}
+
+func (p *mergeGateProbe) Merge(ctx context.Context, request forge.MergeRequest) (forge.MergeReceipt, error) {
+	if p.onMerge != nil {
+		p.onMerge(ctx)
+	}
+	return p.fakeMergeForge.Merge(ctx, request)
+}
+
+func TestMergeCancellationWinsAgainstLateGate(t *testing.T) {
+	for _, step := range []string{"permission read", "success delivery", "dispatch permission read"} {
+		t.Run(step, func(t *testing.T) {
+			f, fake := newMergeForgeFixture(t, "change-late-gate", "run-late-gate")
+			f.reachMergeReady(t)
+			var operation string
+			if step == "dispatch permission read" {
+				operation = f.reachMerging(t).OperationID
+			}
+			cancel := func() {
+				out, err := f.acts.ReconcileMergeCancellation(t.Context(), LifecycleMergeCancelInput{ChangeID: f.changeID, OperationID: operation})
+				if err != nil || out.Outcome != MergeOutcomeCancelled {
+					t.Fatalf("cancel = %+v, %v", out, err)
+				}
+			}
+			probe := &mergeGateProbe{fakeMergeForge: fake}
+			if step != "success delivery" {
+				probe.onPermission = cancel
+			} else {
+				probe.onSuccess = cancel
+			}
+			f.delivery.Forge = probe
+			f.rebuildActs(t)
+			input := LifecycleMergeGateInput{ChangeID: f.changeID}
+			if operation != "" {
+				out, err := f.acts.MergeApprovedChange(t.Context(), LifecycleMergeDispatchInput{ChangeID: f.changeID, OperationID: operation})
+				if err != nil || out.Outcome == MergeOutcomeMerged || fake.calls() != 0 {
+					t.Fatalf("dispatch after cancellation = %+v, %v, calls=%d", out, err, fake.calls())
+				}
+			} else if _, err := f.acts.EvaluateMergeGate(t.Context(), input); err != nil {
+				t.Fatal(err)
+			}
+			f.delivery.Forge = fake
+			f.rebuildActs(t)
+			if _, err := f.outbox.DeliverDue(t.Context(), fake); err != nil {
+				t.Fatal(err)
+			}
+			if gate := f.mergeGateRecord(t); gate.Satisfied || gate.Outcome != MergeOutcomeCancelled || fake.hasGateSuccess(gate.Revision) {
+				t.Fatalf("late gate overwrote cancellation: %+v, statuses=%+v", gate, fake.statusPublishes())
+			}
+			if got, err := f.acts.EvaluateMergeGate(t.Context(), input); err != nil || got.Satisfied || fake.calls() != 0 {
+				t.Fatalf("retry after cancellation = %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestMergeApprovalLifetimeBoundsDispatch(t *testing.T) {
+	for _, step := range []string{"gate", "dispatch", "retry", "dispatch deadline"} {
+		t.Run(step, func(t *testing.T) {
+			f, fake := newMergeForgeFixture(t, "change-approval-window", "run-approval-window")
+			approval := f.reachMergeReady(t)
+			input := LifecycleMergeDispatchInput{ChangeID: f.changeID}
+			if step != "gate" {
+				input.OperationID = f.reachMerging(t).OperationID
+			}
+			if step == "retry" {
+				fake.setMergeFn(func(forge.MergeRequest, *fakeMergeForge) (forge.MergeReceipt, error) {
+					return forge.MergeReceipt{}, errors.New("forge: PUT /pulls/41/merge: transport error: timeout")
+				})
+				if got, err := f.acts.MergeApprovedChange(t.Context(), input); err != nil || got.Outcome != MergeOutcomeAmbiguous {
+					t.Fatalf("dispatch = %+v, %v", got, err)
+				}
+			}
+			probe := &mergeGateProbe{fakeMergeForge: fake}
+			f.delivery.Forge = probe
+			f.rebuildActs(t)
+			if step == "dispatch deadline" {
+				probe.onMerge = func(ctx context.Context) {
+					if deadline, ok := ctx.Deadline(); !ok || deadline.After(approval.ExpiresAt) {
+						t.Errorf("merge deadline %s exceeds approval expiry %s", deadline, approval.ExpiresAt)
+					}
+				}
+				if got, err := f.acts.MergeApprovedChange(t.Context(), input); err != nil || got.Outcome != MergeOutcomeMerged {
+					t.Fatalf("dispatch = %+v, %v", got, err)
+				}
+				return
+			}
+			path, err := f.approvals.recordPath(f.changeID, approval.ApprovalID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			approval.ExpiresAt = time.Now().UTC().Add(250 * time.Millisecond)
+			raw, err := json.Marshal(approval)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			var read bool
+			probe.onPermission = func() {
+				read = true
+				time.Sleep(time.Until(approval.ExpiresAt))
+			}
+			before := fake.calls()
+			switch step {
+			case "gate":
+				_, err = f.acts.EvaluateMergeGate(t.Context(), LifecycleMergeGateInput{ChangeID: f.changeID})
+			case "dispatch":
+				_, err = f.acts.MergeApprovedChange(t.Context(), input)
+			case "retry":
+				_, err = f.acts.ReconcileMergeOperation(t.Context(), LifecycleMergeReconcileInput{ChangeID: f.changeID, OperationID: input.OperationID})
+			}
+			if err != nil || !read || fake.calls() != before || fake.hasGateSuccess(approval.ApprovedHead) {
+				t.Fatalf("expired approval: permission read=%v, merges=%d, previous=%d, err=%v, statuses=%+v", read, fake.calls(), before, err, fake.statusPublishes())
+			}
+		})
+	}
+}
+
+func TestMergeUnverifiedStoredReceiptCannotCompleteOrRecover(t *testing.T) {
+	f, fake := newMergeForgeFixture(t, "change-unverified", "run-unverified")
+	f.reachMergeReady(t)
+	gate := f.reachMerging(t)
+	dispatch := LifecycleMergeDispatchInput{ChangeID: f.changeID, OperationID: gate.OperationID}
+	if got, err := f.acts.MergeApprovedChange(t.Context(), dispatch); err != nil || got.Outcome != MergeOutcomeMerged {
+		t.Fatalf("dispatch = %+v, %v", got, err)
+	}
+	record := f.mergeOperations(t)[0]
+	if !record.VerifiedMerge() {
+		t.Fatal("fixture receipt was never verified")
+	}
+	record.Receipt.Verified = false
+	if err := writeMergeOperation(f.root, record); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.acts.MergeApprovedChange(t.Context(), dispatch); err == nil && got.Outcome == MergeOutcomeMerged {
+		t.Errorf("duplicate dispatch accepted unverified receipt: %+v", got)
+	}
+	if got, err := f.acts.ReconcileMergeOperation(t.Context(), LifecycleMergeReconcileInput{ChangeID: f.changeID, OperationID: gate.OperationID}); err == nil && got.Outcome == MergeOutcomeMerged {
+		t.Errorf("recovery accepted unverified receipt: %+v", got)
+	}
+	if got, err := f.acts.ReconcileMergeCancellation(t.Context(), LifecycleMergeCancelInput{ChangeID: f.changeID, OperationID: gate.OperationID}); err == nil && got.Outcome == MergeOutcomeMerged {
+		t.Errorf("cancellation accepted unverified receipt: %+v", got)
+	}
+	if _, err := f.acts.RecordVerifiedMerge(t.Context(), LifecycleMergeRecordInput{ChangeID: f.changeID, OperationID: gate.OperationID}); err == nil ||
+		f.loadChange(t).Lifecycle.State != LifecycleMerging || fake.calls() != 1 {
+		t.Fatalf("completion accepted unverified receipt or repeated dispatch: %v, calls=%d", err, fake.calls())
+	}
+}
+
+func TestMergeGateStatusTransitionsSurviveRestart(t *testing.T) {
+	for _, step := range []string{"withdrawn review", "failed dispatch"} {
+		t.Run(step, func(t *testing.T) {
+			f, fake := newMergeForgeFixture(t, "change-retry-status", "run-retry-status")
+			f.reachMergeReady(t)
+			input := LifecycleMergeGateInput{ChangeID: f.changeID}
+			first, err := f.acts.EvaluateMergeGate(t.Context(), input)
+			if err != nil || !first.Satisfied || !fake.hasGateSuccess(first.Revision) {
+				t.Fatalf("first gate = %+v, %v", first, err)
+			}
+			before := len(fake.statusPublishes())
+			if step == "withdrawn review" {
+				f.forge.reviews = nil
+			} else {
+				f.reachMerging(t)
+				f.forge.readPermissionErr = errors.New("unavailable")
+				got, err := f.acts.MergeApprovedChange(t.Context(), LifecycleMergeDispatchInput{ChangeID: f.changeID, OperationID: first.OperationID})
+				if err != nil || got.Outcome != MergeGateCandidateUnavailable || fake.hasGateSuccess(first.Revision) {
+					t.Fatalf("dispatch = %+v, %v", got, err)
+				}
+				if _, err := f.acts.AdvanceLifecycle(t.Context(), LifecycleAdvanceInput{
+					ChangeID: f.changeID, Path: []ChangeState{LifecycleMerging, LifecycleMergeReady},
+					Actor: LifecycleSystemActor, Reason: "retry after permission service recovery",
+				}); err != nil {
+					t.Fatal(err)
+				}
+				f.forge.readPermissionErr = nil
+				before++
+			}
+			f.delivery.Outbox, err = forge.NewOutbox(forge.OutboxConfig{
+				Provider: forge.ProviderGitHub, ArtifactRoot: f.root, Policy: forge.DefaultRetryPolicy(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.rebuildActs(t)
+			for i := 0; i < 2; i++ {
+				gate, err := f.acts.EvaluateMergeGate(t.Context(), input)
+				if err != nil || gate.Satisfied != (step == "failed dispatch") || fake.hasGateSuccess(first.Revision) != gate.Satisfied ||
+					gate.StatusEntryID == first.StatusEntryID || len(fake.statusPublishes()) != before+1 {
+					t.Fatalf("reevaluation %d = %+v, %v, statuses=%+v", i, gate, err, fake.statusPublishes())
+				}
+			}
+		})
+	}
+}
+
+// Earlier workers left the successful gate intact after a dispatch refusal
+// and keyed the outbox only by state. A retry must not reuse that old success.
+func TestMergeGateRestoresStatusFromLegacyRefusal(t *testing.T) {
+	f, fake := newMergeForgeFixture(t, "change-legacy-refusal", "run-legacy-refusal")
+	approval := f.reachMergeReady(t)
+	pub := forge.StatusPublication{Repository: f.repository, CommitSHA: approval.ApprovedHead,
+		Context: f.delivery.StatusContext, State: forge.StatusSuccess, Description: "gate satisfied"}
+	old, _, err := f.outbox.Enqueue(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.outbox.Deliver(t.Context(), fake, old.ID); err != nil {
+		t.Fatal(err)
+	}
+	gate := MergeGateRecord{
+		ChangeID: f.changeID, Stage: MergeStage, OperationID: MergeOperationID(f.changeID, pub.CommitSHA),
+		Satisfied: true, Outcome: MergeGateSatisfied, Repository: f.repository, Revision: pub.CommitSHA,
+		ArtifactDigest: approval.ArtifactDigest, PolicyDigest: approval.PolicyDigest, BaseSHA: testBaseSHA,
+		StatusContext: pub.Context, StatusState: string(pub.State), StatusEntryID: old.ID, EvaluatedAt: time.Now().UTC(),
+	}
+	if err := writeMergeGate(f.root, gate); err != nil {
+		t.Fatal(err)
+	}
+	pub.State, pub.Description = forge.StatusFailure, "dispatch refused"
+	if _, _, err := f.outbox.Enqueue(pub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.outbox.DeliverDue(t.Context(), fake); err != nil || fake.hasGateSuccess(gate.Revision) {
+		t.Fatalf("legacy refusal = %v, %v", fake.statusPublishes(), err)
+	}
+	got, err := f.acts.EvaluateMergeGate(t.Context(), LifecycleMergeGateInput{ChangeID: f.changeID})
+	if err != nil || !got.Satisfied || !fake.hasGateSuccess(gate.Revision) {
+		t.Fatalf("reevaluation = %+v, %v, statuses=%v", got, err, fake.statusPublishes())
+	}
+}
+
+func TestMergeRechecksAuthorityAfterGate(t *testing.T) {
+	for _, step := range []string{"dispatch", "retry", "retry-base"} {
+		t.Run(step, func(t *testing.T) {
+			fixture, fake := newMergeForgeFixture(t, "change-ci-recheck", "run-ci-recheck")
+			fixture.reachMergeReady(t)
+			gate := fixture.reachMerging(t)
+			input := LifecycleMergeDispatchInput{ChangeID: fixture.changeID, OperationID: gate.OperationID}
+			if step != "dispatch" {
+				fake.setMergeFn(func(forge.MergeRequest, *fakeMergeForge) (forge.MergeReceipt, error) {
+					return forge.MergeReceipt{}, errors.New("forge: PUT /pulls/41/merge: transport error: timeout")
+				})
+				if got, err := fixture.acts.MergeApprovedChange(context.Background(), input); err != nil || got.Outcome != MergeOutcomeAmbiguous {
+					t.Fatalf("dispatch = %+v, err = %v", got, err)
+				}
+			}
+			if step == "retry-base" {
+				fake.setCandidate(func(candidate *forge.MergeCandidate) { candidate.BaseSHA = testOtherHead })
+			} else {
+				result := fixture.signedCIResult(gate.Revision, forge.CIConclusionFailure).Result
+				result.RunID = "rerun"
+				signed, err := forge.SignCIResult(fixture.ciKey, result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = fixture.ci.Ingest(context.Background(), forge.CIExpectation{
+					Repository: fixture.repository, Commit: gate.Revision, CheckContext: fixture.delivery.CheckContext,
+				}, signed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := fake.calls()
+			var err error
+			if step == "dispatch" {
+				_, err = fixture.acts.MergeApprovedChange(context.Background(), input)
+			} else {
+				_, err = fixture.acts.ReconcileMergeOperation(context.Background(), LifecycleMergeReconcileInput{
+					ChangeID: fixture.changeID, OperationID: gate.OperationID,
+				})
+			}
+			statuses := fake.statusPublishes()
+			if err != nil || fake.calls() != before || statuses[len(statuses)-1].State == forge.StatusSuccess {
+				t.Fatalf("attempts=%d, previous=%d, err=%v, statuses=%+v", fake.calls(), before, err, statuses)
+			}
+		})
 	}
 }
 

@@ -176,44 +176,32 @@ func (s *Service) submit(ctx context.Context, raw RawWorkItem, channel, action s
 		return fail(fmt.Errorf("%w for %s intake", ErrSponsorRequired, channel))
 	}
 
-	seen, err := s.Dedupe.DeliverySeen(request.Source, request.DeliveryID)
+	// ChangeID is derived from source, work item and revision, independently
+	// of the delivery ID. Only the lock holder can recover an interrupted
+	// submission, and only for the revision that owns the claim.
+	unlock, err := s.Dedupe.lockRevision(ctx, request.ChangeID)
+	if err != nil {
+		return fail(err)
+	}
+	defer unlock()
+	delivery, seen, err := s.Dedupe.lookupDelivery(request.Source, request.DeliveryID)
+	if err != nil {
+		return fail(err)
+	}
+	record, accepted, err := s.Dedupe.LookupIntake(request.Source, entry.WorkItemID, entry.Revision)
 	if err != nil {
 		return fail(err)
 	}
 	if seen {
-		record, ok, err := s.Dedupe.LookupIntake(request.Source, entry.WorkItemID, entry.Revision)
-		if err != nil {
-			return fail(err)
+		if delivery.ChangeID != request.ChangeID && (!accepted || delivery.ChangeID != record.ChangeID) {
+			return fail(fmt.Errorf("delivery belongs to another revision: %w", ErrDuplicateDelivery))
 		}
-		if ok {
-			// The delivery record exists only after the durable intake record
-			// exists, so a webhook replay is refused and a CLI or schedule
-			// retry converges on the existing change.
-			if replayIsError {
-				return fail(fmt.Errorf("replayed delivery: %w", ErrDuplicateDelivery))
-			}
-			return s.duplicate(entry, record, "repeated delivery id converged on the existing change")
+		if accepted && replayIsError {
+			return fail(fmt.Errorf("replayed delivery: %w", ErrDuplicateDelivery))
 		}
-		// A delivery claim with no intake record is a crash between the claim
-		// and the durable change. Release the stale claim and retry the
-		// submission; refusing it would make every provider retry a permanent
-		// replay even though no change exists.
-		if err := s.Dedupe.ForgetDelivery(request.Source, request.DeliveryID); err != nil {
-			return fail(err)
-		}
-	}
-
-	if record, ok, err := s.Dedupe.LookupIntake(request.Source, entry.WorkItemID, entry.Revision); err != nil {
-		return fail(err)
-	} else if ok {
-		_ = s.Dedupe.RecordDelivery(Delivery{
-			Source: request.Source, DeliveryID: request.DeliveryID,
-			ChangeID: record.ChangeID, At: now,
-		})
-		return s.duplicate(entry, record, "duplicate work-item revision converged on the existing change")
-	}
-
-	if err := s.Dedupe.RecordDelivery(Delivery{
+		// A matching claim without a durable intake belongs to a crashed
+		// submitter. Resume under that claim without a delete/recreate gap.
+	} else if err := s.Dedupe.RecordDelivery(Delivery{
 		Source: request.Source, DeliveryID: request.DeliveryID,
 		ChangeID: request.ChangeID, At: now,
 	}); err != nil {
@@ -221,6 +209,9 @@ func (s *Service) submit(ctx context.Context, raw RawWorkItem, channel, action s
 			return fail(fmt.Errorf("replayed delivery: %w", ErrDuplicateDelivery))
 		}
 		return fail(err)
+	}
+	if accepted {
+		return s.duplicate(entry, record, "duplicate work-item revision converged on the existing change")
 	}
 
 	changeID, err := s.Intake.Submit(ctx, request)

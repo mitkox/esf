@@ -4,6 +4,12 @@
 - **Date:** 2026-12-07
 - **Deciders:** Factory engineering
 
+## Release scope
+
+For 1.0.0 the operator source supports CLI and scheduled intake. The signed
+webhook boundary below requires a provider Source that has yet to ship. See the
+[acceptance criteria](../release-v1.0.0.md) for the exclusion and deadline.
+
 ## Context
 
 The factory now begins above the verified run: a forge or tracker work item must

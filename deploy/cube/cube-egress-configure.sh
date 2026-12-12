@@ -180,12 +180,13 @@ check() {
   esac
 
   if "$ip_cmd" link show cube-dev >/dev/null 2>&1; then
-    local count
+    local count rules
     count=$(scoped_rules)
     if [[ $count -lt 2 ]]; then
       fail "expected two scoped 'iif cube-dev' rules, found $count"
-    elif ! "$ip_cmd" -4 rule show | grep -q "fwmark ${https_hex}/${mask_hex} iif cube-dev" ||
-         ! "$ip_cmd" -4 rule show | grep -q "fwmark ${http_hex}/${mask_hex} iif cube-dev"; then
+    elif ! rules=$("$ip_cmd" -4 rule show) ||
+         ! grep -Fq "fwmark ${https_hex}/${mask_hex} iif cube-dev" <<<"$rules" ||
+         ! grep -Fq "fwmark ${http_hex}/${mask_hex} iif cube-dev" <<<"$rules"; then
       fail "installed scoped rules do not match http=$http_hex https=$https_hex mask=$mask_hex"
     else
       echo "  scoped rules:    ok (http=$http_mark https=$https_mark)"

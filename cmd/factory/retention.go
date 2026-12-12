@@ -108,7 +108,7 @@ func makeChangeEvidenceRetentionPlan(root string, days int, items []factory.Chan
 	hash := sha256.New()
 	_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%s\n", root, days, plan.Kind)
 	for _, item := range items {
-		_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%d\x00%s\x00%s\n", item.Path, item.Bytes, item.SignedAt.UnixNano(), item.BundleDigest, item.ChangeID)
+		_, _ = fmt.Fprintf(hash, "%s\x00%d\x00%d\x00%s\x00%s\x00%s\n", item.Path, item.Bytes, item.SignedAt.UnixNano(), item.BundleDigest, item.ChangeID, item.FileSHA256)
 		plan.Bytes += item.Bytes
 		if len(plan.Paths) < 100 {
 			plan.Paths = append(plan.Paths, item.Path)

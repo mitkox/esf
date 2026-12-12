@@ -159,7 +159,9 @@ var allowedLifecycleTransitions = map[ChangeState]map[ChangeState]bool{
 		LifecycleBlocked: true, LifecycleCancelled: true, LifecycleAbandoned: true, LifecycleFailed: true,
 	},
 	LifecycleReview: {
-		LifecycleMergeReady: true, LifecycleRejected: true, LifecycleApprovalExpired: true,
+		// Authenticated CI runs against the published head during review.
+		LifecycleMergeReady: true, LifecycleVerificationFailed: true,
+		LifecycleRejected: true, LifecycleApprovalExpired: true,
 		LifecycleNeedsHuman: true, LifecycleBlocked: true, LifecycleCancelled: true, LifecycleAbandoned: true, LifecycleFailed: true,
 	},
 	LifecycleMergeReady: {
@@ -260,22 +262,24 @@ const (
 // LifecycleTransition is one audited edge. The append-only history is part of
 // the change evidence: it answers who moved the change, when, and why.
 type LifecycleTransition struct {
-	From   ChangeState     `json:"from,omitempty"`
-	To     ChangeState     `json:"to"`
-	Action LifecycleAction `json:"action"`
-	Actor  string          `json:"actor,omitempty"`
-	Reason string          `json:"reason,omitempty"`
-	At     time.Time       `json:"at"`
+	PriorEvidence *ChangeEvidence `json:"prior_evidence,omitempty"`
+	From          ChangeState     `json:"from,omitempty"`
+	To            ChangeState     `json:"to"`
+	Action        LifecycleAction `json:"action"`
+	Actor         string          `json:"actor,omitempty"`
+	Reason        string          `json:"reason,omitempty"`
+	At            time.Time       `json:"at"`
 }
 
 // LifecyclePrior preserves the state and reason a reopen or supersede moved
 // away from. The full history remains in History; Prior is the operator-facing
 // fact that the current state was produced by an exceptional transition.
 type LifecyclePrior struct {
-	State  ChangeState `json:"state"`
-	Reason string      `json:"reason,omitempty"`
-	Actor  string      `json:"actor,omitempty"`
-	At     time.Time   `json:"at"`
+	Evidence *ChangeEvidence `json:"evidence,omitempty"`
+	State    ChangeState     `json:"state"`
+	Reason   string          `json:"reason,omitempty"`
+	Actor    string          `json:"actor,omitempty"`
+	At       time.Time       `json:"at"`
 }
 
 // ChangeSource records where a change request came from. Payload fields never
@@ -453,7 +457,7 @@ func (l *ChangeLifecycle) Reopen(actor, reason string, now time.Time) error {
 	if reason == "" {
 		return errors.New("lifecycle: reopen requires a reason")
 	}
-	l.Prior = &LifecyclePrior{State: l.State, Reason: reason, Actor: actor, At: now.UTC()}
+	l.Prior = &LifecyclePrior{State: l.State, Reason: reason, Actor: actor, At: now.UTC(), Evidence: l.Evidence}
 	l.record(l.State, LifecycleReady, LifecycleActionReopen, actor, reason, now)
 	return nil
 }
@@ -483,7 +487,7 @@ func (l *ChangeLifecycle) Supersede(supersededBy, revision, actor, reason string
 		return errors.New("lifecycle: supersede requires a reason")
 	}
 	at := now.UTC()
-	l.Prior = &LifecyclePrior{State: l.State, Reason: reason, Actor: actor, At: at}
+	l.Prior = &LifecyclePrior{State: l.State, Reason: reason, Actor: actor, At: at, Evidence: l.Evidence}
 	l.SupersededBy = supersededBy
 	l.SupersededRevision = revision
 	l.invalidateApprovals("superseded by "+strings.TrimSpace(supersededBy+" "+revision), at)
@@ -500,7 +504,9 @@ func (l *ChangeLifecycle) record(from, to ChangeState, action LifecycleAction, a
 	l.UpdatedAt = at
 	l.History = append(l.History, LifecycleTransition{
 		From: from, To: to, Action: action, Actor: actor, Reason: reason, At: at,
+		PriorEvidence: l.Evidence,
 	})
+	l.Evidence = nil
 }
 
 // invalidateApprovals marks every still-current approval as superseded. The

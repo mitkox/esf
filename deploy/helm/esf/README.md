@@ -1,7 +1,7 @@
-# ESF v1.0.0-rc.3 Helm chart
+# ESF 1.0.0 Helm chart
 
-This chart runs one factory worker. CubeSandbox 0.8.0, Temporal 1.32.2, and
-PostgreSQL 18.7 are operator-managed dependencies. The chart deliberately has
+This chart runs one factory worker. CubeSandbox 0.9.0, Temporal 1.32.3, and
+PostgreSQL 19.0 are operator-managed dependencies. The chart deliberately has
 no public UI or Service: the factory is driven by the `factory` CLI. If the
 operator runs Temporal's UI, it provides workflow-state visibility; it does not
 replace the removed console's evidence view.
@@ -10,11 +10,17 @@ Supply existing configuration Secrets and qualified image digests in
 `values.yaml`. Set `factory.storage.existingClaim` to a local or block-backed
 ReadWriteOnce claim, or set a storage class that provisions one. NFS and
 RWX-backed storage are unsupported. The startup probe runs `factory doctor
---profile production --offline`; install the pinned agents on the optional
-agent claim before starting the worker. The NetworkPolicy denies ingress and
+--profile production --offline`. For OpenCode, set the mounted TOML's
+`[harnesses.opencode2].binary_sha256` to the guest executable digest in
+`dependencies.opencode.linux_amd64_binary_sha256`. Set `preinstalled = true`,
+`credential_mode = "cube_egress"` and remove per-run package installs. A
+worker volume cannot supply the guest executable. Measure it with
+`factory agents verify` on the selected template. The NetworkPolicy denies ingress and
 permits only DNS plus the explicit egress CIDRs and ports you supply. Configure
 the CNI to enforce NetworkPolicy and include Cube control/data, Temporal, and
-OTLP destinations.
+OTLP destinations. For publication include the approved Git HTTPS origin
+and provider API. Keep the writable `/tmp` mount executable for the Git
+credential helper.
 
 `factory.credentialSecret` is mounted only in a restricted init container. The
 factory image copies projected Secret files into a memory-backed volume as
@@ -47,13 +53,19 @@ existing private-credential deployment does not add a crash-looping lifecycle
 init container. `factory.lifecycle.credentialSecret` also requires
 `factory.lifecycle.enabled = true`.
 
-The chart refuses an empty lifecycle queue and a lifecycle queue equal to
-`factory.taskQueue` (the direct-run queue recorded in the operator config), so a
-release cannot silently mix the two workflows. The enabled Deployment carries
+Set `factory.taskQueue` to the effective `[temporal] task_queue`. The chart passes
+both queue names and the lifecycle switch to the worker pod. Before either
+poller registers, the worker checks all three values against its configuration,
+including environment overrides. The production doctor checks them too.
+Update the configuration Secret before changing a queue or toggling the
+lifecycle. A mismatch stops the new worker even if the Secret name is unchanged.
+
+When the lifecycle is enabled, the chart refuses an empty lifecycle queue
+or one equal to `factory.taskQueue`. The enabled Deployment carries
 `esf.io/lifecycle-enabled: "true"` and `esf.io/lifecycle-task-queue` annotations
 so the queue is visible from `kubectl describe`.
 
-`factory.worker` starts the lifecycle poller on that queue **in the same pod**.
+`factory worker` starts the lifecycle poller on that queue **in the same pod**.
 Do not add a second replica, a second Deployment, or a second storage claim: the
 durable change store, evidence bundles and deployment receipts live under
 `storage.data_dir` on the one RWO factory PVC, and two pods cannot share it.
@@ -118,4 +130,4 @@ restore drill in an isolated namespace and storage set before production use.
 
 Production qualification needs the matching attested companion manifest,
 including Kubernetes acceptance, restore, performance, and 24-hour soak
-evidence. See [the release procedure](../../../docs/release-v1.0.0-rc.3.md).
+evidence. See [the release procedure](../../../docs/release-v1.0.0.md).

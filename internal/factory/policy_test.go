@@ -113,6 +113,21 @@ Binary files /dev/null and b/assets/logo.png differ
 			want: []string{"docs/release notes.md"},
 		},
 		{
+			name:    "quoted leading tab is not under docs",
+			patch:   `diff --git "a/\tdocs/run.md" "b/\tdocs/run.md"`,
+			wantErr: true,
+		},
+		{
+			name:    "leading nonbreaking space after side prefix",
+			patch:   "diff --git a/\u00a0docs/notes.md b/\u00a0docs/notes.md",
+			wantErr: true,
+		},
+		{
+			name:    "trailing space on rename",
+			patch:   "rename from docs/a.md\nrename to docs/b.md \n",
+			wantErr: true,
+		},
+		{
 			name: "quoted backslash path is malformed",
 			patch: `diff --git "a/docs\\x.go" "b/docs\\x.go"
 --- "a/docs\\x.go"

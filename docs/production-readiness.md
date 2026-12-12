@@ -4,6 +4,15 @@ Reviewed on 2026-09-19. This review improves the implementation; it does not
 certify a deployment. The bundled Temporal stack and host-specific Cube settings
 are development configuration.
 
+> **December 12, 2026.** [rc.6](release-v1.0.0-rc.6.md) is in preparation. The
+> product now includes the forge-native change lifecycle, risk policy,
+> provider-verified approvals, forge delivery, deploy and rollback receipts,
+> signed change evidence, and the lifecycle console and CLI. Acceptance for
+> 1.0.0 is defined in [the 1.0.0 GA acceptance program](release-v1.0.0.md) and
+> uses rc.5 as its baseline. The 0.5.0 benchmark, upgrade, and acceptance paths
+> are historical and do not apply to this product generation. Production
+> qualification is still outstanding.
+
 > **Update 2026-10-27:** ESF 0.6.2 removed the Machinist CLI, control plane and
 > web UI. Machinist and frontend items in this historical review describe the
 > pre-removal candidate and no longer apply. The factory validation below
@@ -17,7 +26,7 @@ are development configuration.
 > [the 1.0.0-rc.1 release notes](release-v1.0.0-rc.1.md). Toolchain versions
 > quoted below are historical.
 >
-> **Update 2026-12-06:** ESF 1.0.0-rc.4 is the current release candidate. It
+> **Update 2026-12-06:** ESF 1.0.0-rc.4 was the candidate on that date. It
 > removes the Unreal harness, adds headless Prime Agent and includes the
 > post-rc.3 CubeSandbox, DSPy and egress-enforcement fixes. See
 > [the 1.0.0-rc.4 release notes](release-v1.0.0-rc.4.md).

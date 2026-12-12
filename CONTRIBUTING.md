@@ -12,9 +12,9 @@ Report vulnerabilities through [SECURITY.md](SECURITY.md), not a public issue.
 
 Install:
 
-- Go 1.27.4
-- Node.js 26.14.0, plus npm, for the optional Pi runner and agent packaging
-- Python 3.15.2 and uv 0.13.13 for optional Python checks
+- Go 1.27.5
+- Node.js 26.15.0, plus npm, for the optional Pi runner and agent packaging
+- Python 3.15.3 and uv 0.13.14 for optional Python checks
 - Git
 - the agent CLI needed for any real execution checks
 

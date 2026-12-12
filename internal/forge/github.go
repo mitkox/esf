@@ -403,6 +403,9 @@ func (g *GitHub) getPagedJSON(ctx context.Context, endpoint string) ([]json.RawM
 		if err != nil {
 			return nil, err
 		}
+		if batch == nil {
+			return nil, errors.New("forge: github: provider did not return a list")
+		}
 		items = append(items, batch...)
 		next, err := g.nextPage(current, headers.Get("Link"))
 		if err != nil {
@@ -800,7 +803,8 @@ func (g *GitHub) markPullRequestReady(ctx context.Context, repository string, pu
 }
 
 // PublishStatus writes one required status/check exactly as the lifecycle
-// requests it. It never clears a pending status on its own.
+// requests it. GitHub appends each POST, so check the current status before
+// sending (including after a restart) and reconcile any ambiguous response.
 func (g *GitHub) PublishStatus(ctx context.Context, publication StatusPublication) (StatusReceipt, error) {
 	if err := g.require("status publication", g.Capabilities().PublishStatus); err != nil {
 		return StatusReceipt{}, err
@@ -816,6 +820,9 @@ func (g *GitHub) PublishStatus(ctx context.Context, publication StatusPublicatio
 	if g.redactor.ContainsSecret(publication.Description) {
 		return StatusReceipt{}, ErrSecretInPayload
 	}
+	if receipt, found, err := g.currentStatus(ctx, publication); err != nil || found {
+		return receipt, err
+	}
 	path, err := g.repoPath(publication.Repository, "/statuses/"+publication.CommitSHA)
 	if err != nil {
 		return StatusReceipt{}, err
@@ -827,14 +834,59 @@ func (g *GitHub) PublishStatus(ctx context.Context, publication StatusPublicatio
 		TargetURL   string `json:"target_url,omitempty"`
 	}{State: string(publication.State), Context: publication.Context, Description: publication.Description, TargetURL: publication.TargetURL}
 	var status ghStatus
-	if err := g.client.doJSON(ctx, http.MethodPost, g.apiURL(path, nil), g.headers(), body, &status, false); err != nil {
-		return StatusReceipt{}, fmt.Errorf("forge: github: publish status: %w", err)
+	_, postErr := g.client.doJSONResponse(ctx, http.MethodPost, g.apiURL(path, nil), g.headers(), body, &status, false, false)
+	if postErr == nil {
+		if receipt, ok := g.statusReceipt(publication, status); ok {
+			return receipt, nil
+		}
+		postErr = errors.New("provider response did not confirm the requested status")
+	}
+	receipt, found, readErr := g.currentStatus(ctx, publication)
+	if found {
+		return receipt, nil
+	}
+	return StatusReceipt{}, fmt.Errorf("forge: github: publish status: %w", errors.Join(postErr, readErr))
+}
+
+// GitHub lists statuses newest first. An older identical result behind a
+// different state for this context cannot confirm the current write.
+func (g *GitHub) currentStatus(ctx context.Context, publication StatusPublication) (StatusReceipt, bool, error) {
+	path, err := g.repoPath(publication.Repository, "/commits/"+publication.CommitSHA+"/statuses")
+	if err != nil {
+		return StatusReceipt{}, false, err
+	}
+	items, err := g.getPagedJSON(ctx, g.apiURL(path, url.Values{"per_page": []string{"100"}}))
+	if err != nil {
+		return StatusReceipt{}, false, fmt.Errorf("forge: github: list statuses: %w", err)
+	}
+	for _, item := range items {
+		var status ghStatus
+		if err := json.Unmarshal(item, &status); err != nil || status.Context == "" {
+			return StatusReceipt{}, false, errors.New("forge: github: malformed provider status")
+		}
+		if strings.EqualFold(status.Context, publication.Context) {
+			if status.ID <= 0 || !StatusState(status.State).Valid() || (status.SHA != "" && status.SHA != publication.CommitSHA) {
+				return StatusReceipt{}, false, errors.New("forge: github: cannot verify current provider status")
+			}
+			receipt, ok := g.statusReceipt(publication, status)
+			return receipt, ok, nil
+		}
+	}
+	return StatusReceipt{}, false, nil
+}
+
+func (g *GitHub) statusReceipt(publication StatusPublication, status ghStatus) (StatusReceipt, bool) {
+	// The endpoint binds the commit even when GitHub omits sha in the body.
+	if status.ID <= 0 || (status.SHA != "" && status.SHA != publication.CommitSHA) ||
+		!strings.EqualFold(status.Context, publication.Context) || status.State != string(publication.State) ||
+		status.Description != publication.Description || status.TargetURL != publication.TargetURL {
+		return StatusReceipt{}, false
 	}
 	return StatusReceipt{
 		Provider: ProviderGitHub, Repository: publication.Repository,
 		CommitSHA: publication.CommitSHA, Context: publication.Context,
 		State: publication.State, ID: strconv.FormatInt(status.ID, 10), ObservedAt: g.now(),
-	}, nil
+	}, true
 }
 
 // PublishComment writes one bounded comment onto the pull request.
@@ -1102,6 +1154,9 @@ func (g *GitHub) ReadPermission(ctx context.Context, query PermissionQuery) (Per
 		}
 		return PermissionFact{}, fmt.Errorf("forge: github: read permission: %w", readErr)
 	}
+	if !strings.EqualFold(raw.User.Login, query.Actor) {
+		return PermissionFact{}, errors.New("forge: github: permission response does not identify the requested login")
+	}
 	permission := strings.ToLower(strings.TrimSpace(raw.Permission))
 	if !ValidRepositoryPermission(permission) {
 		return PermissionFact{}, fmt.Errorf("forge: github: provider reported unknown repository permission %q", permission)
@@ -1169,8 +1224,8 @@ func (g *GitHub) WritebackEvidence(ctx context.Context, writeback EvidenceWriteb
 }
 
 // Merge merges the approved head and returns a provider-verified receipt. It
-// refuses a moved head before dispatch and reads the merged state back before
-// reporting success. U7's lifecycle merge gate decides whether to dispatch.
+// checks the final provider read against the approved target before dispatch
+// and reads the merged state back before reporting success.
 func (g *GitHub) Merge(ctx context.Context, request MergeRequest) (MergeReceipt, error) {
 	if err := g.require("merge", g.Capabilities().Merge); err != nil {
 		return MergeReceipt{}, err
@@ -1186,10 +1241,13 @@ func (g *GitHub) Merge(ctx context.Context, request MergeRequest) (MergeReceipt,
 	if err := g.client.doJSON(ctx, http.MethodGet, g.apiURL(path, nil), g.headers(), nil, &current, true); err != nil {
 		return MergeReceipt{}, fmt.Errorf("forge: github: read pull request before merge: %w", err)
 	}
-	if current.Merged && current.MergeCommitSHA != "" {
-		if current.Head.SHA != request.ApprovedHead {
-			return MergeReceipt{}, fmt.Errorf("%w: provider merged head %s", ErrHeadMoved, current.Head.SHA)
-		}
+	if current.Head.SHA != request.ApprovedHead || request.PullRequest.HeadSHA != request.ApprovedHead {
+		return MergeReceipt{}, ErrHeadMoved
+	}
+	if !current.matchesTarget(request.PullRequest) {
+		return MergeReceipt{}, fmt.Errorf("%w: provider pull request or branch binding changed", ErrMergeReceiptMismatch)
+	}
+	if current.Merged {
 		// The provider reports the pull request as already merged: this was not
 		// the lifecycle's dispatch. Expose the facts so U7 can require its own
 		// dispatch record instead of accepting an external merge as its own.
@@ -1199,11 +1257,11 @@ func (g *GitHub) Merge(ctx context.Context, request MergeRequest) (MergeReceipt,
 		}
 		return receipt, nil
 	}
-	if current.State == "closed" {
+	if current.State != "open" {
 		return MergeReceipt{}, ErrPullRequestClosed
 	}
-	if current.Head.SHA != request.ApprovedHead {
-		return MergeReceipt{}, fmt.Errorf("%w: provider head is %s, approved head is %s", ErrHeadMoved, current.Head.SHA, request.ApprovedHead)
+	if _, err := validateCommitSHA("base sha", request.BaseSHA); err != nil || current.Base.SHA != request.BaseSHA {
+		return MergeReceipt{}, fmt.Errorf("%w: provider base does not match the merge gate", ErrMergeReceiptMismatch)
 	}
 	if current.Draft {
 		return MergeReceipt{}, fmt.Errorf("%w: pull request %d must be promoted to ready-for-review first", ErrPullRequestDraft, current.Number)
@@ -1221,22 +1279,27 @@ func (g *GitHub) Merge(ctx context.Context, request MergeRequest) (MergeReceipt,
 		MergeMethod string `json:"merge_method"`
 	}{SHA: request.ApprovedHead, MergeMethod: method}
 	var response ghMergeResponse
-	if err := g.client.doJSON(ctx, http.MethodPut, g.apiURL(mergePath, nil), g.headers(), dispatch, &response, true); err != nil {
+	// A transport or server failure may hide a successful merge. Leave the
+	// operation ambiguous for the lifecycle's reconciliation read.
+	if _, err := g.client.doJSONResponse(ctx, http.MethodPut, g.apiURL(mergePath, nil), g.headers(), dispatch, &response, false, false); err != nil {
 		return MergeReceipt{}, fmt.Errorf("forge: github: merge pull request: %w", err)
 	}
-	if !response.Merged {
+	if response.Merged == nil {
+		return MergeReceipt{}, ErrMergeReceiptUnverified
+	}
+	if !*response.Merged {
 		return MergeReceipt{}, fmt.Errorf("%w: %s", ErrMergeNotConfirmed, g.redactor.Redact(truncateText(response.Message, maxErrorBodyBytes)))
 	}
 
 	var merged ghPull
 	if err := g.client.doJSON(ctx, http.MethodGet, g.apiURL(path, nil), g.headers(), nil, &merged, true); err != nil {
-		return MergeReceipt{}, fmt.Errorf("forge: github: read merged pull request: %w", err)
+		return MergeReceipt{}, fmt.Errorf("%w: read merged pull request: %w", ErrMergeReceiptUnverified, err)
 	}
 	if !merged.Merged || merged.MergeCommitSHA == "" {
-		return MergeReceipt{}, fmt.Errorf("%w: provider did not report a merged pull request", ErrMergeNotConfirmed)
+		return MergeReceipt{}, fmt.Errorf("%w: provider did not report a merged pull request", ErrMergeReceiptUnverified)
 	}
-	if merged.Head.SHA != request.ApprovedHead {
-		return MergeReceipt{}, fmt.Errorf("%w: provider merged head %s", ErrHeadMoved, merged.Head.SHA)
+	if !merged.matchesTarget(request.PullRequest) || merged.MergeCommitSHA != response.SHA {
+		return MergeReceipt{}, fmt.Errorf("%w: provider merge readback changed target or merge commit", ErrMergeReceiptMismatch)
 	}
 	receipt := g.mergeReceipt(request, merged, false)
 	if err := ValidateMergeReceipt(request, receipt); err != nil {
@@ -1245,21 +1308,22 @@ func (g *GitHub) Merge(ctx context.Context, request MergeRequest) (MergeReceipt,
 	return receipt, nil
 }
 
+func (p ghPull) matchesTarget(target PullRequestIdentity) bool {
+	return target.Provider == ProviderGitHub && p.Number == target.Number &&
+		p.Head.Ref != "" && p.Head.Ref == target.Branch && p.Head.SHA == target.HeadSHA &&
+		p.Base.Ref != "" && p.Base.Ref == target.BaseBranch
+}
+
 // mergeReceipt maps a provider-read pull request onto the receipt shape.
 func (g *GitHub) mergeReceipt(request MergeRequest, pull ghPull, preExisting bool) MergeReceipt {
-	mergedAt := g.now()
+	var mergedAt time.Time
 	if pull.MergedAt != nil {
 		mergedAt = pull.MergedAt.UTC()
 	}
-	identity := request.PullRequest
-	identity.Provider = ProviderGitHub
-	if pull.Head.Ref != "" {
-		identity.Branch = pull.Head.Ref
+	identity := PullRequestIdentity{
+		Provider: ProviderGitHub, Repository: request.PullRequest.Repository, Number: pull.Number,
+		Branch: pull.Head.Ref, BaseBranch: pull.Base.Ref, HeadSHA: pull.Head.SHA,
 	}
-	if pull.Base.Ref != "" {
-		identity.BaseBranch = pull.Base.Ref
-	}
-	identity.HeadSHA = pull.Head.SHA
 	return MergeReceipt{
 		Provider: ProviderGitHub, OperationID: request.OperationID, ChangeID: request.ChangeID,
 		PullRequest: identity, MergeCommit: pull.MergeCommitSHA, ObservedHead: pull.Head.SHA,
@@ -1425,6 +1489,7 @@ type ghPull struct {
 	} `json:"head"`
 	Base struct {
 		Ref string `json:"ref"`
+		SHA string `json:"sha"`
 	} `json:"base"`
 }
 
@@ -1448,10 +1513,12 @@ type ghPermission struct {
 }
 
 type ghStatus struct {
-	ID      int64  `json:"id"`
-	SHA     string `json:"sha"`
-	State   string `json:"state"`
-	Context string `json:"context"`
+	ID          int64  `json:"id"`
+	SHA         string `json:"sha"`
+	State       string `json:"state"`
+	Context     string `json:"context"`
+	Description string `json:"description"`
+	TargetURL   string `json:"target_url"`
 }
 
 type ghComment struct {
@@ -1462,7 +1529,7 @@ type ghComment struct {
 
 type ghMergeResponse struct {
 	SHA     string `json:"sha"`
-	Merged  bool   `json:"merged"`
+	Merged  *bool  `json:"merged"`
 	Message string `json:"message"`
 }
 

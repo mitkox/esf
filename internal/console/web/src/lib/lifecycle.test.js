@@ -9,10 +9,20 @@ import {
   deployStateLabel,
   deployStateTone,
   evidenceVerdict,
+  receiptState,
   lifecycleCommandValue,
   lifecycleStageLabel,
   riskTierLabel,
 } from "./format.js";
+
+test("rejected receipts never acquire a verified label from the stored state", () => {
+  for (const state of ["verified", "Verified", "merged"]) {
+    assert.equal(receiptState({ state, verified: false }), "unverified");
+    assert.equal(deployStateTone(receiptState({ state })), "warning");
+  }
+  assert.equal(receiptState({ state: "verified", verified: true }), "verified");
+  assert.equal(receiptState({ state: "failed" }), "failed");
+});
 
 test("approval states keep current, stale and expired distinct", () => {
   assert.equal(approvalStateLabel("current"), "Current");

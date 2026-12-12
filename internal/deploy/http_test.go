@@ -1206,6 +1206,46 @@ func TestRedirectIsRefused(t *testing.T) {
 
 // ── Secret redaction ────────────────────────────────────────────────────────
 
+func TestDeployRedactsOpaqueCredentialBeforeTruncation(t *testing.T) {
+	secret := strings.Repeat("Z", 32)
+	echo := func(limit int) string { return strings.Repeat("x", limit-16) + secret }
+	fake := newFakeTarget(t, testPriorRevision, 7)
+	fake.deployScript = []mutationResponse{{body: marshalText(t, mutationWireResponse{
+		ExternalDeployID: echo(maxObservedStringBytes),
+	})}}
+	fake.statusScript = []statusResponse{{body: marshalText(t, statusWireResponse{
+		State: "failed", FailureClass: secret, Detail: echo(maxDetailBytes),
+	})}}
+	d := newTestDeployer(t, baseHTTPConfig(t, fake.server().URL, writeTokenFile(t, secret)))
+	receipt, err := d.Deploy(context.Background(), baseDeployRequest())
+	requireErrorIs(t, err, ErrDeploymentFailed)
+	if receipt.FailureClass != FailureTargetError {
+		t.Error("a reflected credential became a provider failure class")
+	}
+	requireNoSecret(t, secret[:16], map[string]string{
+		"dispatch id": receipt.ExternalDeployID, "detail": receipt.Detail,
+		"receipt": marshalText(t, receipt), "error": err.Error(),
+		"error body": d.bodySuffix([]byte(echo(maxErrorBodyBytes))),
+	})
+	query := StatusQuery{Target: testTarget(), OperationID: baseDeployRequest().OperationID}
+	status, err := d.observationFromWire(query, statusWireResponse{
+		State: "failed", ExternalDeployID: echo(maxObservedStringBytes), FailureClass: "prefix-" + secret,
+	})
+	requireNoError(t, err)
+	requireNoSecret(t, secret[:16], map[string]string{"status": marshalText(t, status)})
+	for name, wire := range map[string]statusWireResponse{
+		"operation": {OperationID: secret}, "state": {State: secret},
+		"operation boundary": {OperationID: echo(128)}, "state boundary": {State: echo(64)},
+		"revision boundary": {State: "failed", Revision: echo(maxObservedStringBytes)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			obs, err := d.observationFromWire(query, wire)
+			requireNoSecret(t, secret[:16], map[string]string{"error": fmt.Sprint(err), "status": marshalText(t, obs)})
+			requireErrorIs(t, err, ErrInvalidResponse)
+		})
+	}
+}
+
 func TestSecretNeverReachesReceiptsOrErrors(t *testing.T) {
 	fake := newFakeTarget(t, testPriorRevision, 7)
 	fake.deployScript = []mutationResponse{{
