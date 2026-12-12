@@ -1,0 +1,286 @@
+package repository
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/mitkox/esf/internal/sandbox"
+)
+
+// Exercise real Git and file transport behind the same boundary as a Cube.
+type orderSandbox struct {
+	sandbox.Sandbox
+	truncate bool
+}
+
+func (s *orderSandbox) Execute(ctx context.Context, c sandbox.Command) (sandbox.Execution, error) {
+	cmd := exec.CommandContext(ctx, c.Argv[0], c.Argv[1:]...)
+	cmd.Dir = c.Dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if _, ok := err.(*exec.ExitError); ok {
+		err = nil
+	}
+	return sandbox.Execution{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: cmd.ProcessState.ExitCode()}, err
+}
+
+func (s *orderSandbox) WriteFile(_ context.Context, name string, b []byte) error {
+	return os.WriteFile(name, b, 0600)
+}
+
+func (s *orderSandbox) ReadFile(_ context.Context, name string) ([]byte, error) {
+	b, err := os.ReadFile(name)
+	if s.truncate && bytes.HasPrefix(b, []byte("diff --git")) {
+		b = b[:len(b)-1]
+	}
+	return b, err
+}
+
+func orderGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func orderWrite(t *testing.T, dir, name, content string) {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func orderSource(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	orderGit(t, dir, "init", "-q")
+	orderWrite(t, dir, "old/item", "original\n")
+	orderWrite(t, dir, ".gitignore", "hidden\n")
+	orderGit(t, dir, "add", "-A")
+	orderGit(t, dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@test", "commit", "-qm", "base")
+	return dir, orderGit(t, dir, "rev-parse", "HEAD")
+}
+
+func orderClone(t *testing.T, src string) string {
+	t.Helper()
+	dir := t.TempDir()
+	orderGit(t, dir, "clone", "-q", src, ".")
+	return dir
+}
+
+func TestOrderDiamond(t *testing.T) {
+	src, base := orderSource(t)
+	sb := &orderSandbox{}
+	stage := func(prior ...OrderDelta) (string, OrderDelta) {
+		t.Helper()
+		dir := orderClone(t, src)
+		d, err := StageOrder(t.Context(), sb, dir, base, prior)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := orderGit(t, dir, "write-tree"); got != d.OutputTree {
+			t.Fatalf("staged tree %s, expected %s", got, d.OutputTree)
+		}
+		return dir, d
+	}
+	capture := func(dir string, input OrderDelta, id, content string, deps ...string) OrderDelta {
+		t.Helper()
+		name := id + "/item"
+		orderWrite(t, dir, name, content)
+		orderGit(t, dir, "add", name)
+		orderGit(t, dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@test", "commit", "-qm", "task")
+		d, err := CaptureOrder(t.Context(), sb, dir, input, []string{id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.InputTree != input.OutputTree || !slices.Equal(d.Paths, []string{name}) || d.PatchSHA256 != fmt.Sprintf("%x", sha256.Sum256(d.Patch)) || d.OutputTree != orderGit(t, dir, "rev-parse", "HEAD^{tree}") {
+			t.Fatalf("wrong capture for %s", id)
+		}
+		d.ItemID = id
+		d.DependsOn = deps
+		return d
+	}
+	first, initial := stage()
+	shared := capture(first, initial, "shared", "once\n")
+	left, common := stage(shared)
+	a := capture(left, common, "left", "a\x00b", "shared")
+	right, common := stage(shared)
+	b := capture(right, common, "right", "other\n", "shared")
+	if !bytes.Contains(a.Patch, []byte("GIT binary patch")) || bytes.Contains(a.Patch, []byte("shared/item")) || bytes.Contains(b.Patch, []byte("shared/item")) {
+		t.Fatal("incorrect sibling patch")
+	}
+	join, input := stage(b, shared, a)
+	if input.OutputTree == a.OutputTree || input.OutputTree == b.OutputTree {
+		t.Fatal("sibling mistaken for combined tree")
+	}
+	last := capture(join, input, "join", "complete\n", "left", "right")
+	dir, assembled := stage(last, a, shared, b)
+	_, again := stage(shared, b, a, last)
+	if assembled.OutputTree != last.OutputTree || assembled.PatchSHA256 != again.PatchSHA256 || !slices.Equal(assembled.Paths, []string{"join/item", "left/item", "right/item", "shared/item"}) {
+		t.Fatal("assembly differs across completion orders")
+	}
+	for name, want := range map[string]string{"shared": "once\n", "left": "a\x00b", "right": "other\n", "join": "complete\n"} {
+		got, err := os.ReadFile(filepath.Join(dir, name, "item"))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s: %q, %v", name, got, err)
+		}
+	}
+}
+
+func TestOrderRejectsUnprovenInputs(t *testing.T) {
+	src, base := orderSource(t)
+	sb := &orderSandbox{}
+	dir := orderClone(t, src)
+	initial, err := StageOrder(t.Context(), sb, dir, base, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orderWrite(t, dir, "src/file", "change\n")
+	valid, err := CaptureOrder(t.Context(), sb, dir, initial, []string{"src"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid.ItemID = "first"
+	for _, failure := range []string{"base", "dirty", "hidden-drift", "input", "output", "digest", "patch", "scope", "paths", "duplicate", "missing", "cycle"} {
+		t.Run(failure, func(t *testing.T) {
+			work := orderClone(t, src)
+			d := valid
+			pin := base
+			var more []OrderDelta
+			switch failure {
+			case "base":
+				pin = "HEAD"
+			case "dirty":
+				orderWrite(t, work, "stray", "dirty")
+			case "hidden-drift":
+				orderGit(t, work, "update-index", "--assume-unchanged", "old/item")
+				orderWrite(t, work, "old/item", "stale\n")
+			case "input":
+				d.InputTree = d.OutputTree
+			case "output":
+				d.OutputTree = d.InputTree
+			case "digest":
+				d.PatchSHA256 = ""
+			case "patch":
+				d.Patch = bytes.ReplaceAll(d.Patch, []byte("change"), []byte("forged"))
+				d.PatchSHA256 = fmt.Sprintf("%x", sha256.Sum256(d.Patch))
+			case "scope":
+				d.AllowedPaths = []string{"sr"}
+			case "paths":
+				d.Paths = []string{"other"}
+			case "duplicate":
+				more = []OrderDelta{valid}
+			case "missing":
+				d.DependsOn = []string{"unknown"}
+			case "cycle":
+				d.DependsOn = []string{"first"}
+			}
+			if _, err := StageOrder(t.Context(), sb, work, pin, append(more, d)); err == nil {
+				t.Fatal("accepted invalid predecessor")
+			}
+		})
+	}
+}
+
+func TestOrderRequiresDependencyForSharedWrites(t *testing.T) {
+	src, _ := orderSource(t)
+	middle := strings.Repeat("middle\n", 12)
+	orderWrite(t, src, "old/item", "start\n"+middle+"end\n")
+	orderGit(t, src, "-c", "user.name=Fixture", "-c", "user.email=fixture@test", "commit", "-qam", "shared file")
+	base := orderGit(t, src, "rev-parse", "HEAD")
+	sb := &orderSandbox{}
+	capture := func(id, text string, prior ...OrderDelta) OrderDelta {
+		t.Helper()
+		dir := orderClone(t, src)
+		input, err := StageOrder(t.Context(), sb, dir, base, prior)
+		if err != nil {
+			t.Fatal(err)
+		}
+		orderWrite(t, dir, "old/item", text)
+		d, err := CaptureOrder(t.Context(), sb, dir, input, []string{"old"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.ItemID = id
+		for _, dep := range prior {
+			d.DependsOn = append(d.DependsOn, dep.ItemID)
+		}
+		return d
+	}
+	first := capture("first", "new start\n"+middle+"end\n")
+	last := capture("last", "start\n"+middle+"new end\n")
+	if _, err := StageOrder(t.Context(), sb, orderClone(t, src), base, []OrderDelta{first, last}); err == nil {
+		t.Fatal("accepted overlapping independent writes merely because the hunks applied")
+	}
+	last = capture("last", "new start\n"+middle+"new end\n", first)
+	got, err := StageOrder(t.Context(), sb, orderClone(t, src), base, []OrderDelta{last, first})
+	if err != nil || got.OutputTree != last.OutputTree {
+		t.Fatalf("ordered edits did not reproduce the final tree: %v", err)
+	}
+}
+
+func TestOrderCaptureBoundaries(t *testing.T) {
+	src, base := orderSource(t)
+	sb := &orderSandbox{}
+	for _, failure := range []string{"rename-from", "rename-to", "hidden", "config", "attributes", "nested", "gitconfig", "info", "truncated", "noop", "symlink"} {
+		t.Run(failure, func(t *testing.T) {
+			dir := orderClone(t, src)
+			staged, err := StageOrder(t.Context(), sb, dir, base, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			allowed := []string{"src"}
+			if failure != "noop" {
+				orderWrite(t, dir, "src/edit", "protected-marker\n")
+			}
+			switch failure {
+			case "rename-from", "rename-to":
+				if err := os.Rename(filepath.Join(dir, "old/item"), filepath.Join(dir, "src/item")); err != nil {
+					t.Fatal(err)
+				}
+				if failure == "rename-to" {
+					allowed = []string{"old", "src/edit"}
+				}
+			case "hidden":
+				orderWrite(t, dir, "hidden", "ignored")
+			case "config":
+				orderGit(t, dir, "config", "diff.external", "protected-marker")
+			case "attributes":
+				orderWrite(t, dir, "src/.gitattributes", "edit -diff")
+			case "nested":
+				orderWrite(t, dir, "src/inner/.git/config", "hidden")
+			case "gitconfig":
+				orderWrite(t, dir, "src/.gitconfig", "hidden")
+			case "info":
+				orderWrite(t, dir, ".git/info/attributes", "* -diff")
+			case "truncated":
+				sb.truncate = true
+				defer func() { sb.truncate = false }()
+			case "symlink":
+				if err := os.Symlink("../old/item", filepath.Join(dir, "src/link")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := CaptureOrder(t.Context(), sb, dir, staged, allowed); err == nil || strings.Contains(err.Error(), "protected-marker") {
+				t.Fatalf("unsafe or disclosing capture: %v", err)
+			}
+		})
+	}
+}
