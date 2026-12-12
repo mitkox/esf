@@ -28,6 +28,8 @@ type Proposal struct {
 	Questions []Question
 }
 type Check struct {
+	// ReturnFor names the approved criterion that a reviewer may refine.
+	ReturnFor                                         string
 	Expected, Unit, Family, FixtureDigest, ToolDigest string
 	Mandatory                                         bool
 	ManualRole, Rubric                                string

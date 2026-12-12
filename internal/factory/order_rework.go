@@ -50,10 +50,15 @@ func (d *OrderDesk) covered(s WorkOrder, f OrderFeedback) bool {
 		return false
 	}
 	if f.ManualRole != "" {
-		return f.Rubric != "" && d.policy.Approvals.Final[f.ManualRole] > 0 && f.Option == "" && f.Check == ""
+		for _, c := range d.policy.Catalog.Checks {
+			if c.ReturnFor == f.Criterion && c.ManualRole == f.ManualRole && c.Rubric == f.Rubric && d.validateCheck(c) == nil && f.Option == "" && f.Check == "" {
+				return true
+			}
+		}
+		return false
 	}
 	c, ok := d.policy.Catalog.Checks[f.Check]
-	return ok && c.ManualRole == "" && c.Expected != "" && c.Unit != "" && d.validateCheck(c) == nil && f.Option != "" && d.policy.Options[f.Option] == f.Check
+	return ok && c.ReturnFor == f.Criterion && c.ManualRole == "" && c.Expected != "" && c.Unit != "" && d.validateCheck(c) == nil && f.Option != "" && d.policy.Options[f.Option] == f.Check
 }
 
 func (d *OrderDesk) disposition(s *WorkOrder, votes []OrderVote, decision string) error {

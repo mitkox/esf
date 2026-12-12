@@ -29,8 +29,9 @@ func grantFixture(t *testing.T) (*OrderDesk, ed25519.PrivateKey, *testAccess) {
 	check := spec.Check{Expected: "one", Unit: "row", Mandatory: true, ToolDigest: digestOf("verify"), FixtureDigest: digestOf("fixture")}
 	option := check
 	option.Expected = "by site"
+	option.ReturnFor = "once"
 	option.Mandatory = false
-	d.policy.Catalog = spec.Catalog{Checks: map[string]spec.Check{"store": check, "sites": option}, Items: map[string]spec.Item{"storage": {Repository: "api", Paths: []string{"src"}}}}
+	d.policy.Catalog = spec.Catalog{Checks: map[string]spec.Check{"store": check, "sites": option, "runbook": {ReturnFor: "once", ManualRole: "review", Rubric: "can I reconcile missing events?"}}, Items: map[string]spec.Item{"storage": {Repository: "api", Paths: []string{"src"}}}}
 	d.policy.Options = map[string]string{"B": "sites"}
 	s.Policy = digestOf(d.policy)
 	s.ContextDigest = digestOf("planner")
@@ -151,5 +152,17 @@ func TestOrderCumulativeRework(t *testing.T) {
 	v, err := evidence.VerifyOrder(b, evidence.OrderVerifyOptions{PublicKeys: []ed25519.PublicKey{d.journal.pub}, AsOf: time.Now()})
 	if err != nil || !v.Attested || len(b.History) != 2 {
 		t.Fatalf("offline receipt %+v %v", v, err)
+	}
+}
+
+func TestOrderNovelRubricNeedsAuthorization(t *testing.T) {
+	d, _, _ := grantFixture(t)
+	var s WorkOrder
+	if _, err := d.journal.load("meter", &s); err != nil {
+		t.Fatal(err)
+	}
+	f := OrderFeedback{ID: "new", Criterion: "once", Item: "storage", ManualRole: "review", Rubric: "Requires an additional storage engine"}
+	if d.covered(s, f) {
+		t.Fatal("unapproved rubric was in scope")
 	}
 }

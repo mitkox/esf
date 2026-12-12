@@ -62,3 +62,55 @@ func TestOrderJournalRaceAndRestore(t *testing.T) {
 		t.Fatal("restored journal lost later decision")
 	}
 }
+
+func TestOrderCrashRecovery(t *testing.T) {
+	for _, state := range []string{"before snapshot", "after snapshot", "after commit", "corrupt"} {
+		t.Run(state, func(t *testing.T) {
+			d := testOrderDesk(t)
+			j := d.journal
+			if err := j.append("meter", 0, "grant", "approved"); err != nil {
+				t.Fatal(err)
+			}
+			name := orderFilename(1)
+			root, anchor := filepath.Join(j.root, "meter"), filepath.Join(j.audit, "meter", name)
+			body, err := os.ReadFile(filepath.Join(root, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof, err := os.ReadFile(anchor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state != "after commit" {
+				if err = os.Remove(anchor); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if state == "before snapshot" {
+				if err = os.Remove(filepath.Join(root, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if state == "corrupt" {
+				proof[50] ^= 1
+			}
+			if err = orderPublish(root, ".transition", append(append(body, '\n'), proof...)); err != nil {
+				t.Fatal(err)
+			}
+			var got string
+			_, err = j.load("meter", &got)
+			if state == "corrupt" {
+				if err == nil {
+					t.Fatal("untrusted pending record recovered")
+				}
+				return
+			}
+			if err != nil || got != "approved" {
+				t.Fatalf("unrecoverable transition %v %q", err, got)
+			}
+			if _, err = os.Stat(filepath.Join(root, ".transition")); !os.IsNotExist(err) {
+				t.Fatal("stale transaction")
+			}
+		})
+	}
+}

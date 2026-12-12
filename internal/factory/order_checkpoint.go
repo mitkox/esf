@@ -50,7 +50,7 @@ func (j orderJournal) lock(id string, write bool) (func(), error) {
 		return nil, err
 	}
 	op := syscall.LOCK_SH
-	if write {
+	if write || len(j.key) > 0 {
 		op = syscall.LOCK_EX
 	}
 	if err = syscall.Flock(int(f.Fd()), op); err != nil {
@@ -100,6 +100,9 @@ func orderFilename(seq uint64) string { return fmt.Sprintf("%020d.json", seq) }
 
 func (j orderJournal) read(id string, seen map[string]bool) (orderEntry, string, error) {
 	var current orderEntry
+	if err := j.reconcile(id); err != nil {
+		return current, "", err
+	}
 	var previous string
 	var count int
 	for _, base := range []string{j.root, j.audit} {
@@ -203,9 +206,47 @@ func (j orderJournal) append(id string, seq uint64, action string, state any) er
 	if err != nil {
 		return err
 	}
-	name := orderFilename(seq + 1)
-	if err = orderPublish(filepath.Join(j.root, id), name, raw); err != nil {
+	if err = orderPublish(filepath.Join(j.root, id), ".transition", append(append(raw, '\n'), proof...)); err != nil {
 		return err
 	}
-	return orderPublish(audit, name, proof)
+	return j.reconcile(id)
+}
+
+// A committed intent contains both bytes and signature before either volume
+// changes. Never manufacture a new signature for an unanchored journal tail.
+func (j orderJournal) reconcile(id string) error {
+	dir := filepath.Join(j.root, id)
+	file := filepath.Join(dir, ".transition")
+	b, err := secretfile.Read(file, (32<<20)+4097)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(j.key) == 0 {
+		return errors.New("pending order transition needs coordinator recovery")
+	}
+	raw, proof, ok := bytes.Cut(b, []byte{'\n'})
+	var entry orderEntry
+	var a orderAnchor
+	if !ok || len(raw) > 32<<20 || len(proof) > 4096 || decodeOrder(raw, &entry) != nil || entry.Sequence == 0 || entry.Order != id || decodeOrder(proof, &a) != nil || a.Digest != digestOfBytes(raw) || !ed25519.Verify(j.pub, []byte("esf/order/journal/v1\x00"+a.Digest), a.Signature) {
+		return errors.New("invalid staged order transition")
+	}
+	name := orderFilename(entry.Sequence)
+	if err = orderPublish(dir, name, raw); err != nil {
+		return err
+	}
+	if err = orderPublish(filepath.Join(j.audit, id), name, proof); err != nil {
+		return err
+	}
+	if err = os.Remove(file); err != nil {
+		return err
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }

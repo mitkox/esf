@@ -72,3 +72,13 @@ func TestSpecRejectsWeakenedClauses(t *testing.T) {
 		})
 	}
 }
+
+func TestMandatoryContextWithReason(t *testing.T) {
+	in, p, cat := telemetry()
+	p.Coverage[1] = Disposition{Source: "integration/legacy", Kind: "context", Reason: "Useful for design only"}
+	p.Criteria[0].Sources = p.Criteria[0].Sources[:1]
+	draft, err := Compile(in, p, cat, nil)
+	if err == nil && len(draft.Blockers) == 0 {
+		t.Fatal("demoted a mandatory clause despite a valid context explanation")
+	}
+}
