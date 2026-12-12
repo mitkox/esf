@@ -20,6 +20,28 @@ class ReleaseInputs(unittest.TestCase):
         assertion = next(line for line in makefile.splitlines() if "sys.version_info" in line)
         self.assertIn("$(PYTHON_VERSION)", assertion)
 
+    def test_inventory_requires_both_python_downloads(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work) / "candidate"
+            shutil.copytree(ROOT, root, ignore=shutil.ignore_patterns(
+                ".git", ".context", ".factory", "node_modules", ".venv", "bin"))
+            catalog = root / "deploy/images/python-downloads.json"
+            data = json.loads(catalog.read_text())
+            arm = next(key for key in data if "-aarch64-" in key)
+            x86 = next(key for key in data if "-x86_64-" in key)
+            for case in ("missing", "wrong architecture"):
+                with self.subTest(case=case):
+                    altered = copy.deepcopy(data)
+                    if case == "missing":
+                        del altered[arm]
+                    else:
+                        altered[arm]["url"] = data[x86]["url"]
+                    catalog.write_text(json.dumps(altered))
+                    run = subprocess.run([sys.executable, "scripts/verify-release-inventory.py"],
+                                         cwd=root, capture_output=True, text=True)
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn("Python download for aarch64", run.stderr)
+
     def test_inventory_detects_builder_drift_even_with_new_recipe_hash(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work) / "candidate"

@@ -58,7 +58,8 @@ exact assets and a separate deployment decision.
 ## Scope and security
 
 CLI and scheduled intake are in scope. Signed webhook intake lacks a provider
-Source and refuses startup. The forge maintainer owns that exclusion until
+Source and refuses startup. The forge maintainer owns
+[#101](https://github.com/mitkox/esf/issues/101) until
 1.0.1 ships or 2027-01-31, whichever comes first. Private repository cloning
 with a separate read credential remains unqualified. Optional harnesses and
 Teams require their own live acceptance. The Cube template targets Linux amd64.

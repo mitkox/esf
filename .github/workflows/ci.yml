@@ -126,6 +126,9 @@ jobs:
           cache-suffix: v2
           cache-python: true
       - name: Install Python for uv
+        # uv 0.13.14 predates the 3.15.3 standalone builds.
+        env:
+          UV_PYTHON_DOWNLOADS_JSON_URL: deploy/images/python-downloads.json
         run: uv python install 3.15.3
       - name: Check frozen release inventory
         run: python3 scripts/verify-release-inventory.py

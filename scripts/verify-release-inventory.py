@@ -88,6 +88,22 @@ def main() -> int:
             re.search(r"sys\.version_info.*\$\(PYTHON_VERSION\)", makefile), "Makefile Python differs from inventory")
     require(f"uv python install {python_pin} " in intake and f"uv sync --locked --python {python_pin} " in intake and
             f"sys.version_info[:3] == ({python_pin.replace('.', ',')})" in intake, "intake Python differs from inventory")
+    catalog = "deploy/images/python-downloads.json"
+    require(f"UV_PYTHON_DOWNLOADS_JSON_URL: {catalog}" in ci and f"uv python install {python_pin}" in ci and
+            f"COPY {catalog} /opt/esf/python-downloads.json" in intake and
+            "UV_PYTHON_DOWNLOADS_JSON_URL=/opt/esf/python-downloads.json uv python install" in intake,
+            "CI and intake must use the pinned Python downloads")
+    downloads = json.loads((ROOT / catalog).read_text())
+    for arch in ("x86_64", "aarch64"):
+        entry = downloads.get(f"cpython-{python_pin}-linux-{arch}-gnu", {})
+        build = entry.get("build", "")
+        url = (f"https://github.com/astral-sh/python-build-standalone/releases/download/{build}/"
+               f"cpython-{python_pin}%2B{build}-{arch}-unknown-linux-gnu-install_only_stripped.tar.gz")
+        require(entry.get("arch", {}).get("family") == arch and
+                ".".join(str(entry.get(k)) for k in ("major", "minor", "patch")) == python_pin and
+                re.fullmatch(r"[0-9]{8}", build) is not None and entry.get("url") == url and
+                re.fullmatch(r"[a-f0-9]{64}", entry.get("sha256", "")) is not None,
+                f"missing or invalid Python download for {arch}")
     temporal_env = dict(line.split("=", 1) for line in (ROOT / "deployments/dev/temporal/.env.example").read_text().splitlines()
                         if line and not line.startswith("#") and "=" in line)
     for variable, key in (("TEMPORAL_VERSION", "server"), ("TEMPORAL_ADMINTOOLS_VERSION", "admin_tools"), ("TEMPORAL_UI_VERSION", "ui")):

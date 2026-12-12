@@ -60,7 +60,7 @@ Release dispatch ID.
 - Exercise CLI and scheduled intake. Duplicate and out-of-order deliveries
   converge on one normalized change. Signed webhook intake is excluded.
   Verify that the missing provider Source prevents listener startup. The
-  forge maintainer must link a tracking issue before freeze. The exclusion
+  forge maintainer tracks [#101](https://github.com/mitkox/esf/issues/101). The exclusion
   expires at 1.0.1 delivery or 2027-01-31, whichever comes first.
 - Exercise a supported repository and the pinned model agent. Exclude private
   cloning until a distinct read-only credential and an actual clone are proven.
