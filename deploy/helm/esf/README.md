@@ -1,6 +1,6 @@
 # ESF 1.0.0 Helm chart
 
-This chart runs one factory worker. CubeSandbox 0.9.0, Temporal 1.32.3, and
+By default this chart runs one factory worker. CubeSandbox 0.9.0, Temporal 1.32.3, and
 PostgreSQL 19.0 are operator-managed dependencies. The chart deliberately has
 no public UI or Service: the factory is driven by the `factory` CLI. If the
 operator runs Temporal's UI, it provides workflow-state visibility; it does not
@@ -30,11 +30,19 @@ their existing names. Staging rejects escaping symlinks, nonregular files,
 files over 64 KiB, and totals over 1 MiB. Drain and recreate the pod when
 rotating credentials; running pods retain their staged credential snapshot.
 
+## Protected work orders
+
+Leave `orders.enabled` false for direct runs and lifecycle work. Enabling
+orders adds separate coordinator and execution Deployments, service accounts
+and egress policies. See [work order deployment](../../../docs/order-deployment.md)
+for the required private volumes, worker credentials, observer socket and
+recovery checks. Run `sh deploy/helm/esf/tests/order-workers.sh` to lint and
+render the chart with synthetic settings.
+
 ## Change lifecycle
 
-The change lifecycle is **disabled by default** and this chart renders exactly
-the single direct-run worker it always has while `factory.lifecycle.enabled` is
-`false`. Enable it by:
+The change lifecycle is **disabled by default**. With both optional features
+disabled, the chart renders the single direct-run worker. To enable the lifecycle:
 
 1. setting `[lifecycle] enabled = true`, `[forge] enabled = true` and the
    connector, delivery, deploy, policy and evidence sections in the mounted
