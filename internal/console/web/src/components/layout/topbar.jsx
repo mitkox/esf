@@ -11,7 +11,7 @@ function Breadcrumbs({ route }) {
   const activeID = activeNavItem(route.view);
   const group = NAV_GROUPS.find((candidate) => candidate.items.some((item) => item.id === activeID));
   const item = group?.items.find((candidate) => candidate.id === activeID);
-  const detail = route.view === "run" || route.view === "change";
+  const detail = activeID !== route.view;
   const label = item?.label || "Overview";
   return (
     <>
