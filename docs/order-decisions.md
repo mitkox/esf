@@ -11,6 +11,19 @@ the decisions below permit publication, merge, deployment or release.
 | `spec` | `authorize`, `revise`, `decline` | Decide whether to proceed under the frozen specification. |
 | `review` | `attest`, `return`, `reject` | Decide on this candidate and its evidence. |
 
+Only a registered owner of a source cited by an unresolved question can
+receive a draft challenge. The selected question and choice must match
+what that owner can see. A changed question needs a fresh resolution.
+
+Before specification review, the coordinator evaluates the provisional risk
+for the project's work type and environment. Both starting and final roles
+must have enough distinct reviewers to meet the operator's minimum.
+An undeclared work type, a tier above `MaxRisk` or insufficient seats blocks
+the order. Each verification phase needs a positive spending limit, so
+`VerificationMicros` must fund at least three micro-USD. The coordinator
+rechecks the risk minimum before starting. Changed paths can raise the
+minimum again at qualification.
+
 ## Gateway responsibilities
 
 1. Pin the factory's Ed25519 public key at the gateway. Pin a separate
@@ -70,6 +83,49 @@ evidence access and subject, then claim the nonce atomically with the
 decision. Concurrent copies may pass signature verification. Count each
 eligible person once and report the durable outcome to the gateway.
 
+At quorum each challenge must still be valid and each vote must be younger
+than the effective risk policy's `approval_lifetime`, measured from
+`confirmed_at`. An expired vote requires a fresh confirmation. The grant
+ends at the earliest of the order's lifetime limit and the counted start
+approvals' policy deadlines. Repairs share that deadline.
+
+## Live proof access
+
+The operator must provide a private Unix stream socket at the absolute
+path in `Approvals.ProofSocket`. Restrict it to the coordinator and the
+[console gateway](order-access.md). The gateway holds the Ed25519 key
+corresponding to `ReadPublicKey`. Keep that private key separate from
+the Teams event and factory signing keys.
+
+The coordinator opens a fresh connection before issuing each challenge,
+when accepting a decision and for every retained vote counted toward quorum.
+It sends one compact UTF-8 JSON object and one LF. The object contains
+the following fields in order.
+
+| Field | Meaning |
+|---|---|
+| `version` | `esf.order-proof.v1` |
+| `nonce` | Fresh 16-byte challenge in lowercase hexadecimal |
+| `deadline` | UTC RFC 3339 timestamp, at most five seconds from the request |
+| `project`, `order`, `subject` | Project ID, order ID and exact digest of the packet |
+| `user`, `role`, `tenant`, `teams`, `github` | Registered person, assigned role, Teams tenant and user, GitHub account |
+| `evidence` | Object mapping every required attachment name to the SHA-256 digest of its bytes with a `sha256:` prefix |
+
+For each request, verify the current account links, project membership,
+role, subject, access to the private detail view and access to every listed
+file at its exact digest. Refuse an expired request, missing file or
+inconclusive check by closing the connection. Synchronize clocks.
+
+On success sign the ASCII prefix `esf.order-proof.allow.v1`, one LF and
+the exact received JSON bytes excluding the final LF. Write the 64 raw
+Ed25519 signature bytes and close the connection. The coordinator rejects
+an unavailable service, a missing or invalid signature and late replies.
+It records the signature's SHA-256 digest in the vote's `ProofAccess` field
+for comparison with gateway records. This exchange cannot authorize a
+console download. Use a separate signed assertion for each private read.
+
 Before enabling a project, demonstrate a real human confirmation, a refused
 wrong recipient, expired and replayed actions, and live permission readback.
-The adapter tests use synthetic identities and keys.
+Revoke proof access after a first vote and verify the next vote cannot
+complete quorum. The [socket tests](../internal/factory/order_authority_test.go)
+use synthetic identities and keys. Live coverage requires the operator service.

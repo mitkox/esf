@@ -1,0 +1,5 @@
+{
+  "product": {"statements": [{"id":"unique","text":"Store one reading per device event.","mandatory":true}]},
+  "integration": {"statements": [{"id":"legacy","text":"Accept senders that supply a sequence but no event ID.","mandatory":true}]},
+  "operations": {"statements": [{"id":"recovery","text":"Replay the backlog after restart without duplicating or losing readings.","mandatory":true}]}
+}

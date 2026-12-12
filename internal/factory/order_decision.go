@@ -22,6 +22,7 @@ type OrderLimits struct {
 }
 type OrderApprovals struct {
 	GatewayKey                       []byte
+	ProofSocket                      string
 	Tenant, Conversation, ReviewPath string
 	People                           map[string]OrderPerson
 	Start, Final                     map[string]int
@@ -42,10 +43,11 @@ type OrderAnswer struct {
 	Feedback                 []OrderFeedback
 }
 type OrderVote struct {
-	Event   chat.OrderEvent
-	Content OrderAnswer
-	Facts   []forge.PermissionFact
-	Checked time.Time
+	Event       chat.OrderEvent
+	Content     OrderAnswer
+	Facts       []forge.PermissionFact
+	Checked     time.Time
+	ProofAccess string
 }
 type ReviewWindow struct {
 	Pending map[string]chat.OrderChallenge
@@ -155,6 +157,11 @@ func (d *OrderDesk) reviewPolicy(s WorkOrder) error {
 	if risk.failClosedReason() != "" || s.Stage != "Draft" && s.RiskDigest != risk.Digest {
 		return errors.New("unavailable or changed work order risk policy")
 	}
+	if s.Stage != "Draft" {
+		if _, err := d.approvalFloor(risk); err != nil {
+			return err
+		}
+	}
 	if err := d.checkEnrollment(s); err != nil {
 		return err
 	}
@@ -180,7 +187,15 @@ func (d *OrderDesk) Issue(ctx context.Context, a OrderAuthority, id, reviewer, r
 	if err != nil || roles[role] < 1 {
 		return empty, errors.New("review role not requested")
 	}
+	if stage == "draft" {
+		if _, err = d.resolution(s, reviewer, answer); err != nil {
+			return empty, err
+		}
+	}
 	if _, err = d.permission(ctx, a, s, reviewer, role); err != nil {
+		return empty, err
+	}
+	if _, err = d.proofAccess(ctx, a, s, reviewer, role); err != nil {
 		return empty, err
 	}
 	cfg := d.policy.Approvals
@@ -231,27 +246,19 @@ func (d *OrderDesk) Decide(ctx context.Context, a OrderAuthority, id string, res
 		return "", errors.New("stale or changed decision")
 	}
 	delete(s.Review.Pending, index)
-	facts, err := d.permission(ctx, a, s, b.Reviewer, b.Role)
-	if err != nil {
-		return "", err
+	vote := OrderVote{Event: res.Event, Content: res.Content}
+	// Quorum checks the new vote and all retained votes together.
+	if res.Event.Verdict != "authorize" && res.Event.Verdict != "attest" {
+		if err = d.checkVote(ctx, a, s, &vote); err != nil {
+			return "", err
+		}
 	}
-	vote := OrderVote{res.Event, res.Content, facts, now}
 	s.Updated = now
 	switch res.Event.Verdict {
 	case "resolve":
-		questionDigest := ""
-		for _, q := range s.Draft.Questions {
-			if q.ID == res.Content.Question && slices.Contains(q.Choices, res.Content.Choice) {
-				for _, src := range q.Sources {
-					team, _, _ := strings.Cut(src, "/")
-					if s.Inputs[team].Owner == b.Reviewer {
-						questionDigest = digestOf(q)
-					}
-				}
-			}
-		}
-		if questionDigest == "" {
-			return "", errors.New("choice needs affected owner")
+		questionDigest, err := d.resolution(s, b.Reviewer, res.Content)
+		if err != nil {
+			return "", err
 		}
 		if s.Choices == nil {
 			s.Choices = map[string]string{}
@@ -282,15 +289,17 @@ func (d *OrderDesk) Decide(ctx context.Context, a OrderAuthority, id string, res
 		if len(vote.Content.Feedback) != 0 {
 			return "", errors.New("corrections require return")
 		}
+		lifetime := d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy).Policy.ApprovalLifetime.Std()
 		s.Review.Votes = slices.DeleteFunc(s.Review.Votes, func(v OrderVote) bool {
 			old := v.Event.Challenge
-			return !now.Before(old.ExpiresAt) || old.Binding.Reviewer == b.Reviewer && old.Binding.Role == b.Role
+			return !v.current(now, lifetime) || old.Binding.Reviewer == b.Reviewer && old.Binding.Role == b.Role
 		})
 		s.Review.Votes = append(s.Review.Votes, vote)
 		complete, err := d.quorum(ctx, a, &s, roles)
 		if err != nil {
 			return "", err
 		}
+		vote = s.Review.Votes[len(s.Review.Votes)-1]
 		if complete {
 			if stage == "spec" {
 				if err = d.begin(&s); err != nil {
@@ -313,7 +322,27 @@ func (d *OrderDesk) Decide(ctx context.Context, a OrderAuthority, id string, res
 	return s.Stage, nil
 }
 
+func (d *OrderDesk) checkVote(ctx context.Context, a OrderAuthority, s WorkOrder, vote *OrderVote) error {
+	b := vote.Event.Challenge.Binding
+	facts, err := d.permission(ctx, a, s, b.Reviewer, b.Role)
+	if err != nil {
+		return err
+	}
+	proof, err := d.proofAccess(ctx, a, s, b.Reviewer, b.Role)
+	if err != nil {
+		return err
+	}
+	vote.Facts, vote.ProofAccess, vote.Checked = facts, proof, time.Now().UTC()
+	return nil
+}
+
 func (d *OrderDesk) quorum(ctx context.Context, a OrderAuthority, s *WorkOrder, roles map[string]int) (bool, error) {
+	risk := d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy)
+	required, err := d.approvalFloor(risk)
+	if err != nil {
+		return false, err
+	}
+	lifetime := risk.Policy.ApprovalLifetime.Std()
 	counts := map[string]int{}
 	users := map[string]bool{}
 	people := d.policy.Approvals.reviewers(*s)
@@ -328,7 +357,7 @@ func (d *OrderDesk) quorum(ctx context.Context, a OrderAuthority, s *WorkOrder, 
 	for i, v := range s.Review.Votes {
 		b := v.Event.Challenge.Binding
 		principal := people[b.Reviewer]
-		if principal == "" || users[principal] || !time.Now().Before(v.Event.Challenge.ExpiresAt) {
+		if principal == "" || users[principal] || !v.current(time.Now(), lifetime) {
 			return false, errors.New("repeat voter or expired vote")
 		}
 		users[principal] = true
@@ -340,13 +369,20 @@ func (d *OrderDesk) quorum(ctx context.Context, a OrderAuthority, s *WorkOrder, 
 				return false, errors.New("negative or missing judgment requires return or rejection")
 			}
 		}
-		facts, err := d.permission(ctx, a, *s, b.Reviewer, b.Role)
-		if err != nil {
+		if err := d.checkVote(ctx, a, *s, &s.Review.Votes[i]); err != nil {
 			return false, err
 		}
-		s.Review.Votes[i].Facts = facts
-		s.Review.Votes[i].Checked = time.Now().UTC()
 		counts[b.Role]++
+	}
+	// Earlier votes and the underlying grant can expire during remote checks.
+	now := time.Now()
+	if s.Stage == "ArtifactReady" && !now.Before(s.Expires) {
+		return false, errors.New("grant expired while checking votes")
+	}
+	for _, v := range s.Review.Votes {
+		if !v.current(now, lifetime) {
+			return false, errors.New("approval expired while checking votes")
+		}
 	}
 	for role, n := range roles {
 		if n < 1 {
@@ -356,7 +392,7 @@ func (d *OrderDesk) quorum(ctx context.Context, a OrderAuthority, s *WorkOrder, 
 			return false, nil
 		}
 	}
-	return len(roles) > 0, nil
+	return len(roles) > 0 && len(users) >= required, nil
 }
 
 func orderJSON(v any) json.RawMessage {

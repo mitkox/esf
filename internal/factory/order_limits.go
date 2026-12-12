@@ -26,9 +26,12 @@ type orderLease struct {
 	Item string
 }
 type orderRun struct {
-	Generation uint64
-	Pending    []orderLease
-	Outputs    map[string]string
+	Generation  uint64
+	OutputBytes int
+	Sizes       map[string]int
+	Previous    map[string]string
+	Pending     []orderLease
+	Outputs     map[string]string
 }
 
 func orderReference(s WorkOrder) OrderRef {
@@ -82,7 +85,7 @@ func (d *OrderDesk) reserve(ref OrderRef) ([]OrderJob, error) {
 		return nil, err
 	}
 	if s.Run.Generation != s.Generation {
-		s.Run = orderRun{Generation: s.Generation, Outputs: map[string]string{}}
+		s.Run = orderRun{Generation: s.Generation, Outputs: map[string]string{}, Sizes: map[string]int{}}
 	}
 	if len(s.Run.Pending) == 0 {
 		l := d.policy.Limits
@@ -160,4 +163,47 @@ func (d *OrderDesk) hold(ref OrderRef, reason string) error {
 	}
 	s.Stage, s.Hold, s.Updated = "Held", reason, time.Now().UTC()
 	return d.journal.append(s.ID, seq, fmt.Sprintf("hold:%d", seq), s)
+}
+
+const orderExportBytes = 256 << 20
+
+// Reuse only results still bound to this grant and unchanged inputs. A
+// replacement package always runs the complete independent verification.
+func (s *WorkOrder) repair(items map[string]bool) {
+	s.Repairs++
+	s.Generation++
+	if s.Run.Generation+1 != s.Generation || len(items) == 0 {
+		return
+	}
+	s.Run.Previous = map[string]string{}
+	for _, task := range s.Draft.Graph {
+		if !items[task.ID] && !slices.ContainsFunc(task.Ancestors, func(id string) bool { return items[id] }) {
+			continue
+		}
+		s.Run.Previous[task.ID] = s.Run.Outputs[task.ID]
+		s.Run.OutputBytes -= s.Run.Sizes[task.ID]
+		delete(s.Run.Outputs, task.ID)
+		delete(s.Run.Sizes, task.ID)
+	}
+	s.Run.Generation = s.Generation
+	s.Run.Pending = nil
+}
+func (s WorkOrder) failedTasks(results []evidence.OrderResult) map[string]bool {
+	items := map[string]bool{}
+	for _, r := range results {
+		if r.Status != "FAIL" {
+			continue
+		}
+		for _, t := range s.Draft.Graph {
+			if slices.Contains(t.Criteria, r.ID) {
+				items[t.ID] = true
+			}
+		}
+		for _, f := range s.Feedback {
+			if f.ID == r.ID {
+				items[f.Item] = true
+			}
+		}
+	}
+	return items
 }

@@ -131,6 +131,8 @@ func TestOrderQualification(t *testing.T) {
 type qualificationProvider struct {
 	*sandbox.Fake
 	meterKey                      ed25519.PrivateKey
+	plan                          string
+	planCalls                     int
 	t                             *testing.T
 	d                             *OrderDesk
 	remote, fault, target, actual string
@@ -164,7 +166,15 @@ func (p *qualificationProvider) Create(ctx context.Context, spec sandbox.Spec) (
 	if key == nil {
 		key = p.d.journal.key
 	}
-	serveIsolationProbe(t, r.SocketPath, r.PolicyDigest, key, events, "none", p.meterKey != nil)
+	var onFinish func()
+	if p.meterKey != nil {
+		onFinish = func() {
+			if spec.Metadata["purpose"] == "target" && slices.Contains(p.Live(), sb.ID()) {
+				t.Error("target still serving when meter closed")
+			}
+		}
+	}
+	serveIsolationProbe(t, r.SocketPath, r.PolicyDigest, key, events, "none", onFinish)
 	p.ExecuteFunc = func(cmd sandbox.Command) (sandbox.Execution, error) {
 		out := func(v string) (sandbox.Execution, error) { return sandbox.Execution{Stdout: v}, nil }
 		switch cmd.Argv[0] {
@@ -186,11 +196,14 @@ func (p *qualificationProvider) Create(ctx context.Context, spec sandbox.Spec) (
 			}
 			return sandbox.Execution{ExitCode: 7, Stdout: "000 0"}, nil
 		case "sha256sum":
-			for _, program := range []OrderProgram{r.Builder, r.Installer, r.Verifier} {
+			for _, program := range []OrderProgram{r.Builder, r.Installer, r.Verifier, r.Planner} {
 				if cmd.Argv[2] == program.Path {
 					return out(strings.TrimPrefix(program.Digest, "sha256:") + "  " + program.Path)
 				}
 			}
+		case r.Planner.Path:
+			p.planCalls++
+			return out(p.plan)
 		case r.Builder.Path, r.Installer.Path, r.Verifier.Path:
 			input, err := g.ReadFile(ctx, cmd.StdinPath)
 			if err != nil {
@@ -281,8 +294,15 @@ func (p *qualificationProvider) program(ctx context.Context, g qualificationGues
 		t.Fatal(err)
 	}
 	count := 1
-	if p.fault == "omitted feedback" {
+	if p.fault == "omitted feedback" || p.fault == "one return" {
 		count = 2
+	}
+	if p.fault == "two returns" || p.fault == "regression" {
+		count = 3
+	}
+	extended := p.fault == "additional" || p.fault == "one return" || p.fault == "two returns" || p.fault == "regression"
+	if extended {
+		count++
 	}
 	if req.TargetCubeID != p.target || !slices.Contains(p.Live(), p.target) || p.target == g.ID() || req.Challenge == "" || len(req.Checks) != count || req.Checks[0].Check != "replay" || req.Checks[0].ID != "unique" {
 		t.Fatalf("verifier inputs: %s", input)
@@ -293,6 +313,18 @@ func (p *qualificationProvider) program(ctx context.Context, g qualificationGues
 	write("fixture-unique.bin", fixture)
 	obs := map[string]string{"ID": "unique", "Check": "replay", "Actual": p.actual, "Unit": "keys", "FixtureDigest": digestOfBytes(fixture), "PackageDigest": digestOfBytes(read("/workspace/package.bin")), "ProofDigest": digestOfBytes(proof)}
 	rows := []map[string]string{obs}
+	if extended {
+		for _, check := range req.Checks[1:] {
+			actual := p.actual
+			if p.fault == "regression" && check.ID == "sites" {
+				actual = "missing site"
+			}
+			proof := []byte(check.ID + " " + req.Challenge + " " + actual)
+			write("proof-"+check.ID+".bin", proof)
+			write("fixture-"+check.ID+".bin", fixture)
+			rows = append(rows, map[string]string{"ID": check.ID, "Check": check.Check, "Actual": actual, "Unit": "keys", "FixtureDigest": digestOfBytes(fixture), "PackageDigest": obs["PackageDigest"], "ProofDigest": digestOfBytes(proof)})
+		}
+	}
 	switch p.fault {
 	case "verdict instead of measurement":
 		obs["Status"] = "PASS"

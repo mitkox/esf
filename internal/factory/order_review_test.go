@@ -91,6 +91,7 @@ func TestOrderReviewEachPartialAttestation(t *testing.T) {
 	c := s.Draft.Criteria[0]
 	c.ID, c.Check, c.Expected, c.Unit = "instructions", "manual-recovery", "found", "section"
 	s.Draft.Criteria = append(s.Draft.Criteria, c)
+	s.Draft.Graph[0].Criteria = append(s.Draft.Graph[0].Criteria, c.ID)
 	s.Policy = digestOf(d.policy)
 	if err := d.freeze(&s); err != nil {
 		t.Fatal(err)
@@ -145,7 +146,7 @@ func TestOrderReviewPreservesReturnedOption(t *testing.T) {
 	d.policy.Options["B"] = "store"
 	d.policy.Catalog.Checks["sites"] = spec.Check{Expected: "new threshold", Unit: "new unit", ManualRole: "owner"}
 	delete(d.policy.Catalog.Checks, "runbook")
-	d.policy.Supersessions = []evidence.OrderSupersession{{ID: "sites", Authority: "other", Reason: "after the fact"}}
+	d.policy.Supersessions = map[string]map[string][]evidence.OrderSupersession{"meter": {"stale": {{ID: "sites", Authority: "other", Reason: "after the fact"}}}}
 	view, err := d.View("meter")
 	if err != nil || len(view.Criteria) != 3 {
 		t.Fatalf("view: %v", err)

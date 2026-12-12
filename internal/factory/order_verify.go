@@ -53,6 +53,7 @@ type orderProbeReport struct {
 
 type orderQualification struct {
 	orderBuildInput
+	SourceDigests                                  map[string]string
 	BuilderCubeID, TargetCubeID, VerifierCubeID    string
 	BuilderDigest, InstallerDigest, VerifierDigest string
 	PackageDigest, Challenge                       string
@@ -118,11 +119,12 @@ func (d *OrderDesk) qualify(ctx context.Context, runtime *Runtime, s WorkOrder, 
 	r := d.policy.Runtime
 	q := orderQualification{BuilderDigest: r.Builder.Digest, InstallerDigest: r.Installer.Digest, VerifierDigest: r.Verifier.Digest, Challenge: rand.Text()}
 	q.Repositories = map[string]orderBuildSource{}
+	q.SourceDigests = map[string]string{}
 	candidate := evidence.OrderCandidate{Manifest: map[string]string{}}
-	size := 0
+	size := s.Run.OutputBytes
 	attach := func(name string, data []byte) error {
 		size += len(data)
-		if size > 256<<20 {
+		if size > orderExportBytes {
 			return errors.New("order attachments exceed export limit")
 		}
 		hash, err := d.storeBlob(s.ID, data)
@@ -145,6 +147,7 @@ func (d *OrderDesk) qualify(ctx context.Context, runtime *Runtime, s WorkOrder, 
 			if err != nil {
 				return fmt.Errorf("%s: %w", id, err)
 			}
+			q.SourceDigests[id] = digestOfBytes(combined.Patch)
 			q.Repositories[id] = orderBuildSource{req.DestDir, repo.Base, combined.OutputTree}
 			if err = attach("source-"+id+".patch", combined.Patch); err != nil {
 				return err
@@ -274,6 +277,7 @@ func (d *OrderDesk) orderResults(ctx context.Context, sb sandbox.Sandbox, obliga
 					return nil, err
 				}
 			}
+			details.ProofDigest = row.ProofDigest
 			details.Actual, details.Unit = row.Actual, row.Unit
 			details.FixtureDigest, details.ToolDigest = check.FixtureDigest, check.ToolDigest
 			r.Status = "FAIL"

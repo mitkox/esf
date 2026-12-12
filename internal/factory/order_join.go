@@ -3,7 +3,6 @@ package factory
 import (
 	"encoding/json"
 	"errors"
-
 	"slices"
 	"time"
 
@@ -68,11 +67,23 @@ func (d *OrderDesk) join(ref OrderRef, hashes []string) (bool, error) {
 		if !ok || !matchesOrderTask(s.Draft.Graph, task, delta) || len(delta.Patch) == 0 || digestOfBytes(delta.Patch) != "sha256:"+delta.PatchSHA256 || len(delta.Paths) == 0 || a.Packet != digestOf(d.packet(s, task, delta.InputTree)) {
 			return false, errors.New("invalid attempt manifest")
 		}
-		s.Run.Outputs[lease.Item] = hashes[i]
+		if err = s.Run.recordOutput(lease.Item, hashes[i], a.encodedBytes); err != nil {
+			return false, err
+		}
 	}
 	s.Run.Pending = nil
 	s.Updated = time.Now().UTC()
 	return s.Stage != "Running", d.journal.append(s.ID, seq, "join:"+pending[0].Job.Token, s)
+}
+
+func (r *orderRun) recordOutput(item, hash string, size int) error {
+	if size <= 0 || size > orderExportBytes-r.OutputBytes || r.Outputs[item] != "" {
+		return errors.New("duplicate or oversized aggregate attempt")
+	}
+	r.OutputBytes += size
+	r.Sizes[item] = size
+	r.Outputs[item] = hash
+	return nil
 }
 
 func (d *OrderDesk) sealResult(s *WorkOrder, a orderAttempt) error {
@@ -94,18 +105,23 @@ func (d *OrderDesk) sealResult(s *WorkOrder, a orderAttempt) error {
 		c.Manifest["attempt-"+t.ID+".json"] = s.Run.Outputs[t.ID]
 	}
 	policy := d.policy
+	if q.BuilderDigest != policy.Runtime.Builder.Digest || q.InstallerDigest != policy.Runtime.Installer.Digest || q.VerifierDigest != policy.Runtime.Verifier.Digest {
+		return errors.New("qualification tool differs from the grant")
+	}
 	passed := !slices.ContainsFunc(c.Results, func(r evidence.OrderResult) bool { return r.Status != "PASS" && r.Status != "PENDING_HUMAN" })
 	risk := EvaluateRisk(d.cfg.RiskPolicySnapshot(policy.RiskPolicy), RiskFacts{WorkType: policy.WorkType, Scope: s.Project, Environment: policy.Environment, ChangedPaths: paths, VerificationSucceeded: passed})
 	finalCount := 0
 	for _, n := range policy.Approvals.Final {
 		finalCount += n
 	}
+	admitted := !risk.FailClosed && risk.Tier.Rank() <= policy.MaxRisk.Rank() && risk.RequiredApprovals <= len(s.Grant) && risk.RequiredApprovals <= finalCount
 	audit, err := json.Marshal(struct {
+		PolicyAdmitted bool
 		Risk           RiskDecision
 		Grant          []OrderVote
 		Qualification  map[string]orderObservation
 		ReservedMicros int64
-	}{risk, s.Grant, a.Observations, s.Spent})
+	}{admitted, risk, s.Grant, a.Observations, s.Spent})
 	if err != nil {
 		return err
 	}
@@ -133,15 +149,14 @@ func (d *OrderDesk) sealResult(s *WorkOrder, a orderAttempt) error {
 		return err
 	}
 	switch {
-	case passed && (risk.FailClosed || risk.Tier.Rank() > policy.MaxRisk.Rank() || risk.RequiredApprovals > len(s.Grant) || risk.RequiredApprovals > finalCount):
+	case passed && !admitted:
 		s.Stage, s.Hold = "Held", "Changed paths require a new risk authorization"
 	case verdict.MachineReady && verdict.Complete && verdict.Trusted && verdict.Integrity:
 		s.Stage = "ArtifactReady"
 	case verdict.Complete && s.Repairs < policy.Limits.Repairs && slices.ContainsFunc(c.Results, func(r evidence.OrderResult) bool { return r.Status == "FAIL" }):
 		s.Prior = append(s.Prior, seal)
 		s.Candidate = evidence.OrderSeal{}
-		s.Repairs++
-		s.Generation++
+		s.repair(s.failedTasks(c.Results))
 	default:
 		s.Stage, s.Hold = "Held", "Missing measurements, inconclusive checks or exhausted repair limit"
 	}

@@ -69,16 +69,24 @@ func (d *OrderDesk) withCube(ctx context.Context, provider sandbox.Provider, id,
 	if err != nil {
 		return err
 	}
-	defer func() {
+	destroyed := false
+	destroy := func() error {
 		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer stop()
 		destroyErr := provider.Destroy(cleanup, sb.ID())
 		live, listErr := provider.List(cleanup)
-		result = errors.Join(result, destroyErr, listErr)
+		cleanupErr := errors.Join(destroyErr, listErr)
 		for _, info := range live {
 			if info.ID == sb.ID() {
-				result = errors.Join(result, errors.New("order sandbox cleanup unverified"))
+				cleanupErr = errors.Join(cleanupErr, errors.New("order sandbox cleanup unverified"))
 			}
+		}
+		destroyed = cleanupErr == nil
+		return cleanupErr
+	}
+	defer func() {
+		if !destroyed {
+			result = errors.Join(result, destroy())
 		}
 	}()
 	if sb.Template() != r.Template {
@@ -101,14 +109,38 @@ func (d *OrderDesk) withCube(ctx context.Context, provider sandbox.Provider, id,
 		return err
 	}
 	if d.attempt == nil {
+		if purpose == "planning" {
+			return errors.New("missing planning reservation")
+		}
 		return run(ctx, sb)
 	}
 	a := d.attempt
-	if _, _, err = d.resolve(a.Job); err != nil {
+	limit := d.limitFor(purpose)
+	if purpose == "planning" {
+		limit = d.policy.PlanningMicros
+	}
+	active := func() error {
+		if purpose == "planning" {
+			return d.planningActive(id)
+		}
+		_, _, err := d.resolve(a.Job)
 		return err
 	}
-	limit := d.limitFor(purpose)
-	usage, err := r.Meter(ctx, sb.ID(), a.Job.Token+"/"+purpose, r.Model, limit, func(ctx context.Context) error { return run(ctx, sb) })
+	if err = active(); err != nil {
+		return err
+	}
+	usage, err := r.Meter(ctx, sb.ID(), a.Job.Token+"/"+purpose, r.Model, limit, func(ctx context.Context) error {
+		if err := active(); err != nil {
+			return err
+		}
+		workErr := run(ctx, sb)
+		// A target continues serving after installer exit. Keep the reservation
+		// open until its entire guest is gone, including any background services.
+		if purpose == "target" {
+			return errors.Join(workErr, destroy())
+		}
+		return workErr
+	})
 	if len(usage.Reservation.Signature) != 0 {
 		if saveErr := orderPublish(dir, record.Report.Attempt+".usage.json", orderJSON(usage)); saveErr != nil {
 			return errors.Join(err, saveErr)

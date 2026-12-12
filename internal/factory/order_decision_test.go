@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"errors"
 	"testing"
 	"time"
 
@@ -11,7 +12,14 @@ import (
 	"github.com/mitkox/esf/internal/forge"
 )
 
-type testAccess struct{ revoke, minimum string }
+type testAccess struct{ revoke, minimum, revokeProof string }
+
+func (a *testAccess) confirmProof(_ context.Context, req orderProofRequest) (string, error) {
+	if a.revokeProof == req.User {
+		return "", errors.New("proof access revoked")
+	}
+	return digestOf(req), nil
+}
 
 func (a *testAccess) ReadPermission(_ context.Context, q forge.PermissionQuery) (forge.PermissionFact, error) {
 	a.minimum = q.MinimumPermission
@@ -23,6 +31,7 @@ func reviewDesk(t *testing.T) (*OrderDesk, ed25519.PrivateKey) {
 	d := testOrderDesk(t)
 	d.cfg.Policies = riskTestConfig().Policies
 	d.policy.RiskPolicy = "standard"
+	d.policy.WorkType = "feature"
 	pub, key, _ := ed25519.GenerateKey(nil)
 	d.policy.Approvals = OrderApprovals{GatewayKey: pub, Tenant: "11111111-1234-4321-8123-123456789012", Conversation: "room", Start: map[string]int{"owner": 2}, Final: map[string]int{"review": 1}, People: map[string]OrderPerson{
 		"author": {GitHub: "requester", Teams: "requester", Roles: []string{"owner"}},
@@ -58,7 +67,12 @@ func TestOrderApprovalPermissionFloor(t *testing.T) {
 }
 func confirmOrder(t *testing.T, c chat.OrderChallenge, verdict string, key ed25519.PrivateKey) chat.OrderEvent {
 	t.Helper()
-	e := chat.OrderEvent{Challenge: c, Verdict: verdict, ConfirmedAt: time.Now().UTC(), TenantID: c.Binding.TenantID, ConversationID: c.Binding.ConversationID, UserID: c.Binding.UserID, MessageID: "msg-" + c.Nonce, AccountType: "User"}
+	return confirmOrderAt(t, c, verdict, key, time.Now().UTC())
+}
+
+func confirmOrderAt(t *testing.T, c chat.OrderChallenge, verdict string, key ed25519.PrivateKey, at time.Time) chat.OrderEvent {
+	t.Helper()
+	e := chat.OrderEvent{Challenge: c, Verdict: verdict, ConfirmedAt: at, TenantID: c.Binding.TenantID, ConversationID: c.Binding.ConversationID, UserID: c.Binding.UserID, MessageID: "msg-" + c.Nonce, AccountType: "User"}
 	b, err := chat.OrderEventPayload(e)
 	if err != nil {
 		t.Fatal(err)

@@ -269,12 +269,12 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Sandb
 	}
 	p.log.InfoContext(ctx, "cube sandbox created",
 		slog.String("sandbox.id", created.SandboxID),
-		slog.String("sandbox.template", templateID),
+		slog.String("sandbox.template", created.TemplateID),
 		slog.Duration("duration", time.Since(started)))
 
 	return &cubeSandbox{
 		id:          created.SandboxID,
-		template:    templateID,
+		template:    created.TemplateID,
 		sb:          created,
 		log:         p.log,
 		outputLimit: p.commandOutputLimit(),

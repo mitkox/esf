@@ -27,8 +27,40 @@ func (s WorkOrder) previousReceipt() string {
 func feedbackCondition(f OrderFeedback) evidence.OrderCondition {
 	return evidence.OrderCondition{ID: f.ID, Manual: f.ManualRole != "", Details: orderJSON(f)}
 }
-func (d *OrderDesk) superseded(id string) bool {
-	return slices.ContainsFunc(d.policy.Supersessions, func(v evidence.OrderSupersession) bool { return v.ID == id })
+func (d *OrderDesk) supersessions(s WorkOrder) []evidence.OrderSupersession {
+	var out []evidence.OrderSupersession
+	for _, seal := range s.History {
+		out = append(out, d.policy.Supersessions[s.ID][seal.Digest]...)
+	}
+	return out
+}
+func (d *OrderDesk) validateSupersessions(s WorkOrder) error {
+	seen := map[string]bool{}
+	matched := 0
+	for _, seal := range s.History {
+		selected, ok := d.policy.Supersessions[s.ID][seal.Digest]
+		if !ok {
+			continue
+		}
+		matched++
+		var r evidence.OrderReceipt
+		if evidence.VerifyOrderSeal(seal, "receipt", d.verification(s).PublicKeys, &r) != nil || r.OrderID != s.ID || r.Revision >= s.Revision || r.Decision != "return" || len(selected) == 0 {
+			return errors.New("invalid supersession lineage")
+		}
+		for _, x := range selected {
+			if seen[x.ID] || strings.TrimSpace(x.Reason) == "" || d.policy.Approvals.Start[x.Authority] < 1 || !slices.ContainsFunc(r.Returns, func(v evidence.OrderCondition) bool { return v.ID == x.ID }) {
+				return errors.New("invalid supersession authority or return")
+			}
+			seen[x.ID] = true
+		}
+	}
+	if matched != len(d.policy.Supersessions[s.ID]) {
+		return errors.New("unknown supersession receipt")
+	}
+	return nil
+}
+func (d *OrderDesk) superseded(s WorkOrder, id string) bool {
+	return slices.ContainsFunc(d.supersessions(s), func(v evidence.OrderSupersession) bool { return v.ID == id })
 }
 
 func (d *OrderDesk) obligations(s WorkOrder) []orderObligation {
@@ -38,7 +70,7 @@ func (d *OrderDesk) obligations(s WorkOrder) []orderObligation {
 		list = append(list, orderObligation{ID: c.ID, Check: c.Check, ManualRole: check.ManualRole, Rubric: check.Rubric})
 	}
 	for _, f := range s.Feedback {
-		if !d.superseded(f.ID) {
+		if !d.superseded(s, f.ID) {
 			list = append(list, orderObligation{f.ID, f.Check, f.Item, f.ManualRole, f.Rubric})
 		}
 	}
@@ -84,7 +116,7 @@ func (d *OrderDesk) disposition(s *WorkOrder, votes []OrderVote, decision string
 				renew = true
 			}
 			for _, prior := range s.Feedback {
-				if !d.superseded(prior.ID) && prior.Criterion == f.Criterion && f.Option != "" && prior.Option != "" && prior.Option != f.Option {
+				if !d.superseded(*s, prior.ID) && prior.Criterion == f.Criterion && f.Option != "" && prior.Option != "" && prior.Option != f.Option {
 					renew = true
 				}
 			}
@@ -126,8 +158,13 @@ func (d *OrderDesk) disposition(s *WorkOrder, votes []OrderVote, decision string
 			s.Revision++
 			s.resetDraft()
 		} else {
-			s.Generation++
-			s.Repairs++
+			items := map[string]bool{}
+			for _, vote := range votes {
+				for _, f := range vote.Content.Feedback {
+					items[f.Item] = true
+				}
+			}
+			s.repair(items)
 			s.Stage = "Running"
 		}
 	}
@@ -196,7 +233,7 @@ func (d *OrderDesk) bundle(s WorkOrder) (evidence.OrderBundle, error) {
 			return b, fmt.Errorf("%s: %w", name, err)
 		}
 		size += len(data)
-		if size > 256<<20 {
+		if size > orderExportBytes {
 			return b, errors.New("evidence export exceeds the order limit")
 		}
 		b.Attachments[name] = data

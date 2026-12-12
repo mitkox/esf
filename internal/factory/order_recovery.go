@@ -75,7 +75,8 @@ func (d *OrderDesk) Reconcile(ctx context.Context, p sandbox.Provider, id string
 		s.Prior = append(s.Prior, s.Candidate)
 	}
 	s.resetDraft()
-	s.Policy = digestOf(d.policy)
+	s.Policy = d.policyDigest(id)
+	s.PlanningToken = ""
 	s.Revision++
 	s.Hold = ""
 	s.Updated = time.Now().UTC()

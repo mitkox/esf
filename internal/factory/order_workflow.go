@@ -176,6 +176,16 @@ func RunOrderWorker(ctx context.Context, cfg Config, role string) error {
 		defer a.runtime.Close(context.WithoutCancel(ctx))
 	}
 	w := worker.New(c, q, worker.Options{WorkerStopTimeout: 2 * time.Minute})
+	a.register(w, writer)
+	if err = w.Start(); err != nil {
+		return err
+	}
+	defer w.Stop()
+	<-ctx.Done()
+	return nil
+}
+
+func (a *orderActivities) register(w worker.Worker, writer bool) {
 	if writer {
 		w.RegisterWorkflow(OrderWorkflow)
 		w.RegisterActivity(a.ReserveOrder)
@@ -185,10 +195,4 @@ func RunOrderWorker(ctx context.Context, cfg Config, role string) error {
 		w.RegisterWorkflow(OrderItemWorkflow)
 		w.RegisterActivity(a.ExecuteOrder)
 	}
-	if err = w.Start(); err != nil {
-		return err
-	}
-	defer w.Stop()
-	<-ctx.Done()
-	return nil
 }

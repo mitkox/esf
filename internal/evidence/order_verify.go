@@ -66,12 +66,14 @@ func VerifyOrder(b OrderBundle, opts OrderVerifyOptions) (OrderVerdict, error) {
 	if len(candidate.Manifest) != len(b.Attachments) {
 		return v, ErrAttachmentMismatch
 	}
+	var total int64
 	for path, digest := range candidate.Manifest {
 		if err := validateAttachmentPath(path); err != nil {
 			return v, fmt.Errorf("%w: %v", ErrInvalidAttachmentPath, err)
 		}
 		data, ok := b.Attachments[path]
-		if !ok || int64(len(data)) > MaxAttachmentBytes || digestOfBytes(data) != digest {
+		total += int64(len(data))
+		if !ok || len(data) > 128<<20 || total > 256<<20 || digestOfBytes(data) != digest {
 			return v, ErrAttachmentMismatch
 		}
 	}
@@ -80,7 +82,11 @@ func VerifyOrder(b OrderBundle, opts OrderVerifyOptions) (OrderVerdict, error) {
 	if err != nil {
 		return v, err
 	}
-	manual, err := v.checkResults(active, candidate.Results, b.Attachments)
+	admitted, err := verifyOrderContract(scope, candidate, active, b.Attachments)
+	if err != nil {
+		return v, err
+	}
+	manual, err := v.checkResults(active, candidate.Results, admitted)
 	if err != nil {
 		return v, err
 	}
@@ -168,18 +174,15 @@ func orderConditions(scope OrderScope, c OrderCandidate, history []OrderReceipt,
 	return active, nil
 }
 
-func (v *OrderVerdict) checkResults(active map[string]OrderCondition, results []OrderResult, files map[string][]byte) (map[string]bool, error) {
+func (v *OrderVerdict) checkResults(active map[string]OrderCondition, results []OrderResult, admitted bool) (map[string]bool, error) {
 	manual := make(map[string]bool)
-	ready, complete := true, true
+	ready, complete := admitted, true
 	for _, row := range results {
 		condition, ok := active[row.ID]
 		if !ok {
 			return nil, fmt.Errorf("%w: duplicate or unexpected result", ErrInvalidBundle)
 		}
 		delete(active, row.ID)
-		if row.Proof != "" && len(files[row.Proof]) == 0 {
-			return nil, fmt.Errorf("%w: missing observation proof", ErrInvalidBundle)
-		}
 		if condition.Manual {
 			if row.Status != "PENDING_HUMAN" {
 				return nil, fmt.Errorf("%w: manual result requires a separate decision", ErrInvalidBundle)
@@ -189,9 +192,7 @@ func (v *OrderVerdict) checkResults(active map[string]OrderCondition, results []
 		}
 		switch row.Status {
 		case "PASS":
-			if row.Proof == "" {
-				return nil, fmt.Errorf("%w: unmeasured pass", ErrInvalidBundle)
-			}
+			// The package contract already checked the proof and measurement.
 		case "MISSING":
 			ready, complete = false, false
 		case "FAIL", "STALE", "INCONCLUSIVE":

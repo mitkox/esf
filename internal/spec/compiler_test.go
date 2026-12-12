@@ -1,6 +1,8 @@
 package spec
 
 import (
+	"encoding/json"
+	"os"
 	"reflect"
 	"testing"
 
@@ -80,5 +82,34 @@ func TestMandatoryContextWithReason(t *testing.T) {
 	draft, err := Compile(in, p, cat, nil)
 	if err == nil && len(draft.Blockers) == 0 {
 		t.Fatal("demoted a mandatory clause despite a valid context explanation")
+	}
+}
+
+func TestThreeTeamReplay(t *testing.T) {
+	raw, err := os.ReadFile("testdata/telemetry-v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var in map[string]forge.TeamInput
+	if err = json.Unmarshal(raw, &in); err != nil {
+		t.Fatal(err)
+	}
+	_, p, cat := telemetry()
+	p.Coverage = append(p.Coverage, Disposition{Source: "operations/recovery", Kind: "requirement"})
+	c := &p.Criteria[0]
+	c.Sources = append(c.Sources, "operations/recovery")
+	p.Questions = []Question{{ID: "identity", Description: "Which key identifies a legacy event?", Sources: c.Sources, Choices: []string{"device-site-sequence", "refuse-legacy"}}}
+	blocked, err := Compile(in, p, cat, nil)
+	if err != nil || len(blocked.Blockers) != 1 || blocked.Blockers[0] != "identity: resolution required" {
+		t.Fatalf("unresolved key passed: %+v %v", blocked, err)
+	}
+	draft, err := Compile(in, p, cat, map[string]string{"identity": "device-site-sequence"})
+	if err != nil || len(draft.Blockers) != 0 || len(draft.Graph) != 3 || len(draft.Coverage) != 3 || len(draft.Criteria[0].Sources) != 3 {
+		t.Fatalf("resolution lost: %+v %v", draft, err)
+	}
+	for _, task := range draft.Graph {
+		if !reflect.DeepEqual(task.Criteria, []string{"replay"}) {
+			t.Fatalf("untraced task %+v", task)
+		}
 	}
 }

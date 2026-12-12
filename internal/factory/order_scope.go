@@ -114,15 +114,16 @@ func feedbackCheck(checks map[string]spec.Check, f OrderFeedback) (returnedCheck
 }
 
 type orderScopeDetails struct {
-	Project, Policy, Context, RiskPolicyDigest string
-	Inputs                                     map[string]forge.TeamInput
-	Draft                                      spec.Draft
-	Repositories                               map[string]OrderRepository
-	Limits                                     OrderLimits
-	Options                                    map[string]string
-	Feedback                                   []OrderFeedback
-	Checks                                     map[string]spec.Check
-	MaxRisk                                    RiskTier
+	BuilderDigest, InstallerDigest, VerifierDigest string
+	Project, Policy, Context, RiskPolicyDigest     string
+	Inputs                                         map[string]forge.TeamInput
+	Draft                                          spec.Draft
+	Repositories                                   map[string]OrderRepository
+	Limits                                         OrderLimits
+	Options                                        map[string]string
+	Feedback                                       []OrderFeedback
+	Checks                                         map[string]spec.Check
+	MaxRisk                                        RiskTier
 }
 
 func (d *OrderDesk) freeze(s *WorkOrder) error {
@@ -130,8 +131,13 @@ func (d *OrderDesk) freeze(s *WorkOrder) error {
 	if len(s.Draft.Graph) == 0 || len(s.Draft.Blockers) > 0 || s.ContextDigest == "" {
 		return errors.New("incomplete specification")
 	}
+	for _, program := range []OrderProgram{p.Runtime.Builder, p.Runtime.Installer, p.Runtime.Verifier} {
+		if !evidenceDigestShapePattern.MatchString(program.Digest) {
+			return errors.New("unapproved qualification tool")
+		}
+	}
 	l := p.Limits
-	if l.LifetimeSeconds <= 0 || l.LifetimeSeconds > 604800 || l.Parallel < 1 || l.Parallel > 32 || l.MaxAttempts < len(s.Draft.Graph) || l.MaxAttempts > 1000 || l.Repairs < 0 || l.Repairs > 10 || l.AttemptMicros < 1 || l.VerificationMicros < 1 || l.MaxCostMicros <= l.VerificationMicros || int64(len(s.Draft.Graph)) > (l.MaxCostMicros-l.VerificationMicros)/l.AttemptMicros {
+	if l.LifetimeSeconds <= 0 || l.LifetimeSeconds > 604800 || l.Parallel < 1 || l.Parallel > 32 || l.MaxAttempts < len(s.Draft.Graph) || l.MaxAttempts > 1000 || l.Repairs < 0 || l.Repairs > 10 || l.AttemptMicros < 1 || d.limitFor("verifier") < 1 || l.MaxCostMicros <= l.VerificationMicros || int64(len(s.Draft.Graph)) > (l.MaxCostMicros-l.VerificationMicros)/l.AttemptMicros {
 		return errors.New("unfunded or unbounded order")
 	}
 	if len(p.Approvals.Start) == 0 || len(p.Approvals.Final) == 0 || !p.MaxRisk.Valid() || len(p.Approvals.GatewayKey) != ed25519.PublicKeySize || len(p.ReadPublicKey) != ed25519.PublicKeySize {
@@ -148,8 +154,14 @@ func (d *OrderDesk) freeze(s *WorkOrder) error {
 			return errors.New("question changed since owner resolution")
 		}
 	}
+	if err := d.validateSupersessions(*s); err != nil {
+		return err
+	}
 	for _, f := range s.Feedback {
-		if d.superseded(f.ID) {
+		if slices.ContainsFunc(s.Draft.Criteria, func(c spec.Criterion) bool { return c.ID == f.ID }) {
+			return errors.New("criterion reuses a reserved feedback ID")
+		}
+		if d.superseded(*s, f.ID) {
 			continue
 		}
 		if !d.covered(*s, f) {
@@ -161,11 +173,12 @@ func (d *OrderDesk) freeze(s *WorkOrder) error {
 		}
 	}
 	risk := d.cfg.RiskPolicySnapshot(p.RiskPolicy)
-	if reason := risk.failClosedReason(); reason != "" {
-		return errors.New(reason)
+	if _, err := d.approvalFloor(risk); err != nil {
+		return err
 	}
 	s.RiskDigest = risk.Digest
-	scope := evidence.OrderScope{OrderID: s.ID, Revision: s.Revision, Supersessions: p.Supersessions, Details: orderJSON(orderScopeDetails{
+	scope := evidence.OrderScope{OrderID: s.ID, Revision: s.Revision, Supersessions: d.supersessions(*s), Details: orderJSON(orderScopeDetails{
+		BuilderDigest: p.Runtime.Builder.Digest, InstallerDigest: p.Runtime.Installer.Digest, VerifierDigest: p.Runtime.Verifier.Digest,
 		Project: s.Project, Policy: s.Policy, Context: s.ContextDigest, RiskPolicyDigest: s.RiskDigest, Inputs: s.Inputs, Draft: s.Draft,
 		Repositories: p.Repositories, Limits: p.Limits, Options: p.Options, Feedback: s.Feedback, Checks: p.Catalog.Checks, MaxRisk: p.MaxRisk,
 	})}
@@ -201,10 +214,25 @@ func (d *OrderDesk) begin(s *WorkOrder) error {
 	if err := d.validateInputs(*s, time.Now()); err != nil {
 		return err
 	}
+	risk := d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy)
+	required, err := d.approvalFloor(risk)
+	if err != nil || risk.Digest != s.RiskDigest || len(s.Review.Votes) < required {
+		return errors.New("insufficient approval for current risk")
+	}
+	now := time.Now().UTC()
+	expires := now.Add(time.Duration(d.policy.Limits.LifetimeSeconds) * time.Second)
+	for _, v := range s.Review.Votes {
+		if !v.current(now, risk.Policy.ApprovalLifetime.Std()) {
+			return errors.New("approval expired before execution")
+		}
+		if until := v.Event.ConfirmedAt.Add(risk.Policy.ApprovalLifetime.Std()); until.Before(expires) {
+			expires = until
+		}
+	}
 	s.Grant = slices.Clone(s.Review.Votes)
 	s.Generation++
 	s.Stage = "Running"
-	s.Expires = time.Now().UTC().Add(time.Duration(d.policy.Limits.LifetimeSeconds) * time.Second)
+	s.Expires = expires
 	s.Attempts, s.Repairs, s.Spent = 0, 0, 0
 	s.Hold = ""
 	return nil

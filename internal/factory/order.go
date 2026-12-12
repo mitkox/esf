@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/mitkox/esf/internal/forge"
@@ -85,6 +86,28 @@ func (c Config) AllowLegacy(remote, local string) error {
 	}
 	if local != "" {
 		remote = local
+	}
+	if dir := strings.TrimPrefix(strings.TrimPrefix(remote, "local:"), "file://"); filepath.IsAbs(dir) {
+		if !slices.Contains(c.Repositories.LocalPaths, dir) {
+			return errors.New("unregistered local order source")
+		}
+	} else if parsed, err := url.Parse(remote); err == nil && oneOf(parsed.Scheme, "https", "ssh", "git") && parsed.Hostname() != "" {
+		// Other providers may use nested namespaces or nonstandard ports.
+		host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+		sameHost := false
+		for _, registered := range c.Orders.Repositories {
+			key, err := orderRepository(registered)
+			if err != nil {
+				return err
+			}
+			if strings.HasPrefix(key, host+"/") {
+				sameHost = true
+				break
+			}
+		}
+		if !sameHost {
+			return nil
+		}
 	}
 	key, err := orderRepository(remote)
 	if err != nil {

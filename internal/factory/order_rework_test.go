@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mitkox/esf/internal/evidence"
+	"github.com/mitkox/esf/internal/ordertest"
 	"github.com/mitkox/esf/internal/spec"
 )
 
@@ -26,6 +27,8 @@ func grantFixture(t *testing.T) (*OrderDesk, ed25519.PrivateKey, *testAccess) {
 	d.policy.MaxRisk = RiskTierHigh
 	d.policy.Limits = OrderLimits{LifetimeSeconds: 3600, Parallel: 2, Repairs: 3, MaxAttempts: 10, MaxCostMicros: 1000, AttemptMicros: 50, VerificationMicros: 100}
 	d.policy.Runtime.Verifier.Digest = digestOf("verify")
+	d.policy.Runtime.Builder.Digest = digestOf("build")
+	d.policy.Runtime.Installer.Digest = digestOf("install")
 	check := spec.Check{Expected: "one", Unit: "row", Mandatory: true, ToolDigest: digestOf("verify"), FixtureDigest: digestOf("fixture")}
 	option := check
 	option.Expected = "by site"
@@ -83,11 +86,8 @@ func testPackage(t *testing.T, d *OrderDesk, missing bool) error {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hash, err := d.storeBlob(s.ID, []byte("proof"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := evidence.OrderCandidate{Generation: s.Generation, ScopeDigest: s.Scope.Digest, PreviousReceipt: s.previousReceipt(), Manifest: map[string]string{"proof": hash}, Details: orderJSON(s.Grant)}
+	files, qualification := ordertest.Package(d.policy.Repositories["api"].Base, d.policy.Runtime.Verifier.Digest)
+	c := evidence.OrderCandidate{Generation: s.Generation, ScopeDigest: s.Scope.Digest, PreviousReceipt: s.previousReceipt(), Manifest: map[string]string{}, Details: qualification}
 	for _, f := range s.Feedback {
 		c.Returns = append(c.Returns, feedbackCondition(f))
 	}
@@ -95,12 +95,21 @@ func testPackage(t *testing.T, d *OrderDesk, missing bool) error {
 		if missing && o.ID == "sites" {
 			continue
 		}
-		r := evidence.OrderResult{ID: o.ID, Status: "PASS", Proof: "proof"}
+		r := evidence.OrderResult{ID: o.ID, Status: "PASS", Proof: "proof-" + o.ID + ".bin"}
 		if o.ManualRole != "" {
 			r.Status = "PENDING_HUMAN"
 			r.Proof = ""
+			r.Details = ordertest.Pending(files)
+		} else {
+			check := d.policy.Catalog.Checks[o.Check]
+			r.Details = ordertest.Measurement(files, o.ID, check.Expected, check.Unit, check.ToolDigest)
 		}
 		c.Results = append(c.Results, r)
+	}
+	for name, raw := range files {
+		if c.Manifest[name], err = d.storeBlob(s.ID, raw); err != nil {
+			t.Fatal(err)
+		}
 	}
 	s.Candidate, err = evidence.SealOrder("candidate", c, d.journal.key)
 	if err != nil {

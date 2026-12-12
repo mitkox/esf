@@ -26,7 +26,9 @@ type OrderPolicy struct {
 	ReadPublicKey                     []byte
 	MaxRisk                           RiskTier
 	RiskPolicy, WorkType, Environment string
-	Supersessions                     []evidence.OrderSupersession
+	Supersessions                     map[string]map[string][]evidence.OrderSupersession
+	PlanningMicros                    int64
+	MaxPlans                          int
 	Catalog                           spec.Catalog
 	ContextBytes                      int
 	Runtime                           OrderRuntime
@@ -37,6 +39,8 @@ type OrderPolicy struct {
 type WorkOrder struct {
 	Scope, Candidate, Receipt  evidence.OrderSeal
 	Run                        orderRun
+	Plans                      int
+	PlanningToken              string
 	RiskDigest                 string
 	History                    []evidence.OrderSeal
 	Audit, Grant               []OrderVote
@@ -154,7 +158,7 @@ func (d *OrderDesk) Import(id string, data []byte) (ImportReport, error) {
 		r.Previous = digestOf(old)
 	}
 	r.AgeSeconds = map[string]int64{}
-	if oneOf(state.Stage, "Held", "Running") && r.Current != r.Previous {
+	if oneOf(state.Stage, "Held", "Running", "Planning") && r.Current != r.Previous {
 		return r, errors.New("stop and reconcile before changing active inputs")
 	}
 	state.Inputs[input.Team] = input
@@ -175,9 +179,19 @@ func (d *OrderDesk) Import(id string, data []byte) (ImportReport, error) {
 		return r, nil
 	}
 	state.Revision++
+	state.Plans = 0
 	state.resetDraft()
-	state.Policy = digestOf(d.policy)
+	state.Policy = d.policyDigest(id)
 	state.Updated = now
 	r.Stage, r.Revision = state.Stage, state.Revision
 	return r, d.journal.append(id, seq, "import:"+r.Current, state)
+}
+
+func (d *OrderDesk) policyDigest(id string) string {
+	p := d.policy
+	p.Supersessions = nil
+	if selected := d.policy.Supersessions[id]; len(selected) > 0 {
+		p.Supersessions = map[string]map[string][]evidence.OrderSupersession{id: selected}
+	}
+	return digestOf(p)
 }

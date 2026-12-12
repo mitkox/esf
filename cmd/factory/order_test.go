@@ -2,7 +2,6 @@ package main
 
 import (
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/factory"
 	"github.com/mitkox/esf/internal/forge"
+	"github.com/mitkox/esf/internal/ordertest"
 )
 
 func TestOrderImportHasNoExecutionSelectors(t *testing.T) {
@@ -163,14 +163,13 @@ func TestOrderVerifyOffline(t *testing.T) {
 		return out
 	}
 	details := json.RawMessage(`{"source":"private"}`)
-	proof := []byte("passed")
-	b := evidence.OrderBundle{
-		Scope:       seal("scope", evidence.OrderScope{OrderID: "meter", Revision: 1, Criteria: []evidence.OrderCondition{{ID: "once"}}, Details: details}),
-		Attachments: map[string][]byte{"proof": proof},
-	}
-	c := evidence.OrderCandidate{ScopeDigest: b.Scope.Digest, Generation: 1, Details: details,
-		Manifest: map[string]string{"proof": fmt.Sprintf("sha256:%x", sha256.Sum256(proof))},
-		Results:  []evidence.OrderResult{{ID: "once", Status: "PASS", Proof: "proof"}}}
+	authorized, machine, manual := ordertest.Scope()
+	files, qualification := ordertest.Package(ordertest.Base(), ordertest.Tool())
+	b := evidence.OrderBundle{Scope: seal("scope", evidence.OrderScope{OrderID: "meter", Revision: 1, Details: authorized, Criteria: []evidence.OrderCondition{{ID: "replay", Details: machine}, {ID: "review", Manual: true, Details: manual}}}), Attachments: files}
+	value := ordertest.Measurement(files, "replay", "one", "row", ordertest.Tool())
+	c := evidence.OrderCandidate{ScopeDigest: b.Scope.Digest, Generation: 1, Details: qualification,
+		Manifest: ordertest.Manifest(files),
+		Results:  []evidence.OrderResult{{ID: "replay", Status: "PASS", Proof: "proof-replay.bin", Details: value}, {ID: "review", Status: "PENDING_HUMAN", Details: ordertest.Pending(files)}}}
 	b.Candidate = seal("candidate", c)
 	path := filepath.Join(t.TempDir(), "bundle.json")
 	verify := func(data string, keys string, wantOK bool) string {
@@ -202,15 +201,18 @@ func TestOrderVerifyOffline(t *testing.T) {
 	verify(raw+"{}", pub, false)
 	verify(`{"scope":{},`+raw[1:], pub, false)
 	verify(`{"extra":true,`+raw[1:], pub, false)
-	b.Receipt = seal("receipt", evidence.OrderReceipt{OrderID: "meter", Revision: 1, Generation: 1, CandidateDigest: b.Candidate.Digest, Decision: "attest", Details: details})
+	b.Receipt = seal("receipt", evidence.OrderReceipt{OrderID: "meter", Revision: 1, Generation: 1, CandidateDigest: b.Candidate.Digest, Decision: "attest", Answers: map[string]bool{"review": true}, Details: details})
 	if err := json.Unmarshal([]byte(verify(encode(), pub, true)), &verdict); err != nil || !verdict.Attested {
 		t.Fatal("signed human receipt missing")
 	}
-	b.Attachments["proof"] = []byte("substituted")
+	proof := b.Attachments["proof-replay.bin"]
+	b.Attachments["proof-replay.bin"] = []byte("substituted")
 	verify(encode(), pub, false)
-	b.Attachments["proof"] = proof
+	b.Attachments["proof-replay.bin"] = proof
 	b.Receipt = evidence.OrderSeal{}
 	c.Results[0].Status = "FAIL"
+	c.Results[0].Details = ordertest.Measurement(files, "replay", "two", "row", ordertest.Tool())
+	c.Manifest = ordertest.Manifest(files)
 	b.Candidate = seal("candidate", c)
 	verify(encode(), pub, false)
 }

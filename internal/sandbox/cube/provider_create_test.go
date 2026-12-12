@@ -46,3 +46,22 @@ func TestCreateSendsCamelCaseInternetDenial(t *testing.T) {
 		t.Fatalf("allow_internet_access = %#v, want false", payload["allow_internet_access"])
 	}
 }
+
+func TestCreateUsesReturnedTemplate(t *testing.T) {
+	for _, reported := range []string{"", "other"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"sandboxID": "test-sandbox", "templateID": reported})
+		}))
+		t.Cleanup(server.Close)
+		p, err := New(Config{APIURL: server.URL, TemplateID: "approved", ProxyNodeIP: "127.0.0.1", ProxyPortHTTP: 80})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		sb, err := p.Create(t.Context(), sandbox.Spec{})
+		if err == nil && sb.Template() != reported {
+			t.Fatalf("reported template %q, got %q", reported, sb.Template())
+		}
+	}
+}

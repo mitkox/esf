@@ -19,6 +19,7 @@ type orderObservation struct {
 	Usage     OrderUsage
 }
 type orderAttempt struct {
+	encodedBytes int
 	Job          OrderJob
 	Observations map[string]orderObservation
 	Delta        repository.OrderDelta
@@ -48,11 +49,12 @@ func (d *OrderDesk) packet(s WorkOrder, t spec.Task, inputTree string) orderPack
 	}
 	for _, c := range s.Draft.Criteria {
 		if slices.Contains(t.Criteria, c.ID) {
+			c.Expected = d.policy.Catalog.Checks[c.Check].PublicExpected
 			p.Criteria = append(p.Criteria, c)
 		}
 	}
 	for _, f := range s.Feedback {
-		if f.Item == t.ID && !d.superseded(f.ID) {
+		if f.Item == t.ID && !d.superseded(s, f.ID) {
 			p.Returns = append(p.Returns, f)
 		}
 	}
@@ -60,12 +62,12 @@ func (d *OrderDesk) packet(s WorkOrder, t spec.Task, inputTree string) orderPack
 		rows := orderRows(s.Prior[len(s.Prior)-1])
 		for _, id := range t.Criteria {
 			if r, ok := rows[id]; ok {
-				p.Previous = append(p.Previous, r)
+				p.Previous = append(p.Previous, evidence.OrderResult{ID: r.ID, Status: r.Status})
 			}
 		}
 		for _, f := range p.Returns {
 			if r, ok := rows[f.ID]; ok {
-				p.Previous = append(p.Previous, r)
+				p.Previous = append(p.Previous, evidence.OrderResult{ID: r.ID, Status: r.Status})
 			}
 		}
 	}
@@ -87,11 +89,17 @@ func (d *OrderDesk) execute(ctx context.Context, r *Runtime, job OrderJob) (stri
 	a := &orderAttempt{Job: job, Observations: map[string]orderObservation{}}
 	worker.attempt = a
 	if id == "" {
+		if s.Run.OutputBytes <= 0 || s.Run.OutputBytes > orderExportBytes {
+			return "", errors.New("unfunded assembly size")
+		}
 		changes := map[string]repository.OrderDelta{}
 		for item, hash := range s.Run.Outputs {
 			prior, err := d.readAttempt(s, hash)
 			if err != nil {
 				return "", err
+			}
+			if prior.encodedBytes != s.Run.Sizes[item] {
+				return "", errors.New("attempt size mismatch")
 			}
 			changes[item] = prior.Delta
 		}
@@ -130,6 +138,7 @@ func (d *OrderDesk) readAttempt(s WorkOrder, hash string) (orderAttempt, error) 
 		return a, err
 	}
 	err = decodeOrder(b, &a)
+	a.encodedBytes = len(b)
 	return a, err
 }
 
@@ -183,6 +192,15 @@ func (d *OrderDesk) runTask(ctx context.Context, r *Runtime, s WorkOrder, t spec
 			changes = append(changes, prior.Delta)
 		}
 
+		if hash := s.Run.Previous[t.ID]; hash != "" {
+			prior, err := d.readAttempt(s, hash)
+			if err != nil {
+				return err
+			}
+			if err = sb.WriteFile(ctx, "/workspace/previous.patch", prior.Delta.Patch); err != nil {
+				return err
+			}
+		}
 		staged, err := repository.StageOrder(ctx, sb, dest, repo.Base, changes)
 		if err != nil {
 			return err
