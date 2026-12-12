@@ -19,21 +19,24 @@ import (
 
 // OrderPolicy is supplied by the operator, never by an author or planner.
 type OrderPolicy struct {
-	Repositories  map[string]OrderRepository
-	Approvals     OrderApprovals
-	Limits        OrderLimits
-	Options       map[string]string
-	ReadPublicKey []byte
-	MaxRisk       RiskTier
-	Supersessions []evidence.OrderSupersession
-	Catalog       spec.Catalog
-	ContextBytes  int
-	Runtime       OrderRuntime
-	Project       string
-	Teams         map[string]forge.TeamPolicy
+	Repositories                      map[string]OrderRepository
+	Approvals                         OrderApprovals
+	Limits                            OrderLimits
+	Options                           map[string]string
+	ReadPublicKey                     []byte
+	MaxRisk                           RiskTier
+	RiskPolicy, WorkType, Environment string
+	Supersessions                     []evidence.OrderSupersession
+	Catalog                           spec.Catalog
+	ContextBytes                      int
+	Runtime                           OrderRuntime
+	Project                           string
+	Teams                             map[string]forge.TeamPolicy
 }
 type WorkOrder struct {
 	Scope, Candidate, Receipt  evidence.OrderSeal
+	Run                        orderRun
+	RiskDigest                 string
 	History                    []evidence.OrderSeal
 	Audit, Grant               []OrderVote
 	Expires                    time.Time

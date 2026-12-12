@@ -82,7 +82,7 @@ func (d *OrderDesk) decisionSubject(s WorkOrder) (stage, subject string, roles m
 	switch s.Stage {
 	case "Draft":
 		if len(s.Draft.Questions) > 0 {
-			return "draft", digestOf(s.Draft), d.policy.Approvals.Start, nil
+			return "draft", orderSubject(s), d.policy.Approvals.Start, nil
 		}
 	case "SpecReview":
 		return "spec", s.Scope.Digest, d.policy.Approvals.Start, nil
@@ -217,6 +217,7 @@ func (d *OrderDesk) Decide(ctx context.Context, a OrderAuthority, id string, res
 		if len(vote.Content.Feedback) != 0 {
 			return "", errors.New("corrections require return")
 		}
+		s.Review.Votes = slices.DeleteFunc(s.Review.Votes, func(v OrderVote) bool { return !now.Before(v.Event.Challenge.ExpiresAt) })
 		s.Review.Votes = append(s.Review.Votes, vote)
 		complete, err := d.quorum(ctx, a, &s, roles)
 		if err != nil {

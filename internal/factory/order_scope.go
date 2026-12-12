@@ -18,6 +18,7 @@ var pinnedOrderRevision = regexp.MustCompile("^[a-f0-9]{40}$")
 
 func (s *WorkOrder) resetDraft() {
 	s.Stage = "Draft"
+	s.Run = orderRun{}
 	s.Draft = spec.Draft{}
 	s.ContextDigest = ""
 	s.Choices = nil
@@ -70,7 +71,11 @@ func (d *OrderDesk) freeze(s *WorkOrder) error {
 		}
 	}
 	for _, t := range s.Draft.Graph {
-		repo := p.Repositories[t.Repository]
+		if _, ok := p.Repositories[t.Repository]; !ok {
+			return errors.New("unknown repository")
+		}
+	}
+	for _, repo := range p.Repositories {
 		if !slices.Contains(d.cfg.Orders.Repositories, repo.Source) || !pinnedOrderRevision.MatchString(repo.Base) {
 			return errors.New("unenrolled repository or mutable base")
 		}
@@ -82,15 +87,21 @@ func (d *OrderDesk) freeze(s *WorkOrder) error {
 			return errors.New("unverified repository mapping")
 		}
 	}
+	for _, f := range s.Feedback {
+		if !d.superseded(f.ID) && !d.covered(*s, f) {
+			return errors.New("unresolved return condition")
+		}
+	}
+	s.RiskDigest = d.cfg.RiskPolicySnapshot(p.RiskPolicy).Digest
 	scope := evidence.OrderScope{OrderID: s.ID, Revision: s.Revision, Supersessions: p.Supersessions, Details: orderJSON(struct {
-		Project, Policy, Context string
-		Inputs                   map[string]forge.TeamInput
-		Draft                    spec.Draft
-		Repositories             map[string]OrderRepository
-		Limits                   OrderLimits
-		Options                  map[string]string
-		Feedback                 []OrderFeedback
-	}{s.Project, s.Policy, s.ContextDigest, s.Inputs, s.Draft, p.Repositories, p.Limits, p.Options, s.Feedback})}
+		Project, Policy, Context, RiskPolicyDigest string
+		Inputs                                     map[string]forge.TeamInput
+		Draft                                      spec.Draft
+		Repositories                               map[string]OrderRepository
+		Limits                                     OrderLimits
+		Options                                    map[string]string
+		Feedback                                   []OrderFeedback
+	}{s.Project, s.Policy, s.ContextDigest, s.RiskDigest, s.Inputs, s.Draft, p.Repositories, p.Limits, p.Options, s.Feedback})}
 	for _, r := range s.Draft.Criteria {
 		c := p.Catalog.Checks[r.Check]
 		if err := d.validateCheck(c); err != nil {

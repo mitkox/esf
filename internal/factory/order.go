@@ -40,14 +40,15 @@ func (a *ChangeLifecycleActivities) allowLegacyChange(id string) error {
 // Enrollment is independent of the worker switch. Turning the worker off
 // must never return a protected repository to automatic publication.
 type OrderConfig struct {
-	Repositories []string `toml:"repositories"`
-	Mode         string   `toml:"mode"`
-	PolicyFile   string   `toml:"policy_file"`
-	Root         string   `toml:"root"`
-	AuditRoot    string   `toml:"audit_root"`
-	KeyFile      string   `toml:"key_file"`
-	PublicKey    string   `toml:"public_key"`
-	Queue        string   `toml:"queue"`
+	Repositories        []string `toml:"repositories"`
+	Mode                string   `toml:"mode"`
+	PolicyFile          string   `toml:"policy_file"`
+	Root                string   `toml:"root"`
+	AuditRoot           string   `toml:"audit_root"`
+	KeyFile             string   `toml:"key_file"`
+	PublicKey           string   `toml:"public_key"`
+	Queue               string   `toml:"queue"`
+	PermissionTokenFile string   `toml:"permission_token_file"`
 }
 
 func orderRepository(source string) (string, error) {
