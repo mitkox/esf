@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"github.com/mitkox/esf/internal/sandbox"
 	"github.com/mitkox/esf/internal/spec"
 	"strings"
 	"testing"
@@ -60,5 +61,30 @@ func TestOrderWorkflowLease(t *testing.T) {
 	}
 	if _, _, err = d.resolve(first[0]); err == nil {
 		t.Fatal("expired grant")
+	}
+}
+
+func TestOrderReconcileFencesDraft(t *testing.T) {
+	d, _, _ := grantFixture(t)
+	if err := d.Stop(t.Context(), "meter"); err != nil {
+		t.Fatal(err)
+	}
+	p := sandbox.NewFake()
+	sb, err := p.Create(t.Context(), sandbox.Spec{Metadata: map[string]string{"order_id": "meter"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = d.Reconcile(t.Context(), p, "meter"); err == nil {
+		t.Fatal("reconciled a live Cube")
+	}
+	if err = p.Destroy(t.Context(), sb.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if err = d.Reconcile(t.Context(), p, "meter"); err != nil {
+		t.Fatal(err)
+	}
+	var s WorkOrder
+	if _, err = d.journal.load("meter", &s); err != nil || s.Stage != "Draft" || s.Revision != 2 || !s.Scope.IsZero() || len(s.Grant) != 0 {
+		t.Fatal("old authority survived", err, s.Stage, s.Revision)
 	}
 }

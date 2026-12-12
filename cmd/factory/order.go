@@ -62,6 +62,8 @@ func newOrderCommand(path *string) *cobra.Command {
 	}{
 		{"show ORDER", "Show the current review record", 1},
 		{"export ORDER", "Write the protected review bundle to stdout", 1},
+		{"stop ORDER", "Fence an order and request cancellation", 1},
+		{"reconcile ORDER", "Verify a held order has drained and return to planning", 1},
 		{"resume ORDER", "Dispatch previously authorized work", 1},
 		{"challenge ORDER REVIEWER ROLE CONTENT", "Issue a signed challenge for one reviewer and answer file", 4},
 		{"decide ORDER RESPONSE", "Record a gateway-signed human decision and dispatch authorized work", 2},
@@ -96,7 +98,7 @@ func newOrderCommand(path *string) *cobra.Command {
 
 func runOrderCommand(cmd *cobra.Command, cfg factory.Config, args []string) error {
 	id := args[0]
-	write := cmd.Name() == "challenge" || cmd.Name() == "decide"
+	write := cmd.Name() == "stop" || cmd.Name() == "reconcile" || cmd.Name() == "challenge" || cmd.Name() == "decide"
 	desk, err := factory.OpenOrderDesk(cfg, write)
 	if err != nil {
 		return err
@@ -115,6 +117,15 @@ func runOrderCommand(cmd *cobra.Command, cfg factory.Config, args []string) erro
 			return err
 		}
 		return out.Encode(bundle)
+	case "stop":
+		return desk.Stop(cmd.Context(), id)
+	case "reconcile":
+		r, err := factory.NewRuntime(cmd.Context(), factory.RuntimeOptions{Config: cfg})
+		if err != nil {
+			return err
+		}
+		defer r.Close(cmd.Context())
+		return desk.Reconcile(cmd.Context(), r.Provider, id)
 	case "resume":
 		return desk.Dispatch(cmd.Context(), id)
 	}

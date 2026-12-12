@@ -34,7 +34,7 @@ func TestOrderImportHasNoExecutionSelectors(t *testing.T) {
 }
 
 func TestOrderCommands(t *testing.T) {
-	for name, n := range map[string]int{"show": 1, "export": 1, "challenge": 4, "decide": 2, "resume": 1, "worker": 1, "verify": 2} {
+	for name, n := range map[string]int{"show": 1, "export": 1, "challenge": 4, "decide": 2, "resume": 1, "stop": 1, "reconcile": 1, "worker": 1, "verify": 2} {
 		cmd, _, err := rootCommand().Find([]string{"order", name})
 		if err != nil || cmd.Name() != name || cmd.Args == nil || cmd.Args(cmd, make([]string, n-1)) == nil || cmd.Args(cmd, make([]string, n+1)) == nil {
 			t.Errorf("order %s must require exactly %d arguments", name, n)
