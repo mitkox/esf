@@ -126,6 +126,9 @@ func newBlockingProvider() *blockingProvider {
 		destroyed:  make(chan string, 8),
 	}
 	fake.ExecuteFunc = func(cmd sandbox.Command) (sandbox.Execution, error) {
+		if cmd.Description == GateIntegrityScriptDescription {
+			return gateScriptExecute(cmd.Script), nil
+		}
 		line := strings.Join(cmd.Argv, " ")
 		if strings.Contains(line, "agent run") {
 			// Hold the agent open until the test releases it or cancellation
@@ -379,6 +382,9 @@ func TestWorkflowTimeoutCleansUp(t *testing.T) {
 	bp := newBlockingProvider()
 	// Make the agent exceed a very short timeout.
 	bp.Fake.ExecuteFunc = func(cmd sandbox.Command) (sandbox.Execution, error) {
+		if cmd.Description == GateIntegrityScriptDescription {
+			return gateScriptExecute(cmd.Script), nil
+		}
 		line := strings.Join(cmd.Argv, " ")
 		if strings.Contains(line, "agent run") {
 			return sandbox.Execution{

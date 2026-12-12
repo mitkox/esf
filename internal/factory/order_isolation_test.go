@@ -47,7 +47,7 @@ func TestOrderIsolation(t *testing.T) {
 			}
 			events := make(chan isolationObservation, 3)
 			if fault != "observer absent" {
-				serveIsolationProbe(t, gate.SocketPath, policy, priv, events, fault)
+				serveIsolationProbe(t, gate.SocketPath, policy, priv, events, fault, false)
 			}
 			fake := sandbox.NewFake()
 			fake.ExecuteFunc = func(cmd sandbox.Command) (sandbox.Execution, error) {
@@ -111,7 +111,7 @@ func TestOrderIsolation(t *testing.T) {
 	}
 }
 
-func serveIsolationProbe(t *testing.T, path, policy string, key ed25519.PrivateKey, events <-chan isolationObservation, fault string) {
+func serveIsolationProbe(t *testing.T, path, policy string, key ed25519.PrivateKey, events <-chan isolationObservation, fault string, meter bool) {
 	t.Helper()
 	listener, err := net.Listen("unix", path)
 	if err != nil {
@@ -196,6 +196,10 @@ func serveIsolationProbe(t *testing.T, path, policy string, key ed25519.PrivateK
 		}
 		if err := json.NewEncoder(conn).Encode(proof); err != nil {
 			t.Error(err)
+			return
+		}
+		if meter {
+			serveOrderIntegrationMeter(t, listener, key, request.CubeID, policy)
 		}
 	}()
 }

@@ -3,6 +3,7 @@ package factory
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -129,6 +130,7 @@ func TestOrderQualification(t *testing.T) {
 // operator programs, keeping each guest's files in its own workspace.
 type qualificationProvider struct {
 	*sandbox.Fake
+	meterKey                      ed25519.PrivateKey
 	t                             *testing.T
 	d                             *OrderDesk
 	remote, fault, target, actual string
@@ -158,7 +160,11 @@ func (p *qualificationProvider) Create(ctx context.Context, spec sandbox.Spec) (
 	}
 	events := make(chan isolationObservation, 3)
 	_ = os.Remove(r.SocketPath)
-	serveIsolationProbe(t, r.SocketPath, r.PolicyDigest, p.d.journal.key, events, "none")
+	key := p.meterKey
+	if key == nil {
+		key = p.d.journal.key
+	}
+	serveIsolationProbe(t, r.SocketPath, r.PolicyDigest, key, events, "none", p.meterKey != nil)
 	p.ExecuteFunc = func(cmd sandbox.Command) (sandbox.Execution, error) {
 		out := func(v string) (sandbox.Execution, error) { return sandbox.Execution{Stdout: v}, nil }
 		switch cmd.Argv[0] {
