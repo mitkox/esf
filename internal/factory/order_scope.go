@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -22,12 +23,106 @@ func (s *WorkOrder) resetDraft() {
 	s.Draft = spec.Draft{}
 	s.ContextDigest = ""
 	s.Choices = nil
+	s.ChoiceDigests = nil
+	s.RiskDigest = ""
 	s.Scope = evidence.OrderSeal{}
 	s.Grant = nil
 	s.Review = ReviewWindow{}
 	s.Candidate = evidence.OrderSeal{}
 	s.Receipt = evidence.OrderSeal{}
 	s.Expires = time.Time{}
+}
+
+// Fill each slot with a distinct principal. A person already assigned to
+// another role can move if a different reviewer can take that seat.
+func (cfg OrderApprovals) canFill(s WorkOrder, roles map[string]int) bool {
+	eligible := map[string][]string{}
+	for name, id := range cfg.reviewers(s) {
+		for _, role := range cfg.People[name].Roles {
+			eligible[role] = append(eligible[role], id)
+		}
+	}
+	assigned := map[string]string{}
+	var fill func(string, map[string]bool) bool
+	fill = func(role string, visited map[string]bool) bool {
+		if visited[role] {
+			return false
+		}
+		visited[role] = true
+		for _, id := range eligible[role] {
+			if old, ok := assigned[id]; !ok || fill(old, visited) {
+				assigned[id] = role
+				return true
+			}
+		}
+		return false
+	}
+	for role, n := range roles {
+		if strings.TrimSpace(role) == "" || n < 1 || n > len(eligible[role]) {
+			return false
+		}
+		for range n {
+			if !fill(role, map[string]bool{}) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (d *OrderDesk) checkEnrollment(s WorkOrder) error {
+	if len(d.policy.Repositories) == 0 {
+		return errors.New("no enrolled repositories")
+	}
+	for _, t := range s.Draft.Graph {
+		if _, ok := d.policy.Repositories[t.Repository]; !ok {
+			return errors.New("unknown repository")
+		}
+	}
+	host, err := forge.ProviderRepositoryHost(d.cfg.ForgeConnector.GitHub.APIBaseURL)
+	if err != nil {
+		return err
+	}
+	for _, repo := range d.policy.Repositories {
+		if !slices.Contains(d.cfg.Orders.Repositories, repo.Source) || !pinnedOrderRevision.MatchString(repo.Base) {
+			return errors.New("unenrolled repository or mutable base")
+		}
+		if _, err = forge.ResolveRepositoryIdentity(repo.Source, repo.Slug, host); err != nil || repo.Slug == "" {
+			return errors.New("unverified repository mapping")
+		}
+	}
+	return nil
+}
+
+type returnedCheck struct {
+	ID         string
+	Definition spec.Check
+}
+
+func feedbackCheck(checks map[string]spec.Check, f OrderFeedback) (returnedCheck, bool) {
+	if f.ManualRole == "" {
+		c, ok := checks[f.Check]
+		return returnedCheck{f.Check, c}, ok
+	}
+	for _, id := range slices.Sorted(maps.Keys(checks)) {
+		c := checks[id]
+		if c.ManualRole == f.ManualRole && c.Rubric == f.Rubric && c.ReturnFor == f.Criterion {
+			return returnedCheck{id, c}, true
+		}
+	}
+	return returnedCheck{}, false
+}
+
+type orderScopeDetails struct {
+	Project, Policy, Context, RiskPolicyDigest string
+	Inputs                                     map[string]forge.TeamInput
+	Draft                                      spec.Draft
+	Repositories                               map[string]OrderRepository
+	Limits                                     OrderLimits
+	Options                                    map[string]string
+	Feedback                                   []OrderFeedback
+	Checks                                     map[string]spec.Check
+	MaxRisk                                    RiskTier
 }
 
 func (d *OrderDesk) freeze(s *WorkOrder) error {
@@ -42,66 +137,38 @@ func (d *OrderDesk) freeze(s *WorkOrder) error {
 	if len(p.Approvals.Start) == 0 || len(p.Approvals.Final) == 0 || !p.MaxRisk.Valid() || len(p.Approvals.GatewayKey) != ed25519.PublicKeySize || len(p.ReadPublicKey) != ed25519.PublicKeySize {
 		return errors.New("missing trust settings or review roles")
 	}
-	for _, roles := range []map[string]int{p.Approvals.Start, p.Approvals.Final} {
-		for role, n := range roles {
-			eligible := map[string]bool{}
-			for _, person := range p.Approvals.People {
-				if person.Teams == "" || person.GitHub == "" || !slices.Contains(person.Roles, role) {
-					continue
-				}
-				self := false
-				for _, input := range s.Inputs {
-					for _, name := range []string{input.Requester, input.Sponsor} {
-						pl := p.Approvals.People[name]
-						if pl.Teams == "" || pl.GitHub == "" {
-							return errors.New("unlinked source author")
-						}
-						if pl.Teams == person.Teams || strings.EqualFold(pl.GitHub, person.GitHub) {
-							self = true
-						}
-					}
-				}
-				if !self {
-					eligible[strings.ToLower(person.GitHub)] = true
-				}
-			}
-			if n < 1 || len(eligible) < n {
-				return fmt.Errorf("unfillable review role %s", role)
-			}
-		}
+	if !p.Approvals.canFill(*s, p.Approvals.Start) || !p.Approvals.canFill(*s, p.Approvals.Final) {
+		return errors.New("review roles require distinct eligible people")
 	}
-	for _, t := range s.Draft.Graph {
-		if _, ok := p.Repositories[t.Repository]; !ok {
-			return errors.New("unknown repository")
-		}
+	if err := d.checkEnrollment(*s); err != nil {
+		return err
 	}
-	for _, repo := range p.Repositories {
-		if !slices.Contains(d.cfg.Orders.Repositories, repo.Source) || !pinnedOrderRevision.MatchString(repo.Base) {
-			return errors.New("unenrolled repository or mutable base")
-		}
-		host, err := forge.ProviderRepositoryHost(d.cfg.ForgeConnector.GitHub.APIBaseURL)
-		if err != nil {
-			return err
-		}
-		if _, err = forge.ResolveRepositoryIdentity(repo.Source, repo.Slug, host); err != nil || repo.Slug == "" {
-			return errors.New("unverified repository mapping")
+	for _, q := range s.Draft.Questions {
+		if s.ChoiceDigests[q.ID] != digestOf(q) || s.Choices[q.ID] != s.Draft.Choices[q.ID] || !slices.Contains(q.Choices, s.Choices[q.ID]) {
+			return errors.New("question changed since owner resolution")
 		}
 	}
 	for _, f := range s.Feedback {
-		if !d.superseded(f.ID) && !d.covered(*s, f) {
+		if d.superseded(f.ID) {
+			continue
+		}
+		if !d.covered(*s, f) {
 			return errors.New("unresolved return condition")
 		}
+		check, ok := feedbackCheck(p.Catalog.Checks, f)
+		if prior, recorded := s.ReturnedChecks[f.ID]; !ok || recorded && prior != check {
+			return errors.New("returned check changed without supersession")
+		}
 	}
-	s.RiskDigest = d.cfg.RiskPolicySnapshot(p.RiskPolicy).Digest
-	scope := evidence.OrderScope{OrderID: s.ID, Revision: s.Revision, Supersessions: p.Supersessions, Details: orderJSON(struct {
-		Project, Policy, Context, RiskPolicyDigest string
-		Inputs                                     map[string]forge.TeamInput
-		Draft                                      spec.Draft
-		Repositories                               map[string]OrderRepository
-		Limits                                     OrderLimits
-		Options                                    map[string]string
-		Feedback                                   []OrderFeedback
-	}{s.Project, s.Policy, s.ContextDigest, s.RiskDigest, s.Inputs, s.Draft, p.Repositories, p.Limits, p.Options, s.Feedback})}
+	risk := d.cfg.RiskPolicySnapshot(p.RiskPolicy)
+	if reason := risk.failClosedReason(); reason != "" {
+		return errors.New(reason)
+	}
+	s.RiskDigest = risk.Digest
+	scope := evidence.OrderScope{OrderID: s.ID, Revision: s.Revision, Supersessions: p.Supersessions, Details: orderJSON(orderScopeDetails{
+		Project: s.Project, Policy: s.Policy, Context: s.ContextDigest, RiskPolicyDigest: s.RiskDigest, Inputs: s.Inputs, Draft: s.Draft,
+		Repositories: p.Repositories, Limits: p.Limits, Options: p.Options, Feedback: s.Feedback, Checks: p.Catalog.Checks, MaxRisk: p.MaxRisk,
+	})}
 	for _, r := range s.Draft.Criteria {
 		c := p.Catalog.Checks[r.Check]
 		if err := d.validateCheck(c); err != nil {

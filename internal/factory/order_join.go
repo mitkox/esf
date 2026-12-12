@@ -1,10 +1,9 @@
 package factory
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
+
 	"slices"
 	"time"
 
@@ -66,7 +65,7 @@ func (d *OrderDesk) join(ref OrderRef, hashes []string) (bool, error) {
 		}
 		delta := a.Delta
 		task, ok := findOrderTask(s, lease.Item)
-		if !ok || delta.ItemID != task.ID || !slices.Equal(delta.DependsOn, orderRepoAncestors(s.Draft.Graph, task)) || !slices.Equal(delta.AllowedPaths, task.Paths) || len(delta.Patch) == 0 || fmt.Sprintf("%x", sha256.Sum256(delta.Patch)) != delta.PatchSHA256 || len(delta.Paths) == 0 || a.Packet != digestOf(d.packet(s, task, delta.InputTree)) {
+		if !ok || !matchesOrderTask(s.Draft.Graph, task, delta) || len(delta.Patch) == 0 || digestOfBytes(delta.Patch) != "sha256:"+delta.PatchSHA256 || len(delta.Paths) == 0 || a.Packet != digestOf(d.packet(s, task, delta.InputTree)) {
 			return false, errors.New("invalid attempt manifest")
 		}
 		s.Run.Outputs[lease.Item] = hashes[i]

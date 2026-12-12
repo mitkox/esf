@@ -143,6 +143,9 @@ func (d *OrderDesk) verifyCandidate(s WorkOrder) error {
 	if err != nil {
 		return err
 	}
+	return d.checkBundle(s, b)
+}
+func (d *OrderDesk) checkBundle(s WorkOrder, b evidence.OrderBundle) error {
 	v, err := evidence.VerifyOrder(b, d.verification(s))
 	if err != nil {
 		return err

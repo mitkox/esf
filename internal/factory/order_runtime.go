@@ -109,6 +109,11 @@ func (d *OrderDesk) withCube(ctx context.Context, provider sandbox.Provider, id,
 	}
 	limit := d.limitFor(purpose)
 	usage, err := r.Meter(ctx, sb.ID(), a.Job.Token+"/"+purpose, r.Model, limit, func(ctx context.Context) error { return run(ctx, sb) })
+	if len(usage.Reservation.Signature) != 0 {
+		if saveErr := orderPublish(dir, record.Report.Attempt+".usage.json", orderJSON(usage)); saveErr != nil {
+			return errors.Join(err, saveErr)
+		}
+	}
 	if err != nil {
 		return err
 	}

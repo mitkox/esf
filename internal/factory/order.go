@@ -126,7 +126,7 @@ func (c Config) validateOrders() error {
 	if o.Mode == "" || o.Mode == "disabled" {
 		return nil
 	}
-	if (o.Mode != "shadow" && o.Mode != "protected") || len(seen) == 0 || o.PolicyFile == "" || o.PublicKey == "" || !filepath.IsAbs(o.Root) || !filepath.IsAbs(o.AuditRoot) || o.Root == o.AuditRoot || !orderName.MatchString(o.Queue) || o.Queue == c.Temporal.TaskQueue || o.Queue == c.Lifecycle.TaskQueue {
+	if (o.Mode != "shadow" && o.Mode != "protected") || len(seen) == 0 || o.PolicyFile == "" || o.PublicKey == "" || !filepath.IsAbs(o.Root) || !filepath.IsAbs(o.AuditRoot) || o.Root == o.AuditRoot || !orderName.MatchString(o.Queue) || o.Queue == c.Temporal.TaskQueue || o.Queue == c.Lifecycle.TaskQueue || o.Queue+"-execution" == c.Temporal.TaskQueue || o.Queue+"-execution" == c.Lifecycle.TaskQueue {
 		return errors.New("invalid orders mode, enrollment, policy, trust roots or task queue")
 	}
 	return nil

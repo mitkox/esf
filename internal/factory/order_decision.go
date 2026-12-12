@@ -52,25 +52,68 @@ type ReviewWindow struct {
 	Votes   []OrderVote
 }
 
+// Collapse aliases across both providers before excluding every source's
+// requester and sponsor. A missing author mapping makes the entire set unsafe.
+func (cfg OrderApprovals) reviewers(s WorkOrder) map[string]string {
+	links := map[string]string{}
+	root := func(id string) string {
+		for links[id] != "" {
+			id = links[id]
+		}
+		return id
+	}
+	names := map[string]string{}
+	for name, p := range cfg.People {
+		if p.GitHub == "" || p.Teams == "" || name == "" || strings.TrimSpace(p.GitHub) != p.GitHub || strings.TrimSpace(p.Teams) != p.Teams || strings.TrimSpace(name) != name {
+			continue
+		}
+		gh := "gh:" + strings.ToLower(p.GitHub)
+		teams := "teams:" + strings.ToLower(p.Teams)
+		if a, b := root(gh), root(teams); a != b {
+			links[a] = b
+		}
+		names[name] = gh
+	}
+	excluded := map[string]bool{}
+	for _, src := range s.Inputs {
+		for _, id := range []string{src.Requester, src.Sponsor} {
+			if names[id] == "" {
+				return nil
+			}
+			excluded[root(names[id])] = true
+		}
+	}
+	for name, gh := range names {
+		id := root(gh)
+		if excluded[id] {
+			delete(names, name)
+		} else {
+			names[name] = id
+		}
+	}
+	return names
+}
+
 func (d *OrderDesk) permission(ctx context.Context, a OrderAuthority, s WorkOrder, name, role string) ([]forge.PermissionFact, error) {
-	people := d.policy.Approvals.People
-	person, ok := people[name]
-	if !ok || a == nil || person.Teams == "" || person.GitHub == "" || !slices.Contains(person.Roles, role) || len(d.policy.Repositories) == 0 {
+	person := d.policy.Approvals.People[name]
+	if a == nil || d.policy.Approvals.reviewers(s)[name] == "" || !slices.Contains(person.Roles, role) || len(d.policy.Repositories) == 0 {
 		return nil, errors.New("unlinked or ineligible human")
 	}
-	for _, in := range s.Inputs {
-		for _, id := range []string{in.Requester, in.Sponsor} {
-			p := people[id]
-			if p.GitHub == "" || p.Teams == "" || p.Teams == person.Teams || strings.EqualFold(p.GitHub, person.GitHub) {
-				return nil, errors.New("unresolved attribution or self-approval")
-			}
+	risk := d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy)
+	minimum, err := forge.ParseRepositoryPermission(d.cfg.ForgeConnector.GitHub.RepositoryPermission)
+	if err != nil || risk.failClosedReason() != "" {
+		return nil, errors.New("invalid work order permission policy")
+	}
+	for _, floor := range []string{forge.PermissionWrite, risk.Policy.RequiredPermission} {
+		if !forge.MeetsRepositoryPermission(minimum, floor) {
+			minimum = floor
 		}
 	}
 	var facts []forge.PermissionFact
 	for _, id := range slices.Sorted(maps.Keys(d.policy.Repositories)) {
 		repo := d.policy.Repositories[id]
-		fact, err := a.ReadPermission(ctx, forge.PermissionQuery{Repository: repo.Slug, Actor: person.GitHub, MinimumPermission: forge.PermissionWrite})
-		if err != nil || !fact.Verified || !fact.MeetsRequirement || fact.AccountType != "User" || fact.Repository != repo.Slug || fact.Provider != forge.ProviderGitHub || !strings.EqualFold(fact.Actor, person.GitHub) || !forge.MeetsRepositoryPermission(fact.Permission, forge.PermissionWrite) {
+		fact, err := a.ReadPermission(ctx, forge.PermissionQuery{Repository: repo.Slug, Actor: person.GitHub, MinimumPermission: minimum})
+		if err != nil || !fact.Verified || !fact.MeetsRequirement || fact.AccountType != "User" || fact.Repository != repo.Slug || fact.Provider != forge.ProviderGitHub || !strings.EqualFold(fact.Actor, person.GitHub) || !forge.MeetsRepositoryPermission(fact.Permission, minimum) {
 			return nil, errors.New("current human permission not established")
 		}
 		facts = append(facts, fact)
@@ -93,19 +136,30 @@ func (d *OrderDesk) decisionSubject(s WorkOrder) (stage, subject string, roles m
 }
 
 func (d *OrderDesk) reviewable(s WorkOrder) error {
+	if err := d.reviewPolicy(s); err != nil {
+		return err
+	}
+	if s.Stage == "ArtifactReady" {
+		return d.verifyCandidate(s)
+	}
+	return nil
+}
+func (d *OrderDesk) reviewPolicy(s WorkOrder) error {
 	if d.cfg.Orders.Mode != "protected" {
 		return errors.New("protected work disabled")
 	}
 	if err := d.validateInputs(s, time.Now()); err != nil {
 		return err
 	}
-	if s.Stage == "ArtifactReady" {
-		if !time.Now().Before(s.Expires) {
-			return errors.New("grant expired")
-		}
-		if err := d.verifyCandidate(s); err != nil {
-			return err
-		}
+	risk := d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy)
+	if risk.failClosedReason() != "" || s.Stage != "Draft" && s.RiskDigest != risk.Digest {
+		return errors.New("unavailable or changed work order risk policy")
+	}
+	if err := d.checkEnrollment(s); err != nil {
+		return err
+	}
+	if s.Stage == "ArtifactReady" && !time.Now().Before(s.Expires) {
+		return errors.New("grant expired")
 	}
 	return nil
 }
@@ -185,39 +239,53 @@ func (d *OrderDesk) Decide(ctx context.Context, a OrderAuthority, id string, res
 	s.Updated = now
 	switch res.Event.Verdict {
 	case "resolve":
-		valid := false
+		questionDigest := ""
 		for _, q := range s.Draft.Questions {
 			if q.ID == res.Content.Question && slices.Contains(q.Choices, res.Content.Choice) {
 				for _, src := range q.Sources {
 					team, _, _ := strings.Cut(src, "/")
 					if s.Inputs[team].Owner == b.Reviewer {
-						valid = true
+						questionDigest = digestOf(q)
 					}
 				}
 			}
 		}
-		if !valid {
+		if questionDigest == "" {
 			return "", errors.New("choice needs affected owner")
 		}
 		if s.Choices == nil {
 			s.Choices = map[string]string{}
 		}
+		if s.ChoiceDigests == nil {
+			s.ChoiceDigests = map[string]string{}
+		}
+		s.ChoiceDigests[res.Content.Question] = questionDigest
 		s.Choices[res.Content.Question] = res.Content.Choice
 		s.Draft.Questions = nil
-	case "revise", "decline":
-		s.Stage = "Draft"
-		if res.Event.Verdict == "decline" {
-			s.Stage = "Rejected"
-		}
+	case "revise":
+		s.resetDraft()
+	case "decline":
+		s.Stage = "Rejected"
 	case "reject", "return":
 		if err = d.disposition(&s, []OrderVote{vote}, res.Event.Verdict); err != nil {
 			return "", err
+		}
+		for _, f := range vote.Content.Feedback {
+			if check, ok := feedbackCheck(d.policy.Catalog.Checks, f); ok {
+				if s.ReturnedChecks == nil {
+					s.ReturnedChecks = map[string]returnedCheck{}
+				}
+				s.ReturnedChecks[f.ID] = check
+			}
 		}
 	case "authorize", "attest":
 		if len(vote.Content.Feedback) != 0 {
 			return "", errors.New("corrections require return")
 		}
-		s.Review.Votes = slices.DeleteFunc(s.Review.Votes, func(v OrderVote) bool { return !now.Before(v.Event.Challenge.ExpiresAt) })
+		s.Review.Votes = slices.DeleteFunc(s.Review.Votes, func(v OrderVote) bool {
+			old := v.Event.Challenge
+			return !now.Before(old.ExpiresAt) || old.Binding.Reviewer == b.Reviewer && old.Binding.Role == b.Role
+		})
 		s.Review.Votes = append(s.Review.Votes, vote)
 		complete, err := d.quorum(ctx, a, &s, roles)
 		if err != nil {
@@ -248,14 +316,30 @@ func (d *OrderDesk) Decide(ctx context.Context, a OrderAuthority, id string, res
 func (d *OrderDesk) quorum(ctx context.Context, a OrderAuthority, s *WorkOrder, roles map[string]int) (bool, error) {
 	counts := map[string]int{}
 	users := map[string]bool{}
+	people := d.policy.Approvals.reviewers(*s)
+	manual := map[string][]string{}
+	if s.Stage == "ArtifactReady" {
+		for _, o := range d.obligations(*s) {
+			if o.ManualRole != "" {
+				manual[o.ManualRole] = append(manual[o.ManualRole], o.ID)
+			}
+		}
+	}
 	for i, v := range s.Review.Votes {
 		b := v.Event.Challenge.Binding
-		p := d.policy.Approvals.People[b.Reviewer]
-		login := strings.ToLower(p.GitHub)
-		if users["gh:"+login] || users["teams:"+p.Teams] || !time.Now().Before(v.Event.Challenge.ExpiresAt) {
+		principal := people[b.Reviewer]
+		if principal == "" || users[principal] || !time.Now().Before(v.Event.Challenge.ExpiresAt) {
 			return false, errors.New("repeat voter or expired vote")
 		}
-		users["gh:"+login], users["teams:"+p.Teams] = true, true
+		users[principal] = true
+		if len(v.Content.Answers) != len(manual[b.Role]) {
+			return false, errors.New("manual answers must exactly cover the reviewer's role")
+		}
+		for _, id := range manual[b.Role] {
+			if !v.Content.Answers[id] {
+				return false, errors.New("negative or missing judgment requires return or rejection")
+			}
+		}
 		facts, err := d.permission(ctx, a, *s, b.Reviewer, b.Role)
 		if err != nil {
 			return false, err

@@ -32,6 +32,7 @@ type OrderPolicy struct {
 	Runtime                           OrderRuntime
 	Project                           string
 	Teams                             map[string]forge.TeamPolicy
+	AllowedClassifications            map[string][]string
 }
 type WorkOrder struct {
 	Scope, Candidate, Receipt  evidence.OrderSeal
@@ -49,13 +50,15 @@ type WorkOrder struct {
 	Draft                      spec.Draft
 	ContextDigest              string
 	Choices                    map[string]string
+	ChoiceDigests              map[string]string
+	ReturnedChecks             map[string]returnedCheck
 	ID, Project, Stage, Policy string
 	Revision, Generation       uint64
 	Inputs                     map[string]forge.TeamInput
 	Updated                    time.Time
 }
 type OrderDesk struct {
- attempt *orderAttempt
+	attempt *orderAttempt
 	journal orderJournal
 	policy  OrderPolicy
 	cfg     Config
@@ -151,6 +154,9 @@ func (d *OrderDesk) Import(id string, data []byte) (ImportReport, error) {
 		r.Previous = digestOf(old)
 	}
 	r.AgeSeconds = map[string]int64{}
+	if oneOf(state.Stage, "Held", "Running") && r.Current != r.Previous {
+		return r, errors.New("stop and reconcile before changing active inputs")
+	}
 	state.Inputs[input.Team] = input
 	for team, policy := range d.policy.Teams {
 		snapshot, ok := state.Inputs[team]
@@ -169,10 +175,7 @@ func (d *OrderDesk) Import(id string, data []byte) (ImportReport, error) {
 		return r, nil
 	}
 	state.Revision++
-	state.Stage = "Draft"
 	state.resetDraft()
-	state.Choices = nil
-	state.ContextDigest = ""
 	state.Policy = digestOf(d.policy)
 	state.Updated = now
 	r.Stage, r.Revision = state.Stage, state.Revision

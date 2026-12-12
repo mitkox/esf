@@ -54,7 +54,7 @@ func (d *OrderDesk) current(ref OrderRef) (WorkOrder, uint64, error) {
 }
 func (d *OrderDesk) active(s WorkOrder) error {
 	now := time.Now()
-	if d.cfg.Orders.Mode != "protected" || !now.Before(s.Expires) || d.validateInputs(s, now) != nil || s.RiskDigest != d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy).Digest {
+	if d.cfg.Orders.Mode != "protected" || !now.Before(s.Expires) || d.checkEnrollment(s) != nil || d.validateInputs(s, now) != nil || s.RiskDigest != d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy).Digest {
 		return errors.New("expired or changed authority")
 	}
 	return evidence.VerifyOrderSeal(s.Scope, "scope", []ed25519.PublicKey{d.journal.pub}, nil)

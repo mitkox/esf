@@ -58,6 +58,9 @@ type orderQualification struct {
 	PackageDigest, Challenge                       string
 }
 
+func matchesOrderTask(graph []spec.Task, task spec.Task, delta repository.OrderDelta) bool {
+	return orderName.MatchString(task.Repository) && delta.ItemID == task.ID && slices.Equal(delta.AllowedPaths, task.Paths) && slices.Equal(delta.DependsOn, orderRepoAncestors(graph, task))
+}
 func orderBuildInputs(graph []spec.Task, changes map[string]repository.OrderDelta) (map[string][]repository.OrderDelta, error) {
 	inputs := map[string][]repository.OrderDelta{}
 	if len(graph) == 0 || len(graph) != len(changes) {
@@ -65,8 +68,7 @@ func orderBuildInputs(graph []spec.Task, changes map[string]repository.OrderDelt
 	}
 	for _, task := range graph {
 		delta, ok := changes[task.ID]
-		if !ok || !orderName.MatchString(task.Repository) || delta.ItemID != task.ID ||
-			!slices.Equal(delta.AllowedPaths, task.Paths) || !slices.Equal(delta.DependsOn, orderRepoAncestors(graph, task)) {
+		if !ok || !matchesOrderTask(graph, task, delta) {
 			return nil, errors.New("order delta does not match the authorized graph")
 		}
 		inputs[task.Repository] = append(inputs[task.Repository], delta)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/mitkox/esf/internal/forge"
@@ -29,8 +30,37 @@ func (d *OrderDesk) validateInputs(s WorkOrder, now time.Time) error {
 		if _, err = forge.ImportTeam(raw, s.ID, s.Project, d.policy.Teams, s.Inputs, now); err != nil {
 			return err
 		}
+		allowed := d.policy.AllowedClassifications[team]
+		if d.policy.AllowedClassifications == nil {
+			allowed = []string{"private"}
+		}
+		if !slices.Contains(allowed, src.Classification) {
+			return errors.New("source classification not permitted for this planning team")
+		}
 	}
 	return nil
+}
+
+// A planner can reuse a question ID while changing its meaning, source
+// owners or alternatives. Only the exact question the owner saw carries over.
+func (s *WorkOrder) compileProposal(proposal spec.Proposal, catalog spec.Catalog) (spec.Draft, error) {
+	current := map[string]string{}
+	for _, q := range proposal.Questions {
+		current[q.ID] = digestOf(q)
+	}
+	prior := len(s.Choices)
+	for id := range s.Choices {
+		if current[id] == "" || s.ChoiceDigests[id] != current[id] {
+			delete(s.Choices, id)
+			delete(s.ChoiceDigests, id)
+		}
+	}
+	draft, err := spec.Compile(s.Inputs, proposal, catalog, s.Choices)
+	if prior != len(s.Choices) && len(draft.Blockers) == 0 && err == nil {
+		// The proposal consumed a choice for a question it no longer cites.
+		draft.Blockers = append(draft.Blockers, "replan without obsolete owner answers")
+	}
+	return draft, err
 }
 
 type plannerInput struct {
@@ -75,11 +105,12 @@ func (d *OrderDesk) Plan(ctx context.Context, p sandbox.Provider, id string) (sp
 	if err != nil {
 		return s.Draft, err
 	}
-	draft, err := spec.Compile(s.Inputs, proposal, d.policy.Catalog, s.Choices)
+	draft, err := s.compileProposal(proposal, d.policy.Catalog)
 	if err != nil {
 		return draft, err
 	}
 	s.Draft = draft
+	s.Review = ReviewWindow{}
 	s.ContextDigest = digestOfBytes(raw)
 	s.Updated = time.Now().UTC()
 	if len(draft.Blockers) == 0 && d.cfg.Orders.Mode == "protected" {

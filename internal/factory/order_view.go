@@ -140,8 +140,21 @@ func (d *OrderDesk) ViewFor(id, user, role string) (OrderView, error) {
 	if err := d.validateInputs(s, time.Now()); err != nil {
 		v.Blockers = append(v.Blockers, err.Error())
 	}
-	v.Risks = []string{string(d.policy.MaxRisk)}
-	v.Limits = fmt.Sprintf("%d of %d attempts, %d of %d repairs, reserved %d of %d micro-USD", s.Attempts, d.policy.Limits.MaxAttempts, s.Repairs, d.policy.Limits.Repairs, s.Spent, d.policy.Limits.MaxCostMicros)
+	// Policy changes may block new actions, but they cannot change the
+	// interpretation of the checks and choices in a sealed record.
+	details := orderScopeDetails{Limits: d.policy.Limits, Checks: d.policy.Catalog.Checks, Options: d.policy.Options, MaxRisk: d.policy.MaxRisk}
+	var scope evidence.OrderScope
+	if !s.Scope.IsZero() {
+		details = orderScopeDetails{}
+		if err := evidence.VerifyOrderSeal(s.Scope, "scope", d.verification(s).PublicKeys, &scope); err != nil {
+			return OrderView{}, err
+		}
+		if err := json.Unmarshal(scope.Details, &details); err != nil {
+			return OrderView{}, err
+		}
+	}
+	v.Risks = []string{string(details.MaxRisk)}
+	v.Limits = fmt.Sprintf("%d of %d attempts, %d of %d repairs, reserved %d of %d micro-USD", s.Attempts, details.Limits.MaxAttempts, s.Repairs, details.Limits.Repairs, s.Spent, details.Limits.MaxCostMicros)
 	for _, q := range s.Draft.Questions {
 		v.Questions = append(v.Questions, map[string]any{"id": q.ID, "description": q.Description, "choices": q.Choices, "selected": s.Choices[q.ID], "sources": q.Sources})
 	}
@@ -172,16 +185,29 @@ func (d *OrderDesk) ViewFor(id, user, role string) (OrderView, error) {
 		if r.Status == "" {
 			r.Status = "MISSING"
 		}
-		if d.superseded(id) {
+		if slices.ContainsFunc(scope.Supersessions, func(x evidence.OrderSupersession) bool { return x.ID == id }) {
 			r.Status = "SUPERSEDED"
 		}
-		rubric := d.policy.Catalog.Checks[c.Check].Rubric
+		check := details.Checks[c.Check]
+		role, rubric := check.ManualRole, check.Rubric
+		optionDigest := ""
 		if f.ID != "" {
 			c.Items = []string{f.Item}
-			check := d.policy.Catalog.Checks[f.Check]
-			c.Expected, c.Unit, rubric = check.Expected, check.Unit, f.Rubric
+			def, ok := s.ReturnedChecks[f.ID]
+			if !ok {
+				def, _ = feedbackCheck(details.Checks, f)
+			}
+			c.Check, c.Expected, c.Unit = def.ID, def.Definition.Expected, def.Definition.Unit
+			role, rubric = f.ManualRole, f.Rubric
+			if f.Option != "" && details.Options[f.Option] == def.ID {
+				optionDigest = digestOf([]any{f.Option, def})
+			}
 		}
-		v.Criteria = append(v.Criteria, map[string]any{"id": id, "sources": sources, "items": c.Items, "requirement": c.Requirement, "given": c.Given, "when": c.When, "check": c.Check, "expected": c.Expected, "unit": c.Unit, "actual": observed(r), "status": r.Status, "previous": observed(previous[id]), "proof": r.Proof, "option": f.Option, "feedback": f.Text, "rubric": rubric})
+		v.Criteria = append(v.Criteria, map[string]any{
+			"id": id, "sources": sources, "items": c.Items, "requirement": c.Requirement, "given": c.Given, "when": c.When,
+			"check": c.Check, "expected": c.Expected, "unit": c.Unit, "actual": observed(r), "status": r.Status, "previous": observed(previous[id]),
+			"proof": r.Proof, "option": f.Option, "option_digest": optionDigest, "feedback": f.Text, "rubric": rubric, "manual_role": role,
+		})
 	}
 	byID := map[string]spec.Criterion{}
 	for _, c := range s.Draft.Criteria {
@@ -191,6 +217,7 @@ func (d *OrderDesk) ViewFor(id, user, role string) (OrderView, error) {
 	for _, f := range s.Feedback {
 		add(f.ID, byID[f.Criterion], f)
 	}
+	verified := s.Stage != "ArtifactReady"
 	addArtifact := func(name string, b []byte) {
 		v.Artifacts = append(v.Artifacts, map[string]any{"name": name, "digest": digestOfBytes(b), "size": len(b)})
 	}
@@ -204,6 +231,12 @@ func (d *OrderDesk) ViewFor(id, user, role string) (OrderView, error) {
 		if err != nil {
 			v.Blockers = append(v.Blockers, "missing or altered evidence")
 		} else {
+			if s.Stage == "ArtifactReady" {
+				verified = d.checkBundle(s, b) == nil
+				if !verified {
+					v.Blockers = append(v.Blockers, "candidate verification failed")
+				}
+			}
 			for _, name := range slices.Sorted(maps.Keys(b.Attachments)) {
 				addArtifact(name, b.Attachments[name])
 			}
@@ -213,17 +246,8 @@ func (d *OrderDesk) ViewFor(id, user, role string) (OrderView, error) {
 		addArtifact("receipt.json", orderJSON(s.Receipt))
 	}
 	prefix := d.policy.Approvals.ReviewPath
-	eligible := d.Reader(user, role, s.Project)
-	p := d.policy.Approvals.People[user]
-	for _, src := range s.Inputs {
-		for _, id := range []string{src.Requester, src.Sponsor} {
-			author := d.policy.Approvals.People[id]
-			if author.Teams == "" || author.GitHub == "" || author.Teams == p.Teams || strings.EqualFold(author.GitHub, p.GitHub) {
-				eligible = false
-			}
-		}
-	}
-	if _, _, roles, err := d.decisionSubject(s); err == nil && eligible && roles[role] > 0 && strings.HasPrefix(prefix, "/") && !strings.HasPrefix(prefix, "//") && d.reviewable(s) == nil {
+	eligible := d.Reader(user, role, s.Project) && d.policy.Approvals.reviewers(s)[user] != ""
+	if _, _, roles, err := d.decisionSubject(s); err == nil && eligible && roles[role] > 0 && strings.HasPrefix(prefix, "/") && !strings.HasPrefix(prefix, "//") && verified && d.reviewPolicy(s) == nil {
 		v.DecisionURL = strings.TrimSuffix(prefix, "/") + "/" + url.PathEscape(id) + "?subject=" + url.QueryEscape(v.Subject)
 	}
 	return v, nil
