@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mitkox/esf/internal/ordertest"
 	"github.com/mitkox/esf/internal/sandbox"
 )
 
@@ -22,7 +23,7 @@ type orderSandbox struct {
 }
 
 func (s *orderSandbox) Execute(ctx context.Context, c sandbox.Command) (sandbox.Execution, error) {
-	cmd := exec.CommandContext(ctx, c.Argv[0], c.Argv[1:]...)
+	cmd := ordertest.LocalCommand(ctx, c.Argv)
 	cmd.Dir = c.Dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

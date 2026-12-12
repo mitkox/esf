@@ -49,7 +49,10 @@ func TestOrderCommands(t *testing.T) {
 }
 
 func TestOrderShowWithoutSigningKey(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	private, public, _ := cliEvidenceKeys(t, 3)
 	team, key, err := ed25519.GenerateKey(nil)
 	if err != nil {

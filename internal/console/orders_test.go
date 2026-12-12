@@ -64,13 +64,17 @@ func orderReaderFixture(t *testing.T, now time.Time) (factory.Config, factory.Or
 	t.Helper()
 	cfg := factory.Default()
 	cfg.Storage.DataDir = t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg.Orders = factory.OrderConfig{
 		Mode: "protected", Repositories: []string{"https://github.com/acme/meter.git"},
-		Root: t.TempDir(), AuditRoot: t.TempDir(), Queue: "meter-review",
+		Root: filepath.Join(root, "orders"), AuditRoot: filepath.Join(root, "audit"), Queue: "meter-review",
 		PolicyFile: filepath.Join(t.TempDir(), "order-policy.json"),
 	}
 	for _, root := range []string{cfg.Orders.Root, cfg.Orders.AuditRoot} {
-		if err := os.Chmod(root, 0700); err != nil {
+		if err := os.Mkdir(root, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -15,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mitkox/esf/internal/ordertest"
 	"github.com/mitkox/esf/internal/repository"
 	"github.com/mitkox/esf/internal/sandbox"
 	"github.com/mitkox/esf/internal/spec"
@@ -227,7 +227,7 @@ func (p *qualificationProvider) Create(ctx context.Context, spec sandbox.Spec) (
 			}
 			args[i] = a
 		}
-		c := exec.CommandContext(ctx, args[0], args[1:]...)
+		c := ordertest.LocalCommand(ctx, args)
 		c.Dir = filepath.Join(g.root, cmd.Dir)
 		data, err := c.Output()
 		if err != nil {
