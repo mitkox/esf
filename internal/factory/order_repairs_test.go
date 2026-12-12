@@ -225,6 +225,7 @@ func TestOrderProtectedAgent(t *testing.T) {
 		func(c *HarnessConfig) { c.Args = nil },
 		func(c *HarnessConfig) { c.PromptMode = "argv" },
 		func(c *HarnessConfig) { c.Model = "other" },
+		func(c *HarnessConfig) { c.Model = " fixture-v1"; profile.Model = c.Model },
 	} {
 		bad := h
 		change(&bad)

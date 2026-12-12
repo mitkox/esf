@@ -4,6 +4,8 @@ import (
 	"errors"
 	"slices"
 	"time"
+
+	"github.com/mitkox/esf/internal/chat"
 )
 
 // OrderHealth is a private polling result for an operator's alert manager.
@@ -38,14 +40,6 @@ func (d *OrderDesk) Health(id string, staleAfter time.Duration) (OrderHealth, er
 		}
 	case "Planning":
 	case "SpecReview", "ArtifactReady":
-		lifetime := d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy).Policy.ApprovalLifetime.Std()
-		expired := slices.ContainsFunc(s.Review.Votes, func(v OrderVote) bool { return !v.current(now, lifetime) })
-		for _, c := range s.Review.Pending {
-			expired = expired || !now.Before(c.ExpiresAt)
-		}
-		if expired {
-			alert("review_expired")
-		}
 		if d.reviewPolicy(s) != nil {
 			alert("review_blocked")
 		}
@@ -58,6 +52,16 @@ func (d *OrderDesk) Health(id string, staleAfter time.Duration) (OrderHealth, er
 		}
 	default:
 		alert("unknown_stage")
+	}
+	if oneOf(s.Stage, "Draft", "SpecReview", "ArtifactReady") {
+		lifetime := d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy).Policy.ApprovalLifetime.Std()
+		expired := slices.ContainsFunc(s.Review.Votes, func(v OrderVote) bool { return !v.current(now, lifetime) })
+		for _, c := range s.Review.Pending {
+			expired = expired || !now.Before(c.ExpiresAt) || now.Sub(c.IssuedAt) > chat.DefaultReplayWindow
+		}
+		if expired {
+			alert("review_expired")
+		}
 	}
 	if s.Updated.After(now) || now.Sub(s.Updated) >= staleAfter {
 		alert("stale")

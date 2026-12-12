@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mitkox/esf/internal/chat"
 )
 
 func TestOrderHealth(t *testing.T) {
@@ -38,5 +40,21 @@ func TestOrderHealth(t *testing.T) {
 	}
 	if _, err := d.Health("absent", time.Minute); err == nil {
 		t.Fatal("unknown order reported healthy")
+	}
+}
+
+func TestOrderHealthReplayWindow(t *testing.T) {
+	for _, stage := range []string{"Draft", "SpecReview", "ArtifactReady"} {
+		d, _, _ := grantFixture(t)
+		s, seq := orderReviewState(t, d)
+		s.Stage = stage
+		s.Review.Pending = map[string]chat.OrderChallenge{"pending": {IssuedAt: time.Now().Add(-chat.DefaultReplayWindow - time.Second), ExpiresAt: time.Now().Add(time.Hour)}}
+		if err := d.journal.append(s.ID, seq, "fixture", s); err != nil {
+			t.Fatal(err)
+		}
+		h, err := d.Health(s.ID, time.Hour)
+		if err != nil || !slices.Contains(h.Alerts, "review_expired") {
+			t.Fatal(stage, h, err)
+		}
 	}
 }

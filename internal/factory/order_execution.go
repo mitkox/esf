@@ -154,7 +154,7 @@ func (c Config) OrderHarnessDigest(name string) (string, error) {
 	if h.Type != "generic" || !strings.HasPrefix(h.Executable, "/opt/") || filepath.Clean(h.Executable) != h.Executable ||
 		h.Binary != "" || h.BinarySHA256 != "" || h.Preinstalled || len(h.Packages) > 0 || len(h.PassEnv) > 0 ||
 		len(h.ProviderFiles) > 0 || h.CatalogCache != "" || h.APIKeyEnv != "" || h.APIKeyFile != "" || h.CredentialMode != "" ||
-		h.PromptMode != string(agentharness.PromptStdinFile) || strings.TrimSpace(h.Model) == "" ||
+		h.PromptMode != string(agentharness.PromptStdinFile) || h.Model == "" || strings.TrimSpace(h.Model) != h.Model ||
 		!slices.Contains(h.Args, "{{model}}") && !(h.ModelFlag != "" && slices.Contains(h.Args, agentharness.ModelArgsPlaceholder)) {
 		return "", errors.New("protected work requires an installed generic stdin harness with explicit model selection and no host credentials")
 	}

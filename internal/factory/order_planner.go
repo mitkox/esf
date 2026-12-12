@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/mitkox/esf/internal/forge"
@@ -87,7 +88,7 @@ func (d *OrderDesk) Plan(ctx context.Context, p sandbox.Provider, id string) (sp
 	r := d.policy.Runtime
 	req := d.planContext(s)
 	raw, err := json.Marshal(req)
-	if err != nil || len(raw) > d.policy.ContextBytes || r.Model == "" || r.PromptVersion == "" {
+	if err != nil || len(raw) > d.policy.ContextBytes || r.Model == "" || r.Model != strings.TrimSpace(r.Model) || r.PromptVersion == "" {
 		return s.Draft, errors.New("unapproved planner context or unpinned model")
 	}
 	if d.policy.MaxPlans < 1 || d.policy.MaxPlans > 100 || s.Plans >= d.policy.MaxPlans || d.policy.PlanningMicros <= 0 {
