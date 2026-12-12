@@ -278,6 +278,22 @@ type doctorCheck struct {
 	Detail string `json:"detail,omitempty"`
 }
 
+func cubeEgressDoctorCheck(report factory.EgressReport) doctorCheck {
+	check := doctorCheck{Name: "cube_egress", Status: "ok"}
+	switch {
+	case len(report.Problems) > 0:
+		check.Status = "fail"
+		check.Detail = strings.Join(report.Problems, "; ")
+	case len(report.Warnings) > 0 || len(report.Notes) > 0:
+		check.Status = "unknown"
+		check.Detail = strings.Join(append(report.Warnings, report.Notes...), "; ")
+	case !report.Checked:
+		check.Status = "skipped"
+		check.Detail = "no local CubeSandbox egress configuration"
+	}
+	return check
+}
+
 func runStructuredDoctor(ctx context.Context, configPath, profile, output string, offline bool) error {
 	if profile != "" && profile != "production" {
 		return fmt.Errorf("unsupported doctor profile %q", profile)
@@ -301,6 +317,9 @@ func runStructuredDoctor(ctx context.Context, configPath, profile, output string
 	add("configuration", cfg.Validate())
 	checks = append(checks, identityDoctorCheck(cfg))
 	if profile == "production" {
+		if configured, err := checkWorkerDeployment(cfg); configured {
+			add("worker_deployment", err)
+		}
 		add("storage_local", checkSQLiteFilesystem(cfg.Storage.DataDir))
 		if len(cfg.Sandbox.BasePackages) != 0 {
 			add("sandbox_template_tools", fmt.Errorf("versioned Cube templates must provide prerequisites without sandbox.base_packages"))
@@ -318,13 +337,7 @@ func runStructuredDoctor(ctx context.Context, configPath, profile, output string
 			add("cube_data_tls", nil)
 		}
 		egress := factory.CheckCubeEgress(ctx, factory.EgressCheckOptions{})
-		if egress.Checked {
-			if len(egress.Problems) > 0 {
-				add("cube_egress", fmt.Errorf("%s", strings.Join(egress.Problems, "; ")))
-			} else {
-				add("cube_egress", nil)
-			}
-		}
+		checks = append(checks, cubeEgressDoctorCheck(egress))
 		names := make([]string, 0, len(cfg.Harnesses))
 		for name := range cfg.Harnesses {
 			names = append(names, name)

@@ -5,13 +5,11 @@ factory:
     digest: "" # set sha256:<qualified digest>
   configSecret: "" # existing Secret containing factory.toml
   credentialSecret: "" # optional existing Secret mounted at /etc/esf/credentials
-  # Direct-run Temporal task queue recorded in the operator configuration. It
-  # is used only to validate the lifecycle queue separation below.
+  # Must match the effective [temporal] task_queue in the worker.
   taskQueue: factory
   # Change lifecycle. Disabled by default: with enabled=false the chart renders
-  # exactly the single direct-run worker it always has. Enabling it requires the
-  # mounted factory.toml to set [lifecycle] enabled = true, [forge] enabled =
-  # true, and [lifecycle] task_queue to the value below.
+  # a single direct-run worker. Both lifecycle settings must match the mounted
+  # factory.toml. Enabling it also requires [forge] enabled = true.
   lifecycle:
     enabled: false
     taskQueue: factory-lifecycle

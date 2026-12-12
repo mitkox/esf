@@ -13,7 +13,7 @@
 schema_version = 1
 
 [cube]
-version         = "0.8.0"
+version         = "0.9.0"
 # Set the API URL to match your operator-managed Cube deployment.
 api_url         = "https://cube.example.org"
 template_id     = "tpl-your-ready-template"
@@ -406,9 +406,10 @@ enabled = false
 # head, mkfifo, and the configured agent binaries. Empty avoids network package
 # installation for every run. A development template may opt in to packages.
 base_packages = []
-# After repository preparation, egress-managed harnesses switch to
-# deny-by-default. Add only destinations the agent genuinely needs at runtime.
-# The model endpoint is allowed automatically by its L7 injection rule.
+# With cube_egress, the agent retains the selected [egress.<name>].allow_out
+# destinations after setup. This list adds runtime destinations. An empty
+# list still permits a package mirror named in the policy. To restrict access
+# to the model injection rule, leave both lists empty and preinstall packages.
 runtime_allow_out = []
 
 [limits]
@@ -506,7 +507,7 @@ preinstalled = true
 packages    = []
 pass_env    = []
 catalog_cache = ""
-binary_sha256 = "2447043d446e3de367d76f2b9b46983d317c53ec058e020178b13ec096c02181"
+binary_sha256 = "68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b"
 provider    = "openrouter"
 base_url    = "https://openrouter.ai/api/v1"
 model       = "openrouter/<model>"
@@ -557,7 +558,7 @@ api_key_file = "/run/credentials/factory-worker.service/opencode-provider-key"
 # type = "prime"
 # binary = "/opt/esf/agents/prime-agent/prime-agent"
 # preinstalled = true
-# binary_sha256 = "610d957b4d5e8ff198e3b73eab85f3865fd1fccaf3483b825e130f06b2464da3"
+# binary_sha256 = "57ae4ad4051857eead6c441a00b69b13dc8a4ec8fb9aab5ab1384bc35512fe38"
 # provider = "opencode-go"
 # base_url = "https://opencode.ai/zen/go/v1"
 # model = "deepseek-v4.1-flash"
@@ -671,9 +672,9 @@ description = "repository test script"
 # type = "pi"
 # preinstalled = true
 # binary = "/opt/esf/agents/pi-runner.mjs"
-# binary_sha256 = "2e19e629f068b27ab46240e4ffe5f7de8fe026217fa1b5445f85f4bd290abefb"
+# binary_sha256 = "e0d76f89df62dc72c5231593d5191196d455d3bd8b4e51ebcb58b61f8cfa2a76"
 # runtime_binary = "/opt/esf/agents/node"
-# runtime_sha256 = "d931c649850ffa7155b8ceffb400dc916ef325866e509cc52ae36e33e8fbb9a9"
+# runtime_sha256 = "8d6c23efd53826dd23137d83c44b504c0909357067947bfc3245513ad42027c6"
 # provider = "local"
 # base_url = "http://192.168.0.14:8000/v1"
 # model = "<approved-model-id>"

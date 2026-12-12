@@ -174,6 +174,77 @@ func TestRepeatedCLISubmissionConverges(t *testing.T) {
 	}
 }
 
+type heldIntake struct {
+	called  chan struct{}
+	release chan struct{}
+}
+
+func (i *heldIntake) Submit(ctx context.Context, req ChangeRequest) (string, error) {
+	i.called <- struct{}{}
+	select {
+	case <-i.release:
+		return req.ChangeID, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func TestConcurrentIntakePreservesTheLiveClaim(t *testing.T) {
+	for _, delivery := range []string{"same", "other"} {
+		t.Run(delivery, func(t *testing.T) {
+			f := newServiceFixture(t)
+			held := &heldIntake{called: make(chan struct{}, 2), release: make(chan struct{})}
+			f.service.Intake = held
+			other := *f.service
+			var err error
+			other.Dedupe, err = NewDedupeStore(f.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := RawWorkItem{WorkItemID: "WI-1", WorkItemRevision: "rev-1", DeliveryID: "same", Requester: "alice", Title: "Fix"}
+			done := make(chan error, 1)
+			go func() {
+				_, err := f.service.SubmitWebhook(t.Context(), first)
+				done <- err
+			}()
+			<-held.called
+			second := first
+			second.DeliveryID = delivery
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			_, waitErr := other.SubmitWebhook(ctx, second)
+			cancel()
+			seen, lookupErr := f.dedupe.DeliverySeen("github", first.DeliveryID)
+			close(held.release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if !errors.Is(waitErr, context.DeadlineExceeded) || lookupErr != nil || !seen || len(held.called) != 0 {
+				t.Fatalf("concurrent delivery bypassed a live claim: wait=%v seen=%v lookup=%v additional calls=%d", waitErr, seen, lookupErr, len(held.called))
+			}
+			outcome, err := other.SubmitWebhook(t.Context(), second)
+			if delivery == "same" {
+				if !errors.Is(err, ErrDuplicateDelivery) {
+					t.Fatalf("replayed delivery = %v", err)
+				}
+			} else if err != nil || !outcome.Duplicate {
+				t.Fatalf("duplicate revision = %+v, %v", outcome, err)
+			}
+		})
+	}
+}
+
+func TestIntakeRefusesDeliveryReusedForAnotherRevision(t *testing.T) {
+	f := newServiceFixture(t)
+	item := RawWorkItem{WorkItemID: "WI-1", WorkItemRevision: "rev-1", DeliveryID: "d-1", Requester: "alice", Title: "Fix"}
+	if _, err := f.service.SubmitWebhook(t.Context(), item); err != nil {
+		t.Fatal(err)
+	}
+	item.WorkItemRevision = "rev-2"
+	if _, err := f.service.SubmitWebhook(t.Context(), item); !errors.Is(err, ErrDuplicateDelivery) || len(f.intake.calls) != 1 {
+		t.Fatalf("reused delivery = %v, calls=%d", err, len(f.intake.calls))
+	}
+}
+
 func TestSweepRecoversAMissedWebhook(t *testing.T) {
 	f := newServiceFixture(t)
 	missed := RawWorkItem{
@@ -267,7 +338,7 @@ func TestCLIRetryAfterACrashRecoversTheDeliveryClaim(t *testing.T) {
 		Now: func() time.Time { return now }}
 	raw := RawWorkItem{WorkItemID: "WI-1", WorkItemRevision: "rev-1", Requester: "operator", Title: "Fix"}
 	deliveryID := DeliveryIDFor("cli", "WI-1", "rev-1")
-	if err := f.dedupe.RecordDelivery(Delivery{Source: "cli", DeliveryID: deliveryID, ChangeID: "forge-crashed", At: now}); err != nil {
+	if err := f.dedupe.RecordDelivery(Delivery{Source: "cli", DeliveryID: deliveryID, ChangeID: ChangeIDFor("cli", "WI-1", "rev-1"), At: now}); err != nil {
 		t.Fatal(err)
 	}
 	outcome, err := service.SubmitCLI(context.Background(), raw)
@@ -303,12 +374,11 @@ func TestWebhookFailureForgetsTheDeliveryForRetry(t *testing.T) {
 }
 
 // TestWebhookRetryAfterACrashRecoversTheDeliveryClaim is the service-level
-// crash-window case: a delivery id with no intake record is a stale claim, not
-// a replay, so it is released and the submission retried.
+// crash-window case. A retry of the same revision resumes the existing claim.
 func TestWebhookRetryAfterACrashRecoversTheDeliveryClaim(t *testing.T) {
 	f := newServiceFixture(t)
 	if err := f.dedupe.RecordDelivery(Delivery{
-		Source: "github", DeliveryID: "d-1", ChangeID: "forge-crashed", At: f.now,
+		Source: "github", DeliveryID: "d-1", ChangeID: ChangeIDFor("github", "WI-1", "rev-1"), At: f.now,
 	}); err != nil {
 		t.Fatalf("RecordDelivery: %v", err)
 	}

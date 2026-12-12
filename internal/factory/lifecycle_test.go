@@ -215,6 +215,7 @@ func TestLifecycleTerminalClassification(t *testing.T) {
 func TestLifecycleReopenPreservesPriorStateAndReason(t *testing.T) {
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	lifecycle := ChangeLifecycle{
+		Evidence:  &ChangeEvidence{BundleDigest: "prior"},
 		Stage:     StageSuccessfulTerminal,
 		State:     LifecycleDeployed,
 		UpdatedAt: now.Add(-time.Hour),
@@ -222,6 +223,10 @@ func TestLifecycleReopenPreservesPriorStateAndReason(t *testing.T) {
 	}
 	if err := lifecycle.Reopen("operator@example.com", "reverting the deployment for rework", now); err != nil {
 		t.Fatalf("Reopen: %v", err)
+	}
+	if lifecycle.Evidence != nil || lifecycle.Prior.Evidence == nil || lifecycle.Prior.Evidence.BundleDigest != "prior" ||
+		lifecycle.History[len(lifecycle.History)-1].PriorEvidence != lifecycle.Prior.Evidence {
+		t.Fatal("a reopened change still claims the previous activation's evidence")
 	}
 	if lifecycle.State != LifecycleReady || lifecycle.Stage != StagePreActivation {
 		t.Fatalf("state = %q stage = %q, want READY/PRE_ACTIVATION", lifecycle.State, lifecycle.Stage)
@@ -258,6 +263,7 @@ func TestLifecycleSupersedeRecordsRevisionAndInvalidatesApprovals(t *testing.T) 
 	now := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	approved := now.Add(-2 * time.Hour)
 	lifecycle := ChangeLifecycle{
+		Evidence:  &ChangeEvidence{BundleDigest: "prior"},
 		Stage:     StageRecoveryTerminal,
 		State:     LifecycleNeedsHuman,
 		UpdatedAt: now.Add(-time.Hour),
@@ -268,6 +274,10 @@ func TestLifecycleSupersedeRecordsRevisionAndInvalidatesApprovals(t *testing.T) 
 	}
 	if err := lifecycle.Supersede("change-2", "revision-9", "operator@example.com", "replaced by a newer change", now); err != nil {
 		t.Fatalf("Supersede: %v", err)
+	}
+	if lifecycle.Evidence != nil || lifecycle.Prior.Evidence == nil || lifecycle.Prior.Evidence.BundleDigest != "prior" ||
+		lifecycle.History[len(lifecycle.History)-1].PriorEvidence != lifecycle.Prior.Evidence {
+		t.Fatal("the superseding state inherited evidence for the prior state")
 	}
 	if lifecycle.State != LifecycleSuperseded || lifecycle.Stage != StageRecoveryTerminal {
 		t.Fatalf("state = %q stage = %q, want SUPERSEDED/RECOVERY_TERMINAL", lifecycle.State, lifecycle.Stage)

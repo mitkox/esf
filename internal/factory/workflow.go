@@ -25,6 +25,11 @@ const WorkflowName = "SoftwareChangeWorkflow"
 // WorkflowIDPrefix namespaces factory workflows inside a Temporal namespace.
 const WorkflowIDPrefix = "factory-run-"
 
+const (
+	assuranceVersionID = "assurance-control-plane-v1"
+	intakeVersionID    = "intake-advisory"
+)
+
 // WorkflowIDForRun derives the workflow ID for a run.
 //
 // It is deterministic so the CLI can locate a run's workflow without a separate
@@ -150,10 +155,9 @@ func SoftwareChangeWorkflow(ctx workflow.Context, req RunRequest) (RunManifest, 
 }
 
 func softwareChangeWorkflow(ctx workflow.Context, req RunRequest) (RunManifest, error) {
-	// Retained for Temporal replay determinism: histories created while the
-	// assurance control plane existed carry this version marker. The routing
-	// decision is gone with the subsystem, so the returned version is unused.
-	_ = workflow.GetVersion(ctx, "assurance-control-plane-v1", workflow.DefaultVersion, 1)
+	// Retain the original marker position for replay. It also distinguishes
+	// the two historical paths through remote setup under closed egress.
+	_ = workflow.GetVersion(ctx, assuranceVersionID, workflow.DefaultVersion, 1)
 
 	// A zero-valued receiver identifies activity methods. It is never invoked
 	// from workflow code; only its method name is used for dispatch.
@@ -293,6 +297,17 @@ func recordChange(ctx workflow.Context, acts *Activities, state *workflowState) 
 	return true
 }
 
+func rejectRemoteSetup(ctx workflow.Context) bool {
+	if workflow.GetVersion(ctx, "reject-remote-without-setup-egress", workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+		return true
+	}
+	// Before early rejection, workflows always reached the intake marker
+	// even when intake was disabled. Earlier histories predate both markers.
+	// Only the unversioned early return recorded assurance without intake.
+	return workflow.GetVersion(ctx, assuranceVersionID, workflow.DefaultVersion, 1) != workflow.DefaultVersion &&
+		workflow.GetVersion(ctx, intakeVersionID, workflow.DefaultVersion, 1) == workflow.DefaultVersion
+}
+
 // run executes the workflow body, recording outcome state as it proceeds.
 func (s *workflowState) run(ctx workflow.Context, acts *Activities, req RunRequest) error {
 	// ── 1. Validate ─────────────────────────────────────────────────────────
@@ -313,7 +328,7 @@ func (s *workflowState) run(ctx workflow.Context, acts *Activities, req RunReque
 	// Repository preparation clones a remote repository inside the sandbox.
 	// A policy that denies internet from create therefore cannot prepare one;
 	// fail before creating a sandbox instead of hanging in the clone.
-	if !s.resources.Egress.AllowsInternet() && s.validate.Kind == "remote" {
+	if !s.resources.Egress.AllowsInternet() && s.validate.Kind == "remote" && rejectRemoteSetup(ctx) {
 		s.status.State = StateInvalidRequest
 		err := fmt.Errorf("repository %s is remote but egress policy %q denies internet; a closed policy requires a local source or a setup policy that permits the clone", s.validate.Repository, s.resources.EgressPolicy)
 		s.setCondition(ctx, ConditionValidated, ConditionFalse, "EgressSetupConflict", err.Error())
@@ -333,7 +348,7 @@ func (s *workflowState) run(ctx workflow.Context, acts *Activities, req RunReque
 
 	// Intake is host-side advice only. A provider or activity failure must not
 	// change a validated task's path through the factory.
-	if workflow.GetVersion(ctx, "intake-advisory", workflow.DefaultVersion, 1) != workflow.DefaultVersion && validated.IntakeEnabled {
+	if workflow.GetVersion(ctx, intakeVersionID, workflow.DefaultVersion, 1) != workflow.DefaultVersion && validated.IntakeEnabled {
 		s.status.CurrentStep = "intake.assess"
 		intakeOpts := noRetry()
 		intakeOpts.StartToCloseTimeout = 70 * time.Second

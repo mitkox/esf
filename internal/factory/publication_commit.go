@@ -28,7 +28,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -124,7 +123,7 @@ func (r PublicationCommitRequest) Validate() error {
 	if base == "" {
 		problems = append(problems, "a base revision or mapped revision is required")
 	}
-	for field, value := range map[string]string{"base revision": r.BaseRevision, "revision": r.Revision} {
+	for field, value := range map[string]string{"base revision": r.BaseRevision, "revision": r.Revision, "base branch": r.BaseBranch} {
 		if value != "" {
 			if _, err := forge.ValidateSelectorValue(field, value); err != nil {
 				problems = append(problems, err.Error())
@@ -187,15 +186,10 @@ func validatePublicationCloneURL(value string) error {
 	if len(trimmed) > 2048 {
 		return errors.New("the repository clone url is unreasonably long")
 	}
-	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "file://") {
+	if forge.IsLocalClonePath(trimmed) {
 		return nil
 	}
 	if _, _, ok := forge.ParseProviderCloneURL(trimmed); ok {
-		return nil
-	}
-	parsed, err := url.Parse(trimmed)
-	if err == nil && parsed.Host != "" && parsed.User == nil &&
-		(parsed.Scheme == "https" || parsed.Scheme == "http") {
 		return nil
 	}
 	return errors.New("the repository clone url is not an absolute provider URL or local path")
@@ -233,6 +227,9 @@ func (r PublicationCommitResult) Validate() error {
 
 // PublicationCommitConfig wires the git publication workspace.
 type PublicationCommitConfig struct {
+	// APIBaseURL binds the write credential to the configured provider host.
+	// Empty selects public GitHub.
+	APIBaseURL string
 	// TokenFile is the absolute owner-only forge-write credential file. Empty
 	// means the remote needs no credential (local test repositories).
 	TokenFile string
@@ -254,11 +251,12 @@ type gitCommandRunner func(ctx context.Context, dir string, env []string, stdin 
 
 // GitPublicationCommitter is the production host-side publisher.
 type GitPublicationCommitter struct {
-	tokenFile string
-	tempRoot  string
-	timeout   time.Duration
-	redactor  *Redactor
-	run       gitCommandRunner
+	providerHost string
+	tokenFile    string
+	tempRoot     string
+	timeout      time.Duration
+	redactor     *Redactor
+	run          gitCommandRunner
 }
 
 // NewGitPublicationCommitter validates the publication configuration. A
@@ -272,12 +270,17 @@ func NewGitPublicationCommitter(cfg PublicationCommitConfig) (*GitPublicationCom
 	if timeout < 0 || timeout > 30*time.Minute {
 		return nil, errors.New("lifecycle publication: request timeout must be between 0 and 30m")
 	}
+	providerHost, err := forge.ProviderRepositoryHost(cfg.APIBaseURL)
+	if err != nil {
+		return nil, err
+	}
 	committer := &GitPublicationCommitter{
-		tokenFile: strings.TrimSpace(cfg.TokenFile),
-		tempRoot:  strings.TrimSpace(cfg.TempRoot),
-		timeout:   timeout,
-		redactor:  NewRedactor(),
-		run:       runGitCommand,
+		providerHost: providerHost,
+		tokenFile:    strings.TrimSpace(cfg.TokenFile),
+		tempRoot:     strings.TrimSpace(cfg.TempRoot),
+		timeout:      timeout,
+		redactor:     NewRedactor(),
+		run:          runGitCommand,
 	}
 	return committer, nil
 }
@@ -303,9 +306,18 @@ func (c *GitPublicationCommitter) PublishChangeCommit(ctx context.Context, reque
 	if c == nil || c.run == nil {
 		return PublicationCommitResult{}, errors.New("lifecycle publication: the commit publisher is not configured")
 	}
-	token, err := c.loadToken()
-	if err != nil {
-		return PublicationCommitResult{}, err
+	var token string
+	if !forge.IsLocalClonePath(request.CloneURL) {
+		if _, err := forge.ResolveRepositoryIdentity(request.CloneURL, "", c.providerHost); err != nil {
+			return PublicationCommitResult{}, err
+		}
+		if strings.HasPrefix(request.CloneURL, "https://") || strings.HasPrefix(request.CloneURL, "http://") {
+			var err error
+			token, err = c.loadToken()
+			if err != nil {
+				return PublicationCommitResult{}, err
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
@@ -336,7 +348,11 @@ func (c *GitPublicationCommitter) PublishChangeCommit(ctx context.Context, reque
 	}
 
 	git := func(stdin []byte, args ...string) (string, error) {
-		result, runErr := c.run(ctx, repoDir, env, stdin, args...)
+		commandEnv := env
+		if askpass != "" && (args[0] == "push" || args[0] == "ls-remote") {
+			commandEnv = append(env, "GIT_ASKPASS="+askpass, "ESF_FORGE_GIT_USERNAME=x-access-token", "ESF_FORGE_WRITE_TOKEN="+token)
+		}
+		result, runErr := c.run(ctx, repoDir, commandEnv, stdin, args...)
 		if runErr != nil {
 			detail := c.scrub(token, strings.TrimSpace(result.stderr))
 			if detail == "" {
@@ -352,6 +368,7 @@ func (c *GitPublicationCommitter) PublishChangeCommit(ctx context.Context, reque
 	}
 	for _, config := range [][2]string{
 		{"core.hooksPath", hooksDir},
+		{"http.followRedirects", "false"},
 		{"core.autocrlf", "false"},
 		{"commit.gpgsign", "false"},
 		{"user.name", publicationCommitName},
@@ -427,16 +444,12 @@ func (c *GitPublicationCommitter) PublishChangeCommit(ctx context.Context, reque
 	}
 
 	ref := "refs/heads/" + branch
-	if _, err := git(nil, "push", "--porcelain", "--no-verify", "origin", "HEAD:"+ref); err != nil {
-		// A concurrent publisher may already have created the same
-		// deterministic branch at the same commit. Converge on that exact ref;
-		// never move a published branch.
-		if err := c.requireRemoteHead(git, ref, head); err != nil {
-			return PublicationCommitResult{}, err
-		}
-	}
+	// An empty lease requires the ref to be absent, even for an otherwise
+	// valid fast-forward. A lost push response or concurrent creation at
+	// this exact head converges only after the same remote readback.
+	_, pushErr := git(nil, "push", "--porcelain", "--no-verify", "--force-with-lease="+ref+":", "origin", "HEAD:"+ref)
 	if err := c.requireRemoteHead(git, ref, head); err != nil {
-		return PublicationCommitResult{}, err
+		return PublicationCommitResult{}, errors.Join(err, pushErr)
 	}
 	return PublicationCommitResult{Branch: branch, HeadSHA: head, BaseSHA: baseSHA, TreeDigest: treeDigest}, nil
 }
@@ -474,7 +487,7 @@ func (c *GitPublicationCommitter) requireRemoteHead(git func([]byte, ...string) 
 		return err
 	}
 	fields := strings.Fields(out)
-	if len(fields) < 2 || strings.TrimSpace(fields[1]) != ref {
+	if len(fields) != 2 || fields[1] != ref {
 		return fmt.Errorf("lifecycle publication: the provider did not report branch %s", ref)
 	}
 	if !strings.EqualFold(fields[0], head) {
@@ -506,7 +519,8 @@ func (c *GitPublicationCommitter) gitEnvironment(workDir, token string) (env []s
 		if index := strings.IndexByte(entry, '='); index >= 0 {
 			name = entry[:index]
 		}
-		if strings.HasPrefix(name, "GIT_") || name == "HOME" || name == "XDG_CONFIG_HOME" {
+		if strings.HasPrefix(name, "GIT_") || name == "HOME" || name == "XDG_CONFIG_HOME" ||
+			name == "ESF_FORGE_WRITE_TOKEN" || name == "ESF_FORGE_GIT_USERNAME" {
 			continue
 		}
 		env = append(env, entry)
@@ -539,11 +553,6 @@ func (c *GitPublicationCommitter) gitEnvironment(workDir, token string) (env []s
 	if err := os.WriteFile(askpass, []byte(script), 0o700); err != nil {
 		return nil, "", fmt.Errorf("lifecycle publication: write askpass helper: %w", err)
 	}
-	env = append(env,
-		"GIT_ASKPASS="+askpass,
-		"ESF_FORGE_GIT_USERNAME=x-access-token",
-		"ESF_FORGE_WRITE_TOKEN="+token,
-	)
 	return env, askpass, nil
 }
 

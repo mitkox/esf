@@ -1,12 +1,12 @@
-# ESF v1.0.0-rc.4 Cube template recipe. Qualification is recorded separately.
+# ESF v1.0.0 Cube template recipe. Qualification is recorded separately.
 #
 # The pinned vendor base (cubesandbox-base 2026.16) ships `envd` built with Go
 # 1.25.4. It carries Go Standard Library advisories with fixes only in newer
 # toolchains. This recipe rebuilds `envd` from its pinned upstream source with
-# the pinned Go 1.27.4 toolchain and copies the rebuilt static binary over the
+# the pinned Go 1.27.5 toolchain and copies the rebuilt static binary over the
 # vendor payload. The vendor base layer is otherwise unchanged.
 #
-# The main template ships `envd` and the pinned OpenCode 2.4.5 package only.
+# The main template ships `envd` and the pinned OpenCode 2.5.1 package only.
 # Prime is operator-provisioned through an overlay or dedicated template, not
 # this recipe.
 #
@@ -14,29 +14,36 @@
 #   envd:   https://github.com/e2b-dev/runtime tag 2026.30
 #           commit f32ee8a2a50052f32e3632ceb451111a98dd5104
 #           source archive sha256 2a99173a6a633c51ecd73f7c23b2cc1c5d30f6e5b20bd57094a121d9c7ba4698
-#           rebuilt binary sha256 c90b89e823a23ba661fe2e896d3cc71cc018067d0c528da567c886d0d9e6b413
-ARG GO_BUILDER=docker.io/library/golang@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5
-ARG NODE_BASE=docker.io/library/node@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a
+#           rebuilt binary sha256 f71ecdd34a08f7093b67cdb573188899bd6887bfdad4b7a56512048db0fdc327
+ARG GO_BUILDER=docker.io/library/golang@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
+ARG NODE_BASE=docker.io/library/node@sha256:dbb2466ce9312874d6fb2e7424c0b85a11ba3da17d1c322d0760c78c47d031ff
 ARG CUBE_BASE=ghcr.io/tencentcloud/cubesandbox-base@sha256:a1dd972a4eef85448f967daed3bda42c6be2b7f42bf64c1f4d38e63b3e935472
 # Rebuild provenance (also recorded as labels on the cube-template stage).
 ARG ENVD_TAG=2026.30
 ARG ENVD_COMMIT=f32ee8a2a50052f32e3632ceb451111a98dd5104
 ARG ENVD_ARCHIVE_SHA256=2a99173a6a633c51ecd73f7c23b2cc1c5d30f6e5b20bd57094a121d9c7ba4698
-ARG ENVD_BINARY_SHA256=c90b89e823a23ba661fe2e896d3cc71cc018067d0c528da567c886d0d9e6b413
+ARG ENVD_BINARY_SHA256=f71ecdd34a08f7093b67cdb573188899bd6887bfdad4b7a56512048db0fdc327
 
 FROM ${GO_BUILDER} AS envd
 ARG TARGETARCH
 ADD --checksum=sha256:2a99173a6a633c51ecd73f7c23b2cc1c5d30f6e5b20bd57094a121d9c7ba4698 \
     https://github.com/e2b-dev/runtime/archive/f32ee8a2a50052f32e3632ceb451111a98dd5104.tar.gz /tmp/runtime.tar.gz
-# The 2026.30 source tree carries a go.work file; build the envd module alone.
+# Build the envd module alone. authn 0.2 takes *http.Request directly.
+# The pinned archive's handler uses only BasicAuth, which has the same signature.
 RUN test "$TARGETARCH" = amd64 && \
     tar -xzf /tmp/runtime.tar.gz -C /tmp && \
     cd /tmp/runtime-f32ee8a2a50052f32e3632ceb451111a98dd5104/packages/envd && \
-    GOWORK=off go get golang.org/x/crypto@v0.60.0 golang.org/x/mod@v0.43.0 golang.org/x/net@v0.63.0 \
-           golang.org/x/sync@v0.25.0 golang.org/x/sys@v0.50.0 golang.org/x/text@v0.44.0 golang.org/x/tools@v0.53.0 && \
+    sed -i -e '/"os\/user"/a\    "net/http"' -e 's/req authn.Request/req *http.Request/' internal/permissions/authenticate.go && \
+    GOWORK=off go get connectrpc.com/authn@v0.2.0 connectrpc.com/connect@v1.21.1 github.com/e2b-dev/fsnotify@v0.0.2 \
+           github.com/getkin/kin-openapi@v0.154.0 github.com/go-chi/chi/v5@v5.5.0 \
+           github.com/oapi-codegen/runtime@v1.10.0 github.com/prometheus/procfs@v0.23.0 \
+           github.com/rs/zerolog@v1.35.1 github.com/shirou/gopsutil/v4@v4.26.11 \
+           github.com/stretchr/testify@v1.12.1 github.com/txn2/txeh@v1.8.1 google.golang.org/protobuf@v1.36.12 \
+           golang.org/x/crypto@v0.61.0 golang.org/x/mod@v0.44.0 golang.org/x/net@v0.65.0 \
+           golang.org/x/sync@v0.25.0 golang.org/x/sys@v0.51.0 golang.org/x/text@v0.45.0 golang.org/x/tools@v0.54.0 && \
     GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -a -trimpath -buildvcs=false \
       -ldflags "-X=main.commitSHA=f32ee8a2 -s -w" -o /out/envd . && \
-    echo 'c90b89e823a23ba661fe2e896d3cc71cc018067d0c528da567c886d0d9e6b413  /out/envd' | sha256sum -c - && \
+    echo 'f71ecdd34a08f7093b67cdb573188899bd6887bfdad4b7a56512048db0fdc327  /out/envd' | sha256sum -c - && \
     /out/envd -version && /out/envd -commit
 
 FROM ${NODE_BASE} AS opencode
@@ -44,7 +51,7 @@ ARG TARGETARCH
 WORKDIR /src/agents/opencode
 COPY agents/opencode/package.json agents/opencode/package-lock.json ./
 RUN test "$TARGETARCH" = amd64 && npm ci --ignore-scripts && \
-    echo '2447043d446e3de367d76f2b9b46983d317c53ec058e020178b13ec096c02181  node_modules/@opencode/cli-linux-x64-baseline/bin/opencode' | sha256sum -c -
+    echo '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b  node_modules/@opencode/cli-linux-x64-baseline/bin/opencode' | sha256sum -c -
 
 FROM ${CUBE_BASE} AS cube-template
 ARG TARGETARCH
@@ -58,10 +65,8 @@ ARG CUBE_BASE \
 # Ubuntu security updates for the base image's advisories; refresh them with a
 # new recipe when Ubuntu supersedes these versions.
 #
-# envd is additionally built with a pinned golang.org/x/crypto v0.60.0 (and the
-# matching x/mod, x/net, x/sync, x/text, x/tools) because the upstream envd
-# module graph still requires v0.54.0, which trails the patched SSH fixes. The
-# rebuilt payload is digest-pinned like the toolchain rebuild above.
+# Replace the embedded chi and Go networking dependencies during the rebuild.
+# The two checksum tests bind these overrides and the authn adaptation.
 RUN test "$TARGETARCH" = amd64 && apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates git python3 libatomic1 \
     openssl=3.0.2-0ubuntu1.31 libssl3=3.0.2-0ubuntu1.31 libbrotli1=1.0.9-2ubuntu0.1 \
@@ -73,8 +78,8 @@ RUN test "$TARGETARCH" = amd64 && apt-get update && apt-get install -y --no-inst
 COPY --from=envd /out/envd /usr/bin/envd
 COPY --from=opencode /src/agents/opencode/node_modules/@opencode/cli-linux-x64-baseline/bin/opencode /opt/esf/agents/opencode2
 RUN chmod 0755 /usr/bin/envd /opt/esf/agents/opencode2 && \
-    echo 'c90b89e823a23ba661fe2e896d3cc71cc018067d0c528da567c886d0d9e6b413  /usr/bin/envd' | sha256sum -c - && \
-    echo '2447043d446e3de367d76f2b9b46983d317c53ec058e020178b13ec096c02181  /opt/esf/agents/opencode2' | sha256sum -c - && \
+    echo 'f71ecdd34a08f7093b67cdb573188899bd6887bfdad4b7a56512048db0fdc327  /usr/bin/envd' | sha256sum -c - && \
+    echo '68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b  /opt/esf/agents/opencode2' | sha256sum -c - && \
     /usr/bin/envd -version && /usr/bin/envd -commit
 LABEL org.opencontainers.image.title="ESF Cube template" \
       io.esf.cube.base="${CUBE_BASE}" \

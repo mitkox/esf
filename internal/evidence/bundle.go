@@ -627,8 +627,14 @@ func init() {
 // calls it after the signature check, so a key holder still cannot produce a
 // bundle that misstates the lifecycle.
 func (b Bundle) Validate() error {
+	_, err := b.validateAndCountApprovals()
+	return err
+}
+
+// Keep the verifier's reported count identical to the one enforcing policy.
+func (b Bundle) validateAndCountApprovals() (int, error) {
 	if b.SchemaVersion != SchemaVersion {
-		return fmt.Errorf("%w: bundle schema is %q; this binary writes and verifies %q only (migration rule: docs/adr/0013-signed-change-evidence.md)",
+		return 0, fmt.Errorf("%w: bundle schema is %q; this binary writes and verifies %q only (migration rule: docs/adr/0013-signed-change-evidence.md)",
 			ErrUnsupportedSchemaVersion, b.SchemaVersion, SchemaVersion)
 	}
 
@@ -679,6 +685,9 @@ func (b Bundle) Validate() error {
 	addErr(validateDigest("policy digest", b.Policy.Digest))
 	if b.Policy.Tier != "" && !riskTiers[b.Policy.Tier] {
 		add("policy tier %q is unknown", b.Policy.Tier)
+	}
+	if b.Change.RiskTier != "" && b.Policy.Tier != "" && b.Change.RiskTier != b.Policy.Tier {
+		add("change risk tier does not match the enforced policy tier")
 	}
 	if b.Policy.RequiredApprovals < 0 {
 		add("policy required_approvals must not be negative")
@@ -800,9 +809,9 @@ func (b Bundle) Validate() error {
 	}
 
 	if len(problems) == 0 {
-		return nil
+		return currentApprovals, nil
 	}
-	return fmt.Errorf("%w: %s", ErrInvalidBundle, strings.Join(problems, "; "))
+	return 0, fmt.Errorf("%w: %s", ErrInvalidBundle, strings.Join(problems, "; "))
 }
 
 // mergeOutcomePossible reports whether the lifecycle can reach this terminal
@@ -923,10 +932,21 @@ func validateApprovals(problems *[]string, b Bundle) int {
 			*problems = append(*problems, err.Error())
 		}
 	}
-	current := 0
+	ids := make(map[string]bool)
+	actors := make(map[string]bool)
+	normalize := func(subject string) string { return strings.ToLower(strings.TrimSpace(subject)) }
+	requester, sponsor := normalize(b.WorkItem.Requester), normalize(b.WorkItem.Sponsor)
+	var target string
+	if b.Deploy != nil {
+		target = b.Deploy.Target
+	}
 	for index, approval := range b.Approvals {
 		prefix := fmt.Sprintf("approval %d", index+1)
 		addErr(validateToken(prefix+" id", approval.ApprovalID))
+		if ids[approval.ApprovalID] {
+			add("%s repeats an approval id", prefix)
+		}
+		ids[approval.ApprovalID] = true
 		if !approval.Approve() && !approval.Reject() {
 			add("%s decision %q must be approve or reject", prefix, approval.Decision)
 		}
@@ -977,6 +997,28 @@ func validateApprovals(problems *[]string, b Bundle) int {
 		if !countableApproval(approval) {
 			continue
 		}
+		actor := normalize(approval.Actor.ID)
+		if actor == requester || actor == sponsor {
+			add("%s cannot be granted by the requester or sponsor", prefix)
+			continue
+		}
+		if approval.Tier == "" || approval.Tier != b.Policy.Tier {
+			add("%s tier does not match the enforced policy tier", prefix)
+			continue
+		}
+		if approval.SpecHash != b.SpecHash {
+			add("%s spec hash does not match the bundle spec", prefix)
+			continue
+		}
+		// A merge without a deployment receipt still needs every approving
+		// human to have reviewed the same target.
+		if b.Deploy == nil && len(actors) == 0 {
+			target = approval.DeploymentTarget
+		}
+		if approval.DeploymentTarget != target {
+			add("%s deployment target does not match the approved deployment", prefix)
+			continue
+		}
 		if approval.ArtifactDigest != b.ArtifactDigest {
 			add("%s artifact digest does not match the bundle artifact", prefix)
 			continue
@@ -995,9 +1037,9 @@ func validateApprovals(problems *[]string, b Bundle) int {
 				continue
 			}
 		}
-		current++
+		actors[actor] = true
 	}
-	return current
+	return len(actors)
 }
 
 // countableApproval reports whether a record could satisfy a human-required

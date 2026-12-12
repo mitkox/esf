@@ -38,8 +38,8 @@ type EgressCheckOptions struct {
 
 // EgressReport is the read-only result of the local CubeEgress check.
 type EgressReport struct {
-	// Checked is false when the host does not run the CubeSandbox egress units
-	// (for example a worker pod or a workstation without the host stack).
+	// Checked is false when no local host stack was identified. A warning
+	// distinguishes an unavailable inspection from a confirmed absent unit.
 	Checked  bool
 	Problems []string
 	Warnings []string
@@ -69,25 +69,25 @@ func CheckCubeEgress(ctx context.Context, opts EgressCheckOptions) EgressReport 
 	report := EgressReport{}
 
 	marksData, marksErr := os.ReadFile(marksFile)
-	marksMissing := marksErr != nil
+	marksMissing := os.IsNotExist(marksErr)
 	loadOut, loadErr := run(ctx, "systemctl", "show", "-p", "LoadState", "--value", unit)
 	loadState := strings.TrimSpace(string(loadOut))
-	if loadErr != nil {
+	if loadErr != nil || loadState == "" {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("cannot determine whether %s is installed (LoadState=%q, error=%v)", unit, loadState, loadErr))
 		loadState = ""
 	}
-	unitOut, unitErr := run(ctx, "systemctl", "is-active", unit)
-	unitState := strings.TrimSpace(string(unitOut))
-	if marksMissing && loadState != "loaded" {
-		// No marks file and no loaded unit on this host: the local host stack is
-		// not installed, so there is nothing to verify. `systemctl is-active`
-		// prints "inactive" for unknown units on ordinary systemd machines, so
-		// unit presence must come from LoadState, not from that output.
+	if marksMissing && (loadState == "not-found" || loadState == "") {
+		// An unknown unit can also appear inactive. Only LoadState proves absence.
 		return report
 	}
 	report.Checked = true
 
 	if marksMissing {
 		report.Problems = append(report.Problems, fmt.Sprintf("mark configuration %s is missing; run deploy/cube/cube-egress-configure.sh --apply", marksFile))
+		return report
+	}
+	if marksErr != nil {
+		report.Problems = append(report.Problems, fmt.Sprintf("cannot read mark configuration: %v", marksErr))
 		return report
 	}
 	marks, err := parseEgressMarks(marksData)
@@ -107,21 +107,20 @@ func CheckCubeEgress(ctx context.Context, opts EgressCheckOptions) EgressReport 
 		report.Problems = append(report.Problems, fmt.Sprintf("egress wrapper is missing at %s and %s; the network unit cannot install rules. Run deploy/cube/cube-egress-configure.sh --apply", stable, legacy))
 	}
 
-	if loadState == "not-found" {
-		report.Problems = append(report.Problems, fmt.Sprintf("egress network unit %s is not installed; run deploy/cube/cube-egress-configure.sh --apply", unit))
+	if loadState != "" && loadState != "loaded" {
+		report.Problems = append(report.Problems, fmt.Sprintf("egress network unit %s load state is %s; run deploy/cube/cube-egress-configure.sh --apply", unit, loadState))
 	} else {
-		switch unitState {
-		case "active":
-		case "":
+		unitOut, unitErr := run(ctx, "systemctl", "is-active", unit)
+		unitState := strings.TrimSpace(string(unitOut))
+		if unitState == "" || (unitState == "active" && unitErr != nil) {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("cannot read %s state (%v); rules not verified", unit, unitErr))
-			unitState = "unknown"
-		default:
+		} else if unitState != "active" {
 			report.Problems = append(report.Problems, fmt.Sprintf("egress network unit %s is %s; run deploy/cube/cube-egress-configure.sh --apply", unit, unitState))
 		}
 	}
 
-	if _, err := run(ctx, "ip", "link", "show", "cube-dev"); err != nil {
-		report.Notes = append(report.Notes, "cube-dev is absent; scoped rules install on the first sandbox")
+	if link, err := run(ctx, "ip", "link", "show", "cube-dev"); err != nil || len(link) == 0 {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("cannot verify cube-dev (%v); scoped rules may install on the first sandbox", err))
 		return report
 	}
 	rulesOut, err := run(ctx, "ip", "-4", "rule", "show")
@@ -203,13 +202,20 @@ func egressMarkWarnings(marks egressMarks) []string {
 func scopedEgressRules(output string) map[string]bool {
 	rules := map[string]bool{}
 	for _, line := range strings.Split(output, "\n") {
-		if !strings.Contains(line, "iif cube-dev") || !strings.Contains(line, "lookup 100") {
-			continue
-		}
-		for _, field := range strings.Fields(line) {
-			if strings.HasPrefix(field, "0x") && strings.Contains(field, "/") {
-				rules[strings.TrimSuffix(field, ",")] = true
+		fields := strings.Fields(line)
+		var mark, device, table string
+		for i := 0; i+1 < len(fields); i++ {
+			switch fields[i] {
+			case "fwmark":
+				mark = strings.TrimSuffix(fields[i+1], ",")
+			case "iif":
+				device = fields[i+1]
+			case "lookup":
+				table = fields[i+1]
 			}
+		}
+		if device == "cube-dev" && table == "100" && mark != "" {
+			rules[mark] = true
 		}
 	}
 	return rules

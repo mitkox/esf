@@ -752,7 +752,10 @@ type MergeRequest struct {
 	ChangeID       string `json:"change_id"`
 	ArtifactDigest string `json:"artifact_digest"`
 	ApprovedHead   string `json:"approved_head"`
-	PolicyDigest   string `json:"policy_digest"`
+	// BaseSHA pins the direct GitHub adapter's last preflight to the gate.
+	// It is not part of the signed external executor protocol.
+	BaseSHA      string `json:"-"`
+	PolicyDigest string `json:"policy_digest"`
 	// OperationID is the deterministic idempotency key of the external effect.
 	// A retry with the same operation id converges on one merge.
 	OperationID string              `json:"operation_id"`

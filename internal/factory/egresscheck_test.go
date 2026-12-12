@@ -58,8 +58,64 @@ func TestCheckCubeEgressHealthyHost(t *testing.T) {
 	if !report.Checked {
 		t.Fatal("expected a checked host")
 	}
-	if len(report.Problems) != 0 {
-		t.Fatalf("problems = %v", report.Problems)
+	if len(report.Problems) != 0 || len(report.Warnings) != 0 || len(report.Notes) != 0 {
+		t.Fatalf("healthy host returned %+v", report)
+	}
+}
+
+func TestCheckCubeEgressIncompleteInspection(t *testing.T) {
+	for _, missing := range []string{
+		"systemctl show", "systemctl is-active", "ip link", "ip -4 rule",
+	} {
+		t.Run(missing, func(t *testing.T) {
+			opts := healthyEgressOptions(t, t.TempDir())
+			run := opts.Run
+			opts.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				if strings.HasPrefix(name+" "+strings.Join(args, " "), missing) {
+					return nil, errors.New("unavailable")
+				}
+				return run(ctx, name, args...)
+			}
+			report := CheckCubeEgress(t.Context(), opts)
+			if !report.Checked || !strings.Contains(strings.Join(report.Warnings, " "), "unavailable") {
+				t.Fatalf("missing inspection failure for %s: %+v", missing, report)
+			}
+		})
+	}
+}
+
+func TestCheckCubeEgressNoHostTools(t *testing.T) {
+	report := CheckCubeEgress(t.Context(), EgressCheckOptions{
+		MarksFile: filepath.Join(t.TempDir(), "absent.conf"),
+		Run:       fakeEgressRunner{}.run,
+	})
+	if report.Checked || len(report.Problems) > 0 || len(report.Warnings) == 0 {
+		t.Fatalf("could not inspect unit presence, got %+v", report)
+	}
+}
+
+func TestCheckCubeEgressUnreadableMarksAreNotAnAbsentStack(t *testing.T) {
+	report := CheckCubeEgress(t.Context(), EgressCheckOptions{
+		MarksFile: t.TempDir(), // Attempting to read a directory fails even as root.
+		Run:       fakeEgressRunner{}.run,
+	})
+	if !report.Checked || len(report.Problems) == 0 {
+		t.Fatalf("read error treated as absent stack: %+v", report)
+	}
+}
+
+func TestCheckCubeEgressRequiresExactInterfaceAndTable(t *testing.T) {
+	opts := healthyEgressOptions(t, t.TempDir())
+	run := opts.Run
+	opts.Run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "ip" && args[0] == "-4" {
+			return []byte("5208: from all fwmark 0xcf000000/0xff000000 iif cube-dev2 lookup 100\n" +
+				"5209: from all fwmark 0xce000000/0xff000000 iif cube-dev lookup 1000\n"), nil
+		}
+		return run(ctx, name, args...)
+	}
+	if report := CheckCubeEgress(t.Context(), opts); len(report.Problems) == 0 {
+		t.Fatalf("rules for unrelated traffic passed: %+v", report)
 	}
 }
 

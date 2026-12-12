@@ -720,7 +720,7 @@ func (d *HTTPDeployer) refuseDeployment(receipt *DeploymentReceipt, status Statu
 	receipt.Completion = ""
 	receipt.FailureClass = failureClass
 	if cause != nil {
-		receipt.Detail = d.redactor.redact(truncateText(cause.Error(), maxDetailBytes))
+		receipt.Detail = d.redactor.bounded(cause.Error(), maxDetailBytes)
 	}
 	if receipt.FinishedAt.IsZero() {
 		receipt.FinishedAt = d.now()
@@ -733,7 +733,7 @@ func (d *HTTPDeployer) refuseRollback(receipt *RollbackReceipt, status Status, f
 	receipt.Completion = ""
 	receipt.FailureClass = failureClass
 	if cause != nil {
-		receipt.Detail = d.redactor.redact(truncateText(cause.Error(), maxDetailBytes))
+		receipt.Detail = d.redactor.bounded(cause.Error(), maxDetailBytes)
 	}
 	if receipt.FinishedAt.IsZero() {
 		receipt.FinishedAt = d.now()
@@ -772,7 +772,7 @@ func (d *HTTPDeployer) finishDeployment(receipt *DeploymentReceipt, request Depl
 			receipt.Status = StatusFailed
 			receipt.FailureClass = FailureTargetError
 		}
-		receipt.Detail = d.redactor.redact(truncateText(err.Error(), maxDetailBytes))
+		receipt.Detail = d.redactor.bounded(err.Error(), maxDetailBytes)
 		return *receipt, err
 	}
 	receipt.Status = StatusDeployed
@@ -812,7 +812,7 @@ func (d *HTTPDeployer) finishRollback(receipt *RollbackReceipt, request Rollback
 			receipt.Status = StatusFailed
 			receipt.FailureClass = FailureTargetError
 		}
-		receipt.Detail = d.redactor.redact(truncateText(err.Error(), maxDetailBytes))
+		receipt.Detail = d.redactor.bounded(err.Error(), maxDetailBytes)
 		return *receipt, err
 	}
 	receipt.Status = StatusRolledBack
@@ -998,12 +998,12 @@ func (d *HTTPDeployer) readStatus(ctx context.Context, query StatusQuery) (Obser
 func (d *HTTPDeployer) observationFromWire(query StatusQuery, wire statusWireResponse) (Observation, error) {
 	observation := Observation{
 		OperationID:      query.OperationID,
-		ExternalDeployID: d.redactor.redact(truncateText(strings.TrimSpace(wire.ExternalDeployID), maxObservedStringBytes)),
-		Revision:         d.redactor.redact(truncateText(strings.TrimSpace(wire.Revision), maxObservedStringBytes)),
+		ExternalDeployID: d.redactor.bounded(strings.TrimSpace(wire.ExternalDeployID), maxObservedStringBytes),
+		Revision:         d.redactor.bounded(strings.TrimSpace(wire.Revision), maxObservedStringBytes),
 		Generation:       wire.Generation,
 		Health:           mapHealth(wire.Health),
-		FailureClass:     sanitizeFailureClass(wire.FailureClass),
-		Detail:           d.redactor.redact(truncateText(wire.Detail, maxDetailBytes)),
+		FailureClass:     sanitizeFailureClass(d.redactor.redact(wire.FailureClass)),
+		Detail:           d.redactor.bounded(wire.Detail, maxDetailBytes),
 		ObservedAt:       d.now(),
 	}
 	if raw := strings.TrimSpace(wire.ObservedAt); raw != "" {
@@ -1013,8 +1013,7 @@ func (d *HTTPDeployer) observationFromWire(query StatusQuery, wire statusWireRes
 	}
 	if query.OperationID != "" {
 		if wire.OperationID != "" && wire.OperationID != query.OperationID {
-			return Observation{}, fmt.Errorf("%w: response operation id %q does not match the queried operation %q",
-				ErrInvalidResponse, truncateText(wire.OperationID, 128), query.OperationID)
+			return Observation{}, fmt.Errorf("%w: response operation id does not match the query", ErrInvalidResponse)
 		}
 		state, err := mapOperationState(wire.State)
 		if err != nil {
@@ -1039,7 +1038,7 @@ func mapOperationState(value string) (OperationState, error) {
 	case "rolled-back", "rolled_back", "rolledback":
 		return OperationRolledBack, nil
 	default:
-		return "", fmt.Errorf("%w: unknown operation state %q", ErrInvalidResponse, truncateText(value, 64))
+		return "", fmt.Errorf("%w: unknown operation state", ErrInvalidResponse)
 	}
 }
 
@@ -1185,7 +1184,7 @@ func (d *HTTPDeployer) doRead(ctx context.Context, endpoint string, out any) err
 				return fmt.Errorf("%w: status response is empty", ErrInvalidResponse)
 			}
 			if err := json.Unmarshal(last.body, out); err != nil {
-				return fmt.Errorf("%w: decode status response: %v", ErrInvalidResponse, err)
+				return fmt.Errorf("%w: decode status response: %s", ErrInvalidResponse, d.redactor.bounded(err.Error(), maxDetailBytes))
 			}
 			return nil
 		}
@@ -1230,8 +1229,7 @@ func (d *HTTPDeployer) doMutation(ctx context.Context, endpoint string, payload 
 			if len(last.body) > 0 {
 				var wire mutationWireResponse
 				if err := json.Unmarshal(last.body, &wire); err == nil {
-					accepted.externalDeployID = d.redactor.redact(
-						truncateText(strings.TrimSpace(wire.ExternalDeployID), maxObservedStringBytes))
+					accepted.externalDeployID = d.redactor.bounded(strings.TrimSpace(wire.ExternalDeployID), maxObservedStringBytes)
 				}
 			}
 			return accepted, nil
@@ -1376,7 +1374,7 @@ func (d *HTTPDeployer) classifyStatus(result attemptResult, method, requestPath 
 
 // bodySuffix renders a bounded, redacted provider error snippet.
 func (d *HTTPDeployer) bodySuffix(body []byte) string {
-	snippet := d.redactor.redact(truncateText(strings.TrimSpace(string(body)), maxErrorBodyBytes))
+	snippet := d.redactor.bounded(strings.TrimSpace(string(body)), maxErrorBodyBytes)
 	if snippet == "" {
 		return ""
 	}
@@ -1546,6 +1544,11 @@ func newTextRedactor(secrets ...string) *textRedactor {
 		redactor.values = append(redactor.values, trimmed)
 	}
 	return redactor
+}
+
+// Redact the whole input so a length boundary cannot expose part of a secret.
+func (r *textRedactor) bounded(text string, limit int) string {
+	return truncateText(r.redact(text), limit)
 }
 
 // redact masks every registered secret and credential-shaped substring. It is

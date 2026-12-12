@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Unpublished candidate version matching inventory, such as v1.0.0-rc.1
+        description: Unpublished candidate version matching inventory, such as v1.0.0-rc.6
         required: true
         type: string
 
@@ -38,7 +38,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.27.4
+          go-version: 1.27.5
           cache: true
       - name: Validate release version
         shell: bash
@@ -51,26 +51,27 @@ jobs:
             [[ "$RELEASE_VERSION" == *-rc.* || "$RELEASE_VERSION" == *-beta.* ]]
           fi
       - name: Confirm toolchain
-        run: test "$(go env GOVERSION)" = "go1.27.4"
+        run: test "$(go env GOVERSION)" = "go1.27.5"
       - name: Verify release tag
-        if: github.event_name == 'push'
         shell: bash
         run: |
           set -euo pipefail
           [[ "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(rc|beta)\.[1-9][0-9]*)?$ ]]
+          test "$GITHUB_REF" = "refs/tags/$RELEASE_VERSION"
           test "$(git cat-file -t "refs/tags/$RELEASE_VERSION")" = tag
           test "$(git rev-parse "refs/tags/$RELEASE_VERSION^{}")" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$GITHUB_SHA" origin/master
       - name: Verify master CI for tagged commit
-        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          ci_result=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs" \
-            --jq '[.check_runs[] | select(.name == "check")] | max_by(.id).conclusion')
-          test "$ci_result" = success
+          ci_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=master&event=push&head_sha=$GITHUB_SHA" \
+            --jq '.workflow_runs | max_by(.id) | select(.conclusion == "success") | .id')
+          [[ "$ci_run" =~ ^[1-9][0-9]*$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ci_run/jobs" \
+            --jq '[.jobs[] | select(.name == "check")][0].conclusion')" = success
       - name: Build release set
         if: contains(env.RELEASE_VERSION, '-rc.') || contains(env.RELEASE_VERSION, '-beta.')
         run: bash scripts/release.sh "$RELEASE_VERSION" dist
@@ -85,32 +86,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_RUN_ID: ${{ vars.ESF_PROMOTION_RUN_ID }}
           QUALIFICATION_RUN_ID: ${{ vars.ESF_QUALIFICATION_RUN_ID }}
-          RC_ASSET_DIR: ${{ runner.temp }}/esf-rc-assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$CANDIDATE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
-          [[ "$QUALIFICATION_RUN_ID" =~ ^[1-9][0-9]*$ ]]
-          mkdir "$RC_ASSET_DIR"
-          gh run download "$CANDIDATE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name esf-release-assets --dir "$RC_ASSET_DIR"
-          gh run download "$QUALIFICATION_RUN_ID" --repo "$GITHUB_REPOSITORY" --name esf-qualification --dir "$RC_ASSET_DIR"
-          QUALIFIED_RC=$(python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["RC_ASSET_DIR"],"release-manifest.json")))["release"])')
-          gh attestation verify "$RC_ASSET_DIR/qualification-manifest.json" -R "$GITHUB_REPOSITORY" \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/qualification.yml" \
-            --source-digest "$GITHUB_SHA"
-          python3 scripts/verify-release-inventory.py --require-qualified \
-            --qualification-manifest "$RC_ASSET_DIR/qualification-manifest.json" --artifact-dir "$RC_ASSET_DIR"
-          (cd "$RC_ASSET_DIR" && shasum -a 256 -c checksums.txt)
-          for archive in "$RC_ASSET_DIR"/esf_*.tar.gz; do
-            gh attestation verify "$archive" -R "$GITHUB_REPOSITORY" \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-              --source-digest "$GITHUB_SHA"
-            gh attestation verify "$archive" -R "$GITHUB_REPOSITORY" \
-              --predicate-type https://cyclonedx.org/bom \
-              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-              --source-digest "$GITHUB_SHA"
-          done
-          python3 scripts/promote-release.py "$QUALIFIED_RC" "$RELEASE_VERSION" "$RC_ASSET_DIR" dist "$RC_ASSET_DIR/qualification-manifest.json"
+          ASSET_DIR: ${{ runner.temp }}/esf-rc-assets
+          QUALIFICATION_DIR: ${{ runner.temp }}/esf-qualification
+        run: python3 scripts/qualification_provenance.py promote
       - name: Verify release set
         run: bash scripts/verify-release.sh dist "$RELEASE_VERSION"
       - name: Attest release files
@@ -143,6 +121,9 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RELEASE_VERSION: ${{ github.ref_name }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: esf-release-assets
@@ -151,11 +132,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          flags=(--verify-tag --generate-notes)
+          notes="docs/release-$RELEASE_VERSION.md"
+          if [[ "$RELEASE_VERSION" == v1.0.0 ]]; then
+            notes="release/notes/v1.0.0.md"
+          fi
+          test -s "$notes"
+          flags=(--verify-tag --notes-file "$notes")
           if [[ "$RELEASE_VERSION" == *-* ]]; then
-            flags+=(--prerelease --notes "Validation candidate. Production qualification requires the matching attested companion manifest and retained evidence.")
-          else
-            flags+=(--notes "Promoted from immutable qualified RC assets. Qualification is recorded in qualification-manifest.json; deployments use a single authority and drained upgrades.")
+            flags+=(--prerelease)
           fi
           files=()
           for file in dist/*; do

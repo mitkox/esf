@@ -10,9 +10,10 @@ or migration source for 1.0.0.
 
 | Item | Value |
 | --- | --- |
-| Candidate | `v1.0.0-rc.5` |
-| Source commit | `7caa2deff7b15293ff4bab30bfed3fa6239df02a` |
-| Binary and archive version | `1.0.0` |
+| Proposed distribution | `v1.0.0-rc.6`, subject to freeze and release approval |
+| Candidate commit | Unassigned until the reviewed master tree passes CI |
+| Baseline commit | `7caa2deff7b15293ff4bab30bfed3fa6239df02a` |
+| Embedded version | `1.0.0` in RC and stable binaries. RC filenames carry the prerelease suffix. |
 | Product baseline | `v1.0.0-rc.5` |
 | Qualification manifest | Required; schema `esf-qualification/v1` |
 
@@ -33,14 +34,14 @@ Every comparison uses the `v1.0.0-rc.5` baseline:
 ## Acceptance program
 
 The qualification manifest must bind every gate to the candidate commit and
-must name `baseline_release: v1.0.0-rc.5`. The verifier rejects a final-release
-manifest whose baseline is not an RC of the same release, so a 0.5.0 baseline
-cannot pass.
+must name `baseline_release: v1.0.0-rc.5`. The verifier requires the exact baseline commit
+above, a later distribution on a different commit and the expected candidate
+Release dispatch ID.
 
 ### 1. Source and release set
 
 - Clean checkout at the tagged commit.
-- Two builds of `esf_factory_1.0.0_*` compare byte for byte.
+- Two builds of all eight candidate files compare byte for byte.
 - Checksums, release manifest, dependency inventory, and CycloneDX SBOM match
   the candidate.
 - Exported-tree secret scan reports no leaks.
@@ -56,8 +57,14 @@ cannot pass.
 
 ### 3. Lifecycle and forge acceptance
 
-- Intake from the CLI, schedule, and a signed webhook creates one normalized
-  change; duplicate and out-of-order deliveries converge.
+- Exercise CLI and scheduled intake. Duplicate and out-of-order deliveries
+  converge on one normalized change. Signed webhook intake is excluded.
+  Verify that the missing provider Source prevents listener startup. The
+  forge maintainer must link a tracking issue before freeze. The exclusion
+  expires at 1.0.1 delivery or 2027-01-31, whichever comes first.
+- Exercise a supported repository and the pinned model agent. Exclude private
+  cloning until a distinct read-only credential and an actual clone are proven.
+  Record separate live observations for Teams or additional harnesses if claimed.
 - Triage, risk policy, spec artifacts, and digest-bound approvals behave as
   configured; stale, expired, withdrawn, replayed, or wrong-revision approvals
   never authorize a merge.
@@ -69,15 +76,18 @@ cannot pass.
 - Deploy dispatches to the configured target, and completion requires the
   adapter to observe the deployed revision, an advanced generation, and a
   healthy state. A lost or ambiguous response reconciles to one effect.
-- A safe rollback restores the prior revision and generation; a forward-only or
-  unsafe rollback ends with the operator and records the migration outcome.
+- Safe rollback restores the prior revision with an advanced generation.
+  Verify the matching revert or durable deploy block before completion.
+  Escalate unsafe and forward-only cases and retain the migration outcome.
 - The signed evidence bundle verifies offline and records explicit non-claims.
 
 The live staging acceptance already run for rc.5 is the reference example:
 GitHub PR `mitkox/esf-staging-acceptance#2`, merge commit
 `79f92c1ad5b59b64e4b3ac163226af718b1e3a5d`, deployment
-`8357574724`, and an offline-verified bundle. Keep that record; GA repeats it
-from the 1.0.0 candidate.
+`8357574724`, and an offline-verified bundle. That exercise used conformance
+and automatic approval. Repeat with authenticated CI, a provider-verified
+human decision and independent workload health. Reconcile the previous
+incomplete rollback before reusing its target.
 
 ### 4. Kubernetes and Helm
 
@@ -119,8 +129,9 @@ start and finish times, and checks sandbox cleanup on a fixed cadence.
 - Candidate p95 duration and peak worker RSS are at most 120% of the rc.5
   baseline for the same host, fixture, and configuration.
 
-The historical [v0.5.0 benchmark record](../release/benchmarks.md) is not a
-baseline for this gate.
+Use the [paired measurement procedure](../release/benchmarks.md). Retain the
+individual durations, actual worker RSS samples, worker identity, cleanup
+observations and source hashes. Reject interruptions or identity changes.
 
 ### 8. Security, SBOM, and licenses
 
@@ -145,46 +156,64 @@ baseline for this gate.
 
 - A read-only independent review covers the candidate file set and the
   qualification evidence.
-- Critical and High findings are closed or explicitly retained with owner and
-  expiry.
+- Close all Critical and High product findings. Record each permitted
+  scope or dependency decision with an owner, deadline and supporting evidence.
 - The review is recorded separately from this acceptance result.
 
 ## Manifest and promotion
 
-The qualification manifest is `esf-qualification/v1` with:
+Keep the ten input gates pending in the frozen inventory. The companion
+`esf-qualification/v1` carries the measurements and verdicts. The
+[verifier](../scripts/release_qualification.py) requires a unique evidence
+record for every gate, supporting observation, platform SBOM and security
+assessment. Record candidate and baseline commits, release, distribution,
+candidate run ID, inventory digest and every asset and evidence checksum.
+Bind the independent review to the evidence index excluding its own report.
+Reconcile the raw scanner outputs and private workload submission lists with
+the [measurement records](../release/benchmarks.md#image-reports-and-independent-review).
 
-- `release`, `baseline_release`, `commit`, and `inventory_sha256`;
-- checksums for every release asset and every evidence file;
-- all ten gates present; only `passed` is accepted;
-- soak and performance target data as described above;
-- image digests, per-platform SBOMs, and security evidence;
-- the template identity and recipe hash;
-- `transitive_licenses: reviewed`.
+1. After review and successful master CI, obtain approval for an annotated RC
+   tag. Pushing that tag publishes the prerelease. Verify its eight assets.
+   Dispatch **Release** at the same tag with the exact same version. Compare
+   every file byte for byte and retain that dispatch ID and artifact expiry.
+2. Run **Candidate images** with matching tag and ref. Publishing to GHCR
+   needs separate permission. Pin factory and intake on Linux amd64 and arm64,
+   the Cube template on Linux amd64 and each external platform image. Retain
+   SBOMs and scans for all eleven image/platform pairs across the six entries.
+3. Complete the matrix and independent assessment. Sanitize records and obtain
+   publication approval before uploading an evidence commit. Keep raw histories,
+   credentials and operator logs private. Dispatch **Verify reviewed qualification
+   data** at the same RC tag with `candidate_run_id` and the full
+   `evidence_commit`. Only regular evidence blobs and the manifest are read.
+4. Dispatch **Attest production qualification** at that RC tag with the same
+   candidate ID and the producer's `evidence_run_id`. Verify the signer,
+   source ref, commit and subjects independently. Verify the original RC files
+   with the unpacked companion and candidate run ID.
 
-`scripts/verify-release-inventory.py --require-qualified` validates the
-manifest. The `Attest production qualification` workflow then attests the
-companion manifest from a successful unpublished release run and an evidence
-run. Promotion requires `ESF_PROMOTION_RUN_ID` and
-`ESF_QUALIFICATION_RUN_ID`, the same source commit, and the attested rc.5
-assets. Tag `v1.0.0` only on that commit and let the `Release` workflow promote
-the qualified rc.5 archives without rebuilding them.
+```sh
+python3 scripts/verify-release-inventory.py --require-qualified \
+  --qualification-manifest "$COMPANION/qualification-manifest.json" \
+  --artifact-dir "$ASSETS" --distribution "$RC_TAG" \
+  --candidate-run-id "$CANDIDATE_RUN_ID"
+```
 
-## Current status
+5. Obtain explicit stable approval. Set `ESF_PROMOTION_RUN_ID` to the Release
+   dispatch and `ESF_QUALIFICATION_RUN_ID` to the attestation run. Tag
+   `v1.0.0` only at the identical commit. Verify that every renamed archive
+   retains its RC digest, that the evidence archive matches its manifest and
+   that the new checksums and workflow attestations cover the public files.
+   A changed source requires a new candidate and new measurements.
 
-Updated 2026-12-11. This is a readiness record, not a qualification claim.
+## December 12 readiness
 
-| Area | Status |
+**Hold 1.0.0.** The [preparation record](../release/qualification/v1.0.0-rc.6.md)
+covers the proposed inputs. No frozen candidate has passed the matrix.
+
+| Area | Evidence and remaining work |
 | --- | --- |
-| Source, tests, console, Cube smoke, release workflow | Passed for rc.5 |
-| Live staging GitHub acceptance | Passed (record retained separately) |
-| VM 24-hour soak | In progress; evidence not yet committed |
-| Kubernetes/Helm | Worker deployed and one run passed; production probes need the agent payload |
-| Performance | Not run |
-| Restore, replay, migration | Not run |
-| Security, SBOM, licenses | Failing: CI reports GO-2026-7037 in Go 1.27.4 and PYSEC-2026-4403/4404/4405/4406 in orjson 3.13.0; per-image and license evidence also outstanding |
-| Agent acceptance | Blocked by the missing `opencode2` payload on the local host |
-| Signed webhook intake | Blocked: no production `Source` adapter; CLI and scheduled intake work |
-| Independent final review | Not run |
-
-The 0.5.0 release guide and benchmark record remain in the repository as
-history. Do not use them to qualify 1.0.0.
+| Source and security | Published rc.5 checks are historical. Recheck the new toolchains, Python advisories, product scans, licenses and independent review on the release commit. |
+| VM | The previous 24-hour fixture completed 714 direct runs with zero reported failures or unreconciled sandboxes. Repeat with lifecycle traffic and recorded worker identity. |
+| Kubernetes | An earlier fixture run succeeded. Production readiness failed because the guest OpenCode executable digest was missing. Verify the mounted configuration, guest measurement, stable readiness and both pollers before starting the soak. |
+| Agent and staging | The earlier GitHub run proves a fixture path. Real model, human decision, CI, healthy workload and completed rollback remain open. |
+| Recovery and performance | Complete restored-state history replay, upgrade, rollback and paired performance on both targets. |
+| Distribution | All image, template and companion evidence and release approvals remain outstanding. |

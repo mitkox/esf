@@ -4,13 +4,13 @@ The opt-in Pi Durable v1 candidate uses `Dockerfile.pi-v1` and a separate
 candidate inventory. See
 [Pi installation and qualification](../../docs/harness-pi.md).
 Prime is not baked into the main recipe either: `Dockerfile.prime-v1` adds the
-full Prime 0.10.5 payload, a pinned `uv`, and the prewarmed kernel to an
+full Prime 0.10.8 payload, a pinned `uv`, and the prewarmed kernel to an
 operator-selected template. See
 [Prime installation and qualification](../../docs/harness-prime.md).
 
-`Dockerfile` builds the Linux/amd64 ESF v1.0.0-rc.4 template from a pinned
+`Dockerfile` builds the Linux/amd64 ESF 1.0.0 candidate template from a pinned
 CubeSandbox base (`cubesandbox-base` 2026.16). It includes Git, CA certificates,
-Python, and OpenCode 2.4.5. The Docker build verifies the portable glibc
+Python, and OpenCode 2.5.1. The Docker build verifies the portable glibc
 x64-baseline OpenCode package and every executable digest against the release
 inventory. Provider credentials are absent from the image; CubeEgress injects
 them at runtime.
@@ -18,20 +18,19 @@ them at runtime.
 The pinned vendor base ships `envd` built with Go 1.25.4. It carries Go
 Standard Library advisories that have fixes only in newer toolchains. Because
 no newer `cubesandbox-base` tag exists, this recipe rebuilds `envd` from its
-pinned upstream source with the pinned Go 1.27.4 toolchain and copies the
+pinned upstream source with the pinned Go 1.27.5 toolchain and copies the
 rebuilt static binary over the vendor payload. Every source archive and
 resulting binary is checksum-pinned in `Dockerfile`; the rebuild does not
 modify the rest of the vendor layer. Provenance:
 
 | Payload | Upstream source | Rebuilt with |
 | --- | --- | --- |
-| `envd` | `github.com/e2b-dev/runtime` tag `2026.30`, commit `f32ee8a2…` | Go 1.27.4, `CGO_ENABLED=0` |
+| `envd` | `github.com/e2b-dev/runtime` tag `2026.30`, commit `f32ee8a2…` | Go 1.27.5, `CGO_ENABLED=0` |
 
 The `2026.30` source tree carries a `go.work` file, so the `envd` stage builds
 its module with `GOWORK=off`. `envd` is rebuilt with `golang.org/x/crypto
-v0.60.0` and the matching `x/mod`, `x/net`, `x/sync`, `x/sys`, `x/text` and
-`x/tools` pins; the older upstream `x/crypto v0.54.0` trails the patched SSH
-advisories.
+v0.61.0`, `x/net v0.65.0` and the module pins in the recipe. The build also
+adapts the request argument to the authn 0.2 API.
 
 If a rebuilt `envd` ever fails Cube sandbox lifecycle compatibility, revert
 this stage to the vendor base, record `envd` as inherited platform risk with an
@@ -62,7 +61,7 @@ Set `cube.template_id` only after the build reports READY. Configure the
 OpenCode agent with `preinstalled = true` and its in-template path. Run
 `factory agents verify` to check the staged harness hashes in a disposable
 sandbox. Verify `git`, CA trust, `sha256sum`, `head`, `tail`, `mkfifo`, and Python as
-part of template qualification. Then run the full Cube 0.8.0 lifecycle and
+part of template qualification. Then run the full Cube 0.9.0 lifecycle and
 agent acceptance matrix on both VM and Kubernetes. Templates and image digests
 change only with requalification. Linux/arm64 agent packages and runner
 checksums need their own inventory and acceptance results before an arm64

@@ -6,16 +6,9 @@ import (
 	cubesandbox "github.com/tencentcloud/CubeSandbox/sdk/go"
 )
 
-// ApplyCreateCompatibility adds the snake_case internet-denial alias that the
-// CubeAPI v1 create endpoint decodes.
-//
-// The 0.8.0 Go SDK sends only camelCase "allowInternetAccess" on create, while
-// the v1 create model reads "allow_internet_access" only; the field is dropped
-// and CubeMaster falls back to the deployment default (internet allowed). The
-// update model accepts both spellings, which is why runtime denial works.
-//
-// Send the alias unconditionally: a future server that reads camelCase ignores
-// the extra key, and omitting it silently opens a denied sandbox.
+// ApplyCreateCompatibility preserves the two-key denial contract on create.
+// The SDK changed from camelCase in 0.8 to snake_case in 0.9. Explicitly
+// deny both so a mixed-version deployment cannot inherit open egress.
 func ApplyCreateCompatibility(opts cubesandbox.CreateOptions) cubesandbox.CreateOptions {
 	if opts.AllowInternetAccess == nil || *opts.AllowInternetAccess {
 		return opts
@@ -25,5 +18,6 @@ func ApplyCreateCompatibility(opts cubesandbox.CreateOptions) cubesandbox.Create
 		opts.Extra = make(map[string]any)
 	}
 	opts.Extra["allow_internet_access"] = false
+	opts.Extra["allowInternetAccess"] = false
 	return opts
 }

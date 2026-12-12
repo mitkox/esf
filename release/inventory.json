@@ -2,69 +2,69 @@
   "release": "v1.0.0",
   "release_profile": "binary-preview",
   "qualification_mode": "companion-manifest",
-  "baseline": "2b76aa0e0a859176edc5f675fd6977543458ec60",
+  "baseline": "7caa2deff7b15293ff4bab30bfed3fa6239df02a",
   "dependencies": {
     "cubesandbox": {
-      "release": "0.8.0",
-      "go_sdk": "v0.8.0",
-      "qualification": "Go SDK lifecycle compatibility passed against the local 0.8.0 stack; production deployment qualification pending"
+      "release": "0.9.0",
+      "go_sdk": "v0.9.0",
+      "qualification": "candidate; paired server and SDK lifecycle and egress qualification pending"
     },
     "temporal": {
-      "server": "1.32.2",
-      "admin_tools": "1.32.2",
-      "ui": "2.59.0",
-      "go_sdk": "1.52.0",
-      "api": "1.64.4",
+      "server": "1.32.3",
+      "admin_tools": "1.32.3",
+      "ui": "2.60.1",
+      "go_sdk": "1.53.0",
+      "api": "1.64.5",
       "qualification": "candidate; replay and deployment validation pending"
     },
     "opencode": {
       "package": "@opencode/cli",
-      "version": "2.4.5",
-      "npm_integrity": "sha512-d0nMv6t2MkMUrY4nu/bRw3xizU17+ftkoZf6opt7ze+4DtoK5QIe/UWEkk6zfsUA8NZPbGk+GDhpD8ZSEACknQ==",
-      "linux_amd64_binary_sha256": "2447043d446e3de367d76f2b9b46983d317c53ec058e020178b13ec096c02181",
+      "version": "2.5.1",
+      "npm_integrity": "sha512-vUWsKoDm+5NhctiJazpIweiMuGL0qRq/i5L7Q+/JZfYK0GOv1TFG63FlkSfbd2/gnM8F9CennMkUQ/aDo8XaMw==",
+      "linux_amd64_binary_sha256": "68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b",
       "license": "MIT",
       "qualification": "candidate; refreshed package integrity verified; Cube and provider validation recorded separately",
       "linux_amd64_package": "@opencode/cli-linux-x64-baseline",
-      "linux_amd64_npm_integrity": "sha512-sJn71wR2ue+dbYnmykn8yQ8CCJCp+zRGQA9T0lI5dIiNKDoD41CQCwxwXEpYx8TnjLoZ4yuyeMFNXxRdbe9Z2A=="
+      "linux_amd64_npm_integrity": "sha512-JxxfupVb7E9XwWRkvL8XMy918o0NuBDyoZnEgaBbpjrNiOG6rx4+QNyyNb+iQbFRwuNIGNLCDVzrT6sVQ68Cvg=="
     },
     "prime_agent": {
-      "release": "0.10.5",
-      "linux_amd64_archive": "prime-agent-0.10.5-linux-x64.tar.gz",
-      "linux_amd64_archive_sha256": "b9f653f4c32e83a2270f0b52edea6a72c7bdbd1f7b5c3e64c55e75157094f3b3",
-      "linux_amd64_binary_sha256": "610d957b4d5e8ff198e3b73eab85f3865fd1fccaf3483b825e130f06b2464da3",
+      "release": "0.10.8",
+      "linux_amd64_archive": "prime-agent-0.10.8-linux-x64.tar.gz",
+      "linux_amd64_archive_sha256": "4d0ef734295b92b0929178862f549224ef8ad951f87f03fdae69a65ac893da56",
+      "linux_amd64_binary_sha256": "57ae4ad4051857eead6c441a00b69b13dc8a4ec8fb9aab5ab1384bc35512fe38",
       "license": "MIT",
       "qualification": "release archive and binary digests verified; Cube and provider acceptance pending"
     },
-    "grpc": "1.85.0",
+    "grpc": "1.86.0",
     "otel": "1.48.0",
     "dspy": "3.5.0",
-    "postgresql": "18.7",
-    "x_net": "0.63.0",
+    "postgresql": "19.0",
+    "x_net": "0.65.0",
     "envd": {
       "source_repo": "https://github.com/e2b-dev/runtime",
       "tag": "2026.30",
       "commit": "f32ee8a2a50052f32e3632ceb451111a98dd5104",
       "source_archive_sha256": "2a99173a6a633c51ecd73f7c23b2cc1c5d30f6e5b20bd57094a121d9c7ba4698",
-      "binary_sha256": "c90b89e823a23ba661fe2e896d3cc71cc018067d0c528da567c886d0d9e6b413",
-      "go": "1.27.4",
-      "integration": "rebuilt from pinned upstream source in the Cube template recipe; replaces the vulnerable vendor base payload"
+      "binary_sha256": "f71ecdd34a08f7093b67cdb573188899bd6887bfdad4b7a56512048db0fdc327",
+      "go": "1.27.5",
+      "integration": "rebuilt with pinned module upgrades and authn 0.2 request signature in the Cube template recipe"
     }
   },
   "toolchains": {
-    "go": "1.27.4",
-    "node": "26.14.0",
-    "python_optional": "3.15.2",
-    "kubernetes_qualification": "1.37.3",
-    "helm_qualification": "4.3.2",
-    "uv": "0.13.13"
+    "go": "1.27.5",
+    "node": "26.15.0",
+    "python_optional": "3.15.3",
+    "kubernetes_qualification": "1.37.4",
+    "helm_qualification": "4.3.3",
+    "uv": "0.13.14"
   },
   "build_bases": {
-    "go": "docker.io/library/golang@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5",
-    "runtime": "gcr.io/distroless/static-debian13@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a",
-    "python": "docker.io/library/python@sha256:011aa1ec1331c5ebb4a68eb52c64fe5c8d086f3cd7c2b3ea059cf73e17a7a054",
-    "node": "docker.io/library/node@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a",
+    "go": "docker.io/library/golang@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb",
+    "runtime": "docker.io/alpine/git@sha256:e4b3f90659bd0bb4f68a3ebbefe976ec5d7b65e9299ec7f11448ecb876b719ec",
+    "python": "docker.io/library/python@sha256:d7b6a37ac99f6b70421289ab39653d5afa3442dbf8da38fe9da1faed005561d8",
+    "node": "docker.io/library/node@sha256:dbb2466ce9312874d6fb2e7424c0b85a11ba3da17d1c322d0760c78c47d031ff",
     "cube": "ghcr.io/tencentcloud/cubesandbox-base@sha256:a1dd972a4eef85448f967daed3bda42c6be2b7f42bf64c1f4d38e63b3e935472",
-    "intake_runtime": "gcr.io/distroless/cc-debian13@sha256:2ff50a5ca32d33e00b1889977ea63e1baec14ae20cc6e0d4eb7559cf788934a0"
+    "intake_runtime": "gcr.io/distroless/cc-debian13@sha256:d3060f1f46d2e4b2e11b5dfc1244df4402ec9f3e3cc2ecca5eae6bd1ee76890a"
   },
   "images": {
     "factory": null,
@@ -75,14 +75,14 @@
     "postgresql": null
   },
   "templates": {
-    "recipe_sha256": "126e06dc223297b211ffaac907dcd3ea54a8af4db95653889e31445a09bf2c0e",
+    "recipe_sha256": "641436b68ce91b042c718b5942b1a9e0e920c8873270d832c79b938907f092d3",
     "architecture": "linux/amd64",
     "git_package": null,
     "ca_certificates_package": null,
     "python3_package": null,
     "cube_template_id": null,
     "template_sha256": null,
-    "qualification": "candidate; rebuilt envd and pinned OpenCode 2.4.5 payloads validated by local template smoke and factory doctor; full image and template deployment qualification pending"
+    "qualification": "candidate; rebuilt envd and pinned OpenCode 2.5.1 require fresh image and template qualification"
   },
   "transitive_licenses": "pending SBOM and notice review",
   "qualification": {
@@ -101,33 +101,33 @@
     "claude": {
       "type": "claude",
       "credential_mode": "cube_egress",
-      "tested_cli_version": "2.1.337",
+      "tested_cli_version": "2.1.346",
       "installation": "operator-provisioned standalone binary or complete runtime in a pinned Cube template",
-      "qualification": "candidate; official archive digest verified; CLI startup verified in Cube; provider qualification pending",
-      "linux_amd64_binary_sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282",
-      "archive_url": "https://github.com/anthropics/claude-code/releases/download/v2.1.337/claude-linux-x64.tar.gz",
-      "archive_sha256": "9aabbc5c3ee3c6e3bc2af573ee547ce209f6d5d763cf27096693d6da6b9bd978",
-      "sha256sums_sha256": "885baaa03a3e3d98eeed11463116eb66a29c864c5caf8636483afbdedcf017c0"
+      "qualification": "candidate; archive and binary digests verified; Cube startup and provider acceptance pending",
+      "linux_amd64_binary_sha256": "b76dfbed1b73751a5485bb8d44ea15325854909ac82010a77143b6210c220d06",
+      "archive_url": "https://github.com/anthropics/claude-code/releases/download/v2.1.346/claude-linux-x64.tar.gz",
+      "archive_sha256": "60f9a09285b5e4cc8dad9c9851a59ddd9d51012f6cb5b6fa0e2584fc29f1ad6e",
+      "sha256sums_sha256": "8fc2868d5667bba9ae4a3ca822808506da6ba14e4c1a11295acb75106d2532f7"
     },
     "codex": {
       "type": "codex",
       "credential_mode": "cube_egress",
-      "tested_cli_version": "0.174.0",
+      "tested_cli_version": "0.177.3",
       "installation": "operator-provisioned standalone binary or complete runtime in a pinned Cube template",
-      "qualification": "candidate; official archive digest verified; CLI startup verified in Cube; provider qualification pending",
-      "linux_amd64_binary_sha256": "3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f",
-      "archive_url": "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-x86_64-unknown-linux-musl.tar.gz",
-      "archive_sha256": "f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1"
+      "qualification": "candidate; archive and binary digests verified; Cube startup and provider acceptance pending",
+      "linux_amd64_binary_sha256": "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e",
+      "archive_url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-unknown-linux-musl.tar.gz",
+      "archive_sha256": "bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a"
     }
   },
   "service_images": {
-    "temporal": "docker.io/temporalio/server@sha256:7bf69188a6232fea14869b9cef3d94aa82a1601d99517f7e86c71f22da4e0670",
-    "temporal-admin": "docker.io/temporalio/admin-tools@sha256:4a95866efba29d7e17ab012df5232795e8b0ad0f7d5f9d1ec4df321f7792a754",
-    "temporal-ui": "docker.io/temporalio/ui@sha256:ab8e1e9a4e7b06a297dc25f6eff131a5a1b83338d7e88341bd25f5e9ef10db89",
-    "postgresql": "docker.io/library/postgres@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71"
+    "temporal": "docker.io/temporalio/server@sha256:58396de462cc6bba5fc9590412ca1a1e7a112f2a1ae048b1db93b0ca5d8aa3a3",
+    "temporal-admin": "docker.io/temporalio/admin-tools@sha256:3543f8b37ea077e2a220e56644ddb87024ad1b4311d217de57faed0b49ef40d5",
+    "temporal-ui": "docker.io/temporalio/ui@sha256:f062bec6eee6cda24a485ebeb36ae89f0927370f92b4c9df84b3c15be9fc338e",
+    "postgresql": "docker.io/library/postgres@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89"
   },
   "security_tools": {
-    "govulncheck": "1.10.0",
+    "govulncheck": "1.11.0",
     "gitleaks": "8.30.1"
   }
 }

@@ -1045,6 +1045,36 @@ func TestChangeEvidenceAllowlistOnlyExposesSignedBundles(t *testing.T) {
 	}
 }
 
+func TestChangeDetailRefusesSignedEvidenceForDifferentState(t *testing.T) {
+	root := t.TempDir()
+	clock := &testClock{current: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
+	_, _, key := writeConsoleChangeEvidence(t, root, "change-state", clock.current)
+	record := filepath.Join(root, factory.ChangeDirName, "change-state.json")
+	raw, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var change factory.Change
+	if err := json.Unmarshal(raw, &change); err != nil {
+		t.Fatal(err)
+	}
+	change.Lifecycle.State = factory.LifecycleSuperseded
+	writeJSONFile(t, record, change)
+	server := newTestServer(t, root, clock, func(cfg *Config) {
+		cfg.Factory.Evidence.PublicKeyFiles = []string{key}
+	})
+	status, body, _ := request(t, server, http.MethodGet, "/api/v1/console/changes/change-state", testToken)
+	if status != http.StatusOK {
+		t.Fatalf("change detail status = %d: %s", status, body)
+	}
+	var detail ChangeDetail
+	decode(t, body, &detail)
+	summary := detail.Evidence
+	if summary == nil || !summary.Available || summary.Verified || summary.VerificationError == "" {
+		t.Fatalf("wrong-state evidence verdict = %+v", summary)
+	}
+}
+
 func TestChangeDetailVerifiesSignedEvidenceBundle(t *testing.T) {
 	root := t.TempDir()
 	clock := &testClock{current: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)}
@@ -1324,7 +1354,7 @@ func TestLifecycleDetailShowsMissingDeploymentReceiptAsNotMeasured(t *testing.T)
 	var detail LifecycleDetailResponse
 	decode(t, body, &detail)
 	view := detail.Change
-	if view.Merge == nil || !view.Merge.Recorded || !view.Merge.Verified || view.Merge.Commit == "" {
+	if view.Merge == nil || !view.Merge.Recorded || view.Merge.Verified || view.Merge.Commit == "" {
 		t.Fatalf("merge receipt = %+v", view.Merge)
 	}
 	if view.Deploy == nil || view.Deploy.Recorded || !view.Deploy.NotMeasured {
@@ -1363,6 +1393,24 @@ func writeLifecycleRollbackRecord(t *testing.T, root, changeID, operationID, sta
 		"environment": "production", "created_at": createdAt.Format(time.RFC3339),
 		"updated_at": createdAt.Add(time.Minute).Format(time.RFC3339),
 	})
+}
+
+func TestRollbackSummaryAndOperationWithoutReceiptAreUnverified(t *testing.T) {
+	root, clock := buildFixtureStore(t)
+	server := &Server{root: root}
+	lifecycle := lifecycleTestLifecycle(factory.LifecycleRolledBack, clock.current)
+	const operation = "rollback-0123456789abcdef"
+	lifecycle.Rollback = &factory.ChangeRollback{OperationID: operation}
+	change := factory.Change{ChangeID: "change-rollback", Lifecycle: &lifecycle}
+	for _, withRecord := range []bool{false, true} {
+		if withRecord {
+			writeLifecycleRollbackRecord(t, root, change.ChangeID, operation, factory.RollbackOperationVerified, clock.current)
+		}
+		_, rollback, _, _ := server.lifecycleDeployReceipts(change)
+		if rollback == nil || !rollback.Recorded || rollback.Verified || rollback.Completed {
+			t.Errorf("withRecord=%t incomplete rollback = %+v", withRecord, rollback)
+		}
+	}
 }
 
 func TestLifecycleDeadManCoversMergeDeployAndRollback(t *testing.T) {
@@ -1433,9 +1481,46 @@ func TestLifecycleDeadManCoversMergeDeployAndRollback(t *testing.T) {
 	}
 }
 
-// TestLifecycleReconcileCommandUsesTheRollbackOperation proves an ambiguous
-// rollback renders a valid CLI reconcile command naming the rollback operation
-// id, even when the change also has a recorded deploy operation.
+func TestLifecycleRecoveryCommandsRespectReceiptAndRollback(t *testing.T) {
+	s := &Server{root: t.TempDir()}
+	const op = "deploy-0123456789abcdef"
+	view := LifecycleView{State: string(factory.LifecyclePostDeployVerify), Deploy: &LifecycleDeployReceipt{
+		Recorded: true, OperationID: op, State: factory.DeployOperationVerified, Verified: true,
+	}}
+	check := func(id string, want bool, fragment string) {
+		t.Helper()
+		for _, action := range s.lifecycleCommands(factory.Change{ChangeID: "change-retry"}, view) {
+			if action.ID == id {
+				if action.Available != want || !strings.Contains(action.Command, fragment) {
+					t.Errorf("action %+v, want available=%v and %q", action, want, fragment)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing action %s", id)
+	}
+	check("retry-deploy", true, "factory lifecycle retry-deploy change-retry --operation "+op+" --confirm")
+	view.Deploy.Verified = false
+	check("retry-deploy", false, op)
+	view.Deploy.Verified = true
+	view.Rollback = &LifecycleRollbackReceipt{Recorded: true, FailedOperationID: op}
+	check("retry-deploy", false, op)
+	dir := filepath.Join(s.root, factory.ChangeDirName, lifecycleDeployStore, "rollbacks", "change-retry")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "rollback-0123456789abcdef.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, view.Rollback, _, _ = s.lifecycleDeployReceipts(factory.Change{ChangeID: "change-retry"})
+	check("retry-deploy", false, op)
+	view.Rollback = nil
+	view.State = string(factory.LifecycleDeployed)
+	s.cfg.Factory.Evidence.Enabled = true
+	check("deploy", true, "factory lifecycle deploy")
+}
+
+// Even when a deploy receipt also exists, reconcile names the rollback operation.
 func TestLifecycleReconcileCommandUsesTheRollbackOperation(t *testing.T) {
 	root, clock := buildFixtureStore(t)
 	now := clock.current

@@ -11,9 +11,9 @@ package forge
 //
 // Delivery is strictly ordered per repository, commit and status context:
 // Deliver and DeliverDue never send a later status while an earlier one is
-// pending, failed or backing off, because provider commit status is
-// last-write-wins and an overtaking success would flip the provider back to a
-// stale state. Independent chains do not block one another.
+// pending, failed or backing off. A later withdrawal retires an unsent success
+// so cancellation cannot turn green during recovery. Independent chains do
+// not block one another.
 
 import (
 	"context"
@@ -26,14 +26,15 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 )
 
 // RetryPolicy bounds outbound status delivery.
 type RetryPolicy struct {
-	// MaxAttempts bounds the total send attempts for one entry.
+	// MaxAttempts bounds send attempts before explicit worker recovery.
 	MaxAttempts int
 	// BaseBackoff is the delay after the first failed attempt. Each later delay
 	// doubles up to MaxBackoff.
@@ -139,15 +140,22 @@ type OutboxEntry struct {
 	Publication StatusPublication `json:"publication"`
 	CreatedAt   time.Time         `json:"created_at"`
 	UpdatedAt   time.Time         `json:"updated_at"`
-	// Seq preserves enqueue order when several entries share a timestamp.
+	// Seq orders entries across workers even when their clocks disagree.
 	Seq int64 `json:"seq"`
-	// Attempts counts completed delivery attempts.
+	// Started freezes the request before the first provider call, including
+	// when a crash or cancellation prevents recording its outcome.
+	Started bool `json:"started,omitempty"`
+	// Attempts counts provider failures in the current retry budget.
 	Attempts int `json:"attempts"`
 	// NextAttemptAt is the earliest retry time after a failure.
 	NextAttemptAt time.Time `json:"next_attempt_at,omitempty"`
 	DeliveredAt   time.Time `json:"delivered_at,omitempty"`
 	Delivered     bool      `json:"delivered"`
 	Failed        bool      `json:"failed"`
+	// SupersededBy names a later withdrawal that invalidated this unsent success.
+	// A superseded entry has no delivery receipt.
+	SupersededBy string          `json:"superseded_by,omitempty"`
+	Recovery     *OutboxRecovery `json:"recovery,omitempty"`
 	// LastError is a bounded, redacted diagnostic. It never carries a
 	// credential or a raw provider response.
 	LastError string `json:"last_error,omitempty"`
@@ -155,14 +163,21 @@ type OutboxEntry struct {
 	Receipt *StatusReceipt `json:"receipt,omitempty"`
 }
 
+// OutboxRecovery keeps the last exhaustion and cumulative counts on the
+// original entry, without growing its stored history on each restart.
+type OutboxRecovery struct {
+	Count       int       `json:"count"`
+	Attempts    int       `json:"attempts"`
+	LastError   string    `json:"last_error"`
+	ExhaustedAt time.Time `json:"exhausted_at"`
+	RecoveredAt time.Time `json:"recovered_at"`
+}
+
 // Outbox is one durable status-writeback queue.
 type Outbox struct {
 	dir      string
 	provider string
 	policy   RetryPolicy
-	mu       sync.Mutex
-	seq      int64
-	inflight map[string]bool
 	// Now is the clock. Tests inject it; production leaves it nil.
 	Now func() time.Time
 }
@@ -180,19 +195,64 @@ func NewOutbox(cfg OutboxConfig) (*Outbox, error) {
 		dir:      dir,
 		provider: strings.TrimSpace(cfg.Provider),
 		policy:   cfg.Policy.withDefaults(),
-		inflight: map[string]bool{},
 	}
-	// Resume the durable sequence so restart ordering matches enqueue order.
-	entries, err := outbox.readAll()
+	// Older queues stored the sequence only on individual entries. Bootstrap
+	// once from that history before allowing a new writer to reserve a number.
+	unlock, err := outbox.lock("")
 	if err != nil {
 		return nil, err
 	}
-	for _, entry := range entries {
-		if entry.Seq > outbox.seq {
-			outbox.seq = entry.Seq
+	defer unlock()
+	if _, err := outbox.sequence(); errors.Is(err, os.ErrNotExist) {
+		entries, err := outbox.Entries()
+		if err != nil {
+			return nil, err
 		}
+		var seq int64
+		for _, entry := range entries {
+			seq = max(seq, entry.Seq)
+		}
+		if err := outbox.saveSequence(seq); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
 	}
 	return outbox, nil
+}
+
+// A short metadata lock serializes changes to queue files. A separate
+// nonblocking claim covers only one status chain during provider I/O.
+func (o *Outbox) lock(chain string) (func(), error) {
+	path := filepath.Join(o.dir, keyHash(o.provider, chain)+".lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	mode := syscall.LOCK_EX
+	if chain != "" {
+		mode |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(file.Fd()), mode); err != nil {
+		_ = file.Close()
+		if chain != "" && errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrOutboxInFlight
+		}
+		return nil, err
+	}
+	return func() { _ = file.Close() }, nil
+}
+
+func (o *Outbox) sequence() (int64, error) {
+	data, err := os.ReadFile(filepath.Join(o.dir, keyHash(o.provider)+".seq"))
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(string(data), 10, 64)
+}
+
+func (o *Outbox) saveSequence(seq int64) error {
+	return writeAtomic(filepath.Join(o.dir, keyHash(o.provider)+".seq"), []byte(strconv.FormatInt(seq, 10)))
 }
 
 func (o *Outbox) now() time.Time {
@@ -202,24 +262,76 @@ func (o *Outbox) now() time.Time {
 	return time.Now().UTC()
 }
 
+// RecoverExhausted grants a fresh bounded retry budget on worker startup.
+// Reopening the queue for CLI access or draining it does not reset a budget.
+func (o *Outbox) RecoverExhausted() error {
+	entries, err := o.Entries()
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Failed && entry.SupersededBy == "" {
+			if err := o.recoverEntry(entry.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (o *Outbox) recoverEntry(id string) error {
+	unlock, err := o.lock("")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	// Another worker may have recovered or superseded this entry since the scan.
+	entry, err := o.Get(id)
+	if err != nil || !entry.Failed || entry.Delivered || entry.SupersededBy != "" {
+		return err
+	}
+	if entry.Recovery == nil {
+		entry.Recovery = &OutboxRecovery{}
+	}
+	now := o.now()
+	entry.Recovery.Count++
+	entry.Recovery.Attempts += entry.Attempts
+	entry.Recovery.ExhaustedAt = entry.UpdatedAt
+	entry.Recovery.LastError = entry.LastError
+	entry.Recovery.RecoveredAt = now
+	entry.Attempts = 0
+	entry.Failed = false
+	entry.NextAttemptAt = time.Time{}
+	entry.UpdatedAt = now
+	return o.saveEntry(entry)
+}
+
 var outboxIDPattern = regexp.MustCompile(`^status-[0-9a-f]{16}$`)
 
 // outboxEntryID derives the deterministic id of one status write. The state is
 // part of the identity so a pending write and its terminal clear are separate
 // ordered entries, while a repeated identical write converges.
-func outboxEntryID(provider string, publication StatusPublication) string {
-	sum := sha256.Sum256([]byte("esf-forge-outbox\x00" + provider + "\x00" + publication.Repository + "\x00" +
-		publication.CommitSHA + "\x00" + publication.Context + "\x00" + string(publication.State)))
+func outboxEntryID(provider string, publication StatusPublication, transition string) string {
+	key := "esf-forge-outbox\x00" + provider + "\x00" + publication.Repository + "\x00" +
+		publication.CommitSHA + "\x00" + publication.Context + "\x00" + string(publication.State)
+	if transition != "" {
+		key += "\x00" + transition
+	}
+	sum := sha256.Sum256([]byte(key))
 	return "status-" + hex.EncodeToString(sum[:8])
 }
 
-// Enqueue records one status write before it is sent. The same write converges
-// on the existing entry; a pending entry's display text is refreshed before it
-// is sent, while a delivered, exhausted or in-flight entry is returned unchanged
-// so a replay cannot cause a second external write and the stored entry keeps
-// matching what was sent. Context and TargetURL are redacted before they are
-// persisted or sent.
+// Enqueue records one status write before it is sent. Repeated writes converge
+// on the same entry. Only the display text of an unattempted entry may change
+// so the provider can reconcile the original frame after a lost response.
+// Context and TargetURL are redacted before they are persisted or sent.
 func (o *Outbox) Enqueue(publication StatusPublication) (OutboxEntry, bool, error) {
+	return o.EnqueueTransition(publication, "")
+}
+
+// EnqueueTransition distinguishes a new decision on the same head from
+// retries of a previous one. An empty transition retains the original ID.
+func (o *Outbox) EnqueueTransition(publication StatusPublication, transition string) (OutboxEntry, bool, error) {
 	if o == nil {
 		return OutboxEntry{}, false, errors.New("forge: outbox: queue is required")
 	}
@@ -227,21 +339,23 @@ func (o *Outbox) Enqueue(publication StatusPublication) (OutboxEntry, bool, erro
 	if err := o.validatePublication(publication); err != nil {
 		return OutboxEntry{}, false, err
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
+	unlock, err := o.lock("")
+	if err != nil {
+		return OutboxEntry{}, false, err
+	}
+	defer unlock()
 
-	id := outboxEntryID(o.provider, publication)
+	id := outboxEntryID(o.provider, publication, transition)
 	path := filepath.Join(o.dir, id+".json")
 	existing, err := o.readEntry(path)
 	switch {
 	case err == nil:
-		if existing.Delivered || existing.Failed {
+		if existing.Delivered || existing.Failed || existing.SupersededBy != "" {
 			return existing, false, nil
 		}
-		if o.inflight[id] {
-			// The entry is being delivered right now: the stored publication is
-			// the one frame in flight. Refreshing it would make the stored
-			// receipt describe a different body than the provider received.
+		if existing.Started || existing.Attempts != 0 || existing.Recovery != nil {
+			// Once attempted, a frame may already exist at the provider.
+			// Reconciliation needs the exact original description and URL.
 			return existing, false, nil
 		}
 		changed := existing.Publication.Description != publication.Description ||
@@ -258,11 +372,19 @@ func (o *Outbox) Enqueue(publication StatusPublication) (OutboxEntry, bool, erro
 		return OutboxEntry{}, false, err
 	}
 
-	o.seq++
+	seq, err := o.sequence()
+	if err != nil {
+		return OutboxEntry{}, false, err
+	}
+	// Reserve before publishing. A crash can skip a number, never reuse it.
+	seq++
+	if err := o.saveSequence(seq); err != nil {
+		return OutboxEntry{}, false, err
+	}
 	now := o.now()
 	entry := OutboxEntry{
 		ID: id, Provider: o.provider, Publication: publication,
-		CreatedAt: now, UpdatedAt: now, Seq: o.seq,
+		CreatedAt: now, UpdatedAt: now, Seq: seq,
 	}
 	if err := o.saveEntry(entry); err != nil {
 		return OutboxEntry{}, false, err
@@ -315,52 +437,35 @@ func (o *Outbox) Deliver(ctx context.Context, publisher StatusPublisher, id stri
 	if err := ctx.Err(); err != nil {
 		return OutboxEntry{}, err
 	}
-	o.mu.Lock()
-	entry, err := o.getLocked(id)
+	entry, err := o.Get(id)
 	if err != nil {
-		o.mu.Unlock()
 		return OutboxEntry{}, err
 	}
-	switch {
-	case entry.Delivered:
-		o.mu.Unlock()
-		return entry, nil
-	case entry.Failed:
-		o.mu.Unlock()
-		return entry, ErrOutboxExhausted
-	case o.inflight[id]:
-		o.mu.Unlock()
-		return entry, ErrOutboxInFlight
-	case !entry.NextAttemptAt.IsZero() && o.now().Before(entry.NextAttemptAt):
-		o.mu.Unlock()
-		return entry, ErrOutboxNotDue
+	index, err := o.deliveryIndex()
+	if err != nil {
+		return OutboxEntry{}, err
 	}
-	if err := o.requireInOrderLocked(entry); err != nil {
-		o.mu.Unlock()
+	return o.deliver(ctx, publisher, entry, index)
+}
+
+func (o *Outbox) deliver(ctx context.Context, publisher StatusPublisher, entry OutboxEntry, index *outboxIndex) (OutboxEntry, error) {
+	id := entry.ID
+	release, err := o.lock(outboxChainKey(entry.Publication))
+	if err != nil {
 		return entry, err
 	}
-	o.inflight[id] = true
-	o.mu.Unlock()
-	defer func() {
-		o.mu.Lock()
-		delete(o.inflight, id)
-		o.mu.Unlock()
-	}()
-
-	// The provider call happens without the queue lock; the entry was snapshotted
-	// above and is re-read below before the outcome is recorded.
-	receipt, sendErr := publisher.PublishStatus(ctx, entry.Publication)
-
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	current, err := o.getLocked(id)
-	if err != nil {
-		return OutboxEntry{}, err
+	defer release()
+	entry, err = o.prepareDelivery(ctx, id, index)
+	if err != nil || entry.Delivered {
+		return entry, err
 	}
+
+	// Only the claim for this chain remains held during the provider call.
+	receipt, sendErr := publisher.PublishStatus(ctx, entry.Publication)
+	current := entry
 	now := o.now()
-	// The stored entry must describe exactly the frame that was sent, even if a
-	// concurrent caller tried to refresh it while the provider call was running.
-	current.Publication = entry.Publication
+	// Started freezes the request. No other worker can settle it while this
+	// chain is claimed, and a response is saved with a single atomic rename.
 	if sendErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// The caller went away; this is not a provider failure and must not
@@ -379,7 +484,11 @@ func (o *Outbox) Deliver(ctx context.Context, publisher StatusPublisher, id stri
 		if err := o.saveEntry(current); err != nil {
 			return OutboxEntry{}, err
 		}
-		return current, fmt.Errorf("%w: %s", ErrOutboxDeliverFailed, current.LastError)
+		failure := fmt.Errorf("%w: %s", ErrOutboxDeliverFailed, current.LastError)
+		if current.Failed {
+			return current, errors.Join(failure, &OutboxExhaustedError{ID: id})
+		}
+		return current, failure
 	}
 
 	current.Delivered = true
@@ -395,27 +504,119 @@ func (o *Outbox) Deliver(ctx context.Context, publisher StatusPublisher, id stri
 	return current, nil
 }
 
-// requireInOrderLocked refuses a delivery that would overtake an earlier
-// same-chain entry. The chain is one repository, commit and status context; two
-// different chains are independent.
-func (o *Outbox) requireInOrderLocked(entry OutboxEntry) error {
-	entries, err := o.readAllLocked()
+// Index the predecessor of each outstanding write and the last withdrawal
+// for each chain once per drain, including exhausted and backed-off entries.
+type outboxIndex struct {
+	seq        int64
+	entries    []OutboxEntry
+	previous   map[string]string
+	withdrawal map[string]OutboxEntry
+}
+
+func (o *Outbox) deliveryIndex() (*outboxIndex, error) {
+	unlock, err := o.lock("")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	chain := outboxChainKey(entry.Publication)
-	for _, earlier := range entries {
-		if earlier.Seq >= entry.Seq {
-			continue
+	seq, err := o.sequence()
+	unlock()
+	if err != nil {
+		return nil, err
+	}
+	entries, err := o.Entries()
+	if err != nil {
+		return nil, err
+	}
+	index := &outboxIndex{seq: seq, entries: entries[:0], previous: map[string]string{}, withdrawal: map[string]OutboxEntry{}}
+	last := map[string]string{}
+	for _, entry := range entries {
+		if entry.Seq > seq {
+			break // appended after the snapshot
 		}
-		if outboxChainKey(earlier.Publication) != chain {
-			continue
+		chain := outboxChainKey(entry.Publication)
+		if entry.Publication.State != StatusSuccess {
+			index.withdrawal[chain] = entry
 		}
-		if !earlier.Delivered {
-			return fmt.Errorf("%w: earlier entry %s has not been delivered", ErrOutboxOutOfOrder, earlier.ID)
+		if !entry.Delivered && entry.SupersededBy == "" {
+			index.previous[entry.ID] = last[chain]
+			last[chain] = entry.ID
+			index.entries = append(index.entries, entry)
 		}
 	}
-	return nil
+	return index, nil
+}
+
+func (o *Outbox) prepareDelivery(ctx context.Context, id string, index *outboxIndex) (OutboxEntry, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return OutboxEntry{}, err
+		}
+		unlock, err := o.lock("")
+		if err != nil {
+			return OutboxEntry{}, err
+		}
+		entry, err := o.Get(id)
+		if err != nil || entry.Delivered {
+			unlock()
+			return entry, err
+		}
+		// If another worker appended a withdrawal during the drain, do not
+		// send a stale success. Refresh outside the metadata lock.
+		if entry.Publication.State == StatusSuccess {
+			seq, err := o.sequence()
+			if err != nil {
+				unlock()
+				return entry, err
+			}
+			if seq != index.seq {
+				unlock()
+				fresh, err := o.deliveryIndex()
+				if err != nil {
+					return entry, err
+				}
+				*index = *fresh
+				continue
+			}
+		}
+		defer unlock()
+		if entry.SupersededBy != "" {
+			return entry, ErrOutboxSuperseded
+		}
+		if previous := index.previous[id]; previous != "" {
+			earlier, err := o.Get(previous)
+			if err != nil {
+				return entry, err
+			}
+			if !earlier.Delivered && earlier.SupersededBy == "" {
+				return entry, fmt.Errorf("%w: earlier entry %s has not been delivered", ErrOutboxOutOfOrder, previous)
+			}
+		}
+		if entry.Publication.State == StatusSuccess {
+			later := index.withdrawal[outboxChainKey(entry.Publication)]
+			if later.Seq > entry.Seq {
+				entry.SupersededBy = later.ID
+				entry.UpdatedAt = o.now()
+				if err := o.saveEntry(entry); err != nil {
+					return entry, err
+				}
+				return entry, ErrOutboxSuperseded
+			}
+		}
+		if entry.Failed {
+			return entry, &OutboxExhaustedError{ID: id}
+		}
+		if !entry.NextAttemptAt.IsZero() && o.now().Before(entry.NextAttemptAt) {
+			return entry, ErrOutboxNotDue
+		}
+		if !entry.Started {
+			entry.Started = true
+			entry.UpdatedAt = o.now()
+			if err := o.saveEntry(entry); err != nil {
+				return OutboxEntry{}, err
+			}
+		}
+		return entry, nil
+	}
 }
 
 // outboxChainKey is the provider-status chain a write belongs to. The outbox is
@@ -433,18 +634,32 @@ func (o *Outbox) DeliverDue(ctx context.Context, publisher StatusPublisher) (int
 	if o == nil {
 		return 0, errors.New("forge: outbox: queue is required")
 	}
-	pending, err := o.Pending()
+	if publisher == nil {
+		return 0, errors.New("forge: outbox: status publisher is required")
+	}
+	if publisher.Name() != o.provider {
+		return 0, fmt.Errorf("%w: publisher %q is not %q", ErrOutboxPublisherMismatch, publisher.Name(), o.provider)
+	}
+	index, err := o.deliveryIndex()
 	if err != nil {
 		return 0, err
 	}
 	delivered := 0
 	var errs []error
-	for _, entry := range pending {
+	for _, entry := range index.entries {
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break
 		}
-		_, deliverErr := o.Deliver(ctx, publisher, entry.ID)
+		withdrawn := entry.Publication.State == StatusSuccess && index.withdrawal[outboxChainKey(entry.Publication)].Seq > entry.Seq
+		if !withdrawn && entry.Failed {
+			errs = append(errs, &OutboxExhaustedError{ID: entry.ID})
+			continue
+		}
+		if !withdrawn && o.now().Before(entry.NextAttemptAt) {
+			continue
+		}
+		_, deliverErr := o.deliver(ctx, publisher, entry, index)
 		switch {
 		case deliverErr == nil:
 			delivered++
@@ -456,6 +671,8 @@ func (o *Outbox) DeliverDue(ctx context.Context, publisher StatusPublisher) (int
 			// rather than overtake it.
 		case errors.Is(deliverErr, ErrOutboxInFlight):
 			// Another caller is delivering this entry; do not overtake it.
+		case errors.Is(deliverErr, ErrOutboxSuperseded):
+			// A later withdrawal invalidated this success before delivery.
 		default:
 			errs = append(errs, deliverErr)
 		}
@@ -463,21 +680,19 @@ func (o *Outbox) DeliverDue(ctx context.Context, publisher StatusPublisher) (int
 	return delivered, errors.Join(errs...)
 }
 
-// Pending returns the entries that are neither delivered nor exhausted, in
-// enqueue order. It is the operator's inspection surface.
+// Pending returns entries awaiting delivery, excluding exhausted and
+// superseded entries. Entries includes the complete history.
 func (o *Outbox) Pending() ([]OutboxEntry, error) {
 	if o == nil {
 		return nil, errors.New("forge: outbox: queue is required")
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	entries, err := o.readAllLocked()
+	entries, err := o.Entries()
 	if err != nil {
 		return nil, err
 	}
 	pending := make([]OutboxEntry, 0, len(entries))
 	for _, entry := range entries {
-		if !entry.Delivered && !entry.Failed {
+		if !entry.Delivered && !entry.Failed && entry.SupersededBy == "" {
 			pending = append(pending, entry)
 		}
 	}
@@ -490,9 +705,7 @@ func (o *Outbox) Entries() ([]OutboxEntry, error) {
 	if o == nil {
 		return nil, errors.New("forge: outbox: queue is required")
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.readAllLocked()
+	return o.readAll()
 }
 
 // Get returns one entry by id.
@@ -500,12 +713,6 @@ func (o *Outbox) Get(id string) (OutboxEntry, error) {
 	if o == nil {
 		return OutboxEntry{}, errors.New("forge: outbox: queue is required")
 	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.getLocked(id)
-}
-
-func (o *Outbox) getLocked(id string) (OutboxEntry, error) {
 	if !outboxIDPattern.MatchString(id) {
 		return OutboxEntry{}, fmt.Errorf("%w: invalid entry id", ErrOutboxNotFound)
 	}
@@ -550,12 +757,6 @@ func (o *Outbox) readEntry(path string) (OutboxEntry, error) {
 }
 
 func (o *Outbox) readAll() ([]OutboxEntry, error) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.readAllLocked()
-}
-
-func (o *Outbox) readAllLocked() ([]OutboxEntry, error) {
 	dirEntries, err := os.ReadDir(o.dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -584,22 +785,32 @@ func (o *Outbox) readAllLocked() ([]OutboxEntry, error) {
 		entries = append(entries, entry)
 	}
 	sort.Slice(entries, func(i, j int) bool {
-		if !entries[i].CreatedAt.Equal(entries[j].CreatedAt) {
-			return entries[i].CreatedAt.Before(entries[j].CreatedAt)
-		}
 		if entries[i].Seq != entries[j].Seq {
 			return entries[i].Seq < entries[j].Seq
+		}
+		if !entries[i].CreatedAt.Equal(entries[j].CreatedAt) {
+			return entries[i].CreatedAt.Before(entries[j].CreatedAt)
 		}
 		return entries[i].ID < entries[j].ID
 	})
 	return entries, nil
 }
 
+// OutboxExhaustedError identifies a failed entry without exposing payload or
+// provider response content to the worker log.
+type OutboxExhaustedError struct {
+	ID string
+}
+
+func (e *OutboxExhaustedError) Error() string { return ErrOutboxExhausted.Error() + ": " + e.ID }
+func (e *OutboxExhaustedError) Unwrap() error { return ErrOutboxExhausted }
+
 // Outbox refusal sentinels.
 var (
 	ErrOutboxNotFound          = errors.New("forge: outbox entry not found")
 	ErrOutboxNotDue            = errors.New("forge: outbox entry is not due")
 	ErrOutboxExhausted         = errors.New("forge: outbox entry exhausted its retry budget")
+	ErrOutboxSuperseded        = errors.New("forge: outbox success superseded by a later withdrawal")
 	ErrOutboxDeliverFailed     = errors.New("forge: outbox delivery failed")
 	ErrOutboxPublisherMismatch = errors.New("forge: outbox publisher does not match the configured provider")
 	ErrOutboxInFlight          = errors.New("forge: outbox entry is already being delivered")

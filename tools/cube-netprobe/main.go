@@ -20,7 +20,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mitkox/esf/internal/sandbox/cube"
@@ -45,7 +48,9 @@ func run(bind, apiURL, templateID, hostIP string) error {
 		return errors.New("CUBE_TEMPLATE_ID is required")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	parent, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	defer cancel()
 	// Resolve on the driver so a blocked sandbox DNS resolver cannot be
 	// mistaken for a successful internet-denial policy. Curl still verifies
@@ -59,11 +64,11 @@ func run(bind, apiURL, templateID, hostIP string) error {
 	publicIP := publicIPs[0].String()
 
 	// 1. Start a marker service on the host.
-	port := strings.TrimPrefix(bind, "0.0.0.0:")
 	listener, err := net.Listen("tcp", bind)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", bind, err)
 	}
+	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "factory-host-service-ok")
 	})}
@@ -134,6 +139,9 @@ func run(bind, apiURL, templateID, hostIP string) error {
 
 	failures := 0
 	for _, sc := range scenarios {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		sc.opts = cube.ApplyCreateCompatibility(sc.opts)
 		fmt.Printf("=== scenario: %s ===\n", sc.name)
 		reachable, internet, sandboxID, err := probeScenario(ctx, client, sc.opts, sc.runtimeUpdate, hostIP, port, publicIP)
@@ -175,48 +183,85 @@ func probeScenario(ctx context.Context, client *cubesandbox.Client, opts cubesan
 		return false, false, "", fmt.Errorf("create: %w", err)
 	}
 	sandboxID = sandbox.SandboxID
-	if update != nil {
-		if err := sandbox.UpdateNetwork(ctx, *update); err != nil {
-			return false, false, sandboxID, fmt.Errorf("runtime network update: %w", err)
-		}
-	}
-
 	defer func() {
 		killCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		if killErr := sandbox.Kill(killCtx); killErr != nil {
+		killErr := sandbox.Kill(killCtx)
+		cancel()
+		if killErr != nil {
 			err = errors.Join(err, fmt.Errorf("destroy %s: %w", sandboxID, killErr))
+		}
+		listCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		after, listErr := client.List(listCtx)
+		if listErr != nil {
+			err = errors.Join(err, fmt.Errorf("list after destroy %s: %w", sandboxID, listErr))
 			return
 		}
-		after, listErr := client.List(killCtx)
-		if listErr != nil {
-			err = errors.Join(err, fmt.Errorf("list after destroy: %w", listErr))
-			return
+		for _, info := range after {
+			if info.SandboxID == sandboxID {
+				err = errors.Join(err, fmt.Errorf("sandbox %s still listed after destroy", sandboxID))
+				return
+			}
 		}
 		if len(after) != len(before) {
 			err = errors.Join(err, fmt.Errorf("sandbox count changed %d -> %d", len(before), len(after)))
 		}
 	}()
 
-	// The host marker service answers a plain HTTP GET.
-	hostCheck := fmt.Sprintf(
-		`code=$(curl --noproxy '*' -s -m 8 -o /dev/null -w '%%{http_code}' http://%s:%s/ 2>/dev/null); echo "host=$code"`,
-		hostIP, port)
-	out, err := sandbox.Commands().Run(ctx, hostCheck, cubesandbox.CommandOptions{})
+	const publicURL = "https://example.com"
+	if update != nil {
+		code, err := probeHTTP(ctx, sandbox, publicURL, publicIP)
+		if err != nil {
+			return false, false, sandboxID, fmt.Errorf("internet probe before update: %w", err)
+		}
+		if code == 0 {
+			return false, false, sandboxID, errors.New("internet unreachable before update; cannot verify a policy transition")
+		}
+		fmt.Printf("  sandbox=%s before update: public HTTP %d\n", sandboxID, code)
+		if err := sandbox.UpdateNetwork(ctx, *update); err != nil {
+			return false, false, sandboxID, fmt.Errorf("runtime network update: %w", err)
+		}
+	}
+
+	hostCode, err := probeHTTP(ctx, sandbox, "http://"+net.JoinHostPort(hostIP, port)+"/", "")
 	if err != nil {
 		return false, false, sandboxID, fmt.Errorf("host probe: %w", err)
 	}
-	reachable = strings.Contains(out.Stdout, "host=200")
+	if hostCode != 0 && hostCode != http.StatusOK {
+		return false, false, sandboxID, fmt.Errorf("host marker returned unexpected HTTP %d", hostCode)
+	}
+	reachable = hostCode == http.StatusOK
 
-	publicCheck := fmt.Sprintf(`code=$(curl --noproxy '*' --resolve example.com:443:%s -s -m 10 -o /dev/null -w '%%{http_code}' https://example.com 2>/dev/null); echo "net=$code"`, publicIP)
-	netOut, err := sandbox.Commands().Run(ctx, publicCheck,
-		cubesandbox.CommandOptions{})
+	code, err := probeHTTP(ctx, sandbox, publicURL, publicIP)
 	if err != nil {
 		return reachable, false, sandboxID, fmt.Errorf("internet probe: %w", err)
 	}
-	internet = strings.Contains(netOut.Stdout, "net=200")
+	return reachable, code != 0, sandboxID, nil
+}
 
-	return reachable, internet, sandboxID, nil
+// A response of any status establishes reachability. Only a failed connection
+// or timeout before TCP connects to the pinned address counts as unreachable.
+func probeHTTP(ctx context.Context, sandbox *cubesandbox.Sandbox, target, publicIP string) (int, error) {
+	command := `curl -q --noproxy '*' -s -m 10 -o /dev/null -w '%{http_code} %{time_connect}'`
+	env := map[string]string{"PROBE_URL": target}
+	if publicIP != "" {
+		command += ` --resolve "example.com:443:$PROBE_IP"`
+		env["PROBE_IP"] = publicIP
+	}
+	out, err := sandbox.Commands().Run(ctx, command+` "$PROBE_URL"`, cubesandbox.CommandOptions{Envs: env})
+	if err != nil {
+		return 0, err
+	}
+	fields := strings.Fields(out.Stdout)
+	if len(fields) == 2 {
+		if code, err := strconv.Atoi(fields[0]); err == nil && code >= 100 && code <= 599 {
+			return code, nil
+		}
+		if fields[0] == "000" && fields[1] == "0.000000" && (out.ExitCode == 7 || out.ExitCode == 28) {
+			return 0, nil
+		}
+	}
+	return 0, fmt.Errorf("inconclusive curl probe (exit %d)", out.ExitCode)
 }
 
 func envOr(name, fallback string) string {

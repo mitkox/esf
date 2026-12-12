@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,72 @@ import (
 
 	"github.com/mitkox/esf/internal/factory"
 )
+
+func TestProductionDoctorChecksWorkerDeploymentAndUnavailableEgress(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("FACTORY_DATA_DIR", dir)
+	t.Setenv("TEMPORAL_TASK_QUEUE", "")
+	t.Setenv("ESF_EXPECT_LIFECYCLE_ENABLED", "true")
+	t.Setenv("ESF_EXPECT_TASK_QUEUE", "factory")
+	t.Setenv("ESF_EXPECT_LIFECYCLE_TASK_QUEUE", "factory-lifecycle")
+	config := filepath.Join(dir, "factory.toml")
+	if err := os.WriteFile(config, []byte(factory.ExampleConfig()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := os.CreateTemp(dir, "doctor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	func() {
+		stdout := os.Stdout
+		os.Stdout = output
+		defer func() { os.Stdout = stdout }()
+		err = runStructuredDoctor(t.Context(), config, "production", "json", true)
+	}()
+	if _, seekErr := output.Seek(0, 0); seekErr != nil {
+		t.Fatal(seekErr)
+	}
+	var result struct {
+		Checks []doctorCheck
+		Passed bool
+	}
+	if decodeErr := json.NewDecoder(output).Decode(&result); decodeErr != nil {
+		t.Fatalf("decode doctor report: %v (doctor error %v)", decodeErr, err)
+	}
+	checks := map[string]doctorCheck{}
+	for _, check := range result.Checks {
+		checks[check.Name] = check
+	}
+	if check := checks["worker_deployment"]; err == nil || result.Passed || check.Status != "fail" || !strings.Contains(check.Detail, "lifecycle.enabled") {
+		t.Errorf("doctor missed stale deployment: %+v", result)
+	}
+	if check := checks["cube_egress"]; check.Status != "unknown" || check.Detail == "" {
+		t.Errorf("missing local inspection tools must leave egress unknown: %+v", result)
+	}
+}
+
+func TestProductionDoctorCubeEgressStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		report factory.EgressReport
+		status string
+	}{
+		{"verified rules", factory.EgressReport{Checked: true}, "ok"},
+		{"no local stack", factory.EgressReport{}, "skipped"},
+		{"unit unreadable", factory.EgressReport{Checked: true, Warnings: []string{"unknown unit state"}}, "unknown"},
+		{"no interface", factory.EgressReport{Checked: true, Notes: []string{"rules pending"}}, "unknown"},
+		{"failed and incomplete", factory.EgressReport{Checked: true, Problems: []string{"missing rules"}, Warnings: []string{"unknown unit state"}}, "fail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := cubeEgressDoctorCheck(tc.report)
+			if check.Status != tc.status || (tc.status != "ok" && check.Detail == "") {
+				t.Fatalf("got %+v, want %s", check, tc.status)
+			}
+		})
+	}
+}
 
 func TestMigrateConfigTextPreservesSettingsAndComments(t *testing.T) {
 	old := `# operator note: pinned endpoints

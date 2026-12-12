@@ -282,8 +282,28 @@ func TestRotatedKeyVerifiesNewAndRetainedOldBundles(t *testing.T) {
 func TestVerificationRejectsCorrectlySignedButInvalidBundle(t *testing.T) {
 	// A key holder must not be able to sign a bundle that misstates the
 	// lifecycle: the verifier re-checks the contract after the signature.
-	b := testBundle()
-	b.NonClaims = nil
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Bundle)
+		want   string
+	}{
+		{"missing non-claims", func(b *Bundle) { b.NonClaims = nil }, "non-claims"},
+		{"unexpected deployment", func(b *Bundle) { b.Change.FinalState = FinalStateMergedNoDeploy }, "MERGED_NO_DEPLOY must not carry"},
+		{"failed deployment", func(b *Bundle) { b.Deploy.Status = DeploymentFailed }, "DEPLOYED requires a deployed"},
+		{"failed rollback", func(b *Bundle) { *b = rolledBackBundle(); b.Rollback.Status = RollbackFailed }, "ROLLED_BACK requires a restored"},
+		{"restored rollback", func(b *Bundle) { *b = rolledBackBundle(); b.Change.FinalState = FinalStateRollbackFailed }, "ROLLBACK_FAILED requires a failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testBundle()
+			tc.mutate(&b)
+			b.Stages[len(b.Stages)-1].Stage = string(b.Change.FinalState)
+			verifyInvalidSignedBundle(t, b, tc.want)
+		})
+	}
+}
+
+func verifyInvalidSignedBundle(t *testing.T, b Bundle, want string) {
+	t.Helper()
 	raw, err := json.Marshal(b)
 	if err != nil {
 		t.Fatal(err)
@@ -296,7 +316,7 @@ func TestVerificationRejectsCorrectlySignedButInvalidBundle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seal invalid bundle: %v", err)
 	}
-	if _, err := Verify(document, VerifyOptions{PublicKeys: []ed25519.PublicKey{testPublicKey(0x01)}}); !errors.Is(err, ErrInvalidBundle) {
+	if _, err := Verify(document, VerifyOptions{PublicKeys: []ed25519.PublicKey{testPublicKey(0x01)}}); !errors.Is(err, ErrInvalidBundle) || !strings.Contains(err.Error(), want) {
 		t.Fatalf("signed invalid bundle verified: %v", err)
 	}
 }

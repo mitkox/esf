@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/mitkox/esf/internal/httpsecurity"
 )
 
 // RepositoryIdentity is the normalized provider identity of the mapped
@@ -110,7 +112,7 @@ func ProviderRepositoryHost(apiBaseURL string) (string, error) {
 }
 
 // ParseProviderCloneURL splits one provider clone URL into its web host and
-// owner/name slug. It accepts https, http, ssh and scp-like syntax, and reports
+// owner/name slug. It accepts https, loopback http, ssh and scp-like syntax, and reports
 // false for a value that is not a provider repository URL (a local path, for
 // example).
 func ParseProviderCloneURL(raw string) (host, slug string, ok bool) {
@@ -141,7 +143,7 @@ func ParseProviderCloneURL(raw string) (host, slug string, ok bool) {
 	case "https", "http":
 		// An http(s) URL never carries user info: that would embed a
 		// credential in a value that is recorded as a repository identity.
-		if parsed.User != nil {
+		if parsed.User != nil || (parsed.Scheme == "http" && !httpsecurity.Loopback(parsed.Host)) {
 			return "", "", false
 		}
 	case "ssh", "git":
@@ -178,6 +180,12 @@ func cleanRepositorySlug(rawPath string) string {
 	return slug
 }
 
+// IsLocalClonePath recognizes absolute mirror paths and local file URLs.
+// Neither transport may receive a provider credential.
+func IsLocalClonePath(value string) bool {
+	return strings.HasPrefix(value, "/") || strings.HasPrefix(value, "file:///")
+}
+
 // ResolveRepositoryIdentity converts a mapped clone URL into the provider
 // identity forge calls use.
 //
@@ -195,6 +203,9 @@ func ResolveRepositoryIdentity(cloneURL, override, providerHost string) (Reposit
 	if override != "" {
 		if _, err := validateRepositoryIdentitySlug(override); err != nil {
 			return RepositoryIdentity{}, fmt.Errorf("%w: repository_slug: %v", ErrRepositoryIdentity, err)
+		}
+		if !hasProviderURL && !IsLocalClonePath(cloneURL) {
+			return RepositoryIdentity{}, fmt.Errorf("%w: repository_slug cannot identify an unverified remote", ErrRepositoryIdentity)
 		}
 		if hasProviderURL {
 			if providerHost != "" && !strings.EqualFold(urlHost, providerHost) {
@@ -220,7 +231,7 @@ func ResolveRepositoryIdentity(cloneURL, override, providerHost string) (Reposit
 	}
 	if !hasProviderURL {
 		return RepositoryIdentity{}, fmt.Errorf(
-			"%w: %q is not a provider repository URL; configure repository_slug", ErrRepositoryIdentity, cloneURL)
+			"%w: expected a provider URL or a local mirror with repository_slug", ErrRepositoryIdentity)
 	}
 	if providerHost != "" && !strings.EqualFold(urlHost, providerHost) {
 		return RepositoryIdentity{}, fmt.Errorf(

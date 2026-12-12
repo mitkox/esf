@@ -12,6 +12,7 @@ import {
   deadManTone,
   deployStateLabel,
   deployStateTone,
+  receiptState,
   evidenceVerdict,
   formatDateTime,
   formatNumber,
@@ -77,7 +78,7 @@ function MergeCell({ merge }) {
         {merge.commit ? shortSha(merge.commit, 10) : merge.operation_id || "recorded"}
       </span>
       <span className="text-[10.5px] leading-4 text-muted-foreground">
-        {merge.verified ? "verified receipt" : merge.state || "recorded"}
+        {merge.verified ? "verified receipt" : deployStateLabel(receiptState(merge))}
       </span>
     </div>
   );
@@ -93,11 +94,12 @@ function DeployCell({ deploy }) {
       </div>
     );
   }
-  const tone = deploy.verified ? "success" : deployStateTone(deploy.state);
+  const state = receiptState(deploy);
+  const tone = deployStateTone(state);
   return (
     <div className="flex min-w-0 flex-col gap-0.5" title={deploy.receipt_status || deploy.detail || ""}>
       <Badge variant={tone === "muted" ? "muted" : tone} size="sm" dot>
-        {deploy.verified ? "Verified" : deployStateLabel(deploy.state)}
+        {deployStateLabel(state)}
       </Badge>
       <span className="max-w-[150px] truncate text-[10.5px] leading-4 text-muted-foreground">
         {deploy.target ? `${deploy.target}/${deploy.environment || "?"}` : deploy.operation_id || "recorded"}

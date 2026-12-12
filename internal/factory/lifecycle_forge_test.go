@@ -814,6 +814,7 @@ func (f *lifecycleForgeFixture) signedCIResult(commit string, conclusion forge.C
 
 func TestLifecycleCIReadReportsCurrentStaleAndPending(t *testing.T) {
 	fixture := newLifecycleForgeFixture(t, "change-ci", "run-ci")
+	fixture.publish(t)
 
 	// No result yet: pending.
 	read, err := fixture.acts.ReadCIResult(context.Background(), LifecycleCIReadInput{ChangeID: fixture.changeID})
@@ -1679,9 +1680,11 @@ func TestLifecycleOutboxDrainLoopRunsOnItsInterval(t *testing.T) {
 	publisher := &fakeStatusPublisher{name: forge.ProviderGitHub}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if !startLifecycleOutboxDrain(ctx, slog.New(slog.DiscardHandler), outbox, publisher, 10*time.Millisecond) {
+	stop := startLifecycleOutboxDrain(ctx, slog.New(slog.DiscardHandler), outbox, publisher, 10*time.Millisecond)
+	if stop == nil {
 		t.Fatal("the configured drain did not start")
 	}
+	defer stop()
 	deadline := time.Now().Add(2 * time.Second)
 	for len(publisher.published()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)

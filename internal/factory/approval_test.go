@@ -6,7 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -396,15 +398,193 @@ func TestApplyLifecycleDecisionRecoversAConsumedApprovalWithoutAcceptance(t *tes
 	if err := fixture.approvals.Consume(fixture.changeID, record.ApprovalID); err != nil {
 		t.Fatalf("consume approval: %v", err)
 	}
-	result := applyApproval(t, fixture)
-	if !result.Applied || result.AlreadyApplied {
-		t.Fatalf("result = %+v, want the consumed approval recovered", result)
+	checkApprovalRetries(t, fixture, record, LifecycleMergeReady, 1)
+}
+
+func TestApplyLifecycleDecisionRecoversInterruptedReview(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		decision   ApprovalDecision
+		target     ChangeState
+		lostTriage bool
+		lostChange bool
+	}{
+		{"attempted but not accepted", ApprovalDecisionApprove, LifecycleMergeReady, true, true},
+		{"missing acceptance", ApprovalDecisionApprove, LifecycleMergeReady, true, false},
+		{"missing transition", ApprovalDecisionApprove, LifecycleMergeReady, false, true},
+		{"missing rejection transition", ApprovalDecisionReject, LifecycleRejected, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newApprovalFixture(t)
+			before := f.change(t)
+			record := testApprovalRecord(f.changeID)
+			record.Decision = tc.decision
+			if err := f.approvals.Append(record); err != nil {
+				t.Fatal(err)
+			}
+			if result := applyApproval(t, f); !result.Applied {
+				t.Fatalf("initial decision = %+v", result)
+			}
+			// Restore pre-decision files for each interrupted write order.
+			if tc.lostTriage {
+				if err := f.triage.Save(f.record); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantTransitions := 0
+			if tc.lostChange {
+				if err := f.changes.Save(before); err != nil {
+					t.Fatal(err)
+				}
+				wantTransitions = 1
+			}
+			checkApprovalRetries(t, f, record, tc.target, wantTransitions)
+		})
 	}
-	if got := len(fixture.change(t).Lifecycle.Approvals); got != 1 {
-		t.Fatalf("recovered approvals = %d, want 1", got)
+}
+
+func TestApplyLifecycleDecisionRecoversConcurrentHumanApprovals(t *testing.T) {
+	f := newApprovalFixture(t)
+	actors := []string{"bob", "dave", "erin", "fred", "greg", "henry", "ian", "jane"}
+	f.saveTriage(t, func(triage *RiskTriageRecord) { triage.Enforced.RequiredApprovals = len(actors) })
+	var ids []string
+	for _, actor := range actors {
+		record := testApprovalRecord(f.changeID)
+		record.Actor.ID = actor
+		record.ApprovalID = "approval-" + actor
+		record.Nonce = "nonce-" + actor
+		if err := f.approvals.Append(record); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.approvals.Consume(f.changeID, record.ApprovalID); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, record.ApprovalID)
 	}
-	if got := fixture.change(t).EffectiveState(); got != LifecycleMergeReady {
-		t.Fatalf("state = %q, want MERGE_READY", got)
+	retryApprovals(t, f, ids)
+	lifecycle := f.change(t).Lifecycle
+	triage, err := f.triage.Load(f.changeID)
+	if err != nil || len(triage.AcceptedApprovals) != len(actors) ||
+		lifecycle.State != LifecycleMergeReady || len(lifecycle.Approvals) != len(actors) {
+		t.Fatalf("state = %s, approvals = %+v, accepted = %+v, error %v", lifecycle.State, lifecycle.Approvals, triage.AcceptedApprovals, err)
+	}
+	for _, id := range ids {
+		if !containsAcceptedApproval(triage.AcceptedApprovals, id) {
+			t.Errorf("lost %s", id)
+		}
+	}
+}
+
+func TestApplyLifecycleDecisionPreservesInterruptedRejection(t *testing.T) {
+	f := newApprovalFixture(t)
+	before := f.change(t)
+	reject := testApprovalRecord(f.changeID)
+	reject.Decision = ApprovalDecisionReject
+	if err := f.approvals.Append(reject); err != nil {
+		t.Fatal(err)
+	}
+	if result := applyApproval(t, f); !result.Applied {
+		t.Fatalf("rejection = %+v", result)
+	}
+	if err := f.changes.Save(before); err != nil {
+		t.Fatal(err)
+	}
+	// A different worker receives an approval before the first one retries
+	// its interrupted transition. It must not overtake the accepted rejection.
+	other := testApprovalRecord(f.changeID)
+	other.Actor.ID, other.ApprovalID, other.Nonce = "dave", "approval-dave", "nonce-dave"
+	if err := f.approvals.Append(other); err != nil {
+		t.Fatal(err)
+	}
+	if result := applyDecision(t, f, other.ApprovalID); !result.Refused || result.Applied {
+		t.Fatalf("competing approval = %+v", result)
+	}
+	if retry := applyApproval(t, f); !retry.Applied || retry.State != LifecycleRejected {
+		t.Fatalf("rejection retry = %+v", retry)
+	}
+}
+
+func TestApplyLifecycleDecisionRechecksBindingsBeforeFinishing(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*RiskTriageRecord)
+	}{
+		{"moved head", func(triage *RiskTriageRecord) { triage.Head = "head-b" }},
+		{"added spec", func(triage *RiskTriageRecord) { triage.SpecDigest = "sha256:new-spec" }},
+		{"removed deployment target", func(triage *RiskTriageRecord) { triage.DeploymentTarget = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newApprovalFixture(t)
+			before := f.change(t)
+			record := testApprovalRecord(f.changeID)
+			record.DeploymentTarget = "staging"
+			f.saveTriage(t, func(triage *RiskTriageRecord) { triage.DeploymentTarget = record.DeploymentTarget })
+			if err := f.approvals.Append(record); err != nil {
+				t.Fatal(err)
+			}
+			if result := applyApproval(t, f); !result.Applied {
+				t.Fatalf("initial decision = %+v", result)
+			}
+			if err := f.changes.Save(before); err != nil {
+				t.Fatal(err)
+			}
+			f.saveTriage(t, tc.change)
+			if retry := applyApproval(t, f); !retry.Refused || retry.Applied || retry.Pending {
+				t.Fatalf("retried stale decision = %+v", retry)
+			}
+			triage, err := f.triage.Load(f.changeID)
+			if err != nil || len(triage.AcceptedApprovals) != 0 || f.change(t).EffectiveState() != LifecycleReview {
+				t.Fatalf("accepted approvals = %+v, error %v", triage.AcceptedApprovals, err)
+			}
+		})
+	}
+}
+
+func retryApprovals(t *testing.T, f *approvalFixture, ids []string) []LifecycleDecisionResult {
+	t.Helper()
+	var workers sync.WaitGroup
+	start := make(chan struct{})
+	results := make([]LifecycleDecisionResult, len(ids))
+	for i, id := range ids {
+		workers.Go(func() {
+			<-start
+			result, err := f.acts.ApplyLifecycleDecision(context.Background(), LifecycleDecisionInput{
+				ChangeID: f.changeID, ActionID: id, ExpectedState: LifecycleReview,
+			})
+			if err != nil {
+				t.Errorf("retry %s: %v", id, err)
+			}
+			results[i] = result
+		})
+	}
+	close(start)
+	workers.Wait()
+	return results
+}
+
+func checkApprovalRetries(t *testing.T, f *approvalFixture, record ApprovalRecord, target ChangeState, wantTransitions int) {
+	t.Helper()
+	transitions := 0
+	for _, got := range retryApprovals(t, f, slices.Repeat([]string{record.ApprovalID}, 8)) {
+		if !got.Applied || got.State != target {
+			t.Errorf("retry = %+v", got)
+		}
+		if got.Applied && !got.AlreadyApplied {
+			transitions++
+		}
+	}
+	lifecycle := f.change(t).Lifecycle
+	if transitions != wantTransitions || lifecycle.State != target || len(lifecycle.Approvals) != 1 {
+		t.Fatalf("new transitions = %d, want %d, state = %s, approvals = %+v", transitions, wantTransitions, lifecycle.State, lifecycle.Approvals)
+	}
+	triage, err := f.triage.Load(f.changeID)
+	if err != nil || len(triage.AcceptedApprovals) != 1 || triage.AcceptedApprovals[0].ApprovalID != record.ApprovalID ||
+		lifecycle.Approvals[0].ApprovedAt == nil || !triage.AcceptedApprovals[0].At.Equal(*lifecycle.Approvals[0].ApprovedAt) {
+		t.Fatalf("accepted approvals = %+v, error %v", triage.AcceptedApprovals, err)
+	}
+	audit, err := ReadChangeAudit(f.root, f.changeID)
+	if err != nil || len(audit) != 1 || audit[0].ActionID != record.ApprovalID || audit[0].Outcome != AuditOutcomeAttempted {
+		t.Fatalf("decision audit = %+v, error %v", audit, err)
 	}
 }
 
@@ -1036,6 +1216,9 @@ func TestAcceptedApprovalsAreRevalidatedBeforeTheRequiredTotal(t *testing.T) {
 			// The first approval stops being authoritative before the second is
 			// counted toward the required total.
 			tc.stale(t, fixture, first)
+			if retry := applyDecision(t, fixture, first.ApprovalID); !retry.Refused || retry.Applied || retry.Pending {
+				t.Fatalf("a retried stale approval counted again: %+v", retry)
+			}
 
 			second := testApprovalRecord(fixture.changeID)
 			second.ApprovalID = "approval-second"
@@ -1252,6 +1435,9 @@ func TestAcceptedApprovalsBoundToAnOlderArtifactDoNotCount(t *testing.T) {
 		record.ArtifactDigest = "sha256:artifact-v2"
 		record.Head = "head-b"
 	})
+	if retry := applyDecision(t, fixture, first.ApprovalID); !retry.Refused || retry.Applied || retry.Pending {
+		t.Fatalf("a retried approval counted against a different artifact: %+v", retry)
+	}
 	second := testApprovalRecord(fixture.changeID)
 	second.ApprovalID = "approval-new-artifact"
 	second.Actor = identity.Actor{ID: "dave@example.org", Source: identity.SourceForge, Verified: true}

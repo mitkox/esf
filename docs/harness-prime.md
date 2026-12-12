@@ -50,7 +50,7 @@ network egress denied. Set `kernel_python` to that interpreter.
 type = "prime"
 binary = "/opt/esf/agents/prime-agent/prime-agent"
 preinstalled = true
-binary_sha256 = "610d957b4d5e8ff198e3b73eab85f3865fd1fccaf3483b825e130f06b2464da3"
+binary_sha256 = "57ae4ad4051857eead6c441a00b69b13dc8a4ec8fb9aab5ab1384bc35512fe38"
 provider = "opencode-go"
 base_url = "https://opencode.ai/zen/go/v1"
 model = "deepseek-v4.1-flash"
@@ -137,16 +137,18 @@ before the sandbox is allocated.
 
 ## Evidence
 
-The standard `agent/stdout.log` contains the bounded tail of Prime's JSONL
-event stream (enough to retain the terminal event), `agent/stderr.log` contains
-the bounded tail of the CLI's diagnostics, and `agent/result.json` records the
+Prime's kernel Python checks the full JSONL stream for errors and a terminal
+event. Invalid or incomplete records, records over 16 MiB and validation
+taking more than 30 seconds fail the turn. The diagnostic files
+`agent/stdout.log` and `agent/stderr.log` retain only the last 256 KiB each.
+A tail can start partway through an event. The file `agent/result.json` records the
 exit status, model, and command line. `run.json` records the harness name and
 the observed binary digest. Prime's own session state is not factory evidence
 and is destroyed with the sandbox.
 
-The 0.10.5 payload is pinned by the release archive digest
-`b9f653f4c32e83a2270f0b52edea6a72c7bdbd1f7b5c3e64c55e75157094f3b3` and the
+The 0.10.8 payload is pinned by the release archive digest
+`4d0ef734295b92b0929178862f549224ef8ad951f87f03fdae69a65ac893da56` and the
 linux-amd64 binary digest
-`610d957b4d5e8ff198e3b73eab85f3865fd1fccaf3483b825e130f06b2464da3`.
+`57ae4ad4051857eead6c441a00b69b13dc8a4ec8fb9aab5ab1384bc35512fe38`.
 Cube template and model-backed acceptance are separate qualification gates;
 the rc.4 release note records what was actually run.

@@ -31,9 +31,7 @@ factory is now the only product surface. See [upstream history](docs/upstream.md
 - Isolated execution in an existing CubeSandbox deployment.
 - Deterministic verification gates; agent success alone is not factory success.
 - Durable patches, logs, manifests, and verified cleanup outcomes.
-- Forge-native change lifecycle: CLI and schedule intake plus a signed-webhook
-  ingress boundary (the webhook needs a provider intake adapter; the CLI and
-  schedule channels use the operator source), operator risk policy,
+- A change lifecycle with CLI and scheduled intake, operator risk policy,
   provider-verified forge or Microsoft Teams approvals, a verified merge, a
   receipted deploy and rollback path, and one portable, offline-verifiable
   Ed25519-signed evidence bundle per terminal change.
@@ -57,18 +55,14 @@ system and deploy platform still execute. Merge, deploy, rollback and signed
 evidence are disabled by default and enabled deliberately by operator
 configuration. Production deploy enablement and promotion are follow-up work,
 and local conformance evidence is not production qualification.
-ESF 1.0.0-rc.4 is the current release candidate of 1.0.0: a production-oriented
-candidate, not a production qualification. It removes the Unreal harness, adds
-headless Prime Agent, exposes the Pi harness as `pi-durable`, and carries the
-post-rc.3 CubeSandbox, DSPy and egress-enforcement fixes. The 1.0.0-rc.1
-release removed the experimental Harness2 improvement proof of concept, so an
-existing installation from before that release must drop the configuration
-before upgrading. The enterprise console and production-TLS work build on the
-[latest component refresh record](release/qualification/component-upgrade-2026-12-06.md).
-Production qualification requires a matching, attested companion manifest for
-its exact source and asset digests. The
-[1.0.0-rc.4 release notes](docs/release-v1.0.0-rc.4.md) record the agent-lineup
-change, validation and outstanding GA gates.
+
+[ESF 1.0.0-rc.5](docs/release-v1.0.0-rc.5.md) is the published baseline.
+The [rc.6 changes](docs/release-v1.0.0-rc.6.md) address approval, recovery,
+evidence and deployment issues and update the component set. Follow the
+[GA acceptance program](docs/release-v1.0.0.md) before production use.
+Signed webhook intake lacks a provider Source. Private cloning and optional
+integrations need separate acceptance. Remove obsolete Harness2 and Unreal
+settings and use `pi-durable` for Pi.
 
 > **Upgrading:** the factory now refuses to start when an egress policy leaves
 > public internet possible unless you set `hardening.acknowledge_open_egress =
@@ -77,8 +71,8 @@ change, validation and outstanding GA gates.
 
 ## Quick start
 
-Requirements for v1.0.0-rc.4 development: Go 1.27.4, Node.js 26.14.0 (console,
-agent and Pi packaging), Git, an existing CubeSandbox 0.8.0 deployment with a
+Requirements for 1.0.0 candidate development: Go 1.27.5, Node.js 26.15.0 (console,
+agent and Pi packaging), Git, an existing CubeSandbox 0.9.0 deployment with a
 READY template, and Temporal. Python tools use the frozen `uv.lock`; they are
 optional. Docker Compose can run the included local Temporal stack.
 
@@ -183,7 +177,7 @@ reverse-proxy examples, throttling and operator workflows.
 | [DSPy brief lab](tools/brief_lab/README.md) | Offline, evidence-scored implementation brief experiments |
 | [Production deployment](docs/production-deployment.md) | Service setup, TLS, encryption and recovery |
 | [Readiness review](docs/production-readiness.md) | Validation and operational requirements |
-| [1.0.0-rc.4 release notes](docs/release-v1.0.0-rc.4.md) | Agent lineup, post-rc.3 fixes, forge-native local evidence, validation and upgrade notes |
+| [1.0.0 release program](docs/release-v1.0.0.md) | Published baseline, upgrade path, support limits and qualification criteria |
 | [Documentation index](docs/README.md) | All guides, harnesses and design records |
 | [Architecture decisions](docs/adr/) | Design rationale, including lifecycle (0010), forge connector (0011), risk/approval (0012) and signed evidence (0013) |
 

@@ -26,14 +26,14 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.27.4
+          go-version: 1.27.5
           cache: true
       - name: Confirm toolchain
-        run: test "$(go env GOVERSION)" = "go1.27.4"
+        run: test "$(go env GOVERSION)" = "go1.27.5"
       - name: Scan source for secrets
         run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 dir --redact --no-banner .
       - name: Check Go vulnerabilities
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: Check Go formatting
         shell: bash
         run: |
@@ -60,7 +60,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 26.14.0
+          node-version: 26.15.0
           cache: npm
           cache-dependency-path: internal/console/web/package-lock.json
       - name: Test issue triage
@@ -95,7 +95,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 26.14.0
+          node-version: 26.15.0
           cache: npm
           cache-dependency-path: agents/pi/package-lock.json
       - name: Build and test pinned Pi runner
@@ -120,27 +120,36 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: 0.13.13
-          checksum: f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9
+          version: 0.13.14
+          checksum: 7102a7a85acbd33cd847451ead0b1e955ce28029e17ddb6bcc2bbc35f8fa2595
           enable-cache: true
           cache-suffix: v2
           cache-python: true
       - name: Install Python for uv
-        run: uv python install 3.15.2
+        run: uv python install 3.15.3
       - name: Check frozen release inventory
         run: python3 scripts/verify-release-inventory.py
       - name: Audit the locked Python closure
         run: |
           set -euo pipefail
-          # Audit the exact uv.lock pins. PYSEC-2026-2447 (diskcache) is the one
-          # known unfixed advisory: both DSPy entry points disable the on-disk
-          # cache, so the vulnerable path is not reachable. The exception is
-          # narrow; any other new advisory fails this step.
+          # Keep the raw result. A new advisory, fix or expired exception fails.
           uv export --frozen --no-dev --no-emit-project --format requirements-txt \
             | grep -vE '^(\./|-e )' > /tmp/esf-requirements.txt
+          status=0
           uvx --from pip-audit==2.10.1 pip-audit -r /tmp/esf-requirements.txt \
-            --no-deps --disable-pip --progress-spinner off \
-            --ignore-vuln PYSEC-2026-2447 --ignore-vuln GHSA-w8v5-vhqr-4h9v
+            --no-deps --disable-pip --progress-spinner off --strict \
+            --format json --output /tmp/esf-audit.json || status=$?
+          if (( status > 1 )); then exit "$status"; fi
+          curl --fail --silent --show-error --retry 3 https://pypi.org/pypi/orjson/json \
+            -o /tmp/esf-orjson.json
+          python3 scripts/check_python_audit.py /tmp/esf-audit.json /tmp/esf-orjson.json
+      - name: Retain unfiltered audit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-dependency-audit
+          path: /tmp/esf-audit.json
+          if-no-files-found: error
       - name: Test release qualification boundaries
         run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
       - name: Test Temporal restored-database safety
@@ -164,10 +173,10 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1.27.4
+          go-version: 1.27.5
           cache: true
       - name: Confirm toolchain
-        run: test "$(go env GOVERSION)" = "go1.27.4"
+        run: test "$(go env GOVERSION)" = "go1.27.5"
       - name: Run Go tests with the race detector
         run: go test -race ./...
       - name: Build factory

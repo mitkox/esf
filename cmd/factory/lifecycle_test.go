@@ -41,7 +41,9 @@ type fakeLifecycleBackend struct {
 	completion          factory.LifecycleRollbackCompletionOutput
 	latestDeployment    factory.DeploymentOperationRecord
 	hasLatestDeployment bool
+	latestRollback      factory.RollbackOperationRecord
 	prepareOperator     bool
+	evidenceError       error
 }
 
 func (f *fakeLifecycleBackend) Load(string) (factory.Change, error) {
@@ -153,7 +155,12 @@ func (f *fakeLifecycleBackend) RecordMergedNoDeploy(context.Context, string) (fa
 	return factory.LifecycleMergedNoDeploy, nil
 }
 
-func (f *fakeLifecycleBackend) Rollback(context.Context, string, string, string, string) (factory.LifecycleRollbackOutput, error) {
+func (f *fakeLifecycleBackend) FinalizeEvidence(context.Context, string) error {
+	f.calls = append(f.calls, "finalize-evidence")
+	return f.evidenceError
+}
+
+func (f *fakeLifecycleBackend) Rollback(context.Context, string, string, string, string, bool) (factory.LifecycleRollbackOutput, error) {
 	f.calls = append(f.calls, "rollback")
 	return f.rollback, nil
 }
@@ -175,7 +182,7 @@ func (f *fakeLifecycleBackend) LatestDeployment(string) (factory.DeploymentOpera
 
 func (f *fakeLifecycleBackend) LatestRollback(string) (factory.RollbackOperationRecord, bool, error) {
 	f.calls = append(f.calls, "latest-rollback")
-	return factory.RollbackOperationRecord{}, false, nil
+	return f.latestRollback, f.latestRollback.OperationID != "", nil
 }
 
 func (f *fakeLifecycleBackend) CancelWorkflow(context.Context, string) error {
@@ -422,6 +429,21 @@ func TestLifecycleRetryDeployReconcilesBeforeDispatching(t *testing.T) {
 	}
 }
 
+func TestLifecycleRetryDeployRejectsUnrelatedOperation(t *testing.T) {
+	backend := &fakeLifecycleBackend{
+		change:              lifecycleFakeChange(factory.LifecycleReconciling),
+		hasLatestDeployment: true,
+		latestDeployment: factory.DeploymentOperationRecord{
+			ChangeID: "change-test", OperationID: "deploy-0123456789abcdef", State: factory.DeployOperationNotApplied,
+		},
+	}
+	_, err := executeLifecycle(t, backend, lifecycleTestConfig(t), "retry-deploy", "change-test",
+		"--operation", "deploy-0123456789abcdee", "--confirm")
+	if err == nil || containsOrdered(backend.calls, []string{"deploy"}) || backend.change.Lifecycle.State != factory.LifecycleReconciling {
+		t.Fatalf("unrelated operation: error %v, calls %v", err, backend.calls)
+	}
+}
+
 func TestLifecycleHasNoApproveOrRejectCommand(t *testing.T) {
 	root := rootCommand()
 	lifecycle, _, err := root.Find([]string{"lifecycle"})
@@ -665,6 +687,67 @@ func TestLifecycleMergeDispatchesTheGateAndRecordsTheReceipt(t *testing.T) {
 	}
 }
 
+func TestLifecycleRecoveryRequiresCurrentAuthority(t *testing.T) {
+	const op = "merge-0123456789abcdef"
+	for _, kind := range []string{"merge", "deploy", "rollback"} {
+		t.Run("dry-run/"+kind, func(t *testing.T) {
+			cfg := lifecycleTestConfig(t)
+			cfg.Lifecycle.DryRun = true
+			cfg.Evidence.Enabled = true
+			id := kind + "-0123456789abcdef"
+			backend := &fakeLifecycleBackend{
+				change:            lifecycleFakeChange(factory.LifecycleReconciling),
+				deployReconcile:   factory.LifecycleDeployOutput{Outcome: factory.DeployOutcomeDeployed, OperationID: id},
+				rollbackReconcile: factory.LifecycleRollbackOutput{Outcome: factory.RollbackOutcomeRolledBack, OperationID: id},
+			}
+			_, err := executeLifecycle(t, backend, cfg, "reconcile", "change-test", "--kind", kind, "--operation", id, "--confirm")
+			if err == nil || !strings.Contains(err.Error(), "dry_run") || len(backend.calls) != 0 {
+				t.Fatalf("reconcile calls=%v err=%v", backend.calls, err)
+			}
+		})
+	}
+	t.Run("interrupted final deploy attempt", func(t *testing.T) {
+		const id = "deploy-0123456789abcdef"
+		backend := &fakeLifecycleBackend{
+			change:              lifecycleFakeChange(factory.LifecycleDeploying),
+			hasLatestDeployment: true,
+			latestDeployment:    factory.DeploymentOperationRecord{OperationID: id, State: factory.DeployOperationPrepared, Attempts: 2},
+			deploy:              factory.LifecycleDeployOutput{OperationID: id, Outcome: factory.DeployOutcomeReconcile},
+		}
+		_, err := executeLifecycle(t, backend, lifecycleTestConfig(t), "retry-deploy", "change-test", "--confirm")
+		if err != nil || backend.change.Lifecycle.State != factory.LifecycleReconciling {
+			t.Fatalf("calls=%v err=%v", backend.calls, err)
+		}
+	})
+	t.Run("refused redispatch", func(t *testing.T) {
+		backend := &fakeLifecycleBackend{change: lifecycleFakeChange(factory.LifecycleReconciling),
+			mergeReconcile: factory.LifecycleMergeReconcileOutput{Outcome: factory.MergeOutcomeRefused, State: factory.LifecycleReconciling, Reason: "base drift"}}
+		_, err := executeLifecycle(t, backend, lifecycleTestConfig(t), "reconcile", "change-test", "--kind", "merge", "--operation", op, "--confirm")
+		if err == nil || !strings.Contains(err.Error(), "base drift") || backend.change.Lifecycle.State != factory.LifecycleReconciling {
+			t.Fatalf("calls=%v err=%v", backend.calls, err)
+		}
+	})
+	t.Run("transient candidate read", func(t *testing.T) {
+		backend := &fakeLifecycleBackend{change: lifecycleFakeChange(factory.LifecycleMergeReady),
+			gate:  factory.LifecycleMergeGateOutput{Satisfied: true, OperationID: op},
+			merge: factory.LifecycleMergeDispatchOutput{Outcome: factory.MergeGateCandidateUnavailable, Reason: "unreachable"}}
+		_, err := executeLifecycle(t, backend, lifecycleTestConfig(t), "merge", "change-test", "--confirm")
+		if backend.change.Lifecycle.State != factory.LifecycleMergeReady {
+			t.Fatalf("calls=%v err=%v", backend.calls, err)
+		}
+	})
+	t.Run("rollback awaiting link", func(t *testing.T) {
+		const deploy = "deploy-0123456789abcdef"
+		backend := &fakeLifecycleBackend{change: lifecycleFakeChange(factory.LifecyclePostDeployVerify), hasLatestDeployment: true,
+			latestDeployment: factory.DeploymentOperationRecord{OperationID: deploy, State: factory.DeployOperationVerified},
+			latestRollback:   factory.RollbackOperationRecord{OperationID: "rollback-0123456789abcdef", FailedOperationID: deploy, State: factory.RollbackOperationVerified}}
+		_, err := executeLifecycle(t, backend, lifecycleTestConfig(t), "retry-deploy", "change-test", "--operation", deploy, "--confirm")
+		if err == nil || !strings.Contains(err.Error(), "rollback") || backend.change.Lifecycle.State != factory.LifecyclePostDeployVerify {
+			t.Fatalf("calls=%v err=%v", backend.calls, err)
+		}
+	})
+}
+
 func TestLifecycleMergeRefusesAnUnsatisfiedGate(t *testing.T) {
 	backend := &fakeLifecycleBackend{
 		change: lifecycleFakeChange(factory.LifecycleMergeReady),
@@ -700,8 +783,37 @@ func TestLifecycleDeployRunsOneVerifiedPass(t *testing.T) {
 	}
 }
 
+func TestLifecycleOperatorDeployRetriesOnlyEvidence(t *testing.T) {
+	for _, outcome := range []string{factory.DeployOutcomeDeploy, factory.DeployOutcomeMergedNoDeploy} {
+		t.Run(outcome, func(t *testing.T) {
+			backend := &fakeLifecycleBackend{
+				change:        lifecycleFakeChange(factory.LifecycleMerged),
+				prepare:       factory.LifecycleDeployPrepareOutput{Outcome: outcome, State: factory.LifecycleMerged},
+				deploy:        factory.LifecycleDeployOutput{Outcome: factory.DeployOutcomeDeployed},
+				evidenceError: errors.New("signing unavailable"),
+			}
+			cfg := lifecycleTestConfig(t)
+			cfg.Evidence.Enabled = true
+			if _, err := executeLifecycle(t, backend, cfg, "deploy", "change-test", "--confirm"); err == nil || !strings.Contains(err.Error(), "signing unavailable") {
+				t.Fatalf("reported success without signed evidence: %v", err)
+			}
+			backend.calls, backend.evidenceError = nil, nil
+			if _, err := executeLifecycle(t, backend, cfg, "deploy", "change-test", "--confirm"); err != nil {
+				t.Fatal(err)
+			}
+			if !containsOrdered(backend.calls, []string{"finalize-evidence"}) || containsOrdered(backend.calls, []string{"deploy"}) {
+				t.Fatalf("retry calls = %v", backend.calls)
+			}
+		})
+	}
+}
+
 func TestLifecycleRollbackRecordsVerifiedCompletion(t *testing.T) {
 	backend := &fakeLifecycleBackend{
+		hasLatestDeployment: true,
+		latestDeployment: factory.DeploymentOperationRecord{
+			OperationID: "deploy-0123456789abcdef", State: factory.DeployOperationFailed,
+		},
 		change:     lifecycleFakeChange(factory.LifecycleDeploying),
 		rollback:   factory.LifecycleRollbackOutput{Outcome: factory.RollbackOutcomeRolledBack, OperationID: "rollback-0123456789abcdef"},
 		completion: factory.LifecycleRollbackCompletionOutput{Completed: true, State: factory.LifecycleRolledBack},
@@ -797,6 +909,11 @@ func TestLifecycleRollbackRefusesVerifiedDeploymentWithoutForce(t *testing.T) {
 	_, err := executeLifecycle(t, backend, lifecycleTestConfig(t), "rollback", "change-test", "--reason", "too late", "--confirm")
 	if err == nil || !strings.Contains(err.Error(), "force-rollback") {
 		t.Fatalf("error = %v, want a force-rollback guidance refusal", err)
+	}
+	_, err = executeLifecycle(t, backend, lifecycleTestConfig(t), "rollback", "change-test", "--operation",
+		backend.latestDeployment.OperationID, "--reason", "too late", "--confirm")
+	if err == nil || !strings.Contains(err.Error(), "force-rollback") {
+		t.Fatalf("explicit operation error = %v, want a force-rollback refusal", err)
 	}
 	for _, call := range backend.calls {
 		if call == "rollback" {

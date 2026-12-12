@@ -261,6 +261,194 @@ func TestOutboxBoundsRetriesAndExposesExhaustedEntry(t *testing.T) {
 	}
 }
 
+func TestOutboxReportsExhaustionAndRecoversInOrderOnRestart(t *testing.T) {
+	outbox, root := newTestOutbox(t)
+	outbox.policy.MaxAttempts = 1
+	pending := testStatusPublication()
+	blocked, _, err := outbox.Enqueue(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	success := pending
+	success.State = StatusSuccess
+	if _, _, err := outbox.Enqueue(success); err != nil {
+		t.Fatal(err)
+	}
+	publisher := &fakeStatusPublisher{name: "github", errs: []error{errors.New("provider outage")}}
+	for i := 0; i < 2; i++ {
+		count, err := outbox.DeliverDue(t.Context(), publisher)
+		if count != 0 || !errors.Is(err, ErrOutboxExhausted) || !strings.Contains(err.Error(), blocked.ID) {
+			t.Errorf("drain %d = %d, %v, want visible exhaustion of %s", i, count, err, blocked.ID)
+		}
+	}
+	if publisher.callCount() != 1 {
+		t.Fatal("automatic drain bypassed the retry bound")
+	}
+	reopened, err := NewOutbox(OutboxConfig{Provider: "github", ArtifactRoot: root, Policy: outbox.policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := reopened.DeliverDue(t.Context(), publisher); count != 0 || !errors.Is(err, ErrOutboxExhausted) {
+		t.Fatalf("opening an outbox reset the retry budget: %d, %v", count, err)
+	}
+	if err := reopened.RecoverExhausted(); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := reopened.DeliverDue(t.Context(), publisher); err != nil || count != 2 {
+		t.Fatalf("recovery = %d, %v", count, err)
+	}
+	if count, err := reopened.DeliverDue(t.Context(), publisher); err != nil || count != 0 {
+		t.Fatalf("repeat drain = %d, %v", count, err)
+	}
+	if got := publisher.states(); len(got) != 3 || got[0] != StatusPending || got[1] != StatusPending || got[2] != StatusSuccess {
+		t.Fatalf("recovery order = %v", got)
+	}
+	// Evidence of the prior failure survives a successful replay.
+	body, err := os.ReadFile(filepath.Join(root, ForgeDirName, "outbox", blocked.ID+".json"))
+	if err != nil || !strings.Contains(string(body), "provider outage") || !strings.Contains(string(body), "recovered_at") {
+		t.Fatalf("missing durable recovery evidence: %s, %v", body, err)
+	}
+}
+
+func TestOutboxNeverReplaysSupersededSuccessAfterCancellation(t *testing.T) {
+	outbox, root := newTestOutbox(t)
+	outbox.policy.MaxAttempts = 1
+	status := testStatusPublication()
+	status.State = StatusSuccess
+	entry, _, err := outbox.Enqueue(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher := &fakeStatusPublisher{name: "github", errs: []error{errors.New("unavailable")}}
+	if _, err := outbox.Deliver(t.Context(), publisher, entry.ID); err == nil {
+		t.Fatal("expected unavailable provider")
+	}
+	status.State = StatusFailure
+	status.Description = "Merge cancelled"
+	if _, _, err := outbox.Enqueue(status); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewOutbox(OutboxConfig{Provider: "github", ArtifactRoot: root, Policy: outbox.policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.RecoverExhausted(); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := reopened.DeliverDue(t.Context(), publisher); err != nil || count != 1 {
+		t.Fatalf("recovery = %d, %v", count, err)
+	}
+	if states := publisher.states(); len(states) != 2 || states[1] != StatusFailure {
+		t.Fatalf("provider saw stale success on recovery: %v", states)
+	}
+	stored, err := reopened.Get(entry.ID)
+	if err != nil || stored.Delivered || stored.Receipt != nil || stored.SupersededBy == "" {
+		t.Fatalf("stale success was recorded as delivered: %+v, %v", stored, err)
+	}
+}
+
+func TestOutboxOrdersCancellationAcrossWorkers(t *testing.T) {
+	first, root := newTestOutbox(t)
+	second, err := NewOutbox(OutboxConfig{Provider: first.provider, ArtifactRoot: root, Policy: first.policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := testOutboxNow
+	first.Now = func() time.Time { return now }
+	second.Now = func() time.Time { return now.Add(-time.Minute) }
+	pub := testStatusPublication()
+	pub.State = StatusSuccess
+	success, _, err := first.Enqueue(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher := &fakeStatusPublisher{name: first.provider, errs: []error{errors.New("unavailable")}}
+	if _, err := first.Deliver(t.Context(), publisher, success.ID); !errors.Is(err, ErrOutboxDeliverFailed) {
+		t.Fatal(err)
+	}
+	pub.State = StatusFailure
+	cancelled, _, err := second.Enqueue(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Seq <= success.Seq {
+		t.Errorf("cancellation sequence %d did not follow success %d", cancelled.Seq, success.Seq)
+	}
+	now = now.Add(time.Hour)
+	for _, worker := range []*Outbox{second, first} {
+		if _, err := worker.DeliverDue(t.Context(), publisher); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if states := publisher.states(); len(states) != 2 || states[1] != StatusFailure {
+		t.Fatalf("provider saw a stale success: %v", states)
+	}
+}
+
+func TestOutboxClaimsDeliveryAcrossWorkers(t *testing.T) {
+	first, root := newTestOutbox(t)
+	second, err := NewOutbox(OutboxConfig{Provider: first.provider, ArtifactRoot: root, Policy: first.policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, _, err := first.Enqueue(testStatusPublication())
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := &blockingStatusPublisher{name: first.provider, started: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() {
+		_, err := first.Deliver(t.Context(), blocked, entry.ID)
+		done <- err
+	}()
+	<-blocked.started
+	publisher := &fakeStatusPublisher{name: first.provider}
+	if _, err := second.Deliver(t.Context(), publisher, entry.ID); !errors.Is(err, ErrOutboxInFlight) {
+		t.Errorf("second worker's delivery = %v, want in-flight", err)
+	}
+	other := testStatusPublication()
+	other.Context = "other/check"
+	if _, _, err := second.Enqueue(other); err != nil {
+		t.Error(err)
+	}
+	if count, err := second.DeliverDue(t.Context(), publisher); err != nil || count != 1 || publisher.callCount() != 1 {
+		t.Errorf("independent delivery = %d, %v, calls=%d", count, err, publisher.callCount())
+	}
+	close(blocked.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOutboxExhaustedDrainCostsOneSnapshot(t *testing.T) {
+	queue, _ := newTestOutbox(t)
+	queue.policy.MaxAttempts = 1
+	publisher := &fakeStatusPublisher{name: queue.provider, fail: errors.New("offline")}
+	for i := range 20 {
+		publication := testStatusPublication()
+		publication.Context += "/" + string(rune('a'+i))
+		if _, _, err := queue.Enqueue(publication); err != nil {
+			t.Fatal(err)
+		}
+	}
+	drain := func() {
+		if _, err := queue.DeliverDue(t.Context(), publisher); !errors.Is(err, ErrOutboxExhausted) {
+			t.Fatal(err)
+		}
+	}
+	drain()
+	// Compare allocation counts within the same process, independent of disk
+	// speed. Decoding the entire history for each chain multiplies this cost.
+	snapshot := testing.AllocsPerRun(1, func() {
+		if _, err := queue.Entries(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if cost := testing.AllocsPerRun(1, drain); cost > 5*snapshot || publisher.callCount() != 20 {
+		t.Fatalf("drain %.0f allocations, snapshot %.0f, provider calls %d", cost, snapshot, publisher.callCount())
+	}
+}
+
 func TestOutboxEnqueueConvergesOnTheSameWriteback(t *testing.T) {
 	outbox, _ := newTestOutbox(t)
 	publication := testStatusPublication()
@@ -525,16 +713,52 @@ type blockingStatusPublisher struct {
 
 func (p *blockingStatusPublisher) Name() string { return p.name }
 
-func (p *blockingStatusPublisher) PublishStatus(_ context.Context, publication StatusPublication) (StatusReceipt, error) {
+func (p *blockingStatusPublisher) PublishStatus(ctx context.Context, publication StatusPublication) (StatusReceipt, error) {
 	p.mu.Lock()
 	p.calls = append(p.calls, publication)
 	p.mu.Unlock()
 	p.once.Do(func() { close(p.started) })
 	<-p.release
+	if err := ctx.Err(); err != nil {
+		return StatusReceipt{}, err
+	}
 	return StatusReceipt{
 		Provider: p.name, Repository: publication.Repository, CommitSHA: publication.CommitSHA,
 		Context: publication.Context, State: publication.State, ID: "status-inflight", ObservedAt: testOutboxNow,
 	}, nil
+}
+
+func TestOutboxPreservesAnInterruptedWriteAcrossRestart(t *testing.T) {
+	queue, root := newTestOutbox(t)
+	pub := testStatusPublication()
+	entry, _, err := queue.Enqueue(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publisher := &blockingStatusPublisher{name: "github", started: make(chan struct{}), release: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := queue.Deliver(ctx, publisher, entry.ID)
+		done <- err
+	}()
+	<-publisher.started
+	cancel()
+	close(publisher.release)
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("delivery was not interrupted: %v", err)
+	}
+	reopened, err := NewOutbox(OutboxConfig{Provider: "github", ArtifactRoot: root, Policy: queue.policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed := pub
+	replayed.Description = "different display text"
+	stored, _, err := reopened.Enqueue(replayed)
+	if err != nil || stored.Publication != pub || stored.Attempts != 0 {
+		t.Fatalf("interrupted frame or retry budget changed: %+v, %v", stored, err)
+	}
 }
 
 func (p *blockingStatusPublisher) callsCopy() []StatusPublication {

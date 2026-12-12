@@ -12,7 +12,7 @@ removed Machinist console is not part of them. See
 ## The vertical slice
 
 ```
-     Work item (signed webhook, schedule, or CLI)
+     Work item (schedule or CLI)
           ↓
    Change lifecycle workflow        internal/factory (factory-lifecycle queue)
           ↓
@@ -33,7 +33,7 @@ with every step receipted and one portable evidence bundle out.
 ## The change lifecycle
 
 The lifecycle is the product surface above the run. `factory intake` normalizes
-a work item into a durable change (signed webhook, schedule or CLI), triage
+a work item into a durable change (schedule or CLI), triage
 records a provisional risk tier and spec, the existing verified run executes the
 implementation in a microVM, the enforceable tier is recomputed from the
 captured patch, and the change waits for a provider-verified human approval when
@@ -95,10 +95,10 @@ An agent saying it succeeded is never enough.
 | Requirement | Notes |
 | --- | --- |
 | **An existing, running CubeSandbox** | Discovered, never installed or modified by this project |
-| Go | `go 1.27.4` (auto-downloaded by `GOTOOLCHAIN=auto`) |
+| Go | `go 1.27.5` (auto-downloaded by `GOTOOLCHAIN=auto`) |
 | Docker + Compose | For Temporal and PostgreSQL only |
 | Git | For repository preparation inside sandboxes |
-| A coding agent | `opencode2` with pinned `@opencode/cli` v2.4.5; **a model credential is required** (see below) |
+| A coding agent | `opencode2` with pinned `@opencode/cli` v2.5.1; **a model credential is required** (see below) |
 
 ## Setup
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -185,7 +186,8 @@ func TestSubmitLifecycleIntakeIsGatedByLifecycleEnabled(t *testing.T) {
 
 func TestSubmitLifecycleIntakeRecordsStartFailure(t *testing.T) {
 	cfg, changes, starter, intake := lifecycleIntakeFixture(t)
-	starter.err = errors.New("temporal unavailable for worker identity")
+	starter.err = serviceerror.NewInvalidArgument("invalid task queue")
+	starter.describe = serviceerror.NewNotFound("no workflow")
 	change, err := SubmitLifecycleIntake(context.Background(), cfg, changes, starter, intake, time.Now().UTC())
 	if err == nil {
 		t.Fatal("start failure was reported as success")
@@ -202,12 +204,36 @@ func TestSubmitLifecycleIntakeRecordsStartFailure(t *testing.T) {
 		t.Fatalf("ReadChangeAudit: %v", err)
 	}
 	entry := entries[len(entries)-1]
-	if entry.Outcome != "FAILED" || !strings.Contains(entry.Error, "temporal unavailable") {
+	if entry.Outcome != "FAILED" || !strings.Contains(entry.Error, "invalid task queue") {
 		t.Fatalf("audit entry = %+v", entry)
 	}
 	// A resubmission does not silently claim a second start.
 	if _, err := SubmitLifecycleIntake(context.Background(), cfg, changes, starter, intake, time.Now().UTC()); err == nil {
 		t.Fatal("resubmitting a failed start was accepted without an operator reopen")
+	}
+}
+
+func TestSubmitLifecycleIntakeResolvesLostStartResponse(t *testing.T) {
+	for _, unavailable := range []bool{false, true} {
+		cfg, changes, starter, intake := lifecycleIntakeFixture(t)
+		starter.err = context.DeadlineExceeded
+		if unavailable {
+			starter.describe = serviceerror.NewNotFound("no execution observed yet")
+		}
+		change, err := SubmitLifecycleIntake(context.Background(), cfg, changes, starter, intake, time.Now())
+		if (err != nil) != unavailable || change.Lifecycle.State != LifecycleReady ||
+			len(starter.described) != 1 || starter.described[0] != LifecycleWorkflowIDForChange(change.ChangeID)+"/" {
+			t.Fatalf("unavailable=%v, state=%v, error=%v, reads=%v", unavailable, change.Lifecycle.State, err, starter.described)
+		}
+		if unavailable {
+			starter.err, starter.describe = nil, nil
+			if _, err := SubmitLifecycleIntake(context.Background(), cfg, changes, starter, intake, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if len(starter.calls) != 2 || starter.calls[0].ID != starter.calls[1].ID {
+				t.Fatal("retry did not use the same workflow ID")
+			}
+		}
 	}
 }
 

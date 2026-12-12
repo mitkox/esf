@@ -509,13 +509,6 @@ func (s *ApprovalStore) Invalidation(changeID, approvalID string) (ApprovalInval
 // State reports the current authority of a recorded approval and a
 // human-readable detail.
 func (s *ApprovalStore) State(changeID, approvalID string, now time.Time) (string, string, error) {
-	consumed, err := s.Consumed(changeID, approvalID)
-	if err != nil {
-		return "", "", err
-	}
-	if consumed {
-		return ApprovalStateConsumed, "the approval already authorized a decision and is single use", nil
-	}
 	invalidation, invalidated, err := s.Invalidation(changeID, approvalID)
 	if err != nil {
 		return "", "", err
@@ -539,6 +532,15 @@ func (s *ApprovalStore) State(changeID, approvalID string, now time.Time) (strin
 	}
 	if !record.ExpiresAt.IsZero() && !now.Before(record.ExpiresAt) {
 		return ApprovalStateExpired, "the approval expired at " + record.ExpiresAt.UTC().Format(time.RFC3339), nil
+	}
+	// A consumed marker can precede acceptance. Recovery must never mask
+	// withdrawal, supersession or expiry behind that marker.
+	consumed, err := s.Consumed(changeID, approvalID)
+	if err != nil {
+		return "", "", err
+	}
+	if consumed {
+		return ApprovalStateConsumed, "the approval already authorized a decision and is single use", nil
 	}
 	return ApprovalStateCurrent, "", nil
 }
@@ -811,10 +813,20 @@ func (a *ChangeLifecycleActivities) ApplyLifecycleDecision(ctx context.Context, 
 	return result, nil
 }
 
-func (a *ChangeLifecycleActivities) applyApproval(_ context.Context, approvals *ApprovalStore, record ApprovalRecord, in LifecycleDecisionInput) (LifecycleDecisionResult, error) {
+func (a *ChangeLifecycleActivities) applyApproval(ctx context.Context, approvals *ApprovalStore, record ApprovalRecord, in LifecycleDecisionInput) (LifecycleDecisionResult, error) {
 	result := LifecycleDecisionResult{
 		ActionID: record.ApprovalID,
 		Actor:    record.Actor.ID,
+	}
+	// Serialize the whole decision, including the read of previous approvals.
+	// Locking only the change write lets competing workers overwrite triage.
+	unlock, err := a.changes.lockChange(in.ChangeID)
+	if err != nil {
+		return result, err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return result, err
 	}
 	change, err := a.loadChange(in.ChangeID)
 	if err != nil {
@@ -851,10 +863,6 @@ func (a *ChangeLifecycleActivities) applyApproval(_ context.Context, approvals *
 		return result, err
 	}
 
-	if containsAcceptedApproval(triage.AcceptedApprovals, record.ApprovalID) {
-		return applyAcceptedApprovalResult(result, change, record, triage, required)
-	}
-
 	// The policy that is in force now must still be the policy the change was
 	// triaged under. A policy edited and reloaded after intake invalidates every
 	// approval that was granted under the old rules.
@@ -880,7 +888,7 @@ func (a *ChangeLifecycleActivities) applyApproval(_ context.Context, approvals *
 		return result, err
 	}
 	switch state {
-	case ApprovalStateCurrent:
+	case ApprovalStateCurrent, ApprovalStateConsumed:
 	case ApprovalStateExpired:
 		if err := approvals.Invalidate(in.ChangeID, record.ApprovalID, ApprovalStateExpired, nonEmptyDetail(detail, "the approval is expired"), now); err != nil {
 			return result, err
@@ -892,23 +900,6 @@ func (a *ChangeLifecycleActivities) applyApproval(_ context.Context, approvals *
 			return result, err
 		}
 		return result, nil
-	case ApprovalStateConsumed:
-		// A consumed marker without an accepted record is the crash window
-		// between the two durable writes. The same bound decision is still
-		// recoverable, so fall through to the acceptance path below instead of
-		// burning a valid human decision.
-		if containsAcceptedApproval(triage.AcceptedApprovals, record.ApprovalID) {
-			result.Consumed = true
-			result.Reason = nonEmptyDetail(detail, "the approval was already consumed")
-			if triage.Enforced != nil {
-				target, ok := lifecycleDecisionTarget(record.Decision)
-				if ok && change.Lifecycle.State == target {
-					result.Applied = true
-					result.AlreadyApplied = true
-				}
-			}
-			return result, nil
-		}
 	default:
 		result.Refused = true
 		result.Reason = nonEmptyDetail(detail, "the approval is "+state)
@@ -918,7 +909,39 @@ func (a *ChangeLifecycleActivities) applyApproval(_ context.Context, approvals *
 		return result, nil
 	}
 
-	if change.Lifecycle.State != in.ExpectedState {
+	target, _ := lifecycleDecisionTarget(record.Decision)
+	accepted := containsAcceptedApproval(triage.AcceptedApprovals, record.ApprovalID)
+	// Once the last required decision is durable, only that action may
+	// complete this review. A competing signal must not overtake a rejection
+	// or add a third approval to an already complete pair.
+	var finishingID string
+	if change.Lifecycle.State == LifecycleReview && len(triage.AcceptedApprovals) > 0 {
+		last := triage.AcceptedApprovals[len(triage.AcceptedApprovals)-1]
+		if !last.At.Before(change.Lifecycle.UpdatedAt) &&
+			(last.Decision == ApprovalDecisionReject || countApprovals(triage.AcceptedApprovals, ApprovalDecisionApprove) >= required) {
+			finishingID = last.ApprovalID
+		}
+	}
+	if accepted && finishingID != record.ApprovalID {
+		return applyAcceptedApprovalResult(result, change, record, triage, required)
+	}
+	if !accepted && finishingID != "" {
+		result.Refused = true
+		result.Reason = "a final decision was already accepted for this review"
+		return result, a.appendRecordAudit(record, AuditOutcomeRefused, result.Reason, nil)
+	}
+	attempted := false
+	if !accepted && state == ApprovalStateConsumed {
+		attempted, err = a.reviewAttempted(record)
+		if err != nil {
+			return result, err
+		}
+	}
+	var appliedAt time.Time
+	if attempted && change.Lifecycle.State == target && in.ExpectedState == LifecycleReview {
+		appliedAt = appliedReviewTime(change, record)
+	}
+	if change.Lifecycle.State != in.ExpectedState && appliedAt.IsZero() {
 		result.Refused = true
 		result.Reason = fmt.Sprintf("change is in %q, not the expected %q", change.Lifecycle.State, in.ExpectedState)
 		if err := a.appendRecordAudit(record, AuditOutcomeRefused, result.Reason, map[string]any{"state": change.Lifecycle.State}); err != nil {
@@ -952,7 +975,7 @@ func (a *ChangeLifecycleActivities) applyApproval(_ context.Context, approvals *
 		}
 		return result, nil
 	}
-	if record.Decision == ApprovalDecisionApprove && acceptedActors(triage.AcceptedApprovals, ApprovalDecisionApprove)[normalizeApprovalSubject(record.Actor.ID)] {
+	if !accepted && record.Decision == ApprovalDecisionApprove && acceptedActors(triage.AcceptedApprovals, ApprovalDecisionApprove)[normalizeApprovalSubject(record.Actor.ID)] {
 		result.Refused = true
 		result.Reason = "a second required approval must come from a different provider-verified human"
 		if err := a.appendRecordAudit(record, AuditOutcomeRefused, result.Reason, nil); err != nil {
@@ -960,40 +983,29 @@ func (a *ChangeLifecycleActivities) applyApproval(_ context.Context, approvals *
 		}
 		return result, nil
 	}
-	consumeErr := approvals.Consume(in.ChangeID, record.ApprovalID)
-	if consumeErr != nil && !errors.Is(consumeErr, ErrApprovalConsumed) {
-		return result, consumeErr
-	}
-	// A consumed marker can be durable while the accepted-approval record was
-	// not written yet (a crash or store failure between the two). The record is
-	// still the same bound decision, so recover it into the triage record rather
-	// than burning a valid human decision.
-	recovered := false
-	if errors.Is(consumeErr, ErrApprovalConsumed) {
-		if containsAcceptedApproval(triage.AcceptedApprovals, record.ApprovalID) {
-			result.Consumed = true
-			result.Reason = "the approval was already consumed"
-			return result, nil
+	if !accepted {
+		if state != ApprovalStateConsumed {
+			if err := approvals.Consume(in.ChangeID, record.ApprovalID); err != nil {
+				return result, err
+			}
 		}
-		recovered = true
-	}
-
-	accepted := AcceptedApproval{
-		ApprovalID:     record.ApprovalID,
-		Actor:          record.Actor.ID,
-		Decision:       record.Decision,
-		Channel:        record.Channel,
-		ArtifactDigest: record.ArtifactDigest,
-		ApprovedHead:   record.ApprovedHead,
-		PolicyDigest:   record.PolicyDigest,
-		SpecHash:       record.SpecHash,
-		Nonce:          record.Nonce,
-		At:             now,
-	}
-	triage.AcceptedApprovals = append(triage.AcceptedApprovals, accepted)
-	triage.UpdatedAt = now
-	if recovered {
-		result.Reason = "recovered a consumed approval whose acceptance record was not yet durable"
+		at := now
+		if !appliedAt.IsZero() {
+			at = appliedAt
+		}
+		triage.AcceptedApprovals = append(triage.AcceptedApprovals, AcceptedApproval{
+			ApprovalID:     record.ApprovalID,
+			Actor:          record.Actor.ID,
+			Decision:       record.Decision,
+			Channel:        record.Channel,
+			ArtifactDigest: record.ArtifactDigest,
+			ApprovedHead:   record.ApprovedHead,
+			PolicyDigest:   record.PolicyDigest,
+			SpecHash:       record.SpecHash,
+			Nonce:          record.Nonce,
+			At:             at,
+		})
+		triage.UpdatedAt = now
 	}
 	if record.Decision == ApprovalDecisionApprove && countApprovals(triage.AcceptedApprovals, ApprovalDecisionApprove) < required {
 		if err := triageStore.Save(triage); err != nil {
@@ -1011,40 +1023,71 @@ func (a *ChangeLifecycleActivities) applyApproval(_ context.Context, approvals *
 		return result, nil
 	}
 
-	target, _ := lifecycleDecisionTarget(record.Decision)
 	summaries := changeApprovalsForAccepted(triage.AcceptedApprovals, record.Decision)
-	if record.Decision == ApprovalDecisionReject {
-		summaries = []ChangeApproval{{
-			Actor:          record.Actor.ID,
-			Decision:       string(ApprovalDecisionReject),
-			Channel:        record.Channel,
-			ArtifactDigest: record.ArtifactDigest,
-			ApprovedHead:   record.ApprovedHead,
-			PolicyDigest:   record.PolicyDigest,
-			ApprovedAt:     timePointer(now),
-		}}
-	}
 	reason := fmt.Sprintf("decision %q recorded by %s via %s for the %s tier; artifact %s, policy %s",
 		record.Decision, record.Actor.ID, record.Channel, record.Tier, record.ArtifactDigest, record.PolicyDigest)
 	if record.Decision == ApprovalDecisionApprove && len(summaries) > 1 {
 		reason = fmt.Sprintf("%d provider-verified human approvals recorded for the %s tier; artifact %s, policy %s",
 			len(summaries), record.Tier, record.ArtifactDigest, record.PolicyDigest)
 	}
-	if err := a.appendDecisionAudit(record, record.Decision, target); err != nil {
-		return result, err
+	if !accepted {
+		if !attempted {
+			if err := a.appendDecisionAudit(record, record.Decision, target); err != nil {
+				return result, err
+			}
+		}
+		// Persist the authority before exposing MERGE_READY or REJECTED. A
+		// retry can complete the transition without counting this actor twice.
+		if err := triageStore.Save(triage); err != nil {
+			return result, err
+		}
 	}
-	updated, err := a.changes.ApplyReviewDecision(in.ChangeID, summaries, target, record.Actor.ID, a.redactReason(reason), now)
-	if err != nil {
-		return result, err
+	if !appliedAt.IsZero() {
+		return applyAcceptedApprovalResult(result, change, record, triage, required)
 	}
-	if err := triageStore.Save(triage); err != nil {
+	if err := a.changes.applyReviewDecisionLocked(change, summaries, target, record.Actor.ID, a.redactReason(reason), now); err != nil {
 		return result, err
 	}
 	result.Applied = true
-	result.State = updated.Lifecycle.State
+	result.State = target
 	result.Recorded = countApprovals(triage.AcceptedApprovals, record.Decision)
 	result.Reason = a.redactReason(reason)
 	return result, nil
+}
+
+// Older workers saved the transition before triage. Only recover its time
+// after matching the exact action in the audit trail.
+func appliedReviewTime(change Change, record ApprovalRecord) time.Time {
+	lifecycle := change.Lifecycle
+	if len(lifecycle.History) == 0 || len(lifecycle.Approvals) == 0 {
+		return time.Time{}
+	}
+	edge := lifecycle.History[len(lifecycle.History)-1]
+	summary := lifecycle.Approvals[len(lifecycle.Approvals)-1]
+	if edge.From != LifecycleReview || edge.To != lifecycle.State || edge.Actor != record.Actor.ID ||
+		summary.ApprovedAt == nil || !summary.ApprovedAt.Equal(edge.At) || summary.InvalidatedAt != nil ||
+		summary.Actor != record.Actor.ID || summary.Decision != string(record.Decision) || summary.Channel != record.Channel ||
+		summary.ArtifactDigest != record.ArtifactDigest || summary.ApprovedHead != record.ApprovedHead || summary.PolicyDigest != record.PolicyDigest {
+		return time.Time{}
+	}
+	return edge.At
+}
+
+// reviewAttempted distinguishes a retried audit write from a different
+// decision by the same actor, whose change summary can be identical.
+func (a *ChangeLifecycleActivities) reviewAttempted(record ApprovalRecord) (bool, error) {
+	entries, err := ReadChangeAudit(a.artifacts.Root(), record.ChangeID)
+	if err != nil {
+		return false, err
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
+		if entry.Outcome != AuditOutcomeAttempted || (entry.Action != AuditApprove && entry.Action != AuditReject) {
+			continue
+		}
+		return entry.ActionID == record.ApprovalID && entry.ActorID == record.Actor.ID && entry.Verified, nil
+	}
+	return false, nil
 }
 
 // revalidateAcceptedApprovals re-checks every approval already counted toward
@@ -1241,17 +1284,13 @@ func approvalBindingProblem(record ApprovalRecord, change Change, triage RiskTri
 	if strings.TrimSpace(triage.PolicyDigest) == "" || record.PolicyDigest != triage.PolicyDigest {
 		return "the approval is bound to a different policy digest", ApprovalStateStale
 	}
-	if enforced.RequiresSpec {
-		if strings.TrimSpace(record.SpecHash) == "" {
-			return "the enforced tier requires an approval bound to the spec hash", ApprovalStateRefused
-		}
-		if record.SpecHash != triage.SpecDigest {
-			return "the approval is bound to a different spec hash", ApprovalStateStale
-		}
-	} else if record.SpecHash != "" && record.SpecHash != triage.SpecDigest {
+	if enforced.RequiresSpec && strings.TrimSpace(record.SpecHash) == "" {
+		return "the enforced tier requires an approval bound to the spec hash", ApprovalStateRefused
+	}
+	if record.SpecHash != triage.SpecDigest {
 		return "the approval is bound to a different spec hash", ApprovalStateStale
 	}
-	if target := strings.TrimSpace(triage.DeploymentTarget); target != "" && strings.TrimSpace(record.DeploymentTarget) != target {
+	if strings.TrimSpace(record.DeploymentTarget) != strings.TrimSpace(triage.DeploymentTarget) {
 		return "the approval is bound to a different deployment target", ApprovalStateStale
 	}
 	return "", ""
@@ -1271,6 +1310,11 @@ type LifecyclePolicyApprovalInput struct {
 // summary records the policy digest, and the change history names the policy.
 func (a *ChangeLifecycleActivities) RecordPolicyApproval(_ context.Context, in LifecyclePolicyApprovalInput) (LifecycleDecisionResult, error) {
 	result := LifecycleDecisionResult{Action: LifecycleActionApprove}
+	unlock, err := a.changes.lockChange(in.ChangeID)
+	if err != nil {
+		return result, err
+	}
+	defer unlock()
 	change, err := a.loadChange(in.ChangeID)
 	if err != nil {
 		return result, err
@@ -1365,8 +1409,7 @@ func (a *ChangeLifecycleActivities) RecordPolicyApproval(_ context.Context, in L
 	if err := AppendChangeAudit(a.artifacts.Root(), in.ChangeID, entry, a.redactor); err != nil {
 		return result, err
 	}
-	updated, err := a.changes.ApplyReviewDecision(in.ChangeID, []ChangeApproval{summary}, LifecycleMergeReady, LifecyclePolicyActor, a.redactReason(reason), now)
-	if err != nil {
+	if err := a.changes.applyReviewDecisionLocked(change, []ChangeApproval{summary}, LifecycleMergeReady, LifecyclePolicyActor, a.redactReason(reason), now); err != nil {
 		return result, err
 	}
 	triage.AutoApproved = true
@@ -1375,7 +1418,7 @@ func (a *ChangeLifecycleActivities) RecordPolicyApproval(_ context.Context, in L
 		return result, err
 	}
 	result.Applied = true
-	result.State = updated.Lifecycle.State
+	result.State = LifecycleMergeReady
 	result.Actor = LifecyclePolicyActor
 	result.Reason = a.redactReason(reason)
 	return result, nil
@@ -1445,20 +1488,18 @@ func lifecycleDecisionTarget(decision ApprovalDecision) (ChangeState, bool) {
 	}
 }
 
-// ApplyReviewDecision records one review outcome on the lifecycle record: an
-// audited edge and the approval summaries that authorized it, in one locked
-// read/modify/write.
-func (s *ChangeStore) ApplyReviewDecision(changeID string, summaries []ChangeApproval, target ChangeState, actor, reason string, now time.Time) (Change, error) {
+// applyReviewDecisionLocked records the edge and its approval summaries in
+// one write. The caller holds the change lock across triage and this write.
+func (s *ChangeStore) applyReviewDecisionLocked(change Change, summaries []ChangeApproval, target ChangeState, actor, reason string, now time.Time) error {
 	if target != LifecycleMergeReady && target != LifecycleRejected {
-		return Change{}, fmt.Errorf("change store: %q is not a review outcome", target)
+		return fmt.Errorf("change store: %q is not a review outcome", target)
 	}
-	return s.updateLifecycle(changeID, now, func(lifecycle *ChangeLifecycle) error {
-		if err := lifecycle.Advance(target, actor, reason, now); err != nil {
-			return err
-		}
-		lifecycle.Approvals = append(lifecycle.Approvals, summaries...)
-		return nil
-	})
+	if err := change.Lifecycle.Advance(target, actor, reason, now); err != nil {
+		return err
+	}
+	change.Lifecycle.Approvals = append(change.Lifecycle.Approvals, summaries...)
+	change.UpdatedAt = now.UTC()
+	return s.save(change)
 }
 
 func (a *ChangeLifecycleActivities) appendDecisionAudit(record ApprovalRecord, decision ApprovalDecision, target ChangeState) error {

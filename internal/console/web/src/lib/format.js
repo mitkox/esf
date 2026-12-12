@@ -443,6 +443,14 @@ const DEPLOY_STATE_LABELS = {
   recorded: "Recorded",
 };
 
+// A persisted outcome can outlive its receipt or disagree with the current
+// change. Only the API's verified verdict establishes a successful receipt.
+export function receiptState({ state, verified }) {
+  if (verified === true) return "verified";
+  if (["verified", "merged"].includes(String(state).toLowerCase())) return "unverified";
+  return state || "recorded";
+}
+
 export function deployStateLabel(state) {
   return DEPLOY_STATE_LABELS[String(state || "").toLowerCase()] || titleCase(state || "Not recorded");
 }

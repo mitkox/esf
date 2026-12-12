@@ -10,6 +10,7 @@ import {
   deadManTone,
   deployStateLabel,
   deployStateTone,
+  receiptState,
   evidenceVerdict,
   formatDate,
   formatDateTime,
@@ -326,7 +327,8 @@ function LifecycleFact({ label, children, title }) {
 function ReceiptState({ recorded, verified, state, label }) {
   if (!recorded) return <Badge variant="muted" size="sm">{label} not recorded</Badge>;
   if (verified) return <Badge variant="success" size="sm" dot>{label} verified</Badge>;
-  return <Badge variant={deployStateTone(state)} size="sm" dot>{deployStateLabel(state)}</Badge>;
+  const verdict = receiptState({ state, verified });
+  return <Badge variant={deployStateTone(verdict)} size="sm" dot>{deployStateLabel(verdict)}</Badge>;
 }
 
 function LifecycleOperatorPanel({ lifecycle }) {
@@ -442,7 +444,7 @@ function LifecycleOperatorPanel({ lifecycle }) {
           {rollback?.recorded ? (
             <>
               <LifecycleFact label="Rollback" title={rollback.migration_outcome}>
-                {rollback.state || "recorded"}
+                <ReceiptState {...rollback} label="Rollback" />
                 {rollback.class ? ` · ${rollback.class}` : ""}
               </LifecycleFact>
               <LifecycleFact label="Restored revision" title={rollback.target_revision}>

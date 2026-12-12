@@ -2,6 +2,8 @@ package forge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -131,13 +133,71 @@ func TestCIIngestAcceptsCurrentRevision(t *testing.T) {
 	}
 
 	stored, err := ingester.Lookup(CIResultKey{
-		Provider: "github-actions", RunID: "run-1001", Commit: testHeadA, CheckContext: "ci/build-and-test",
+		Provider: "github-actions", Repository: "acme/app", RunID: "run-1001", Commit: testHeadA, CheckContext: "ci/build-and-test",
 	})
 	if err != nil {
 		t.Fatalf("Lookup: %v", err)
 	}
 	if stored.ResultDigest != record.ResultDigest {
 		t.Fatalf("stored digest = %q, want %q", stored.ResultDigest, record.ResultDigest)
+	}
+}
+
+func TestCIIngestScopesRunToRepository(t *testing.T) {
+	ingester, _ := newTestCIIngester(t)
+	for _, repo := range []string{"acme/app", "acme/fork"} {
+		result := testCIResult(testHeadA)
+		result.Repository = repo
+		expected := CIExpectation{Repository: repo, Commit: result.Commit, CheckContext: result.CheckContext}
+		record, err := ingester.Ingest(context.Background(), expected, signedTestCIResult(t, result))
+		if err != nil || record.Duplicate {
+			t.Fatalf("first delivery to %s: duplicate=%t err=%v", repo, record.Duplicate, err)
+		}
+		stored, err := ingester.Lookup(CIResultKey{
+			Provider: result.Provider, Repository: repo, RunID: result.RunID, Commit: result.Commit, CheckContext: result.CheckContext,
+		})
+		if err != nil || stored.Result.Repository != repo {
+			t.Fatalf("lookup for %s: %+v, error %v", repo, stored, err)
+		}
+	}
+	records, err := ingester.ListRecords()
+	if err != nil || len(records) != 2 {
+		t.Fatalf("records = %+v, error %v", records, err)
+	}
+}
+
+func TestCIRepositoryScopedLookupPreservesLegacyDelivery(t *testing.T) {
+	ingester, _ := newTestCIIngester(t)
+	result := testCIResult(testHeadA)
+	expected := CIExpectation{Repository: result.Repository, Commit: result.Commit, CheckContext: result.CheckContext}
+	signed := signedTestCIResult(t, result)
+	record, err := ingester.Ingest(context.Background(), expected, signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the original on-disk filename, which omitted the repository.
+	sum := sha256.Sum256([]byte("esf-forge-ci-result\x00github-actions\x00run-1001\x00" + testHeadA + "\x00ci/build-and-test"))
+	key := result.key()
+	if err := os.Rename(filepath.Join(ingester.dir, key.recordName()), filepath.Join(ingester.dir, hex.EncodeToString(sum[:])+".json")); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := ingester.Lookup(key); err != nil || stored.ResultDigest != record.ResultDigest {
+		t.Fatalf("legacy lookup: %+v, error %v", stored, err)
+	}
+	if replay, err := ingester.Ingest(context.Background(), expected, signed); err != nil || !replay.Duplicate {
+		t.Fatalf("legacy replay: %+v, error %v", replay, err)
+	}
+	result.Conclusion = CIConclusionFailure
+	if _, err := ingester.Ingest(context.Background(), expected, signedTestCIResult(t, result)); !errors.Is(err, ErrCIConflict) {
+		t.Fatalf("legacy conflict: %v", err)
+	}
+	key.Repository = "acme/fork"
+	if _, err := ingester.Lookup(key); !errors.Is(err, ErrCIResultNotFound) {
+		t.Fatalf("legacy success attributed to fork: %v", err)
+	}
+	result.Repository, expected.Repository = key.Repository, key.Repository
+	if _, err := ingester.Ingest(context.Background(), expected, signedTestCIResult(t, result)); err != nil {
+		t.Fatalf("legacy delivery blocked another repository: %v", err)
 	}
 }
 
@@ -152,7 +212,7 @@ func TestCIIngestStaleRevisionRefused(t *testing.T) {
 		t.Fatalf("Ingest error = %v, want ErrCIStale", err)
 	}
 	if _, err := ingester.Lookup(CIResultKey{
-		Provider: "github-actions", RunID: "run-1001", Commit: testHeadB, CheckContext: "ci/build-and-test",
+		Provider: "github-actions", Repository: "acme/app", RunID: "run-1001", Commit: testHeadB, CheckContext: "ci/build-and-test",
 	}); !errors.Is(err, ErrCIResultNotFound) {
 		t.Fatalf("stale result was stored: %v", err)
 	}
@@ -287,7 +347,7 @@ func TestCIIngestDuplicateConvergesAndConflictRefuses(t *testing.T) {
 		t.Fatalf("conflicting Ingest error = %v, want ErrCIConflict", err)
 	}
 	stored, err := ingester.Lookup(CIResultKey{
-		Provider: "github-actions", RunID: "run-1001", Commit: testHeadA, CheckContext: "ci/build-and-test",
+		Provider: "github-actions", Repository: "acme/app", RunID: "run-1001", Commit: testHeadA, CheckContext: "ci/build-and-test",
 	})
 	if err != nil {
 		t.Fatalf("Lookup: %v", err)
@@ -391,7 +451,7 @@ func TestCIConcurrentConflictingDeliveriesAreAtomic(t *testing.T) {
 	}
 
 	stored, err := ingester.Lookup(CIResultKey{
-		Provider: "github-actions", RunID: "run-1001", Commit: testHeadA, CheckContext: "ci/build-and-test",
+		Provider: "github-actions", Repository: "acme/app", RunID: "run-1001", Commit: testHeadA, CheckContext: "ci/build-and-test",
 	})
 	if err != nil {
 		t.Fatalf("Lookup after concurrent deliveries: %v", err)

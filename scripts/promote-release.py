@@ -4,6 +4,7 @@
 import hashlib
 import gzip
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -21,7 +22,10 @@ def main():
     source, output = map(Path, sys.argv[3:5])
     root = Path(__file__).resolve().parents[1]
     inventory = json.loads((root / "release/inventory.json").read_text())
-    problems = verify_qualification(root, inventory, Path(sys.argv[5]), source)
+    problems = verify_qualification(
+        root, inventory, Path(sys.argv[5]), source,
+        expected_distribution=source_version, expected_run_id=os.environ.get("ESF_PROMOTION_RUN_ID"),
+    )
     if problems:
         raise SystemExit("RC is not qualified: " + "; ".join(problems))
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+", source_version):

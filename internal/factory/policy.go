@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/mitkox/esf/internal/tomlx"
 )
@@ -1113,12 +1114,12 @@ func parseDiffGitHeader(rest string) (string, string, error) {
 
 // parseBinaryFilesHeader reads `a/old and b/new differ`.
 func parseBinaryFilesHeader(rest string) (string, string, error) {
-	rest = strings.TrimSuffix(strings.TrimSpace(rest), " differ")
+	rest = strings.TrimSuffix(rest, " differ")
 	parts := strings.SplitN(rest, " and ", 2)
 	if len(parts) != 2 {
 		return "", "", fmt.Errorf("malformed patch: unreadable binary file header %q", rest)
 	}
-	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), nil
+	return parts[0], parts[1], nil
 }
 
 // splitGitPathTokens splits a git path list, decoding C-quoted tokens.
@@ -1163,7 +1164,6 @@ func splitGitPathTokens(value string) ([]string, error) {
 // parsePatchMarker strips a diff prefix and the optional timestamp from a
 // `---`/`+++` marker line. /dev/null means the file did not exist on that side.
 func parsePatchMarker(value string, side patchPathSide) (string, error) {
-	value = strings.TrimSpace(value)
 	if value == "" || value == "/dev/null" {
 		return "", nil
 	}
@@ -1187,7 +1187,7 @@ func parsePatchMarker(value string, side patchPathSide) (string, error) {
 // Exactly the prefix of the side the token belongs to is stripped: a file
 // literally named "a/b.go" keeps its first segment when it names the new side.
 func normalizePatchPath(raw string, side patchPathSide) (string, error) {
-	value := strings.TrimSpace(raw)
+	value := raw
 	if value == "" || value == "/dev/null" {
 		return "", nil
 	}
@@ -1211,6 +1211,9 @@ func normalizePatchPath(raw string, side patchPathSide) (string, error) {
 	case patchPathNew:
 		value = strings.TrimPrefix(value, "b/")
 	}
+	if strings.TrimSpace(value) != value || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		return "", fmt.Errorf("malformed patch: ambiguous whitespace or control character in %q", value)
+	}
 	return value, nil
 }
 
@@ -1218,19 +1221,18 @@ func normalizePatchPath(raw string, side patchPathSide) (string, error) {
 // the repository. A capture that names such a path is malformed evidence, so
 // the caller fails closed instead of evaluating a different path.
 func validatePatchPath(candidate string) error {
-	value := strings.ReplaceAll(strings.TrimSpace(candidate), "\\", "/")
-	if value == "" {
+	if candidate == "" {
 		return errors.New("malformed patch: empty path")
 	}
-	if strings.HasPrefix(value, "/") {
+	if strings.HasPrefix(candidate, "/") {
 		return fmt.Errorf("malformed patch: absolute path %q is refused", candidate)
 	}
-	for _, segment := range strings.Split(value, "/") {
+	for _, segment := range strings.Split(candidate, "/") {
 		if segment == ".." {
 			return fmt.Errorf("malformed patch: path %q traverses out of the repository", candidate)
 		}
 	}
-	if strings.ContainsRune(value, 0) {
+	if strings.ContainsRune(candidate, 0) {
 		return fmt.Errorf("malformed patch: path %q contains a NUL byte", candidate)
 	}
 	return nil

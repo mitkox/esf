@@ -487,18 +487,27 @@ func (s *Server) lifecycleMergeReceipt(change factory.Change) (*LifecycleMergeRe
 		receipt.Commit = change.Lifecycle.Merge.Commit
 		receipt.Revision = change.Lifecycle.Merge.Revision
 		receipt.At = timePointerUTC(change.Lifecycle.Merge.At)
-		receipt.Verified = true
+	}
+	if gate != nil {
+		satisfied := gate.Satisfied
+		receipt.GateSatisfied = &satisfied
+		receipt.GateOperation = gate.OperationID
+		receipt.GateReason = gate.Reason
 	}
 	if len(operations) > 0 {
 		// ReadMergeOperations returns oldest first; the last record is the
 		// current operation, unless a recorded lifecycle merge names its id.
 		latest := operations[len(operations)-1]
-		if receipt.OperationID != "" {
+		if recorded {
 			for _, operation := range operations {
 				if operation.OperationID == receipt.OperationID {
 					latest = operation
 					break
 				}
+			}
+			if latest.OperationID != receipt.OperationID || receipt.Commit != latest.MergeCommit ||
+				receipt.Revision != latest.Revision {
+				return receipt, operations
 			}
 		} else {
 			receipt.OperationID = latest.OperationID
@@ -509,15 +518,9 @@ func (s *Server) lifecycleMergeReceipt(change factory.Change) (*LifecycleMergeRe
 		if receipt.At == nil {
 			receipt.At = firstTimePointer(timeValuePointer(latest.MergedAt), latest.FinishedAt, latest.DispatchedAt, timeValuePointer(latest.UpdatedAt))
 		}
-		receipt.Verified = latest.State == factory.MergeOperationMerged && latest.Receipt != nil
+		receipt.Verified = latest.VerifiedMerge()
 		receipt.RevertRequired = latest.RevertRequired
 		receipt.DeployBlocked = latest.DeployBlocked
-	}
-	if gate != nil {
-		satisfied := gate.Satisfied
-		receipt.GateSatisfied = &satisfied
-		receipt.GateOperation = gate.OperationID
-		receipt.GateReason = gate.Reason
 	}
 	return receipt, operations
 }
@@ -530,7 +533,6 @@ func (s *Server) lifecycleDeployReceipts(change factory.Change) (*LifecycleDeplo
 	rollbacks, rollbackErr := s.readRollbackRecords(change.ChangeID)
 	revert := s.readDeployRevert(change.ChangeID)
 	classification := s.readDeployClassification(change.ChangeID)
-	_ = rollbackErr
 
 	var deploy *LifecycleDeployReceipt
 	if len(deployments) > 0 {
@@ -547,7 +549,7 @@ func (s *Server) lifecycleDeployReceipts(change factory.Change) (*LifecycleDeplo
 			FailureClass:     latest.FailureClass,
 			Detail:           latest.Detail,
 			At:               firstTimePointer(latest.FinishedAt, latest.ObservedAt, latest.DispatchedAt, timeValuePointer(latest.UpdatedAt)),
-			Verified:         latest.State == factory.DeployOperationVerified && latest.Receipt != nil,
+			Verified:         latest.State == factory.DeployOperationVerified && latest.Validate() == nil,
 			PriorRecorded:    latest.PriorRevision != "",
 			CompletionClass:  "",
 		}
@@ -558,6 +560,12 @@ func (s *Server) lifecycleDeployReceipts(change factory.Change) (*LifecycleDeplo
 			if deploy.At == nil {
 				deploy.At = timeValuePointer(latest.Receipt.ObservedAt)
 			}
+		}
+		if change.HasLifecycle() && change.Lifecycle.Deploy != nil {
+			d := change.Lifecycle.Deploy
+			deploy.Verified = deploy.Verified && d.OperationID == latest.OperationID && d.Target == latest.Target.Name &&
+				d.Environment == latest.Environment && d.Revision == latest.Revision && d.PriorRevision == latest.PriorRevision &&
+				(d.Generation == "" || d.Generation == strconv.FormatInt(deploy.ObservedGeneration, 10))
 		}
 	} else {
 		deploy = &LifecycleDeployReceipt{
@@ -574,7 +582,9 @@ func (s *Server) lifecycleDeployReceipts(change factory.Change) (*LifecycleDeplo
 	}
 
 	var rollback *LifecycleRollbackReceipt
-	if len(rollbacks) > 0 {
+	if rollbackErr != nil {
+		rollback = &LifecycleRollbackReceipt{State: "unknown"}
+	} else if len(rollbacks) > 0 {
 		latest := rollbacks[len(rollbacks)-1]
 		entry := &LifecycleRollbackReceipt{
 			Recorded:          true,
@@ -585,14 +595,19 @@ func (s *Server) lifecycleDeployReceipts(change factory.Change) (*LifecycleDeplo
 			FailedOperationID: latest.FailedOperationID,
 			FailureClass:      latest.FailureClass,
 			MigrationOutcome:  latest.MigrationOutcome,
-			Verified:          latest.State == factory.RollbackOperationVerified,
+			Verified:          latest.State == factory.RollbackOperationVerified && latest.Validate() == nil,
 			At:                firstTimePointer(latest.FinishedAt, latest.ObservedAt, latest.DispatchedAt, timeValuePointer(latest.UpdatedAt)),
 		}
-		if revert != nil {
+		if change.HasLifecycle() && change.Lifecycle.Rollback != nil {
+			r := change.Lifecycle.Rollback
+			entry.Verified = entry.Verified && r.OperationID == latest.OperationID && r.TargetRevision == latest.Revision &&
+				r.Class == string(latest.RollbackClass)
+		}
+		if entry.Verified && revert != nil && revert.Validate() == nil && revert.MatchesRollback(latest) {
 			entry.RevertRevision = revert.RevertRevision
 			entry.DeployBlockID = revert.DeployBlockID
+			entry.Completed = change.HasLifecycle() && change.Lifecycle.Rollback != nil && change.Lifecycle.State == factory.LifecycleRolledBack
 		}
-		entry.Completed = change.HasLifecycle() && change.Lifecycle.State == factory.LifecycleRolledBack && entry.Verified
 		rollback = entry
 	} else if change.HasLifecycle() && change.Lifecycle.Rollback != nil {
 		record := change.Lifecycle.Rollback
@@ -603,7 +618,6 @@ func (s *Server) lifecycleDeployReceipts(change factory.Change) (*LifecycleDeplo
 			Class:          record.Class,
 			TargetRevision: record.TargetRevision,
 			At:             timePointerUTC(record.At),
-			Verified:       change.Lifecycle.State == factory.LifecycleRolledBack,
 		}
 	}
 	return deploy, rollback, deployments, rollbacks
@@ -801,14 +815,36 @@ func (s *Server) lifecycleCommands(change factory.Change, view LifecycleView) []
 	if operationID != "" {
 		opArg = "--operation " + operationID
 	}
+	deployArg := operation
+	if view.Deploy != nil && view.Deploy.OperationID != "" {
+		deployArg = "--operation " + shellArg(view.Deploy.OperationID)
+	}
 	mergeAvailable := state == string(factory.LifecycleMergeReady)
-	deployAvailable := state == string(factory.LifecycleMerged)
-	retryAvailable := view.Deploy != nil && view.Deploy.Recorded && view.Deploy.State != factory.DeployOperationVerified &&
-		(state == string(factory.LifecycleReconciling) || state == string(factory.LifecycleMerged) || state == string(factory.LifecycleDeploying) || state == string(factory.LifecyclePostDeployVerify))
+	recoverEvidence := s.cfg.Factory.Evidence.Enabled && !view.EvidenceRecorded &&
+		(state == string(factory.LifecycleDeployed) || state == string(factory.LifecycleMergedNoDeploy))
+	deployLabel := "Deploy"
+	if recoverEvidence {
+		deployLabel = "Recover signed evidence"
+	}
+	deployAvailable := state == string(factory.LifecycleMerged) || recoverEvidence
 	activeDeployState := state == string(factory.LifecycleDeploying) || state == string(factory.LifecyclePostDeployVerify) ||
 		state == string(factory.LifecycleReconciling)
-	rollbackAvailable := view.Deploy != nil && view.Deploy.Recorded && activeDeployState
+	retryAvailable := view.Deploy != nil && view.Deploy.Recorded && (activeDeployState || state == string(factory.LifecycleMerged)) &&
+		(view.Rollback == nil || (view.Rollback.FailedOperationID != "" && view.Rollback.FailedOperationID != view.Deploy.OperationID))
+	retryLabel := "Retry deploy"
+	if retryAvailable {
+		switch view.Deploy.State {
+		case factory.DeployOperationVerified:
+			retryAvailable = view.Deploy.Verified
+			retryLabel = "Complete verified deployment"
+		case factory.DeployOperationPrepared, factory.DeployOperationNotApplied, factory.DeployOperationAmbiguous,
+			factory.DeployOperationPending, factory.DeployOperationUnverified:
+		default:
+			retryAvailable = false
+		}
+	}
 	forceAvailable := view.Deploy != nil && view.Deploy.Recorded && activeDeployState
+	rollbackAvailable := forceAvailable && view.Deploy.State != factory.DeployOperationVerified
 	reconcileAvailable := view.Reconciliation.Active && view.Reconciliation.Kind != "" && view.Reconciliation.OperationID != ""
 	cancelAvailable := change.HasLifecycle() && factory.ValidLifecycleTransition(change.Lifecycle.State, factory.LifecycleCancelled)
 	abandonAvailable := change.HasLifecycle() && factory.ValidLifecycleTransition(change.Lifecycle.State, factory.LifecycleAbandoned)
@@ -823,13 +859,13 @@ func (s *Server) lifecycleCommands(change factory.Change, view LifecycleView) []
 			Note:      availabilityNote(view.Terminal && state != string(factory.LifecycleSuperseded), "only a terminal change can be superseded")},
 		{ID: "merge", Label: "Merge", Command: "factory lifecycle merge " + id + " --confirm",
 			Available: mergeAvailable, Note: availabilityNote(mergeAvailable, "the change must reach MERGE_READY with a satisfied merge gate")},
-		{ID: "deploy", Label: "Deploy", Command: "factory lifecycle deploy " + id + " --confirm",
+		{ID: "deploy", Label: deployLabel, Command: "factory lifecycle deploy " + id + " --confirm",
 			Available: deployAvailable, Note: availabilityNote(deployAvailable, "the change must be MERGED with a verified merge receipt")},
-		{ID: "retry-deploy", Label: "Retry deploy", Command: "factory lifecycle retry-deploy " + id + " " + opArg + " --confirm",
+		{ID: "retry-deploy", Label: retryLabel, Command: "factory lifecycle retry-deploy " + id + " " + deployArg + " --confirm",
 			Available: retryAvailable, Note: availabilityNote(retryAvailable, "there is no unresolved deploy operation to retry")},
-		{ID: "rollback", Label: "Rollback", Command: "factory lifecycle rollback " + id + " " + opArg + " " + reason + " --confirm",
-			Available: rollbackAvailable, Note: availabilityNote(rollbackAvailable, "no deployment receipt is recorded")},
-		{ID: "force-rollback", Label: "Force rollback", Command: "factory lifecycle force-rollback " + id + " " + opArg + " " + reason + " --confirm",
+		{ID: "rollback", Label: "Rollback", Command: "factory lifecycle rollback " + id + " " + deployArg + " " + reason + " --confirm",
+			Available: rollbackAvailable, Note: availabilityNote(rollbackAvailable, "requires an active, unverified deployment receipt")},
+		{ID: "force-rollback", Label: "Force rollback", Command: "factory lifecycle force-rollback " + id + " " + deployArg + " " + reason + " --confirm",
 			Available: forceAvailable,
 			Note: availabilityNote(forceAvailable,
 				"force-rollback requires an active deploy state (DEPLOYING, POST_DEPLOY_VERIFY or RECONCILING); a DEPLOYED or ROLLBACK_FAILED change is terminal")},
@@ -841,6 +877,17 @@ func (s *Server) lifecycleCommands(change factory.Change, view LifecycleView) []
 			Available: abandonAvailable, Note: availabilityNote(abandonAvailable, "a merged or deployed change is never abandoned; cancel or roll it back")},
 		{ID: "verify-evidence", Label: "Verify evidence", Command: "factory lifecycle verify-evidence " + id,
 			Available: view.EvidenceRecorded, Note: availabilityNote(view.EvidenceRecorded, "no signed evidence bundle is recorded")},
+	}
+	for i := range commands {
+		cmd := &commands[i]
+		switch cmd.ID {
+		case "merge", "deploy", "retry-deploy", "rollback", "force-rollback", "reconcile":
+			if s.cfg.Factory.Lifecycle.DryRun {
+				cmd.Available, cmd.Note = false, "disabled by dry_run"
+			} else if cmd.ID != "merge" && view.Rollback != nil && view.Rollback.State == "unknown" {
+				cmd.Available, cmd.Note = false, "could not read rollback receipts"
+			}
+		}
 	}
 	return commands
 }
@@ -879,6 +926,9 @@ func (s *Server) readDeploymentRecords(changeID string) ([]factory.DeploymentOpe
 		if err := readLifecycleJSON(filepath.Join(dir, name+".json"), &record); err != nil {
 			return err
 		}
+		if record.ChangeID != changeID || record.OperationID != name {
+			return errors.New("deployment receipt identity does not match path")
+		}
 		records = append(records, record)
 		return nil
 	})
@@ -903,6 +953,9 @@ func (s *Server) readRollbackRecords(changeID string) ([]factory.RollbackOperati
 		var record factory.RollbackOperationRecord
 		if err := readLifecycleJSON(filepath.Join(dir, name+".json"), &record); err != nil {
 			return err
+		}
+		if record.ChangeID != changeID || record.OperationID != name {
+			return errors.New("rollback receipt identity does not match path")
 		}
 		records = append(records, record)
 		return nil

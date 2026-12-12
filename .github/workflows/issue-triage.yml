@@ -57,7 +57,7 @@ jobs:
             core.setOutput('issue_number', number);
       - name: Classify with Codex Luna
         id: codex
-        uses: openai/codex-action@69f17fd1c91b045c4aa5429092337cc5c6d3474b # v1.14
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           model: gpt-6-luna

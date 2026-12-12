@@ -89,7 +89,7 @@ CUBE_TEMPLATE="${FACTORY_DEMO_CUBE_TEMPLATE:-}"
 CUBE_PROXY_NODE_IP="${FACTORY_DEMO_CUBE_PROXY_NODE_IP:-}"
 CUBE_PROXY_PORT="${FACTORY_DEMO_CUBE_PROXY_PORT:-443}"
 CUBE_PROXY_SCHEME="${FACTORY_DEMO_CUBE_PROXY_SCHEME:-https}"
-CUBE_VERSION="${FACTORY_DEMO_CUBE_VERSION:-0.8.0}"
+CUBE_VERSION="${FACTORY_DEMO_CUBE_VERSION:-0.9.0}"
 
 BASE_SHA=""
 GIT_URL=""
@@ -275,7 +275,7 @@ except (OSError, tomllib.TOMLDecodeError):
     cube = {}
 print(cube.get("api_url", ""), cube.get("template_id", ""), cube.get("proxy_node_ip", ""),
       cube.get("proxy_port_http", 443), cube.get("proxy_scheme", "https"),
-      cube.get("version", "0.8.0"), sep="\t")
+      cube.get("version", "0.9.0"), sep="\t")
 PYCUBE
     )
     CUBE_API="${CUBE_API:-${file_api}}"
@@ -288,7 +288,7 @@ PYCUBE
   CUBE_API="${CUBE_API:-http://127.0.0.1:4000}"
   CUBE_PROXY_PORT="${CUBE_PROXY_PORT:-443}"
   CUBE_PROXY_SCHEME="${CUBE_PROXY_SCHEME:-https}"
-  CUBE_VERSION="${CUBE_VERSION:-0.8.0}"
+  CUBE_VERSION="${CUBE_VERSION:-0.9.0}"
   [[ -n "${CUBE_TEMPLATE}" ]] \
     || fail "no Cube template: set FACTORY_DEMO_CUBE_TEMPLATE or configure [cube].template_id in factory.toml"
 }
@@ -1582,7 +1582,7 @@ JSON
   CUBE_PROXY_NODE_IP=""
   CUBE_PROXY_PORT=443
   CUBE_PROXY_SCHEME="https"
-  CUBE_VERSION="0.8.0"
+  CUBE_VERSION="0.9.0"
   BASE_SHA="$(git -C "${temp_root}/repo" rev-parse HEAD)"
   BASE_BRANCH="main"
   GIT_HOST="192.0.2.10"

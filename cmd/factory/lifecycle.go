@@ -81,7 +81,8 @@ type lifecycleBackend interface {
 	ReconcileRollback(ctx context.Context, changeID, operationID string) (factory.LifecycleRollbackOutput, error)
 	RecordVerifiedDeployment(ctx context.Context, changeID, operationID string) (factory.ChangeState, error)
 	RecordMergedNoDeploy(ctx context.Context, changeID string) (factory.ChangeState, error)
-	Rollback(ctx context.Context, changeID, operationID, failureClass, reason string) (factory.LifecycleRollbackOutput, error)
+	FinalizeEvidence(ctx context.Context, changeID string) error
+	Rollback(ctx context.Context, changeID, operationID, failureClass, reason string, force bool) (factory.LifecycleRollbackOutput, error)
 	CompleteRollback(ctx context.Context, changeID string) (factory.LifecycleRollbackCompletionOutput, error)
 	RecordRevert(ctx context.Context, changeID, revertRevision, deployBlockID, actor, reason string) (factory.LifecycleDeploymentRevertOutput, error)
 
@@ -192,7 +193,7 @@ func (b *runtimeLifecycleBackend) PrepareDeployment(ctx context.Context, changeI
 }
 
 func (b *runtimeLifecycleBackend) Deploy(ctx context.Context, changeID, operationID string) (factory.LifecycleDeployOutput, error) {
-	return b.activities.DeployMergedChange(ctx, factory.LifecycleDeployInput{ChangeID: changeID, OperationID: operationID})
+	return b.activities.DeployMergedChange(ctx, factory.LifecycleDeployInput{ChangeID: changeID, OperationID: operationID, Operator: true})
 }
 
 func (b *runtimeLifecycleBackend) VerifyDeployment(ctx context.Context, changeID, operationID string) (factory.LifecycleDeployOutput, error) {
@@ -217,9 +218,23 @@ func (b *runtimeLifecycleBackend) RecordMergedNoDeploy(ctx context.Context, chan
 	return result.State, err
 }
 
-func (b *runtimeLifecycleBackend) Rollback(ctx context.Context, changeID, operationID, failureClass, reason string) (factory.LifecycleRollbackOutput, error) {
+func (b *runtimeLifecycleBackend) FinalizeEvidence(ctx context.Context, changeID string) error {
+	if !b.runtime.Config.Evidence.Enabled {
+		return nil
+	}
+	output, err := b.activities.FinalizeChangeEvidence(ctx, factory.LifecycleEvidenceInput{ChangeID: changeID})
+	if err != nil {
+		return fmt.Errorf("deployment recorded, signed evidence incomplete: %w", err)
+	}
+	if !output.Written || output.BundleDigest == "" {
+		return errors.New("deployment recorded without the required signed evidence")
+	}
+	return nil
+}
+
+func (b *runtimeLifecycleBackend) Rollback(ctx context.Context, changeID, operationID, failureClass, reason string, force bool) (factory.LifecycleRollbackOutput, error) {
 	return b.activities.RollbackDeployment(ctx, factory.LifecycleRollbackInput{
-		ChangeID: changeID, OperationID: operationID, FailureClass: failureClass, Reason: reason,
+		ChangeID: changeID, OperationID: operationID, FailureClass: failureClass, Reason: reason, Force: force,
 	})
 }
 
@@ -542,7 +557,7 @@ func applyMergeOutcome(ctx context.Context, backend lifecycleBackend, changeID, 
 			[]factory.ChangeState{factory.LifecycleMergeReady, factory.LifecycleReview},
 			"the pull request cannot be merged as reviewed: "+output.Reason)
 	case factory.MergeOutcomeHeadMoved, factory.MergeOutcomeBaseMoved, factory.MergeOutcomeGateUnavailable,
-		factory.MergeOutcomeProviderError, factory.MergeOutcomeRefused:
+		factory.MergeGateCandidateUnavailable, factory.MergeOutcomeProviderError, factory.MergeOutcomeRefused:
 		return advanceLifecyclePath(backend, changeID, actor, []factory.ChangeState{factory.LifecycleMergeReady},
 			"the merge was not dispatched: "+output.Reason)
 	case factory.MergeOutcomeBranchProtection:
@@ -558,7 +573,8 @@ func newLifecycleDeployCommand(configPath *string) *cobra.Command {
 	var confirm bool
 	cmd := &cobra.Command{
 		Use:          "deploy <change-id> --confirm",
-		Short:        "Run the deploy phase for a merged change",
+		Short:        "Deploy a merged change or retry terminal evidence signing and writeback",
+		Long:         "Deploy a change in MERGED. With evidence enabled, DEPLOYED and MERGED_NO_DEPLOY retry only evidence signing and configured forge writeback.",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -580,6 +596,10 @@ func newLifecycleDeployCommand(configPath *string) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if cfg.Evidence.Enabled && change.HasLifecycle() &&
+					(change.Lifecycle.State == factory.LifecycleDeployed || change.Lifecycle.State == factory.LifecycleMergedNoDeploy) {
+					return backend.FinalizeEvidence(cmd.Context(), changeID)
+				}
 				if !change.HasLifecycle() || change.Lifecycle.State != factory.LifecycleMerged {
 					return fmt.Errorf("deploy requires a change in MERGED, not %s", effectiveLifecycleState(change))
 				}
@@ -598,8 +618,8 @@ func newLifecycleRetryDeployCommand(configPath *string) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:          "retry-deploy <change-id> [--operation <deploy-op>] --confirm",
-		Short:        "Reconcile an unresolved deploy operation, then retry it",
-		Long:         "A deploy is never retried blindly: the recorded operation is reconciled by its operation id first. Only a target that proves it never applied the operation is re-dispatched, under the same operation id.",
+		Short:        "Recover a deployment or retry terminal evidence signing and writeback",
+		Long:         "Reconcile a deployment by operation ID before any retry. Redispatch requires proof that the target never applied it. On DEPLOYED or MERGED_NO_DEPLOY, retry only evidence signing and configured forge writeback.",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -698,7 +718,7 @@ func newLifecycleReconcileCommand(configPath *string) *cobra.Command {
 		operation string
 	)
 	cmd := &cobra.Command{
-		Use:          "reconcile <change-id> --kind <merge|deploy> --operation <id> --confirm",
+		Use:          "reconcile <change-id> --kind <merge|deploy|rollback> --operation <id> --confirm",
 		Short:        "Reconcile an ambiguous external merge or deploy by operation id",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
@@ -714,11 +734,14 @@ func newLifecycleReconcileCommand(configPath *string) *cobra.Command {
 			if strings.TrimSpace(operation) == "" {
 				return errors.New("--operation is required: reconciliation is always by durable operation id")
 			}
-			_, backend, cleanup, err := openLifecycleBackend(cmd.Context(), *configPath)
+			cfg, backend, cleanup, err := openLifecycleBackend(cmd.Context(), *configPath)
 			if err != nil {
 				return err
 			}
 			defer cleanup()
+			if cfg.Lifecycle.DryRun {
+				return errors.New("reconciliation may redispatch or publish evidence and is disabled with dry_run = true")
+			}
 			actor := lifecycleActor()
 			return withLifecycleAudit(backend, factory.AuditReconcile, actor, changeID, map[string]any{"kind": kind, "operation_id": operation}, func() error {
 				return reconcileOperation(cmd.Context(), backend, changeID, actor, kind, operation)
@@ -750,6 +773,9 @@ func runDeployPhase(ctx context.Context, backend lifecycleBackend, changeID, act
 		state, err := backend.RecordMergedNoDeploy(ctx, changeID)
 		if err != nil {
 			return fmt.Errorf("record merged-no-deploy completion: %w", err)
+		}
+		if err := backend.FinalizeEvidence(ctx, changeID); err != nil {
+			return err
 		}
 		fmt.Fprintf(cmdOut, "change %s completed with class merged-no-deploy: state %s\n", changeID, state)
 		return nil
@@ -807,20 +833,23 @@ func applyDeployOutput(ctx context.Context, backend lifecycleBackend, changeID, 
 		if err != nil {
 			return fmt.Errorf("record verified deployment %s: %w", output.OperationID, err)
 		}
+		if err := backend.FinalizeEvidence(ctx, changeID); err != nil {
+			return err
+		}
 		fmt.Fprintf(cmdOut, "deploy %s verified: state %s\n", output.OperationID, state)
 		return nil
 	case factory.DeployOutcomePending, factory.DeployOutcomeUnverified:
 		fmt.Fprintf(cmdOut, "deploy %s is not yet observed (%s); no success was recorded\n", output.OperationID, firstNonEmptyText(output.Detail, output.Reason))
 		return nil
-	case factory.DeployOutcomeAmbiguous:
+	case factory.DeployOutcomeAmbiguous, factory.DeployOutcomeReconcile:
 		return advanceLifecyclePath(backend, changeID, actor, []factory.ChangeState{factory.LifecycleReconciling},
-			"deploy operation "+output.OperationID+" was ambiguous: "+output.Reason)
+			"deploy operation "+output.OperationID+" requires reconciliation: "+firstNonEmptyText(output.Reason, output.Detail, output.Outcome))
 	case factory.DeployOutcomeNotApplied:
 		return fmt.Errorf("deploy operation %s was not applied by the target; run `factory lifecycle retry-deploy %s --operation %s --confirm`",
 			output.OperationID, changeID, output.OperationID)
 	case factory.DeployOutcomeFailed, factory.DeployOutcomeMismatch, factory.DeployOutcomeUnhealthy:
 		fmt.Fprintf(cmdOut, "deploy %s failed (%s): %s\n", output.OperationID, output.FailureClass, output.Detail)
-		return runRollback(ctx, backend, changeID, actor, output.OperationID, failureClass, "deploy failed: "+firstNonEmptyText(output.Detail, output.Reason), revert, deployBlock, true)
+		return runRollback(ctx, backend, changeID, actor, output.OperationID, failureClass, "deploy failed: "+firstNonEmptyText(output.Detail, output.Reason), revert, deployBlock, false)
 	case factory.DeployOutcomeRefused, factory.DeployOutcomeSuperseded:
 		return advanceLifecyclePath(backend, changeID, actor, []factory.ChangeState{factory.LifecycleBlocked},
 			"the deploy was refused: "+output.Reason)
@@ -878,25 +907,21 @@ func runRollback(ctx context.Context, backend lifecycleBackend, changeID, actor,
 				changeID, change.Lifecycle.State)
 		}
 	}
-	if operationID == "" {
-		record, ok, err := backend.LatestDeployment(changeID)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("change %s records no deployment receipt to roll back", changeID)
-		}
-		operationID = record.OperationID
-		if !force && record.State == factory.DeployOperationVerified {
+	record, ok, err := backend.LatestDeployment(changeID)
+	if err != nil {
+		return err
+	}
+	if !ok || (operationID != "" && operationID != record.OperationID) {
+		return fmt.Errorf("change %s has no matching current deployment receipt to roll back", changeID)
+	}
+	operationID = record.OperationID
+	if record.State == factory.DeployOperationVerified {
+		if !force {
 			return errors.New("the recorded deployment is verified; use force-rollback to roll back an observed deployment deliberately")
 		}
-		if record.State == factory.DeployOperationVerified && force {
-			// Force rollback of a verified deployment still needs the active
-			// deploy state the activity supports.
-			fmt.Fprintf(cmdOut, "forcing a rollback of verified deploy operation %s\n", operationID)
-		}
+		fmt.Fprintf(cmdOut, "forcing a rollback of verified deploy operation %s\n", operationID)
 	}
-	output, err := backend.Rollback(ctx, changeID, operationID, failureClass, reason)
+	output, err := backend.Rollback(ctx, changeID, operationID, failureClass, reason, force)
 	if err != nil {
 		return fmt.Errorf("rollback: %w", err)
 	}
@@ -953,6 +978,15 @@ func retryDeploy(ctx context.Context, backend lifecycleBackend, changeID, actor,
 	if err != nil {
 		return err
 	}
+	if operationID != "" && (!ok || operationID != record.OperationID) {
+		return errors.New("the requested operation is not the current deployment")
+	}
+	if change.Lifecycle.State == factory.LifecycleDeployed || change.Lifecycle.State == factory.LifecycleMergedNoDeploy {
+		return backend.FinalizeEvidence(ctx, changeID)
+	}
+	if change.Lifecycle.State.Terminal() {
+		return fmt.Errorf("cannot retry deployment of a %s change", change.Lifecycle.State)
+	}
 	if operationID == "" {
 		if !ok {
 			prepared, err := backend.PrepareDeployment(ctx, changeID, true)
@@ -962,6 +996,9 @@ func retryDeploy(ctx context.Context, backend lifecycleBackend, changeID, actor,
 			if prepared.Outcome == factory.DeployOutcomeMergedNoDeploy {
 				state, err := backend.RecordMergedNoDeploy(ctx, changeID)
 				if err != nil {
+					return err
+				}
+				if err := backend.FinalizeEvidence(ctx, changeID); err != nil {
 					return err
 				}
 				fmt.Fprintf(cmdOut, "change %s completed with class merged-no-deploy: state %s\n", changeID, state)
@@ -977,10 +1014,14 @@ func retryDeploy(ctx context.Context, backend lifecycleBackend, changeID, actor,
 			operationID = record.OperationID
 		}
 	}
+	if err := checkDeploymentRollback(backend, changeID, operationID); err != nil {
+		return err
+	}
 	switch record.State {
 	case factory.DeployOperationVerified:
-		fmt.Fprintf(cmdOut, "deploy %s is already verified; nothing to retry\n", operationID)
-		return nil
+		return applyDeployOutput(ctx, backend, changeID, actor, factory.LifecycleDeployOutput{
+			ChangeID: changeID, Outcome: factory.DeployOutcomeDeployed, OperationID: operationID,
+		}, "", "", "")
 	case factory.DeployOperationAmbiguous, factory.DeployOperationPending, factory.DeployOperationUnverified:
 		fmt.Fprintf(cmdOut, "reconciling deploy %s before any retry\n", operationID)
 		reconciled, err := backend.ReconcileDeployment(ctx, changeID, operationID)
@@ -1011,6 +1052,17 @@ func retryDeploy(ctx context.Context, backend lifecycleBackend, changeID, actor,
 	return applyDeployOutput(ctx, backend, changeID, actor, dispatched, "", "", "")
 }
 
+func checkDeploymentRollback(backend lifecycleBackend, changeID, operationID string) error {
+	rollback, ok, err := backend.LatestRollback(changeID)
+	if err != nil {
+		return fmt.Errorf("check rollback before deployment recovery: %w", err)
+	}
+	if ok && rollback.FailedOperationID == operationID {
+		return fmt.Errorf("deployment %s has a recorded rollback %s, resolve that rollback first", operationID, rollback.OperationID)
+	}
+	return nil
+}
+
 // reconcileOperation resolves one durable operation by id and applies its
 // classified outcome. It never dispatches a new operation.
 func reconcileOperation(ctx context.Context, backend lifecycleBackend, changeID, actor, kind, operationID string) error {
@@ -1030,8 +1082,14 @@ func reconcileOperation(ctx context.Context, backend lifecycleBackend, changeID,
 		if err != nil {
 			return fmt.Errorf("reconcile merge operation %s: %w", operationID, err)
 		}
+		if output.Outcome == factory.MergeOutcomeRefused && output.State == factory.LifecycleReconciling {
+			return fmt.Errorf("merge %s remains in reconciliation: %s", operationID, output.Reason)
+		}
 		return applyMergeOutcome(ctx, backend, changeID, actor, output)
 	case "deploy":
+		if err := checkDeploymentRollback(backend, changeID, operationID); err != nil {
+			return err
+		}
 		output, err := backend.ReconcileDeployment(ctx, changeID, operationID)
 		if err != nil {
 			return fmt.Errorf("reconcile deploy operation %s: %w", operationID, err)
@@ -1147,8 +1205,8 @@ func verifyChangeEvidence(cfg factory.Config, changeID, publicKeyPath string) er
 	if err != nil {
 		return fmt.Errorf("evidence verification failed for %s: %s", safeEvidencePath(bundlePath), safeEvidenceText(err.Error()))
 	}
-	if result.BundleDigest != change.Lifecycle.Evidence.BundleDigest {
-		return fmt.Errorf("the signed bundle digest %s does not match the digest recorded on the change %s", result.BundleDigest, change.Lifecycle.Evidence.BundleDigest)
+	if err := factory.VerifyChangeEvidenceBinding(change, result); err != nil {
+		return err
 	}
 	printEvidenceVerdict(cmdOut, bundlePath, result)
 	return nil

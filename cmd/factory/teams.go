@@ -33,6 +33,7 @@ import (
 
 	"github.com/mitkox/esf/internal/chat"
 	"github.com/mitkox/esf/internal/factory"
+	"github.com/mitkox/esf/internal/secretfile"
 )
 
 // Teams decision ingress bounds. The request body bound matches the Teams
@@ -101,10 +102,9 @@ verified decision is recorded as a durable approval bound to the same artifact,
 head, spec and policy a forge review is bound to.
 
 The request document carries the inbound credential the trusted ingress
-presented, so keep it owner-only and delete it after use. A replayed card
-converges on the same durable approval id rather than creating a second
-authorization; configure [chat.teams] nonce_store_dir for durable single-use
-nonce accounting across processes.
+presented, so keep it owner-only and delete it after use. Each published card
+can authorize one decision across processes. A failed permission check or
+interrupted delivery can be retried while the card remains valid.
 
 --signal (default true) wakes the lifecycle workflow after the durable record
 is written; --signal=false records the approval only and relies on the
@@ -187,7 +187,11 @@ func executeTeamsDecision(ctx context.Context, cfg factory.Config, opts teamsDec
 	if changeID == "" {
 		return errors.New("--change is required: a card decision is bound to one lifecycle change")
 	}
-	raw, err := readIngressInput(opts.RequestFile, maxTeamsRequestBytes)
+	readRequest := secretfile.Read
+	if strings.TrimSpace(opts.RequestFile) == "-" {
+		readRequest = readIngressInput
+	}
+	raw, err := readRequest(strings.TrimSpace(opts.RequestFile), maxTeamsRequestBytes)
 	if err != nil {
 		return err
 	}
@@ -240,7 +244,7 @@ type teamsDecisionOutcome struct {
 func verifyTeamsDecision(
 	ctx context.Context,
 	raw []byte,
-	adapter chat.ChatApproval,
+	adapter *chat.Teams,
 	expected chat.Binding,
 	recorder teamsDecisionRecorder,
 ) (factory.LifecycleChatDecisionOutput, chat.VerifiedDecision, error) {
@@ -260,34 +264,26 @@ func verifyTeamsDecision(
 	if err != nil {
 		return none, noDecision, err
 	}
-	decision, err := adapter.VerifyAction(httpRequest, expected)
-	if err != nil {
-		return none, noDecision, err
-	}
-	// The verified decision names the change it judged. The command's own
-	// expected binding is the same value (the adapter compared them exactly), so
-	// the lifecycle input cannot drift from what was verified.
-	changeID := strings.TrimSpace(expected.ChangeID)
-	if changeID == "" {
-		changeID = strings.TrimSpace(decision.Binding.ChangeID)
-	}
-	recorded, err := recorder.RecordChatDecision(ctx, factory.LifecycleChatDecisionInput{
-		ChangeID: changeID,
-		Decision: decision,
-	})
-	if err != nil {
-		// A signal transport failure leaves the durable record in place; the
-		// activity's error says so without exposing a secret.
-		return recorded, decision, err
-	}
-	if recorded.Refused || !recorded.Recorded {
-		reason := strings.TrimSpace(recorded.Reason)
-		if reason == "" {
-			reason = "the lifecycle did not record the decision"
+	var recorded factory.LifecycleChatDecisionOutput
+	decision, err := adapter.VerifyAndRecordAction(httpRequest, expected, func(verified chat.VerifiedDecision) error {
+		var recordErr error
+		recorded, recordErr = recorder.RecordChatDecision(ctx, factory.LifecycleChatDecisionInput{
+			ChangeID: verified.Binding.ChangeID,
+			Decision: verified,
+		})
+		if recordErr != nil {
+			return recordErr
 		}
-		return recorded, decision, fmt.Errorf("Teams decision was not recorded: %s", reason)
-	}
-	return recorded, decision, nil
+		if recorded.Refused || !recorded.Recorded {
+			reason := strings.TrimSpace(recorded.Reason)
+			if reason == "" {
+				reason = "the lifecycle did not record the decision"
+			}
+			return fmt.Errorf("Teams decision was not recorded: %s", reason)
+		}
+		return nil
+	})
+	return recorded, decision, err
 }
 
 // printTeamsDecision writes the recorded decision's key and status.

@@ -709,7 +709,7 @@ func TestWebhookUnverifiedProviderActorStartsNoChange(t *testing.T) {
 func TestWebhookRetriesAStaleDeliveryClaim(t *testing.T) {
 	f := newFixture(t)
 	if err := f.dedupe.RecordDelivery(Delivery{
-		Source: "github", DeliveryID: "delivery-1", ChangeID: "forge-crashed", At: f.now,
+		Source: "github", DeliveryID: "delivery-1", ChangeID: ChangeIDFor("github", "WI-1", "rev-1"), At: f.now,
 	}); err != nil {
 		t.Fatalf("RecordDelivery: %v", err)
 	}

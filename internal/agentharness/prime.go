@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path"
@@ -353,31 +352,27 @@ func (h *PrimeHarness) Run(ctx context.Context, sb sandbox.Sandbox, task Task) (
 	if err != nil {
 		return result, err
 	}
-	stdout, stdoutOK := primeReadTail(ctx, sb, primeStdoutPath)
-	stderr, _ := primeReadTail(ctx, sb, primeStderrPath)
-	result.Stdout = stdout
-	if stderr != "" {
+	result.Stdout = primeReadTail(ctx, sb, primeStdoutPath)
+	if stderr := primeReadTail(ctx, sb, primeStderrPath); stderr != "" {
 		result.Stderr = stderr
 	}
 	result.Executable = h.executable
-	if result.ExitCode == 0 && !result.TimedOut && (!stdoutOK || !primeSucceeded(result.Stdout)) {
-		// A CLI can report a provider or turn failure in JSON and still exit
-		// zero. Missing or truncated terminal output fails closed.
+	if result.ExitCode == 0 && !result.TimedOut && !h.primeSucceeded(ctx, sb) {
 		result.ExitCode = 1
 	}
 	return result, nil
 }
 
-func primeReadTail(ctx context.Context, sb sandbox.Sandbox, path string) (string, bool) {
+func primeReadTail(ctx context.Context, sb sandbox.Sandbox, path string) string {
 	exec, err := sb.Execute(ctx, sandbox.Command{
 		Argv:        []string{"tail", "-c", strconv.Itoa(primeTailBytes), path},
 		Timeout:     30 * time.Second,
 		Description: "read bounded prime-agent output",
 	})
 	if err != nil || !exec.Succeeded() {
-		return "", false
+		return ""
 	}
-	return exec.Stdout, true
+	return exec.Stdout
 }
 
 func primeWrapperScript(provider, thinkingLevel string) string {
@@ -441,53 +436,59 @@ func validateModelIdentifier(model string) error {
 	return nil
 }
 
-func primeSucceeded(output string) bool {
-	seenTerminal := false
-	decoder := json.NewDecoder(strings.NewReader(output))
-	for {
-		var event struct {
-			Type       string          `json:"type"`
-			Success    *bool           `json:"success"`
-			FinalError string          `json:"finalError"`
-			Aborted    bool            `json:"aborted"`
-			Message    json.RawMessage `json:"message"`
-		}
-		if err := decoder.Decode(&event); err != nil {
-			if err == io.EOF {
-				return seenTerminal
-			}
-			// Empty or truncated output has no successful terminal event.
-			return false
-		}
-		switch event.Type {
-		case "agent_end":
-			if event.Aborted {
-				return false
-			}
-			seenTerminal = true
-		case "error":
-			return false
-		case "auto_retry_end":
-			if event.Success != nil && !*event.Success {
-				return false
-			}
-			if strings.TrimSpace(event.FinalError) != "" {
-				return false
-			}
-		case "message_end":
-			var message struct {
-				Role         string `json:"role"`
-				StopReason   string `json:"stopReason"`
-				ErrorMessage string `json:"errorMessage"`
-			}
-			if len(event.Message) != 0 && json.Unmarshal(event.Message, &message) == nil {
-				if message.StopReason == "error" || message.StopReason == "aborted" || (message.Role == "assistant" && strings.TrimSpace(message.ErrorMessage) != "") {
-					return false
-				}
-			}
-		}
-	}
+// A diagnostic tail may split an event or omit an earlier failure. Use the
+// required kernel interpreter to check the file in place, keeping the full
+// stream out of the sandbox command pipe and the worker's memory.
+func (h *PrimeHarness) primeSucceeded(ctx context.Context, sb sandbox.Sandbox) bool {
+	check, err := sb.Execute(ctx, sandbox.Command{
+		Argv:        []string{h.opts.KernelPython, "-I", "-S", "-c", primeCheckEvents},
+		StdinPath:   primeStdoutPath,
+		Timeout:     30 * time.Second,
+		Description: "verify prime-agent event stream",
+	})
+	return err == nil && check.Succeeded() && strings.TrimSpace(check.Stdout) == "agent_end"
 }
+
+// Bound each JSONL record independently. Only report success at EOF, since
+// even a complete agent_end can be followed by an error or partial record.
+const primeCheckEvents = `import json, sys
+
+def reject_nonfinite(value):
+    sys.exit(1)
+
+max_event = 16 << 20
+fields = {"type": str, "success": bool, "finalError": str, "aborted": bool}
+terminal = False
+for line in iter(lambda: sys.stdin.buffer.readline(max_event + 1), b""):
+    if len(line) > max_event:
+        sys.exit(1)
+    if line.isspace():
+        continue
+    event = json.loads(line.decode("utf-8"), parse_constant=reject_nonfinite)
+    for key, expected in fields.items():
+        if event.get(key) is not None and not isinstance(event[key], expected):
+            sys.exit(1)
+    kind = event.get("type")
+    if not kind or not kind.strip():
+        sys.exit(1)
+    if kind == "agent_end":
+        if event.get("aborted"):
+            sys.exit(1)
+        terminal = True
+    elif kind == "error":
+        sys.exit(1)
+    elif kind == "auto_retry_end":
+        if event.get("success") is False or (event.get("finalError") or "").strip():
+            sys.exit(1)
+    elif kind == "message_end":
+        message = event.get("message") or {}
+        if message.get("stopReason") in ("error", "aborted"):
+            sys.exit(1)
+        if message.get("role") == "assistant" and (message.get("errorMessage") or "").strip():
+            sys.exit(1)
+if terminal:
+    print("agent_end")
+`
 
 var _ Harness = (*PrimeHarness)(nil)
 var _ ModelEndpointConfigurer = (*PrimeHarness)(nil)

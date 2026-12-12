@@ -10,6 +10,8 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -258,9 +260,15 @@ func (t *Teams) SendApprovalRequest(ctx context.Context, req ApprovalRequest) (S
 	}, nil
 }
 
-// VerifyAction authenticates and verifies one inbound Teams card-action
-// request. It is the only path that produces a VerifiedDecision.
+// VerifyAction verifies and consumes a card action in a single call.
 func (t *Teams) VerifyAction(r *http.Request, expected Binding) (VerifiedDecision, error) {
+	return t.VerifyAndRecordAction(r, expected, nil)
+}
+
+// VerifyAndRecordAction authenticates a card and marks its nonce used only
+// after recording succeeds. The recorder must claim the nonce atomically in
+// durable storage, since concurrent requests can both pass the replay check.
+func (t *Teams) VerifyAndRecordAction(r *http.Request, expected Binding, record func(VerifiedDecision) error) (VerifiedDecision, error) {
 	if t == nil {
 		return VerifiedDecision{}, errors.New("chat: teams: adapter is required")
 	}
@@ -335,15 +343,11 @@ func (t *Teams) VerifyAction(r *http.Request, expected Binding) (VerifiedDecisio
 	if t.nonces == nil {
 		return VerifiedDecision{}, errors.New("chat: teams: the nonce store is not configured")
 	}
-	if err := t.nonces.Consume(action.Nonce, now); err != nil {
-		return VerifiedDecision{}, err
-	}
-
 	userPrincipalName := strings.TrimSpace(envelope.From.UserPrincipalName)
 	if userPrincipalName == "" {
 		userPrincipalName = link.UserPrincipalName
 	}
-	return VerifiedDecision{
+	decision := VerifiedDecision{
 		Channel:                ChannelTeams,
 		Decision:               action.Decision,
 		Binding:                action.Binding,
@@ -359,7 +363,44 @@ func (t *Teams) VerifyAction(r *http.Request, expected Binding) (VerifiedDecisio
 		IssuedAt:               action.IssuedAt.UTC(),
 		ExpiresAt:              action.ExpiresAt.UTC(),
 		VerifiedAt:             now,
-	}, nil
+	}
+	if record != nil {
+		if err := t.checkReplay(action.Nonce, now); err != nil {
+			return VerifiedDecision{}, err
+		}
+		if err := record(decision); err != nil {
+			return VerifiedDecision{}, err
+		}
+	}
+	if err := t.nonces.Consume(action.Nonce, now); err != nil {
+		return VerifiedDecision{}, err
+	}
+	return decision, nil
+}
+
+// checkReplay avoids re-delivering a completed action. It never reserves a
+// nonce across permission or storage I/O, so an interrupted call can retry.
+func (t *Teams) checkReplay(nonce string, now time.Time) error {
+	switch store := t.nonces.(type) {
+	case *FileNonceStore:
+		store.prune(now)
+		_, err := os.Stat(filepath.Join(store.dir, nonceFileName(nonce)))
+		if err == nil {
+			return ErrActionReplay
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("chat: check nonce: %w", err)
+		}
+	case *MemoryNonceStore:
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if at, ok := store.seen[nonce]; ok && now.Sub(at) <= store.retention {
+			return ErrActionReplay
+		}
+	default:
+		return errors.New("chat: unsupported Teams nonce store")
+	}
+	return nil
 }
 
 // inboundActionEnvelope is the trusted-ingress contract. The ingress verifies

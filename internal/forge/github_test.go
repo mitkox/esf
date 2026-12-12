@@ -95,10 +95,11 @@ type fakeGitHub struct {
 	failModes   map[string][]int
 	// failAfterStore replies with a failure after recording the write, which
 	// models a provider that created the resource but lost the response.
-	failAfterStore map[string][]int
-	failBody       string
-	redirects      map[string]string
-	mergeCommit    string
+	failAfterStore   map[string][]int
+	failBody         string
+	redirects        map[string]string
+	mergeCommit      string
+	mergeResponseSHA string
 	// reviewPageSize and commentPageSize force pagination in tests regardless
 	// of the requested per_page.
 	reviewPageSize  int
@@ -296,8 +297,17 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pull.MergeCommit = f.mergeCommit
 			pull.State = "closed"
 			pull.MergedAt = time.Now().UTC()
+			if codes := f.failAfterStore[key]; len(codes) > 0 {
+				f.failAfterStore[key] = codes[1:]
+				w.WriteHeader(codes[0])
+				return
+			}
+			responseSHA := pull.MergeCommit
+			if f.mergeResponseSHA != "" {
+				responseSHA = f.mergeResponseSHA
+			}
 			writeTestJSON(w, http.StatusOK, map[string]any{
-				"sha": pull.MergeCommit, "merged": true, "message": "Pull Request successfully merged",
+				"sha": responseSHA, "merged": true, "message": "Pull Request successfully merged",
 			})
 		default:
 			number, err := strconv.Atoi(path)
@@ -328,6 +338,20 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+	case strings.HasPrefix(tail, "commits/") && strings.HasSuffix(tail, "/statuses") && r.Method == http.MethodGet:
+		sha := strings.TrimSuffix(strings.TrimPrefix(tail, "commits/"), "/statuses")
+		out := []map[string]any{}
+		for i := len(f.statuses) - 1; i >= 0; i-- {
+			status := f.statuses[i]
+			if status.SHA == sha {
+				out = append(out, map[string]any{
+					"id": i + 1, "state": status.State, "context": status.Context,
+					"description": status.Description, "target_url": status.TargetURL,
+				})
+			}
+		}
+		writeTestJSON(w, http.StatusOK, out)
+
 	case strings.HasPrefix(tail, "statuses/") && r.Method == http.MethodPost:
 		var body struct {
 			State       string `json:"state"`
@@ -345,8 +369,14 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			SHA: sha, State: body.State, Context: body.Context,
 			Description: body.Description, TargetURL: body.TargetURL,
 		})
+		if codes := f.failAfterStore[key]; len(codes) > 0 {
+			f.failAfterStore[key] = codes[1:]
+			w.WriteHeader(codes[0])
+			return
+		}
 		writeTestJSON(w, http.StatusCreated, map[string]any{
 			"id": f.statusID, "sha": sha, "state": body.State, "context": body.Context,
+			"description": body.Description, "target_url": body.TargetURL,
 		})
 
 	case strings.HasPrefix(tail, "collaborators/") && strings.HasSuffix(tail, "/permission") && r.Method == http.MethodGet:
@@ -415,7 +445,7 @@ func (f *fakeGitHub) pullJSON(pull *testPull) map[string]any {
 		"draft":    pull.Draft,
 		"html_url": fmt.Sprintf("%s/acme/app/pull/%d", f.server.URL, pull.Number),
 		"head":     map[string]any{"ref": pull.Branch, "sha": pull.HeadSHA},
-		"base":     map[string]any{"ref": pull.BaseBranch},
+		"base":     map[string]any{"ref": pull.BaseBranch, "sha": testHeadB},
 		"merged":   pull.Merged,
 	}
 	if pull.MergeCommit != "" {
@@ -955,6 +985,24 @@ func TestGitHubReadReviewsReportsVerifiedFactsOnly(t *testing.T) {
 	}
 }
 
+func TestGitHubReadPermissionChecksResponseLogin(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	for _, login := range []string{"", "bob", "Alice"} {
+		f.mu.Lock()
+		f.permissions["alice"] = testPermission{Login: login, AccountType: "User", Permission: "write"}
+		f.mu.Unlock()
+		fact, err := adapter.ReadPermission(context.Background(), PermissionQuery{Repository: "acme/app", Actor: "alice", MinimumPermission: "write"})
+		if login == "Alice" {
+			if err != nil || !fact.MeetsRequirement {
+				t.Errorf("case-insensitive match: %+v %v", fact, err)
+			}
+		} else if err == nil || fact.Verified || fact.MeetsRequirement {
+			t.Errorf("accepted login %q for alice: %+v", login, fact)
+		}
+	}
+}
+
 func TestGitHubReadPermissionFacts(t *testing.T) {
 	f := newFakeGitHub(t)
 	adapter := newTestGitHubAdapter(t, f)
@@ -994,11 +1042,11 @@ func TestGitHubReadPermissionFacts(t *testing.T) {
 	}
 }
 
-func TestGitHubRetriesRateLimitAndServerErrors(t *testing.T) {
+func TestGitHubStatusRetriesRateLimits(t *testing.T) {
 	f := newFakeGitHub(t)
 	adapter := newTestGitHubAdapter(t, f)
 	path := "/repos/acme/app/statuses/" + testHeadA
-	f.setFail(http.MethodPost, path, http.StatusTooManyRequests, http.StatusBadGateway)
+	f.setFail(http.MethodPost, path, http.StatusTooManyRequests)
 
 	pending := StatusPublication{
 		Repository: "acme/app", CommitSHA: testHeadA, Context: "esf/change-lifecycle",
@@ -1007,12 +1055,12 @@ func TestGitHubRetriesRateLimitAndServerErrors(t *testing.T) {
 	if _, err := adapter.PublishStatus(context.Background(), pending); err != nil {
 		t.Fatalf("PublishStatus after retryable failures: %v", err)
 	}
-	if got := f.count(http.MethodPost, path); got != 3 {
-		t.Fatalf("attempts = %d, want 3 after 429 and 5xx", got)
+	if got := f.count(http.MethodPost, path); got != 2 {
+		t.Fatalf("attempts = %d, want 2 after 429", got)
 	}
 }
 
-func TestGitHubRecordsExhaustedRetriesAsError(t *testing.T) {
+func TestGitHubStatusLeavesUnconfirmedWriteForOutboxRetry(t *testing.T) {
 	f := newFakeGitHub(t)
 	adapter := newTestGitHubAdapter(t, f)
 	path := "/repos/acme/app/statuses/" + testHeadA
@@ -1028,8 +1076,128 @@ func TestGitHubRecordsExhaustedRetriesAsError(t *testing.T) {
 	if !strings.Contains(err.Error(), "503") && !strings.Contains(err.Error(), "500") {
 		t.Fatalf("error %q does not record the provider status", err)
 	}
-	if got := f.count(http.MethodPost, path); got != 3 {
-		t.Fatalf("attempts = %d, want the bounded 3", got)
+	if got := f.count(http.MethodPost, path); got != 1 {
+		t.Fatalf("ambiguous response caused %d attempts, want 1", got)
+	}
+}
+
+func TestGitHubStatusReconcilesAmbiguousWrites(t *testing.T) {
+	for _, code := range []int{http.StatusBadGateway, http.StatusNoContent} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			f := newFakeGitHub(t)
+			adapter := newTestGitHubAdapter(t, f)
+			path := "/repos/acme/app/statuses/" + testHeadA
+			f.setFailAfterStore(http.MethodPost, path, code)
+			status := testStatusPublication()
+			for i := 0; i < 2; i++ {
+				receipt, err := adapter.PublishStatus(t.Context(), status)
+				if err != nil || receipt.ID != "1" {
+					t.Fatalf("write %d = %+v, %v", i, receipt, err)
+				}
+			}
+			if got := f.count(http.MethodPost, path); got != 1 {
+				t.Fatalf("POST count = %d after lost response and replay", got)
+			}
+		})
+	}
+}
+
+func TestGitHubStatusRejectsUnverifiedSuccess(t *testing.T) {
+	for _, body := range []string{"", `{"id":42,"context":"wrong","state":"pending"}`} {
+		f := newFakeGitHub(t)
+		adapter := newTestGitHubAdapter(t, f)
+		status := testStatusPublication()
+		path := "/repos/acme/app/statuses/" + testHeadA
+		f.setFailBody(body)
+		code := http.StatusCreated
+		if body == "" {
+			code = http.StatusNoContent
+		}
+		f.setFail(http.MethodPost, path, code)
+		if receipt, err := adapter.PublishStatus(t.Context(), status); err == nil || receipt.ID != "" {
+			t.Errorf("unverified response became a receipt: %+v, %v", receipt, err)
+		}
+	}
+}
+
+func TestGitHubStatusUsesOnlyLatestForSameContext(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	status := testStatusPublication()
+	for _, state := range []StatusState{StatusFailure, StatusSuccess, StatusFailure} {
+		status.State = state
+		if _, err := adapter.PublishStatus(t.Context(), status); err != nil {
+			t.Fatal(err)
+		}
+	}
+	statuses, _, _, _ := f.snapshot()
+	if len(statuses) != 3 || statuses[2].State != "failure" {
+		t.Fatalf("historical status displaced current result: %+v", statuses)
+	}
+}
+
+func TestGitHubStatusRefusesReplayWithoutReadback(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	status := testStatusPublication()
+	if _, err := adapter.PublishStatus(t.Context(), status); err != nil {
+		t.Fatal(err)
+	}
+	for _, response := range []struct {
+		code int
+		body string
+	}{
+		{http.StatusNoContent, ""},
+		{http.StatusOK, `[{"context":"esf/change-lifecycle","state":"pending"}]`},
+	} {
+		f.setFailBody(response.body)
+		f.setFail(http.MethodGet, "/repos/acme/app/commits/"+testHeadA+"/statuses", response.code)
+		if _, err := adapter.PublishStatus(t.Context(), status); err == nil {
+			t.Errorf("unverified list response allowed a replay: %q", response.body)
+		}
+	}
+	if got := f.count(http.MethodPost, "/repos/acme/app/statuses/"+testHeadA); got != 1 {
+		t.Fatalf("provider saw %d status writes", got)
+	}
+}
+
+func TestGitHubStatusRecoveryAfterLostWriteAndReadback(t *testing.T) {
+	f := newFakeGitHub(t)
+	queue, root := newTestOutbox(t)
+	queue.policy.MaxAttempts = 1
+	pending := testStatusPublication()
+	success := pending
+	success.State = StatusSuccess
+	for _, status := range []StatusPublication{pending, success} {
+		if _, _, err := queue.Enqueue(status); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The initial list is empty. The provider stores our status, loses the
+	// response, and its immediate reconciliation read is unavailable.
+	f.setFailBody("[]")
+	f.setFail(http.MethodGet, "/repos/acme/app/commits/"+testHeadA+"/statuses", http.StatusOK, http.StatusForbidden)
+	f.setFailAfterStore(http.MethodPost, "/repos/acme/app/statuses/"+testHeadA, http.StatusBadGateway)
+	if _, err := queue.DeliverDue(t.Context(), newTestGitHubAdapter(t, f)); !errors.Is(err, ErrOutboxExhausted) {
+		t.Fatalf("lost response and readback did not exhaust delivery: %v", err)
+	}
+	reopened, err := NewOutbox(OutboxConfig{Provider: "github", ArtifactRoot: root, Policy: queue.policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.RecoverExhausted(); err != nil {
+		t.Fatal(err)
+	}
+	pending.Description = "new text from a repeated activity"
+	if _, _, err := reopened.Enqueue(pending); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := reopened.DeliverDue(t.Context(), newTestGitHubAdapter(t, f)); err != nil || count != 2 {
+		t.Fatalf("recovery = %d, %v", count, err)
+	}
+	statuses, _, _, _ := f.snapshot()
+	if len(statuses) != 2 || statuses[0].State != "pending" || statuses[1].State != "success" {
+		t.Fatalf("recovery duplicated or reordered provider writes: %+v", statuses)
 	}
 }
 
@@ -1120,6 +1288,7 @@ func TestGitHubMergeReturnsVerifiedReceipt(t *testing.T) {
 		ApprovedHead:   testHeadA,
 		PolicyDigest:   testDigest2,
 		OperationID:    "merge-op-1",
+		BaseSHA:        testHeadB,
 		PullRequest: PullRequestIdentity{
 			Provider: ProviderGitHub, Repository: "acme/app", Number: pull.Number,
 			Branch: pull.Branch, BaseBranch: "main", HeadSHA: testHeadA,
@@ -1168,6 +1337,7 @@ func TestGitHubMergeRejectsMovedHead(t *testing.T) {
 		ApprovedHead:   testHeadB,
 		PolicyDigest:   testDigest2,
 		OperationID:    "merge-op-2",
+		BaseSHA:        testHeadB,
 		PullRequest: PullRequestIdentity{
 			Provider: ProviderGitHub, Repository: "acme/app", Number: pull.Number,
 			Branch: pull.Branch, BaseBranch: "main", HeadSHA: testHeadA,
@@ -1180,6 +1350,86 @@ func TestGitHubMergeRejectsMovedHead(t *testing.T) {
 	}
 	if got := f.count(http.MethodPut, fmt.Sprintf("/repos/acme/app/pulls/%d/merge", pull.Number)); got != 0 {
 		t.Fatalf("PUT merge count = %d, want 0", got)
+	}
+}
+
+func TestGitHubMergeChecksPullBindingBeforeDispatch(t *testing.T) {
+	for _, field := range []string{"branch", "base", "base commit", "missing base commit", "head", "provider", "state"} {
+		t.Run(field, func(t *testing.T) {
+			f := newFakeGitHub(t)
+			adapter := newTestGitHubAdapter(t, f)
+			pub := testPullRequestPublication()
+			pub.Draft = false
+			pull, err := adapter.PublishPullRequest(t.Context(), pub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := testMergeRequestFor("merge-binding", pull)
+			switch field {
+			case "branch":
+				f.mutatePull(pull.Number, func(p *testPull) { p.Branch = "other" })
+			case "base":
+				f.mutatePull(pull.Number, func(p *testPull) { p.BaseBranch = "other" })
+			case "base commit":
+				request.BaseSHA = testHeadA
+			case "missing base commit":
+				request.BaseSHA = ""
+			case "head":
+				request.PullRequest.HeadSHA = testHeadB
+			case "provider":
+				request.PullRequest.Provider = "other"
+			case "state":
+				f.mutatePull(pull.Number, func(p *testPull) { p.State = "" })
+			}
+			_, err = adapter.Merge(t.Context(), request)
+			if puts := f.count(http.MethodPut, fmt.Sprintf("/repos/acme/app/pulls/%d/merge", pull.Number)); puts != 0 || err == nil {
+				t.Fatalf("mismatched %s resulted in %d merge writes, error = %v", field, puts, err)
+			}
+		})
+	}
+}
+
+func TestGitHubMergeNeverReplaysAmbiguousDispatch(t *testing.T) {
+	f := newFakeGitHub(t)
+	adapter := newTestGitHubAdapter(t, f)
+	pub := testPullRequestPublication()
+	pub.Draft = false
+	pull, err := adapter.PublishPullRequest(t.Context(), pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/repos/acme/app/pulls/%d/merge", pull.Number)
+	f.setFailAfterStore(http.MethodPut, path, http.StatusBadGateway)
+	request := testMergeRequestFor("merge-lost-response", pull)
+	if receipt, err := adapter.Merge(t.Context(), request); err == nil || receipt.Verified {
+		t.Fatalf("lost response treated as confirmed dispatch: %+v, %v", receipt, err)
+	}
+	receipt, err := adapter.Merge(t.Context(), request)
+	if err != nil || !receipt.Verified || !receipt.PreExisting || receipt.MergeCommit != testMerge {
+		t.Fatalf("reconciliation did not observe prior merge: %+v, %v", receipt, err)
+	}
+	if puts := f.count(http.MethodPut, path); puts != 1 {
+		t.Fatalf("merge dispatches = %d, want 1", puts)
+	}
+}
+
+func TestGitHubMergeRequiresConsistentCommitReadback(t *testing.T) {
+	f := newFakeGitHub(t)
+	f.mergeResponseSHA = testHeadB
+	adapter := newTestGitHubAdapter(t, f)
+	pub := testPullRequestPublication()
+	pub.Draft = false
+	pull, err := adapter.PublishPullRequest(t.Context(), pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := testMergeRequestFor("merge-readback", pull)
+	if receipt, err := adapter.Merge(t.Context(), request); !errors.Is(err, ErrMergeReceiptMismatch) || receipt.Verified {
+		t.Fatalf("inconsistent readback = %+v, %v", receipt, err)
+	}
+	f.mutatePull(pull.Number, func(p *testPull) { p.MergedAt = time.Time{} })
+	if receipt, err := adapter.Merge(t.Context(), request); err == nil || receipt.Verified {
+		t.Fatalf("missing provider merge time became a receipt: %+v, %v", receipt, err)
 	}
 }
 
@@ -1390,6 +1640,7 @@ func testMergeRequestFor(operationID string, pull PullRequest) MergeRequest {
 		ChangeID:       "change-1",
 		ArtifactDigest: testDigest1,
 		ApprovedHead:   pull.HeadSHA,
+		BaseSHA:        testHeadB,
 		PolicyDigest:   testDigest2,
 		OperationID:    operationID,
 		PullRequest: PullRequestIdentity{

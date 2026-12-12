@@ -126,6 +126,21 @@ func TestResolveRepositoryIdentityRefusesAnUnderivableValueWithoutOverride(t *te
 	}
 }
 
+func TestRepositoryOverrideCannotRelabelARemote(t *testing.T) {
+	for _, remote := range []string{
+		"https://mirror.example/mirrors/acme/service.git",
+		"https://github.com/acme/service?redirect=mirror",
+		"https://github.com/acme%2Fservice",
+		"git@mirror.example:mirrors/acme/service.git",
+		"file://mirror.example/srv/mirrors/service",
+		"http://github.com/acme/service",
+	} {
+		if _, err := ResolveRepositoryIdentity(remote, "acme/service", "github.com"); !errors.Is(err, ErrRepositoryIdentity) {
+			t.Errorf("remote %q accepted with an explicit slug, error = %v", remote, err)
+		}
+	}
+}
+
 func TestRepositoryIdentityRejectsDotAndEncodedPathSegments(t *testing.T) {
 	// A clone URL whose decoded path contains a dot segment or an encoded
 	// separator does not name provider owner/name, even when the decoded value

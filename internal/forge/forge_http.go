@@ -233,7 +233,7 @@ func newBoundedClient(policy httpPolicy, secrets ...string) (*boundedClient, err
 // doJSON performs one JSON exchange. in may be nil for a bodyless request; out
 // may be nil when the response body is not needed. retryNetwork allows a
 // retry after a transport error, for requests that are idempotent by
-// construction (read, deterministic create, digest writeback, guarded merge).
+// construction (read, deterministic create, digest writeback).
 func (c *boundedClient) doJSON(ctx context.Context, method, endpoint string, header http.Header, in, out any, retryNetwork bool) error {
 	_, err := c.doJSONResponse(ctx, method, endpoint, header, in, out, retryNetwork, true)
 	return err
@@ -242,8 +242,8 @@ func (c *boundedClient) doJSON(ctx context.Context, method, endpoint string, hea
 // doJSONResponse performs one JSON exchange and returns the response headers.
 //
 // retryServerErrors controls whether a 5xx response is retried. A request whose
-// external effect may already have happened (posting a comment) passes false:
-// the caller reconciles the effect by its deterministic marker before retrying.
+// external effect may already have happened (comment, status, merge) passes
+// false so the caller can reconcile the effect before retrying.
 // A 429 is always retried because the provider did not accept the request.
 func (c *boundedClient) doJSONResponse(ctx context.Context, method, endpoint string, header http.Header, in, out any, retryNetwork, retryServerErrors bool) (http.Header, error) {
 	var payload []byte

@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -456,6 +457,28 @@ func teamsExecCLIConfig(t *testing.T, fixture *teamsIngressFixture) factory.Conf
 	return cfg
 }
 
+func TestTeamsDecisionRequiresPrivateRequestFile(t *testing.T) {
+	fixture := newTeamsIngressFixture(t)
+	cfg := teamsExecCLIConfig(t, fixture)
+	recorder := &fakeTeamsRecorder{}
+	useFakeTeamsIngress(t, recorder, fixture.ingressBinding())
+	path := writeIngressFile(t, t.TempDir(), "teams-request.json", string(fixture.request(t, chat.DecisionApprove, nil)))
+	if err := os.Symlink(path, path+".link"); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{path + ".link", path} {
+		if file == path {
+			if err := os.Chmod(path, 0o640); err != nil {
+				t.Fatal(err)
+			}
+		}
+		opts := teamsDecisionOptions{ChangeID: fixture.binding.ChangeID, RequestFile: file}
+		if err := executeTeamsDecision(context.Background(), cfg, opts, &bytes.Buffer{}); err == nil || len(recorder.calls) != 0 {
+			t.Errorf("accepted unsafe request file %q", file)
+		}
+	}
+}
+
 func TestTeamsDecisionCommandRecordsCard(t *testing.T) {
 	fixture := newTeamsIngressFixture(t)
 	cfg := teamsExecCLIConfig(t, fixture)
@@ -534,6 +557,35 @@ func TestTeamsDecisionCommandRefusesUnresolvedPermission(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), string(fixture.key)) || strings.Contains(err.Error(), fixture.inboundToken) {
 		t.Fatal("a refusal printed key material")
+	}
+	// A refused permission read produced no approval. The same signed
+	// request must remain retryable after rebuilding the adapter.
+	recorder.out = factory.LifecycleChatDecisionOutput{}
+	err = executeTeamsDecision(context.Background(), cfg, teamsDecisionOptions{
+		ChangeID: fixture.binding.ChangeID, RequestFile: requestPath,
+	}, &out)
+	if err != nil || len(recorder.calls) != 2 || !strings.Contains(out.String(), "recorded") {
+		t.Fatalf("retry after permission recovery: %s, error %v, calls %d", out.String(), err, len(recorder.calls))
+	}
+}
+
+func TestTeamsDecisionCommandRetriesInterruptedRecording(t *testing.T) {
+	fixture := newTeamsIngressFixture(t)
+	cfg := teamsExecCLIConfig(t, fixture)
+	recorder := &fakeTeamsRecorder{err: errors.New("recorded but not delivered")}
+	useFakeTeamsIngress(t, recorder, fixture.ingressBinding())
+	path := writeIngressFile(t, t.TempDir(), "teams-request.json", string(fixture.request(t, chat.DecisionApprove, nil)))
+	opts := teamsDecisionOptions{ChangeID: fixture.binding.ChangeID, RequestFile: path, Signal: true}
+	var out bytes.Buffer
+	if err := executeTeamsDecision(context.Background(), cfg, opts, &out); !errors.Is(err, recorder.err) {
+		t.Fatalf("interrupted signal: %v", err)
+	}
+	recorder.err = nil
+	if err := executeTeamsDecision(context.Background(), cfg, opts, &out); err != nil || len(recorder.calls) != 2 {
+		t.Fatalf("retry: %v, calls %d", err, len(recorder.calls))
+	}
+	if err := executeTeamsDecision(context.Background(), cfg, opts, &out); !errors.Is(err, chat.ErrActionReplay) || len(recorder.calls) != 2 {
+		t.Fatalf("replay after recovery: %v, calls %d", err, len(recorder.calls))
 	}
 }
 
