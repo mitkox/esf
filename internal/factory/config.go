@@ -37,7 +37,8 @@ const ConfigSchemaVersion = 1
 // Everything in this structure is OPERATOR policy. A task or API caller can
 // choose only: the task text, an approved repository, and an approved revision.
 type Config struct {
-	SchemaVersion int `toml:"schema_version"`
+	Orders        OrderConfig `toml:"orders"`
+	SchemaVersion int         `toml:"schema_version"`
 	// FactoryVersion overrides Version in evidence when set.
 	FactoryVersion string `toml:"factory_version"`
 
@@ -1152,6 +1153,9 @@ func applyEnvOverrides(cfg *Config) {
 // Validate checks the configuration at startup so a missing setting fails
 // immediately rather than in the middle of a run.
 func (c Config) Validate() error {
+	if err := c.validateOrders(); err != nil {
+		return fmt.Errorf("orders: %w", err)
+	}
 	if err := c.Cube.Validate(); err != nil {
 		return err
 	}

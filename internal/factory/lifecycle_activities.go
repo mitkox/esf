@@ -921,6 +921,11 @@ type LifecyclePromoteOutput struct {
 // ready-for-review. It is idempotent and records the promotion.
 func (a *ChangeLifecycleActivities) PromoteReviewPullRequest(ctx context.Context, in LifecyclePromoteInput) (LifecyclePromoteOutput, error) {
 	output := LifecyclePromoteOutput{}
+	if len(a.cfg.Orders.Repositories) != 0 {
+		if _, err := a.loadChange(in.ChangeID); err != nil {
+			return output, err
+		}
+	}
 	if a.delivery.Forge == nil {
 		return output, nil
 	}
@@ -1761,6 +1766,11 @@ type LifecycleBundleWritebackOutput struct {
 // seam it calls and is a metadata-only no-op when no forge surface exists.
 func (a *ChangeLifecycleActivities) WritebackBundleDigest(ctx context.Context, in LifecycleBundleWritebackInput) (LifecycleBundleWritebackOutput, error) {
 	output := LifecycleBundleWritebackOutput{}
+	if len(a.cfg.Orders.Repositories) != 0 {
+		if _, err := a.loadChange(in.ChangeID); err != nil {
+			return output, err
+		}
+	}
 	if strings.TrimSpace(in.BundleDigest) == "" {
 		return output, errors.New("lifecycle bundle writeback: bundle digest is required")
 	}

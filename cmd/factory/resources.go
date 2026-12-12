@@ -933,6 +933,9 @@ func runRequestFromSpec(cfg factory.Config, spec runSpec) (factory.RunRequest, e
 		}
 		req.TotalTimeout = d
 	}
+	if err := cfg.AllowLegacy(req.Repository, req.LocalPath); err != nil {
+		return factory.RunRequest{}, err
+	}
 	if err := req.Validate(); err != nil {
 		return factory.RunRequest{}, err
 	}
