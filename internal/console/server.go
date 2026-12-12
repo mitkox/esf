@@ -57,7 +57,8 @@ type Config struct {
 	ThreatLimit int
 	// Version is the factory implementation version shown in the UI.
 	Version string
-	// Logger receives diagnostics. Defaults to a discard logger.
+	// Logger receives diagnostics and order access records. Without it,
+	// order access uses slog.Default and other diagnostics are discarded.
 	Logger *slog.Logger
 	// Now is a clock seam for tests.
 	Now func() time.Time
@@ -69,16 +70,17 @@ type Config struct {
 
 // Server is the read-only factory console.
 type Server struct {
-	cfg     Config
-	root    string
-	index   *evidenceIndex
-	live    *liveService
-	token   []byte
-	static  http.Handler
-	handler http.Handler
-	now     func() time.Time
-	start   time.Time
-	log     *slog.Logger
+	cfg      Config
+	root     string
+	index    *evidenceIndex
+	live     *liveService
+	token    []byte
+	static   http.Handler
+	handler  http.Handler
+	now      func() time.Time
+	start    time.Time
+	log      *slog.Logger
+	orderLog *slog.Logger
 
 	probeMu  sync.Mutex
 	probes   []Probe
@@ -116,7 +118,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Version == "" {
 		cfg.Version = factory.Version
 	}
-	if cfg.Logger == nil {
+	orderLog := cfg.Logger
+	if orderLog == nil {
+		orderLog = slog.Default()
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	if cfg.Now == nil {
@@ -149,6 +153,7 @@ func New(cfg Config) (*Server, error) {
 		now:        cfg.Now,
 		start:      cfg.Now(),
 		log:        cfg.Logger,
+		orderLog:   orderLog,
 		tlsConfig:  tlsConfig,
 		tlsEnabled: tlsConfig != nil,
 		throttle:   newAuthThrottle(cfg.Now),
@@ -189,6 +194,10 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /api/v1/console/runs/{id}/artifacts", s.requireAuth(http.HandlerFunc(s.handleRunArtifact)))
 	mux.Handle("GET /api/v1/console/changes", s.requireAuth(http.HandlerFunc(s.handleChanges)))
 	mux.Handle("GET /api/v1/console/changes/{id}", s.requireAuth(http.HandlerFunc(s.handleChangeDetail)))
+	orders := s.requireAuth(http.HandlerFunc(s.handleOrders))
+	mux.Handle(ordersRoute, orders)
+	mux.Handle(ordersRoute+"/{id}", orders)
+	mux.Handle(ordersRoute+"/{id}/artifacts/{name}", orders)
 	// Lifecycle views are registered without a method so every mutating verb
 	// reaches the handler and is refused with 405 instead of falling through to
 	// the JSON 404. The console owns no mutating route.
@@ -257,7 +266,11 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				s.log.Error("console: handler panic", slog.Any("panic", recovered), slog.String("path", request.URL.Path))
+				if strings.HasPrefix(request.Pattern, ordersRoute) {
+					s.orderLog.Error("console: order handler panic", "route", request.Pattern)
+				} else {
+					s.log.Error("console: handler panic", slog.Any("panic", recovered), slog.String("path", request.URL.Path))
+				}
 				writeError(response, http.StatusInternalServerError, "internal", "The console hit an unexpected error.")
 			}
 		}()
@@ -373,6 +386,14 @@ func (s *Server) accessLog(next http.Handler) http.Handler {
 		started := time.Now()
 		recorder := &statusRecorder{ResponseWriter: response, status: http.StatusOK}
 		next.ServeHTTP(recorder, request)
+		if strings.HasPrefix(request.Pattern, ordersRoute) {
+			// Private grants are recorded with their verified identity in
+			// the handler. Never log untrusted claims or raw request paths.
+			if recorder.status != http.StatusOK || request.Pattern == ordersRoute {
+				s.orderLog.Info("console: order request", "route", request.Pattern, "status", recorder.status)
+			}
+			return
+		}
 		if recorder.status >= 500 || recorder.status == http.StatusUnauthorized {
 			s.log.Warn("console: request failed",
 				slog.String("method", request.Method),
