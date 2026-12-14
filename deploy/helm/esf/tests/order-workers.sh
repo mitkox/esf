@@ -153,6 +153,10 @@ expect_v2_failure "orders disabled with v2Mode=protected" -f "$tmp/default.yaml"
 for key in v2Queue v2ExecutionQueue v2VerificationQueue; do
   expect_v2_failure "orders.$key" -f "$tmp/default.yaml" -f "$tmp/v1.yaml" --set "orders.$key=protected-v2"
 done
+# The legacy queue check must also fire when orders are disabled (the default).
+for key in v2Queue v2ExecutionQueue v2VerificationQueue; do
+  expect_v2_failure "orders disabled with orders.$key" -f "$tmp/default.yaml" --set orders.enabled=false --set "orders.$key=protected-v2"
+done
 
 # The removal of the verification role is visible in the shipped values.
 if grep -q '^  verification:' "$chart/values.yaml"; then

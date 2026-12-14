@@ -526,22 +526,55 @@ type V2CreateGuard struct {
 
 // V2GuardedProvider is a sandbox provider that is wired with the shared
 // process-local creation guard and can report it to the V2 creation boundary.
-// A provider that does not expose its guard (and a caller that supplies no
-// explicit guard) is refused: the boundary never creates a V2 guest without a
-// provider-side single-use claim check.
+// A provider that does not implement this interface, or reports no guard, is
+// refused: the boundary never creates a V2 guest without a provider-side
+// single-use claim check. A caller cannot supply a guard on the side.
 type V2GuardedProvider interface {
 	sandbox.Provider
 	CreateGuard() *V2CreateGuard
 }
 
-// v2CreateGuardFor resolves the guard that authorizes one V2 guest creation.
-// It fails closed when neither the caller nor the provider supplies one.
-func v2CreateGuardFor(provider sandbox.Provider, guard *V2CreateGuard) (*V2CreateGuard, error) {
-	if guard == nil {
-		if carrier, ok := provider.(V2GuardedProvider); ok {
-			guard = carrier.CreateGuard()
-		}
+// guardedV2Provider is the factory-owned wrapper that wires one sandbox
+// provider to a shared creation guard. The Cube provider cannot reference
+// factory types without an import cycle, so callers wrap it here and the
+// wrapper itself enforces the single-use claim check before every Create.
+type guardedV2Provider struct {
+	sandbox.Provider
+	guard *V2CreateGuard
+}
+
+func (p guardedV2Provider) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	if err := p.guard.Check(ctx, spec); err != nil {
+		return nil, err
 	}
+	return p.Provider.Create(ctx, spec)
+}
+
+func (p guardedV2Provider) CreateGuard() *V2CreateGuard { return p.guard }
+
+// NewV2GuardedProvider wraps provider with guard so a real sandbox provider
+// satisfies V2GuardedProvider without an import cycle. Every Create call
+// through the wrapper consumes a single-use claim token from guard before the
+// provider is called.
+func NewV2GuardedProvider(provider sandbox.Provider, guard *V2CreateGuard) (V2GuardedProvider, error) {
+	if provider == nil || guard == nil {
+		return nil, errors.New("V2 guarded provider requires a provider and admission guard")
+	}
+	return guardedV2Provider{Provider: provider, guard: guard}, nil
+}
+
+// v2CreateGuardFor resolves the guard that authorizes one V2 guest creation.
+// It accepts only a provider that proves provider-side wiring through
+// V2GuardedProvider and fails closed otherwise.
+func v2CreateGuardFor(provider sandbox.Provider) (*V2CreateGuard, error) {
+	if provider == nil {
+		return nil, errors.New("V2 guest creation requires a guarded provider")
+	}
+	carrier, ok := provider.(V2GuardedProvider)
+	if !ok {
+		return nil, errors.New("V2 guest creation requires a guarded provider")
+	}
+	guard := carrier.CreateGuard()
 	if guard == nil {
 		return nil, errors.New("V2 guest creation requires a guarded provider")
 	}

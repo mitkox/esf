@@ -16,6 +16,7 @@ import (
 
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/sandbox"
+	"github.com/mitkox/esf/internal/spec"
 )
 
 // These tests exercise the V2 trial lifecycle with the fake provider and an
@@ -224,6 +225,35 @@ func (f *trialV2Fixture) setBudget(t *testing.T, policy V2BudgetPolicy) {
 	f.desk.policy.Options = map[string]string{v2BudgetPolicyOption: string(orderJSON(policy))}
 }
 
+// setProposalTrialLimits records a sealed frozen proposal with trial budget
+// limits so tests can exercise the per-trial cap and cumulative proposal
+// budget without compiling a full proposal.
+func (f *trialV2Fixture) setProposalTrialLimits(t *testing.T, perTrial, total int64) {
+	t.Helper()
+	frozen := spec.V2Frozen{Schema: "esf/spec/v2/frozen", Project: "proj", MaxRisk: string(RiskTierLow)}
+	frozen.Seal()
+	envelope := spec.V2Envelope{
+		Schema: spec.V2EnvelopeSchema, Project: "proj",
+		Limits: spec.V2Limits{TrialMicros: perTrial},
+		Budget: spec.V2Budget{TrialMicros: total},
+	}
+	envelope.Seal()
+	ev, err := NewV2Event("frozen_proposal", "coordinator", "proj", f.desk.Now(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ev.WithEventID("proposal-" + rand.Text()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.desk.Update(f.orderID, ev, func(order *V2Order) (string, error) {
+		return "proposed", order.PutUnit(v2ProposalUnit, V2ProposalState{
+			Schema: v2ProposalStateSchema, Envelope: envelope, Frozen: frozen,
+		})
+	}); err != nil {
+		t.Fatalf("record proposal trial limits: %v", err)
+	}
+}
+
 func (f *trialV2Fixture) instructions() []byte {
 	return slices.Clone(f.qual.Bundle.Attachments[evidence.OrderV2TrialInstructionsFile])
 }
@@ -355,6 +385,7 @@ func TestV2TrialLaunchVerifiedCandidate(t *testing.T) {
 
 func TestV2TrialLaunchKeepsReviewersIndependent(t *testing.T) {
 	f := newTrialV2Fixture(t, trialV2TwoAssignments())
+	f.setProposalTrialLimits(t, 100_000, 1_000_000)
 
 	first := f.mustLaunch("trial-ana", "launch-ana-1")
 	if _, err := f.acceptance(); err == nil {
@@ -492,6 +523,7 @@ func TestV2TrialObserverCannotWriteVerifierEvidence(t *testing.T) {
 
 func TestV2TrialLifecycleRetryAndAsynchronousUse(t *testing.T) {
 	f := newTrialV2Fixture(t, trialV2Assignments())
+	f.setProposalTrialLimits(t, 100_000, 1_000_000)
 
 	// A retryable transport failure is recorded as a launch failure, never as
 	// feature evidence, and its guest is torn down.
@@ -645,6 +677,7 @@ func TestV2TrialCleanupUncertaintyAndReconciliation(t *testing.T) {
 
 func TestV2TrialRetirementOnWithdrawalAndReplacement(t *testing.T) {
 	f := newTrialV2Fixture(t, trialV2Assignments())
+	f.setProposalTrialLimits(t, 100_000, 1_000_000)
 	result := f.mustLaunch("trial-ana", "launch-ana-1")
 
 	// Reviewer withdrawal retires the receipt and blocks acceptance.
@@ -1100,5 +1133,252 @@ func TestV2TrialPostCreationFailureKeepsTeardown(t *testing.T) {
 				t.Fatalf("confirmed teardown did not settle its reservation: %v %+v", rerr, reservation)
 			}
 		})
+	}
+}
+
+func TestV2TrialDefaultPolicySharesPhaseAcrossAssignments(t *testing.T) {
+	f := newTrialV2Fixture(t, trialV2TwoAssignments())
+	f.desk.policy.Options = nil
+	f.desk.policy.Limits = OrderLimits{
+		LifetimeSeconds: 3600, Parallel: 2, Repairs: 2, MaxAttempts: 10,
+		MaxCostMicros: 10_000_000, AttemptMicros: 1_000_000, VerificationMicros: 1_500_000,
+	}
+	f.desk.policy.PlanningMicros = 1_000_000
+	f.desk.policy.MaxPlans = 3
+	policy, err := f.desk.BudgetPolicy()
+	if err != nil {
+		t.Fatalf("default budget policy: %v", err)
+	}
+	if policy.Phases[V2PhaseTrial] != 500_000 {
+		t.Fatalf("default trial phase is not VerificationMicros/3: %+v", policy.Phases)
+	}
+	before := v2MustBudget(t, f.desk)
+
+	first := f.mustLaunch("trial-ana", "launch-default-ana")
+	second := f.mustLaunch("trial-bo", "launch-default-bo")
+
+	after := v2MustBudget(t, f.desk)
+	total := after.SettledMicros - before.SettledMicros
+	if total <= 0 || total > policy.Phases[V2PhaseTrial] || total > f.scope.Limits.SpendMicros {
+		t.Fatalf("default trial settlement %d exceeds trial phase %d or scope %d (%+v)",
+			total, policy.Phases[V2PhaseTrial], f.scope.Limits.SpendMicros, after.Phases[V2PhaseTrial])
+	}
+	if phase := after.Phases[V2PhaseTrial]; phase.SettledMicros != total || phase.OpenMicros != 0 {
+		t.Fatalf("trial phase did not settle both sessions inside its ceiling: %+v", phase)
+	}
+	reserved := int64(0)
+	for _, result := range []OrderV2TrialLaunchResult{first, second} {
+		reservation, rerr := f.desk.Reservation(f.orderID, result.Lease.Effect)
+		if rerr != nil || reservation.Status != V2ReservationSettled || reservation.SettledMicros <= 0 {
+			t.Fatalf("trial reservation was not settled: %v %+v", rerr, reservation)
+		}
+		reserved += reservation.SettledMicros
+	}
+	if reserved != total {
+		t.Fatalf("settled reservations sum to %d, ledger booked %d", reserved, total)
+	}
+	acceptance, err := f.acceptance()
+	if err != nil || len(acceptance.Trials) != 2 {
+		t.Fatalf("two default-policy trials are not acceptable: %v %+v", err, acceptance)
+	}
+}
+
+func TestV2TrialProposalTrialLimitsAreCumulative(t *testing.T) {
+	f := newTrialV2Fixture(t, trialV2TwoAssignments())
+	f.setProposalTrialLimits(t, 300_000, 500_000)
+	before := v2MustBudget(t, f.desk)
+
+	first := f.mustLaunch("trial-ana", "launch-proposal-ana")
+	second := f.mustLaunch("trial-bo", "launch-proposal-bo")
+
+	after := v2MustBudget(t, f.desk)
+	total := after.SettledMicros - before.SettledMicros
+	if total != 500_000 {
+		t.Fatalf("proposal trial budget was not split across assignments: settled %d", total)
+	}
+	for _, result := range []OrderV2TrialLaunchResult{first, second} {
+		reservation, rerr := f.desk.Reservation(f.orderID, result.Lease.Effect)
+		if rerr != nil || reservation.Status != V2ReservationSettled || reservation.SettledMicros <= 0 ||
+			reservation.SettledMicros > 300_000 {
+			t.Fatalf("proposal per-trial limit was not enforced: %v %+v", rerr, reservation)
+		}
+	}
+	created := len(f.provider.Created())
+	_, err := f.launch("trial-ana", "launch-proposal-exhausted", f.runner())
+	if err == nil || !errors.Is(err, ErrOrderV2Trial) || !strings.Contains(err.Error(), "proposal trial budget") {
+		t.Fatalf("exhausted proposal trial budget did not refuse the next launch: %v", err)
+	}
+	if len(f.provider.Created()) != created {
+		t.Fatalf("refused proposal launch created a guest: %v", f.provider.Created())
+	}
+}
+
+func TestV2TrialTeardownSettlementRecoversAfterFailure(t *testing.T) {
+	inject := func(t *testing.T) (*trialV2Fixture, *bool, *int, func()) {
+		t.Helper()
+		f := newTrialV2Fixture(t, trialV2Assignments())
+		oldSettle := v2TrialSettle
+		failed := true
+		successful := 0
+		v2TrialSettle = func(d *V2Desk, settlement V2Settlement) (V2SettlementResult, error) {
+			if settlement.Teardown != nil {
+				if failed {
+					return V2SettlementResult{}, errors.New("injected settle failure")
+				}
+				successful++
+			}
+			return oldSettle(d, settlement)
+		}
+		restore := func() { v2TrialSettle = oldSettle }
+		t.Cleanup(restore)
+		return f, &failed, &successful, restore
+	}
+
+	t.Run("same event replay retries settlement", func(t *testing.T) {
+		f, failed, successful, _ := inject(t)
+		result, err := f.launch("trial-ana", "launch-settle-replay", f.runner())
+		if err == nil || !strings.Contains(err.Error(), "injected settle failure") {
+			t.Fatalf("initial settlement failure was not returned: %v", err)
+		}
+		lease := f.trialState().Sessions[result.Lease.Session]
+		if lease.State != V2TrialClosed || !lease.CleanupConfirmed {
+			t.Fatalf("confirmed teardown was not recorded before settlement: %+v", lease)
+		}
+		reservation, rerr := f.desk.Reservation(f.orderID, lease.Effect)
+		if rerr != nil || reservation.Status != V2ReservationOpen {
+			t.Fatalf("failed settlement did not leave the reservation open: %v %+v", rerr, reservation)
+		}
+		*failed = false
+		created := len(f.provider.Created())
+		replayed, err := f.launch("trial-ana", "launch-settle-replay", f.runner())
+		if err != nil {
+			t.Fatalf("same-event replay did not retry settlement: %v", err)
+		}
+		if replayed.Seal.Digest != result.Seal.Digest || len(f.provider.Created()) != created {
+			t.Fatalf("replay repeated the effect or changed the receipt: %+v created=%v", replayed.Seal, f.provider.Created())
+		}
+		settled, rerr := f.desk.Reservation(f.orderID, lease.Effect)
+		if rerr != nil || settled.Status != V2ReservationSettled || settled.SettledMicros != reservation.Micros {
+			t.Fatalf("replay did not settle the reservation exactly once: %v %+v", rerr, settled)
+		}
+		if _, err := f.launch("trial-ana", "launch-settle-replay", f.runner()); err != nil {
+			t.Fatalf("settled replay stopped being idempotent: %v", err)
+		}
+		if *successful != 1 {
+			t.Fatalf("settlement was booked %d times", *successful)
+		}
+	})
+
+	t.Run("reconcile retries settlement", func(t *testing.T) {
+		f, failed, successful, _ := inject(t)
+		result, err := f.launch("trial-ana", "launch-settle-reconcile", f.runner())
+		if err == nil || !strings.Contains(err.Error(), "injected settle failure") {
+			t.Fatalf("initial settlement failure was not returned: %v", err)
+		}
+		lease := f.trialState().Sessions[result.Lease.Session]
+		reservation, rerr := f.desk.Reservation(f.orderID, lease.Effect)
+		if rerr != nil || reservation.Status != V2ReservationOpen {
+			t.Fatalf("failed settlement did not leave the reservation open: %v %+v", rerr, reservation)
+		}
+		*failed = false
+		if _, err := f.desk.ReconcileOrderV2Trial(t.Context(), f.provider, f.orderID, "reconcile-settle-1", "coordinator"); err != nil {
+			t.Fatalf("reconcile did not retry settlement: %v", err)
+		}
+		settled, rerr := f.desk.Reservation(f.orderID, lease.Effect)
+		if rerr != nil || settled.Status != V2ReservationSettled || settled.SettledMicros != reservation.Micros {
+			t.Fatalf("reconcile did not settle the open reservation: %v %+v", rerr, settled)
+		}
+		if _, err := f.desk.ReconcileOrderV2Trial(t.Context(), f.provider, f.orderID, "reconcile-settle-2", "coordinator"); err != nil {
+			t.Fatalf("second reconcile failed: %v", err)
+		}
+		if *successful != 1 {
+			t.Fatalf("reconcile booked settlement %d times", *successful)
+		}
+		if state := f.trialState(); !state.Sessions[lease.Session].CleanupConfirmed || state.Sessions[lease.Session].State != V2TrialClosed {
+			t.Fatalf("reconcile changed the closed lease: %+v", state.Sessions[lease.Session])
+		}
+	})
+
+	t.Run("revoke retries settlement", func(t *testing.T) {
+		f, failed, successful, _ := inject(t)
+		result, err := f.launch("trial-ana", "launch-settle-revoke", f.runner())
+		if err == nil || !strings.Contains(err.Error(), "injected settle failure") {
+			t.Fatalf("initial settlement failure was not returned: %v", err)
+		}
+		lease := f.trialState().Sessions[result.Lease.Session]
+		reservation, rerr := f.desk.Reservation(f.orderID, lease.Effect)
+		if rerr != nil || reservation.Status != V2ReservationOpen {
+			t.Fatalf("failed settlement did not leave the reservation open: %v %+v", rerr, reservation)
+		}
+		*failed = false
+		if _, err := f.desk.RevokeOrderV2Trial(t.Context(), f.provider, f.transport, OrderV2TrialRevokeInput{
+			OrderID: f.orderID, EventID: "revoke-settle", Principal: "coordinator",
+			Assignment: "trial-ana", Reason: V2TrialWithdrawn,
+		}); err != nil {
+			t.Fatalf("revoke did not retry settlement: %v", err)
+		}
+		settled, rerr := f.desk.Reservation(f.orderID, lease.Effect)
+		if rerr != nil || settled.Status != V2ReservationSettled || settled.SettledMicros != reservation.Micros {
+			t.Fatalf("revoke did not settle the open reservation: %v %+v", rerr, settled)
+		}
+		state := f.trialState()
+		if !state.Sessions[lease.Session].Retired || !state.Receipts[0].Retired {
+			t.Fatalf("revoke did not retire the settled trial: %+v", state)
+		}
+		if *successful != 1 {
+			t.Fatalf("revoke booked settlement %d times", *successful)
+		}
+	})
+}
+
+// trialUnguardedProvider knows a guard value but does not implement
+// V2GuardedProvider, so it must be refused until wrapped by the factory.
+type trialUnguardedProvider struct {
+	*sandbox.Fake
+	guard *V2CreateGuard
+}
+
+func TestV2TrialCreationRequiresProviderGuardProof(t *testing.T) {
+	f := newTrialV2Fixture(t, trialV2Assignments())
+	known := NewV2CreateGuard()
+	raw := &trialUnguardedProvider{Fake: sandbox.NewFake(), guard: known}
+	if _, err := f.desk.LaunchOrderV2Trial(t.Context(), raw, f.transport,
+		f.input("trial-ana", "launch-unproven", f.runner())); !errors.Is(err, ErrOrderV2Trial) {
+		t.Fatalf("provider without V2GuardedProvider proof was accepted: %v", err)
+	}
+	if len(raw.Created()) != 0 || len(f.trialState().Sessions) != 0 {
+		t.Fatalf("unproven provider created a guest or lease: created=%v state=%+v", raw.Created(), f.trialState())
+	}
+	wrapped, err := NewV2GuardedProvider(raw, known)
+	if err != nil {
+		t.Fatalf("wrap provider with factory guard: %v", err)
+	}
+	if _, err := v2CreateGuardFor(raw); err == nil {
+		t.Fatal("unwrapped provider satisfied the guard proof")
+	}
+	if guard, err := v2CreateGuardFor(wrapped); err != nil || guard != known {
+		t.Fatalf("wrapped provider did not satisfy the guard proof: %v %v", guard, err)
+	}
+	spec, err := f.desk.policy.Runtime.V2TrialGuestSpec(trialV2Relay, f.orderID, "trial-unclaimed-proof")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wrapped.Create(t.Context(), spec); err == nil {
+		t.Fatal("wrapped provider admitted an unclaimed direct create")
+	}
+	if len(raw.Created()) != 0 {
+		t.Fatalf("unclaimed create reached the provider: %v", raw.Created())
+	}
+	result, err := f.desk.LaunchOrderV2Trial(t.Context(), wrapped, f.transport,
+		f.input("trial-ana", "launch-wrapped-proof", f.runner()))
+	if err != nil {
+		t.Fatalf("wrapped provider launch failed: %v", err)
+	}
+	if result.Lease.State != V2TrialClosed || !result.Lease.CleanupConfirmed {
+		t.Fatalf("wrapped provider launch did not complete: %+v", result.Lease)
+	}
+	if len(raw.Created()) != 1 || len(raw.Live()) != 0 || len(f.trialState().Receipts) != 1 {
+		t.Fatalf("wrapped provider did not create and clean one claimed guest: created=%v live=%v state=%+v",
+			raw.Created(), raw.Live(), f.trialState())
 	}
 }

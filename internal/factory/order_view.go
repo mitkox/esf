@@ -871,9 +871,10 @@ func (d *V2Desk) v2ViewAccess(order V2Order, proposal V2ProposalState, decisions
 		return "", ErrV2ViewAccess
 	}
 	// A higher class never trusts the caller's word; a lower one may be chosen
-	// deliberately because it grants strictly less. Only the live policy can
-	// grant a requested class: a frozen envelope or historical assignment must
-	// never outlive a revoked role.
+	// deliberately because it grants strictly less. A class derived from a
+	// live assignment role covers its own class; any other requested class must
+	// be granted by the live policy, so a frozen envelope or historical
+	// assignment never outlives a revoked role.
 	if role != class && role != V2RoleReader && !slices.Contains(person.Roles, role) {
 		return "", ErrV2ViewAccess
 	}
@@ -882,19 +883,25 @@ func (d *V2Desk) v2ViewAccess(order V2Order, proposal V2ProposalState, decisions
 
 // v2RoleClass derives the strongest current read class from the live policy and
 // the order record. A contributor is an author; a trial user is an
-// operator-enrolled trial role. The reviewer class requires the live policy to
-// still grant the reviewer role: assignments and votes are historical evidence
-// only, and retired assignments or invalid or retired votes never preserve it.
+// operator-enrolled trial role. A reviewer holds the live reviewer role, or is
+// a current assignment owner, alternate or counted voter whose assignment role
+// the live policy still grants (and the frozen envelope names, except for the
+// literal reviewer role). Retired assignments and invalid or retired votes
+// never derive a reviewer class after role removal.
 func (d *V2Desk) v2RoleClass(order V2Order, proposal V2ProposalState, decisions V2DecisionState, user string) string {
 	person := d.policy.Approvals.People[user]
-	if slices.Contains(person.Roles, V2RoleTrial) || v2RoleHolder(proposal.Envelope, user, V2RoleTrial) {
+	if slices.Contains(person.Roles, V2RoleTrial) {
 		return V2RoleTrial
 	}
-	// Assignments and votes are historical evidence only while the live policy
-	// still grants the reviewer role. Retired assignments and invalid or
-	// retired votes never derive a reviewer class after role removal.
 	if slices.Contains(person.Roles, V2RoleReviewer) {
 		return V2RoleReviewer
+	}
+	now := d.Now()
+	lifetime := d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy).Policy.ApprovalLifetime.Std()
+	for _, assignment := range decisions.Assignments {
+		if d.v2ViewReviewAssignment(proposal, decisions, assignment, user, now, lifetime) {
+			return V2RoleReviewer
+		}
 	}
 	if request, ok, err := order.Request(); err == nil && ok && request.Author == user {
 		return V2RoleContributor
@@ -1749,7 +1756,8 @@ func v2VoteRetired(state V2DecisionState, assignment, user string, vote V2Decisi
 // to the order being projected.
 func v2ViewVoteCurrent(assignment V2Assignment, vote V2DecisionVote, now time.Time, lifetime time.Duration) bool {
 	binding := vote.Event.Challenge.Binding
-	if binding.OrderID == "" || binding.Assignment != assignment.ID || binding.SubjectDigest != assignment.SubjectDigest ||
+	if binding.OrderID == "" || binding.Assignment != assignment.ID || binding.Role != assignment.Role ||
+		binding.SubjectDigest != assignment.SubjectDigest ||
 		binding.ScopeDigest != assignment.ScopeDigest || binding.ScopeRevision != assignment.ScopeRevision ||
 		binding.Generation != assignment.Generation || binding.PolicyDigest != assignment.PolicyDigest || binding.Purpose != assignment.Purpose {
 		return false
@@ -1760,30 +1768,70 @@ func v2ViewVoteCurrent(assignment V2Assignment, vote V2DecisionVote, now time.Ti
 	return true
 }
 
-// v2MayReviewSubject reports whether this person can act on the subject. The
-// live policy must still grant the reviewer role; retired assignments and
-// invalid or retired votes never authorize a packet.
-func (d *V2Desk) v2MayReviewSubject(proposal V2ProposalState, state V2DecisionState, user, subject string) bool {
-	person := d.policy.Approvals.People[user]
-	if !slices.Contains(person.Roles, V2RoleReviewer) {
+// v2ViewRoleGranted reports whether the live policy still grants role to the
+// person and, for a role other than the literal reviewer role, the frozen
+// envelope names that role too. A frozen envelope never outlives a role
+// removed from the live policy.
+func (d *V2Desk) v2ViewRoleGranted(proposal V2ProposalState, user, role string) bool {
+	if role == "" {
 		return false
 	}
+	person, ok := d.policy.Approvals.People[user]
+	if !ok || !slices.Contains(person.Roles, role) {
+		return false
+	}
+	if role == V2RoleReviewer {
+		return true
+	}
+	return v2RoleHolder(proposal.Envelope, user, role)
+}
+
+// v2ViewReviewAssignment reports whether the person holds a current reviewer
+// seat on one assignment: owner, alternate, or a current valid counted voter.
+// The live policy must still grant the assignment's role (and the frozen
+// envelope must name a non-reviewer role). Retired or blocked assignments and
+// retired, expired or invalid votes never qualify.
+func (d *V2Desk) v2ViewReviewAssignment(proposal V2ProposalState, state V2DecisionState, assignment V2Assignment, user string, now time.Time, lifetime time.Duration) bool {
+	if assignment.Retired != "" || assignment.Blocked != "" {
+		return false
+	}
+	if !d.v2ViewRoleGranted(proposal, user, assignment.Role) {
+		return false
+	}
+	if assignment.Owner == user || slices.Contains(assignment.Alternates, user) {
+		return true
+	}
+	for _, vote := range state.Votes[assignment.ID] {
+		reviewer := vote.Event.Challenge.Binding.Reviewer
+		if (vote.Principal != user && reviewer != user) || v2VoteRetired(state, assignment.ID, user, vote) {
+			continue
+		}
+		if v2ViewVoteCurrent(assignment, vote, now, lifetime) {
+			return true
+		}
+	}
+	return false
+}
+
+// v2MayReviewSubject reports whether this person can act on the subject. A
+// current assignment owner, alternate or counted voter qualifies while the
+// live policy still grants the assignment role, and a live reviewer-role
+// holder qualifies for a subject whose assignment role is granted and named by
+// the frozen envelope. Retired assignments and invalid or retired votes never
+// authorize a packet.
+func (d *V2Desk) v2MayReviewSubject(proposal V2ProposalState, state V2DecisionState, user, subject string) bool {
+	person := d.policy.Approvals.People[user]
+	reviewer := slices.Contains(person.Roles, V2RoleReviewer)
 	now := d.Now()
 	lifetime := d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy).Policy.ApprovalLifetime.Std()
-	for id, assignment := range state.Assignments {
+	for _, assignment := range state.Assignments {
 		if assignment.SubjectDigest != subject || assignment.Retired != "" || assignment.Blocked != "" {
 			continue
 		}
-		if assignment.Owner == user || slices.Contains(assignment.Alternates, user) {
+		if d.v2ViewReviewAssignment(proposal, state, assignment, user, now, lifetime) {
 			return true
 		}
-		for _, vote := range state.Votes[id] {
-			reviewer := vote.Event.Challenge.Binding.Reviewer
-			if (vote.Principal == user || reviewer == user) && !v2VoteRetired(state, id, user, vote) && v2ViewVoteCurrent(assignment, vote, now, lifetime) {
-				return true
-			}
-		}
-		if v2RoleHolder(proposal.Envelope, user, assignment.Role) {
+		if reviewer && d.v2ViewRoleGranted(proposal, user, assignment.Role) && v2RoleHolder(proposal.Envelope, user, assignment.Role) {
 			return true
 		}
 	}

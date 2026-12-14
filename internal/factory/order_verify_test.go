@@ -383,6 +383,9 @@ type qualifyV2Faults struct {
 	captureOmit, captureWrongTarget      bool
 	captureWrongPackage, captureMismatch bool
 	destroyFails, cleanupUnconfirmed     bool
+	destroyFailsPhase                    string
+	listFails, listFailsTarget           bool
+	wrongTemplate                        bool
 }
 
 type qualifyV2Provider struct {
@@ -397,6 +400,7 @@ type qualifyV2Provider struct {
 	events     []string
 	guests     map[string]*qualifyV2Guest
 	serving    map[string]string
+	phases     map[string]string
 	target     string
 	guard      *V2CreateGuard
 
@@ -410,7 +414,15 @@ type qualifyV2Provider struct {
 
 type qualifyV2Guest struct {
 	sandbox.Sandbox
-	root string
+	root     string
+	template string
+}
+
+func (g *qualifyV2Guest) Template() string {
+	if g.template != "" {
+		return g.template
+	}
+	return g.Sandbox.Template()
 }
 
 func (g *qualifyV2Guest) ReadFile(_ context.Context, name string) ([]byte, error) {
@@ -429,7 +441,7 @@ func newQualifyV2Provider(t *testing.T, pins OrderV2QualifyPins, scope evidence.
 	return &qualifyV2Provider{
 		Fake: sandbox.NewFake(), t: t, pins: pins, checks: scope.Checks, fixtures: fixtures,
 		base: base, tree: tree, guests: map[string]*qualifyV2Guest{}, serving: map[string]string{},
-		guard: NewV2CreateGuard(),
+		phases: map[string]string{}, guard: NewV2CreateGuard(),
 	}
 }
 
@@ -475,10 +487,17 @@ func (p *qualifyV2Provider) Create(ctx context.Context, spec sandbox.Spec) (sand
 	}
 	phase := strings.TrimPrefix(spec.Metadata["purpose"], "qualification-")
 	guest := &qualifyV2Guest{Sandbox: sb, root: p.t.TempDir()}
+	if p.faults.wrongTemplate && phase == "target" {
+		guest.template = p.pins.Template + "-wrong"
+	}
+	if p.faults.listFailsTarget && phase == "target" {
+		p.faults.listFails = true
+	}
 	if err := os.MkdirAll(filepath.Join(guest.root, "workspace"), 0700); err != nil {
 		p.t.Fatal(err)
 	}
 	p.guests[sb.ID()] = guest
+	p.phases[sb.ID()] = phase
 	p.specs = append(p.specs, spec)
 	p.events = append(p.events, "create:"+phase+":"+sb.ID())
 	p.Fake.ExecuteFunc = func(cmd sandbox.Command) (sandbox.Execution, error) {
@@ -493,12 +512,21 @@ func (p *qualifyV2Provider) Destroy(ctx context.Context, id string) error {
 		return nil
 	case p.faults.destroyFails && id == p.target:
 		return fmt.Errorf("fake: refused to destroy target %s", id)
+	case p.faults.destroyFailsPhase != "" && p.phases[id] == p.faults.destroyFailsPhase:
+		return fmt.Errorf("fake: refused to destroy %s guest %s", p.phases[id], id)
 	}
 	if err := p.Fake.Destroy(ctx, id); err != nil {
 		return err
 	}
 	p.events = append(p.events, "destroy:"+id)
 	return nil
+}
+
+func (p *qualifyV2Provider) List(ctx context.Context) ([]sandbox.Info, error) {
+	if p.faults.listFails {
+		return nil, errors.New("fake: inventory list failed")
+	}
+	return p.Fake.List(ctx)
 }
 
 func (p *qualifyV2Provider) programs() []OrderProgram {
@@ -1619,6 +1647,182 @@ func TestV2QualificationTamperedBundleRejectedOffline(t *testing.T) {
 			testCase.mutate(&bundle)
 			if _, err := evidence.VerifyOrderV2(bundle, options); err == nil {
 				t.Fatalf("tampered %s verified offline", testCase.name)
+			}
+		})
+	}
+}
+
+// unguardedQualifyProvider knows a guard value but does not implement
+// V2GuardedProvider, so qualification must refuse it until a factory wrapper
+// supplies the provider-side proof.
+type unguardedQualifyProvider struct {
+	inner *qualifyV2Provider
+	guard *V2CreateGuard
+}
+
+func (p unguardedQualifyProvider) Name() string { return p.inner.Name() }
+func (p unguardedQualifyProvider) Capabilities() sandbox.Capabilities {
+	return p.inner.Capabilities()
+}
+func (p unguardedQualifyProvider) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	return p.inner.Create(ctx, spec)
+}
+func (p unguardedQualifyProvider) Reattach(ctx context.Context, id string) (sandbox.Sandbox, error) {
+	return p.inner.Reattach(ctx, id)
+}
+func (p unguardedQualifyProvider) Destroy(ctx context.Context, id string) error {
+	return p.inner.Destroy(ctx, id)
+}
+func (p unguardedQualifyProvider) List(ctx context.Context) ([]sandbox.Info, error) {
+	return p.inner.List(ctx)
+}
+func (p unguardedQualifyProvider) Ping(ctx context.Context) error { return p.inner.Ping(ctx) }
+
+func TestV2QualificationRequiresProviderGuardProof(t *testing.T) {
+	f := newQualifyV2Fixture(t)
+	f.fake.guard = nil
+	known := NewV2CreateGuard()
+	raw := unguardedQualifyProvider{inner: f.fake, guard: known}
+	if _, err := f.desk.QualifyOrderV2(t.Context(), raw, f.input); !errors.Is(err, ErrOrderV2Qualification) {
+		t.Fatalf("provider without V2GuardedProvider proof was accepted: %v", err)
+	}
+	if len(f.fake.specs) != 0 || len(f.fake.Created()) != 0 {
+		t.Fatalf("unproven qualification provider created a guest: %v", f.fake.Created())
+	}
+	wrapped, err := NewV2GuardedProvider(raw, known)
+	if err != nil {
+		t.Fatalf("wrap qualification provider with factory guard: %v", err)
+	}
+	if _, err := v2CreateGuardFor(raw); err == nil {
+		t.Fatal("unwrapped qualification provider satisfied the guard proof")
+	}
+	if guard, err := v2CreateGuardFor(wrapped); err != nil || guard != known {
+		t.Fatalf("wrapped qualification provider did not satisfy the guard proof: %v %v", guard, err)
+	}
+	spec := sandbox.Spec{
+		Template: f.input.Pins.Template,
+		Metadata: map[string]string{
+			v2MetadataOrigin:  v2OriginV2,
+			v2MetadataOrder:   f.input.OrderID,
+			v2MetadataEffect:  "qualification-unclaimed-proof",
+			v2MetadataPurpose: "qualification-builder",
+		},
+	}
+	if _, err := wrapped.Create(t.Context(), spec); err == nil {
+		t.Fatal("wrapped qualification provider admitted an unclaimed direct create")
+	}
+	if len(f.fake.specs) != 0 || len(f.fake.Created()) != 0 {
+		t.Fatalf("unclaimed qualification create reached the provider: %v", f.fake.Created())
+	}
+	if _, err := f.desk.QualifyOrderV2(t.Context(), wrapped, f.input); err != nil {
+		t.Fatalf("wrapped provider qualification failed: %v", err)
+	}
+	if len(f.fake.Created()) != 4 || len(f.fake.Live()) != 0 {
+		t.Fatalf("wrapped qualification did not create and clean four guests: %v live=%v", f.fake.Created(), f.fake.Live())
+	}
+	if status := v2MustBudget(t, f.desk); status.OpenMicros != 0 || !status.Balanced() {
+		t.Fatalf("wrapped qualification left an open or unbalanced reservation: %+v", status)
+	}
+}
+
+func qualifyV2CreatedGuest(t *testing.T, p *qualifyV2Provider, phase string) string {
+	t.Helper()
+	prefix := "create:" + phase + ":"
+	for _, event := range p.events {
+		if strings.HasPrefix(event, prefix) {
+			return strings.TrimPrefix(event, prefix)
+		}
+	}
+	t.Fatalf("no created guest recorded for phase %s: %v", phase, p.events)
+	return ""
+}
+
+func v2ReservationForGuest(t *testing.T, desk *V2Desk, orderID, guestID string) V2Reservation {
+	t.Helper()
+	order, _, err := desk.Load(orderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget, err := v2OrderBudget(&order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reservation := range budget.Reservations {
+		if reservation.CubeID == guestID {
+			return reservation
+		}
+	}
+	t.Fatalf("no reservation is bound to guest %s", guestID)
+	return V2Reservation{}
+}
+
+func TestV2QualificationTeardownErrorsArePropagated(t *testing.T) {
+	cases := []struct {
+		name         string
+		phase        string
+		wantPhase    string
+		wantTeardown string
+		guestLive    bool
+		configure    func(*qualifyV2Fixture)
+	}{
+		{
+			name: "phase destroy failure", phase: "builder",
+			wantPhase: "builder phase failed", wantTeardown: "cannot destroy qualification guest", guestLive: true,
+			configure: func(f *qualifyV2Fixture) {
+				f.fake.faults.builderDigestMismatch = true
+				f.fake.faults.destroyFailsPhase = "builder"
+			},
+		},
+		{
+			name: "phase list failure", phase: "builder",
+			wantPhase: "builder phase failed", wantTeardown: "cannot confirm qualification cleanup", guestLive: false,
+			configure: func(f *qualifyV2Fixture) {
+				f.fake.faults.builderDigestMismatch = true
+				f.fake.faults.listFails = true
+			},
+		},
+		{
+			name: "wrong template destroy failure", phase: "target",
+			wantPhase: "guest came from the wrong template", wantTeardown: "cannot destroy qualification guest", guestLive: true,
+			configure: func(f *qualifyV2Fixture) {
+				f.fake.faults.wrongTemplate = true
+				f.fake.faults.destroyFailsPhase = "target"
+			},
+		},
+		{
+			name: "wrong template list failure", phase: "target",
+			wantPhase: "guest came from the wrong template", wantTeardown: "cannot confirm qualification cleanup", guestLive: false,
+			configure: func(f *qualifyV2Fixture) {
+				f.fake.faults.wrongTemplate = true
+				f.fake.faults.listFailsTarget = true
+			},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			f := newQualifyV2Fixture(t)
+			testCase.configure(f)
+			if _, err := f.run(t); !errors.Is(err, ErrOrderV2Qualification) {
+				t.Fatalf("qualification teardown failure was not reported: %v", err)
+			} else {
+				for _, want := range []string{testCase.wantPhase, testCase.wantTeardown} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("qualification error lost %q: %v", want, err)
+					}
+				}
+			}
+			guestID := qualifyV2CreatedGuest(t, f.fake, testCase.phase)
+			reservation := v2ReservationForGuest(t, f.desk, f.input.OrderID, guestID)
+			if reservation.Status != V2ReservationOpen || reservation.Phase != V2PhaseVerification {
+				t.Fatalf("failed teardown did not leave the phase reservation open: %+v", reservation)
+			}
+			if slices.Contains(f.fake.Live(), guestID) != testCase.guestLive {
+				t.Fatalf("guest %s live=%v, want live=%v (live=%v)", guestID, slices.Contains(f.fake.Live(), guestID), testCase.guestLive, f.fake.Live())
+			}
+			status := v2MustBudget(t, f.desk)
+			if status.OpenMicros != reservation.Micros ||
+				status.Phases[V2PhaseVerification].OpenMicros != reservation.Micros {
+				t.Fatalf("qualification reservation state was lost: reservation=%+v status=%+v", reservation, status)
 			}
 		})
 	}

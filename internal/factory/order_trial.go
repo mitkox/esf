@@ -90,11 +90,15 @@ var (
 	ErrOrderV2TrialCleanup = errors.New("V2 trial cleanup is uncertain")
 )
 
-// Trial ticket and grant helpers are seam variables so failure injection can
-// prove every post-creation branch preserves the durable teardown record.
+// Trial ticket, grant and settlement helpers are seam variables so failure
+// injection can prove every post-creation branch preserves the durable teardown
+// record and that settlement recovers after a lost reply.
 var (
 	v2TrialNewTicket = NewV2TrialTicket
 	v2TrialSignGrant = SignV2TrialGrant
+	v2TrialSettle    = func(d *V2Desk, settlement V2Settlement) (V2SettlementResult, error) {
+		return d.Settle(settlement)
+	}
 )
 
 // V2TrialUse is what one reviewer session actually did. Inputs are the approved
@@ -223,7 +227,9 @@ var v2TrialRetireReasons = []string{
 
 // OrderV2TrialLaunchInput is the coordinator's launch request. The scope and
 // candidate documents are recovered from their signed seals, so a caller cannot
-// substitute either document for the sealed one.
+// substitute either document for the sealed one. The provider must implement
+// V2GuardedProvider (for example through NewV2GuardedProvider); an unguarded
+// provider is refused before any lease or guest is recorded.
 type OrderV2TrialLaunchInput struct {
 	OrderID       string
 	EventID       string
@@ -237,10 +243,6 @@ type OrderV2TrialLaunchInput struct {
 	Origin        string
 	IdleSeconds   int
 	Run           V2TrialRunner
-	// Guard is the V2CreateGuard installed on provider. When nil, the provider
-	// must implement V2GuardedProvider; an unguarded provider is refused before
-	// any lease or guest is recorded.
-	Guard *V2CreateGuard
 }
 
 // OrderV2TrialLaunchResult is the durable outcome of one launch attempt. A
@@ -533,11 +535,62 @@ func (d *V2Desk) settleOrderV2TrialTeardown(orderID, effect, session, guest stri
 	if at.IsZero() {
 		at = d.Now()
 	}
-	_, err = d.Settle(V2Settlement{
+	_, err = v2TrialSettle(d, V2Settlement{
 		Order: orderID, EffectID: effect,
 		Teardown: &V2ConfirmedTeardown{Session: session, GuestID: guest, Confirmed: true, At: at},
 	})
 	return err
+}
+
+// retryOrderV2TrialLeaseSettlement settles an open trial reservation whose
+// lease already recorded a confirmed teardown. Settlement is idempotent for an
+// already-settled reservation, so replay, reconciliation and retirement can
+// repair a crash or Settle failure between recording the teardown and booking
+// the trial phase.
+func (d *V2Desk) retryOrderV2TrialLeaseSettlement(orderID string, lease V2TrialLease, guest string, teardown *V2TrialTeardownRecord) error {
+	if !lease.CleanupConfirmed || guest == "" {
+		return nil
+	}
+	if teardown == nil || !teardown.Confirmed {
+		at := lease.ClosedAt
+		if at.IsZero() {
+			at = lease.Updated
+		}
+		if at.IsZero() {
+			at = d.Now()
+		}
+		teardown = &V2TrialTeardownRecord{
+			Session: lease.Session, Guests: []string{guest}, Confirmed: true, AttemptedAt: at,
+		}
+	}
+	return d.settleOrderV2TrialTeardown(orderID, lease.Effect, lease.Session, guest, teardown)
+}
+
+// retryOrderV2TrialTeardownSettlements repairs every confirmed trial teardown
+// whose reservation is still open. It is safe to call repeatedly.
+func (d *V2Desk) retryOrderV2TrialTeardownSettlements(orderID string, state V2TrialState, owned map[string]string) error {
+	for _, session := range slices.Sorted(maps.Keys(state.Sessions)) {
+		lease := state.Sessions[session]
+		if !lease.CleanupConfirmed {
+			continue
+		}
+		guest := lease.Guest
+		if guest == "" {
+			guest = owned[lease.Effect]
+		}
+		if guest == "" {
+			continue
+		}
+		var teardown *V2TrialTeardownRecord
+		if receipt, ok := v2TrialReceipt(state, session); ok && receipt.Teardown.Confirmed {
+			copy := receipt.Teardown
+			teardown = &copy
+		}
+		if err := d.retryOrderV2TrialLeaseSettlement(orderID, lease, guest, teardown); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // orderV2TrialPrepare validates every authority, package and instruction fact
@@ -662,17 +715,13 @@ func (d *V2Desk) orderV2TrialPrepare(ctx context.Context, provider sandbox.Provi
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
 	}
-	guard, err := v2CreateGuardFor(provider, in.Guard)
+	guard, err := v2CreateGuardFor(provider)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
 	}
 	policy, err := d.BudgetPolicy()
 	if err != nil {
 		return nil, fmt.Errorf("%w: V2 trial budget is unavailable: %v", ErrOrderV2Trial, err)
-	}
-	reserveMicros, err := d.v2TrialReservationMicros(order, scope, policy)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
 	}
 	// The launch event time is bound to the sealed candidate, never the wall
 	// clock, so a retried request resends identical bytes and KTD2 can recover
@@ -697,36 +746,169 @@ func (d *V2Desk) orderV2TrialPrepare(ctx context.Context, provider sandbox.Provi
 		allowed: allowed, fixtures: fixtures, origin: in.Origin, relay: relay,
 		evidenceDigest: v2TrialEvidenceDigest(candidate), idleSeconds: idle, window: window, lifetime: lifetime,
 		issuedAt: issued, session: session, effect: effect, principal: in.Principal, event: event,
-		guestSpec: guestSpec, run: in.Run, guard: guard, policy: policy, reserveMicros: reserveMicros,
+		guestSpec: guestSpec, run: in.Run, guard: guard, policy: policy,
 	}, nil
 }
 
-// v2TrialReservationMicros returns the bounded ceiling one trial reserves in
-// the trial phase. It is the smallest approved bound: the project trial phase,
-// the order/grant ceiling, the sealed scope spend limit when present and the
-// frozen proposal's per-trial limit when a proposal is recorded.
-func (d *V2Desk) v2TrialReservationMicros(order V2Order, scope evidence.OrderV2Scope, policy V2BudgetPolicy) (int64, error) {
-	ceiling := int64(0)
-	for _, candidate := range []int64{
-		policy.Phases[V2PhaseTrial],
-		policy.orderCeiling(),
-		scope.Limits.SpendMicros,
-	} {
-		if candidate > 0 && (ceiling == 0 || candidate < ceiling) {
-			ceiling = candidate
+// v2TrialReservationMicros returns the bounded share one trial session
+// reserves in the trial phase. The remaining approved allocation is the
+// smallest remaining bound: the project trial phase, the order/grant ceiling,
+// the sealed scope spend limit when present and the frozen proposal's trial
+// budget and per-trial limit. It is divided among the required reviewer trial
+// assignments that still lack a completed trial for the current candidate,
+// with a floor of one micro. Cumulative trial spend for the candidate is
+// checked against the scope spend limit and proposal trial limits, so two
+// reviewer assignments can both reserve and settle without exhausting the
+// phase or overspending.
+func (d *V2Desk) v2TrialReservationMicros(orderID string, scope evidence.OrderV2Scope, candidateDigest string, policy V2BudgetPolicy) (int64, error) {
+	order, _, err := d.Load(orderID)
+	if err != nil {
+		return 0, err
+	}
+	state, err := order.trialState()
+	if err != nil {
+		return 0, err
+	}
+	budget, err := v2OrderBudget(&order)
+	if err != nil {
+		return 0, err
+	}
+	status, err := d.Budget()
+	if err != nil {
+		return 0, err
+	}
+	if limit, count := v2CountLimit(policy, V2PhaseTrial); limit > 0 && budget.Counts[V2PhaseTrial] >= limit {
+		return 0, fmt.Errorf("V2 %s limit is exhausted", count)
+	}
+	committed, err := v2TrialCandidateCommittedMicros(state, budget, candidateDigest)
+	if err != nil {
+		return 0, err
+	}
+	open, _, err := budget.openMicros()
+	if err != nil {
+		return 0, err
+	}
+	orderCeiling := budget.CeilingMicros
+	if orderCeiling <= 0 {
+		orderCeiling = policy.orderCeiling()
+	}
+	if policy.orderCeiling() < orderCeiling {
+		orderCeiling = policy.orderCeiling()
+	}
+	orderCommitted, err := v2AddMicros(budget.SettledMicros, open)
+	if err != nil {
+		return 0, err
+	}
+	if orderCommitted > orderCeiling {
+		orderCommitted = orderCeiling
+	}
+	remainingOrder := orderCeiling - orderCommitted
+
+	phase, ok := status.Phases[V2PhaseTrial]
+	if !ok || phase.AvailableMicros <= 0 {
+		return 0, errors.New("V2 trial phase ceiling is exhausted")
+	}
+	if remainingOrder <= 0 {
+		return 0, errors.New("V2 order or grant ceiling is exhausted")
+	}
+	allocation := min(phase.AvailableMicros, remainingOrder)
+	if limit := scope.Limits.SpendMicros; limit > 0 {
+		remaining := limit - committed
+		if remaining <= 0 {
+			return 0, errors.New("V2 trial scope spend ceiling is exhausted")
+		}
+		allocation = min(allocation, remaining)
+	}
+
+	var perTrialCap, proposalBudget int64
+	if proposal, proposalErr := v2AttemptProposal(order); proposalErr == nil {
+		if proposal.Envelope.Limits.TrialMicros > 0 {
+			perTrialCap = proposal.Envelope.Limits.TrialMicros
+		}
+		if proposal.Envelope.Budget.TrialMicros > 0 {
+			proposalBudget = proposal.Envelope.Budget.TrialMicros
 		}
 	}
-	if proposal, err := v2AttemptProposal(order); err == nil {
-		for _, candidate := range []int64{proposal.Envelope.Limits.TrialMicros, proposal.Envelope.Budget.TrialMicros} {
-			if candidate > 0 && (ceiling == 0 || candidate < ceiling) {
-				ceiling = candidate
+	if proposalBudget == 0 && perTrialCap > 0 {
+		proposalBudget = perTrialCap
+	}
+	if proposalBudget > 0 {
+		remaining := proposalBudget - committed
+		if remaining <= 0 {
+			return 0, errors.New("V2 proposal trial budget is exhausted")
+		}
+		allocation = min(allocation, remaining)
+	}
+
+	share := allocation / int64(v2TrialOutstandingAssignments(state, scope, candidateDigest))
+	if share < 1 {
+		share = 1
+	}
+	if perTrialCap > 0 && share > perTrialCap {
+		share = perTrialCap
+	}
+	return share, nil
+}
+
+// v2TrialOutstandingAssignments counts the required trial assignments that do
+// not yet have a completed, cleanup-confirmed receipt for the current
+// candidate. A fully satisfied set still counts as one so a retry reserves a
+// positive share while the approved allocation remains.
+func v2TrialOutstandingAssignments(state V2TrialState, scope evidence.OrderV2Scope, candidateDigest string) int {
+	outstanding := 0
+	for _, assignment := range scope.Trials {
+		satisfied := false
+		for _, receipt := range state.Receipts {
+			if receipt.Assignment == assignment.ID && receipt.CandidateDigest == candidateDigest &&
+				!receipt.Retired && receipt.Trial.CleanupConfirmed {
+				satisfied = true
+				break
 			}
 		}
+		if !satisfied {
+			outstanding++
+		}
 	}
-	if ceiling <= 0 {
-		return 0, errors.New("trial budget has no bounded ceiling")
+	if outstanding < 1 {
+		return 1
 	}
-	return ceiling, nil
+	return outstanding
+}
+
+// v2TrialCandidateCommittedMicros sums the open and settled trial reservations
+// booked for one candidate generation. Reservations without a recorded lease
+// are counted conservatively.
+func v2TrialCandidateCommittedMicros(state V2TrialState, budget V2OrderBudget, candidateDigest string) (int64, error) {
+	effectCandidate := map[string]string{}
+	for _, lease := range state.Sessions {
+		if lease.Effect != "" {
+			effectCandidate[lease.Effect] = lease.CandidateDigest
+		}
+	}
+	total := int64(0)
+	for _, reservation := range budget.Reservations {
+		if reservation.Phase != V2PhaseTrial {
+			continue
+		}
+		if candidateDigest != "" {
+			if leaseCandidate, known := effectCandidate[reservation.EffectID]; known && leaseCandidate != candidateDigest {
+				continue
+			}
+		}
+		amount := reservation.Micros
+		switch reservation.Status {
+		case V2ReservationOpen:
+		case V2ReservationSettled:
+			amount = reservation.SettledMicros
+		default:
+			continue
+		}
+		var err error
+		if total, err = v2AddMicros(total, amount); err != nil {
+			return 0, err
+		}
+	}
+	return total, nil
 }
 
 func orderV2TrialAssignment(scope evidence.OrderV2Scope, id string) (evidence.OrderV2TrialAssignment, bool) {
@@ -855,6 +1037,13 @@ func (d *V2Desk) recordOrderV2TrialLease(plan *orderV2TrialPlan) (V2TrialLease, 
 // and wires V2TrialTransport.Launch for this checked session only.
 func (d *V2Desk) executeOrderV2Trial(ctx context.Context, provider sandbox.Provider, transport *V2TrialTransport, plan *orderV2TrialPlan) orderV2TrialRun {
 	run := orderV2TrialRun{State: V2TrialLaunchFailed}
+	reserveMicros, err := d.v2TrialReservationMicros(plan.order.ID, plan.scope, plan.candidateSeal.Digest, plan.policy)
+	if err != nil {
+		run.LaunchFailure = "trial budget reservation refused"
+		run.Err = fmt.Errorf("%w: trial budget reservation refused: %v", ErrOrderV2Trial, err)
+		return run
+	}
+	plan.reserveMicros = reserveMicros
 	if _, err := d.Reserve(V2ReserveRequest{
 		Order: plan.order.ID, EffectID: plan.effect, Phase: V2PhaseTrial, Lease: plan.session,
 		Account: plan.policy.Account, Principal: "coordinator", Micros: plan.reserveMicros, At: d.Now(),
@@ -1194,6 +1383,14 @@ func (d *V2Desk) replayOrderV2Trial(plan *orderV2TrialPlan) (OrderV2TrialLaunchR
 		return OrderV2TrialLaunchResult{}, fmt.Errorf("%w: trial session is claimed but has no recorded lease; reconcile before retrying", ErrOrderV2Trial)
 	}
 	out := OrderV2TrialLaunchResult{Lease: lease}
+	var teardown *V2TrialTeardownRecord
+	if receipt, ok := v2TrialReceipt(state, lease.Session); ok && !receipt.Retired && receipt.Teardown.Confirmed {
+		copy := receipt.Teardown
+		teardown = &copy
+	}
+	if settleErr := d.retryOrderV2TrialLeaseSettlement(plan.order.ID, lease, lease.Guest, teardown); settleErr != nil {
+		return out, fmt.Errorf("%w: cannot settle replayed trial budget: %v", ErrOrderV2Trial, settleErr)
+	}
 	if lease.Retired {
 		return out, fmt.Errorf("%w: trial session was retired (%s) and a stale reconnect is refused", ErrOrderV2Trial, lease.RetireReason)
 	}
@@ -1262,8 +1459,23 @@ func (d *V2Desk) RevokeOrderV2Trial(ctx context.Context, provider sandbox.Provid
 	for _, session := range slices.Sorted(maps.Keys(targets)) {
 		lease := targets[session]
 		row := v2TrialRevokeRow{Session: session, Guest: lease.Guest, CleanupConfirmed: lease.CleanupConfirmed}
+		if lease.CleanupConfirmed && lease.Guest != "" {
+			var teardown *V2TrialTeardownRecord
+			if receipt, ok := v2TrialReceipt(state, session); ok && receipt.Teardown.Confirmed {
+				copy := receipt.Teardown
+				teardown = &copy
+			}
+			if settleErr := d.retryOrderV2TrialLeaseSettlement(in.OrderID, lease, lease.Guest, teardown); settleErr != nil {
+				return nil, fmt.Errorf("%w: cannot settle retired trial budget: %v", ErrOrderV2Trial, settleErr)
+			}
+		}
 		if lease.State == V2TrialClosed {
 			row.State = V2TrialRevoked
+			rows = append(rows, row)
+			continue
+		}
+		if lease.CleanupConfirmed && lease.Guest != "" {
+			row.State = v2TrialStateForReason(in.Reason)
 			rows = append(rows, row)
 			continue
 		}
@@ -1405,6 +1617,22 @@ func (d *V2Desk) ReconcileOrderV2Trial(ctx context.Context, provider sandbox.Pro
 	if err != nil {
 		return out, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
 	}
+	// Repair any confirmed teardown whose reservation is still open before the
+	// inventory check: a confirmed lease needs no inventory to settle.
+	for _, session := range slices.Sorted(maps.Keys(state.Sessions)) {
+		lease := state.Sessions[session]
+		if !lease.CleanupConfirmed || lease.Guest == "" {
+			continue
+		}
+		var teardown *V2TrialTeardownRecord
+		if receipt, ok := v2TrialReceipt(state, session); ok && receipt.Teardown.Confirmed {
+			copy := receipt.Teardown
+			teardown = &copy
+		}
+		if settleErr := d.retryOrderV2TrialLeaseSettlement(orderID, lease, lease.Guest, teardown); settleErr != nil {
+			return out, fmt.Errorf("%w: cannot settle confirmed trial teardown: %v", ErrOrderV2Trial, settleErr)
+		}
+	}
 	live, listErr := provider.List(ctx)
 	if listErr != nil {
 		return out, fmt.Errorf("%w: cannot inspect the trial inventory: %v", ErrOrderV2Trial, listErr)
@@ -1492,6 +1720,9 @@ func (d *V2Desk) ReconcileOrderV2Trial(ctx context.Context, provider sandbox.Pro
 				return out, fmt.Errorf("%w: cannot settle recovered trial budget: %v", ErrOrderV2Trial, settleErr)
 			}
 		}
+	}
+	if err := d.retryOrderV2TrialTeardownSettlements(orderID, state, owned); err != nil {
+		return out, fmt.Errorf("%w: cannot settle confirmed trial teardown: %v", ErrOrderV2Trial, err)
 	}
 	// Recover orphan claims: a session claimed before its lease write cannot
 	// own a guest on the normal path, but a concurrent or crashed attempt may.

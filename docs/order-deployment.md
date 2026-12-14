@@ -30,6 +30,12 @@ library tests, but no shipped worker or workflow consumes them in this build.
 `Config.Validate` still validates the activation schema; it does not make V2
 deployable.
 
+A trusted local operator host may still use a non-disabled `[orders].v2_mode`
+for the V2 library-preview CLI commands (`order v2 health`, `restore` and
+`cutover`); that configuration is described under [Monitor V2
+orders](#monitor-v2-orders). It is not a chart values file and deploys no
+workers.
+
 The shipped V2 lifecycle entrypoints fail fast before opening a desk or starting
 a Temporal worker or workflow: `RunV2OrderWorker`, `RunOrderWorkerGroup` with a
 non-disabled V2 mode, `StartV2Flow`, `ScanV2FlowStarts` and `WakeV2Flow` all
@@ -142,10 +148,11 @@ visible from `kubectl describe`.
 
 The V2 coordinator/execution role split and the attempt-host wiring remain
 library seams in this release. Library tests exercise `v2FlowWorkerWiring`
-directly with injected providers and harnesses and verify that the coordinator
-role claims and settles attempts while the execution role registers only the
-per-attempt workflow. No shipped entrypoint registers V2 workflows or
-activities: the chart renders no V2 workers, and the exported worker and flow
+and `V2FlowActivities` directly with injected providers, harnesses and meters;
+they cover attempt admission, measured attempt execution, claim/first-use
+fencing and settlement through the library wiring. No shipped V2 worker
+registration exists in this build: no entrypoint registers V2 workflows or
+activities, the chart renders no V2 workers, and the exported worker and flow
 entrypoints fail fast with the lifecycle preview message above. Qualification,
 trial launch, package review and feedback likewise have no production caller;
 their exported APIs are library seams kept for the future lifecycle wiring and
@@ -194,19 +201,54 @@ operator flow.
 
 `V2Desk.HealthV2` returns a private record with counts and alert codes but no
 order or subject identifiers, people, prompts, account names, leases, guest
-IDs or raw evidence. Run the health command from a trusted scheduler with a
-read-only configuration:
+IDs or raw evidence. Run `order v2 health` (and `order v2 restore` or `order v2
+cutover`) from a trusted operator host with a local library-preview
+configuration. The `--config` file must have a non-disabled `[orders].v2_mode`
+and explicit V2 queues; the chart intentionally refuses every non-disabled
+`orders.v2Mode` because V2 workers are not deployed in this build. An empty or
+`disabled` `[orders].v2_mode` fails with `V2 work orders disabled`. For example,
+use this `[orders]` section in `/etc/esf/v2-reader.toml` (merge it into a
+working factory configuration if you run `factory config validate`):
+
+```toml
+[orders]
+mode = "disabled"
+repositories = ["https://github.com/acme/api.git"]
+policy_file = "/etc/esf/credentials/power.json"
+public_key = "/etc/esf/credentials/journal-public.pem"
+root = "/var/lib/esf/orders/private"
+audit_root = "/var/lib/esf/order-audit/private"
+v2_mode = "shadow"
+v2_queue = "power-v2"
+v2_execution_queue = "power-v2-execution"
+v2_verification_queue = "power-v2-verification"
+```
+
+Use `v2_mode = "shadow"` for a read-only reader; the `protected` row also
+requires `key_file`. The journal root and audit root must be existing canonical
+private directories (`0700`), and the policy and public key must be regular
+owner-only files (`chmod 600`). `order v2 health`, `order v2 restore` and
+`order v2 cutover status` open the desk read-only and do not need `key_file`.
+`order v2 cutover bind` opens a writer desk and additionally needs `key_file`
+pointing to the coordinator journal signing key and a policy whose
+`options.v2_budget` names the billable account. Copy the reader file to a
+writer configuration such as `/etc/esf/v2-writer.toml`, add `key_file` there,
+and pass that file to `order v2 cutover bind`.
+
+Run the health command from a trusted scheduler with a read-only configuration:
 
 ```sh
-factory --config /etc/esf/reader.toml order v2 health power-1 45m --authority-window 2h
-factory --config /etc/esf/reader.toml order v2 health power-1 45m --guests /run/esf-guests.json
+factory --config /etc/esf/v2-reader.toml order v2 health power-1 45m --authority-window 2h
+factory --config /etc/esf/v2-reader.toml order v2 health power-1 45m --guests /run/esf-guests.json
 ```
 
 The command opens the V2 journal without the signing key, so it cannot act as
 the coordinator. It exits nonzero when any alert remains; alert on the exit
 status, timeout or missing output and route the codes below. `--guests` takes
 a bounded JSON list of `{ "id": ..., "metadata": {...} }` records exported by
-the provider; without it, a probe that holds guest claims reports
+the provider. The guest inventory and baseline files must be regular,
+non-symlinked, owner-only files (`chmod 600`); keep them outside the restored
+volumes. Without `--guests`, a probe that holds guest claims reports
 `guest_inventory_unavailable` instead of a clean result. The health probe reads
 V2 journal records produced by the library seams; the chart does not deploy a
 V2 worker that would act on those alerts.
@@ -249,13 +291,19 @@ older decision, so a pair restored to before a funded order and a pair restored
 to before a winning vote are both visible.
 
 ```sh
-factory --config /etc/esf/coordinator.toml order v2 restore baseline > order-baseline.json
-factory --config /etc/esf/coordinator.toml order v2 restore check order-baseline.json --guests /run/esf-guests.json
+umask 077
+factory --config /etc/esf/v2-reader.toml order v2 restore baseline > order-baseline.json
+chmod 600 order-baseline.json
+factory --config /etc/esf/v2-reader.toml order v2 restore check order-baseline.json --guests /run/esf-guests.json
 ```
 
-Both commands use a read-only desk. `restore check` exits nonzero unless every
-anchor, balance, grant and owned guest matches or already advanced beyond the
-baseline.
+Use the local library-preview reader configuration from [Monitor V2
+orders](#monitor-v2-orders), not the V1 worker configuration whose
+`[orders].v2_mode` is `disabled`. Both commands use a read-only desk. The
+baseline and the `--guests` inventory must be regular, non-symlinked, owner-only
+files (`chmod 600`); keep them outside both restored volumes. `restore check`
+exits nonzero unless every anchor, balance, grant and owned guest matches or
+already advanced beyond the baseline.
 
 V2 is not deployed by this chart in this release. For V2 library data, quiesce
 any library process that writes the journal before taking a restore baseline;

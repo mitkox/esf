@@ -10,12 +10,15 @@ require separate deployment evidence.
 
 Use the private Unix stream socket and Ed25519 public key configured in
 `OrderRuntime.SocketPath` and `ObserverKey` for [order isolation](order-isolation.md).
-In protected V2 mode the coordinator is the attempt host, so it mounts the
-observer socket read-only at `/run/esf-observer` and the V2 execution role
-never sees the socket or the observer key. A protected V1 installation
-(`orders.v2Mode: disabled`) runs the V1 execution worker as the attempt host, so
-that worker mounts its own `orders.execution.observerClaim` read-only at
-`/run/esf-observer`. Keep the observer signing key outside every worker pod.
+In the shipped chart, a protected V1 installation (`orders.v2Mode: disabled`)
+runs the V1 execution worker as the attempt host, so that worker mounts its own
+`orders.execution.observerClaim` read-only at `/run/esf-observer`; the V1
+coordinator mounts no observer socket. The chart refuses every non-disabled
+`orders.v2Mode`, so no V2 worker is deployed and no V2 coordinator or execution
+pod mounts the observer socket. V2 attempt-host observer and meter wiring is a
+library preview exercised by library tests with injected providers, harnesses
+and meters; it is not deployed in this build. Keep the observer signing key
+outside every worker pod.
 Dispatch by protocol version on each fresh connection. Restrict access to
 authorized workers. Keep signing keys, metering credentials and observation
 data outside the guest. Synchronize worker and observer clocks.
@@ -184,14 +187,21 @@ allowance; crossing it blocks admission until the operator reconciles the share.
 
 The observer service produces the signed file; the coordinator binds and reads
 it. ESF never signs cutover evidence and the CLI has no signing-key option.
+The commands need a local library-preview operator configuration with a
+non-disabled `[orders].v2_mode` and explicit V2 queues; the chart intentionally
+refuses every non-disabled `orders.v2Mode`. `status` opens the desk read-only
+and does not need `key_file`; `bind` opens a writer desk and also needs
+`key_file` set to the coordinator journal signing key. See [Monitor V2
+orders](order-deployment.md#monitor-v2-orders) for the configuration
+requirements and example.
 
 ```sh
 # Bind one observer-signed opening balance. Repeating the exact same bytes is
 # a successful replay; different bytes for the same project and account fail.
-factory --config factory.toml order v2 cutover bind cutover.json
+factory --config /etc/esf/v2-writer.toml order v2 cutover bind cutover.json
 
 # Read-only view of the bound evidence and whether admission would accept it.
-factory --config factory.toml order v2 cutover status
+factory --config /etc/esf/v2-reader.toml order v2 cutover status
 ```
 
 `bind` reads one regular, non-symlinked, owner-only file of at most 1 MiB. The

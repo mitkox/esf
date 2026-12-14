@@ -845,3 +845,332 @@ func TestV2ViewReviewerEvidenceRequiresLiveRole(t *testing.T) {
 		t.Fatal("retired assignment authorized the subject")
 	}
 }
+
+func v2RoleTestLoadState(t *testing.T, f *v2DecisionFixture) (V2Order, V2ProposalState, V2DecisionState) {
+	t.Helper()
+	order, _, err := f.desk.Load(f.order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proposal V2ProposalState
+	if err := order.Unit(v2ProposalUnit, &proposal); err != nil {
+		t.Fatal(err)
+	}
+	var decisions V2DecisionState
+	if err := order.Unit(v2DecisionUnit, &decisions); err != nil {
+		t.Fatal(err)
+	}
+	decisions.init()
+	return order, proposal, decisions
+}
+
+func v2RoleTestUpdateAssignment(t *testing.T, f *v2DecisionFixture, id, eventID string, mutate func(*V2Assignment)) {
+	t.Helper()
+	order, _, err := f.desk.Load(f.order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decisions V2DecisionState
+	if err := order.Unit(v2DecisionUnit, &decisions); err != nil {
+		t.Fatal(err)
+	}
+	decisions.init()
+	seat := decisions.Assignments[id]
+	mutate(&seat)
+	decisions.Assignments = maps.Clone(decisions.Assignments)
+	decisions.Assignments[id] = seat
+	if _, err := f.desk.Update(f.order.ID, f.event(t, "route", eventID), func(o *V2Order) (string, error) {
+		return "rerouted", o.PutUnit(v2DecisionUnit, decisions)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func v2RoleTestAssertReviewerAccess(t *testing.T, f *v2DecisionFixture, subject string) {
+	t.Helper()
+	view, err := f.desk.V2ViewFor(f.order.ID, "operator", V2RoleReviewer)
+	if err != nil {
+		t.Fatalf("operator reviewer view: %v", err)
+	}
+	if view.Role != V2RoleReviewer {
+		t.Fatalf("operator role = %q, want %q", view.Role, V2RoleReviewer)
+	}
+	artifacts := v2ArtifactIndex(view)
+	for _, name := range []string{"proof-restart.bin", "fixture-restart.bin"} {
+		if _, ok := artifacts[name]; !ok {
+			t.Fatalf("operator reviewer is missing %s: %+v", name, view.Artifacts)
+		}
+	}
+	packet, ok := v2PacketArtifact(view)
+	if !ok {
+		t.Fatalf("operator reviewer is missing the decision packet: %+v", view.Artifacts)
+	}
+	if packet.Subject != subject {
+		t.Fatalf("operator packet subject = %q, want %q", packet.Subject, subject)
+	}
+	if data, err := f.desk.V2Attachment(view, packet.Name, packet.Subject); err != nil || len(data) == 0 {
+		t.Fatalf("operator packet download = %d bytes, %v", len(data), err)
+	}
+	if data, err := f.desk.V2Attachment(view, "proof-restart.bin", ""); err != nil || string(data) != "raw programmatic proof" {
+		t.Fatalf("operator proof download = %q, %v", data, err)
+	}
+	bound := false
+	for _, example := range view.Examples {
+		if example.ID == "restart" {
+			bound = true
+			if example.Proof != "proof-restart.bin" || example.ProofRestricted {
+				t.Fatalf("operator proof binding = %+v", example)
+			}
+		}
+	}
+	if !bound {
+		t.Fatalf("operator reviewer is missing the manual example: %+v", view.Examples)
+	}
+}
+
+func v2RoleTestAssertReaderDenied(t *testing.T, f *v2DecisionFixture) {
+	t.Helper()
+	reader, err := f.desk.V2ViewFor(f.order.ID, "operator", V2RoleReader)
+	if err != nil {
+		t.Fatalf("operator reader view: %v", err)
+	}
+	if reader.Role != V2RoleReader {
+		t.Fatalf("operator reader role = %q, want %q", reader.Role, V2RoleReader)
+	}
+	artifacts := v2ArtifactIndex(reader)
+	for _, name := range []string{"proof-restart.bin", "fixture-restart.bin"} {
+		if _, ok := artifacts[name]; ok {
+			t.Fatalf("operator reader saw reviewer-only artifact %s", name)
+		}
+	}
+	if _, ok := v2PacketArtifact(reader); ok {
+		t.Fatal("operator reader saw the decision packet")
+	}
+	if _, err := f.desk.V2Attachment(reader, "proof-restart.bin", ""); !errors.Is(err, ErrV2ViewArtifact) {
+		t.Fatalf("operator reader fetched proof: %v", err)
+	}
+}
+
+func TestV2ViewLiveAssignmentRoleGrantsReviewerAccess(t *testing.T) {
+	prepare := []struct {
+		name    string
+		prepare func(t *testing.T, f *v2DecisionFixture, route V2DecisionRoute)
+	}{
+		{
+			name:    "owner",
+			prepare: func(t *testing.T, f *v2DecisionFixture, route V2DecisionRoute) {},
+		},
+		{
+			name: "alternate",
+			prepare: func(t *testing.T, f *v2DecisionFixture, route V2DecisionRoute) {
+				assignment := v2RouteAssignment(t, route, "operator")
+				v2RoleTestUpdateAssignment(t, f, assignment.ID, "reroute-operator-alternate", func(seat *V2Assignment) {
+					seat.Owner, seat.Alternates = "rev1", []string{"operator"}
+				})
+			},
+		},
+		{
+			name: "counted voter",
+			prepare: func(t *testing.T, f *v2DecisionFixture, route V2DecisionRoute) {
+				assignment := v2RouteAssignment(t, route, "operator")
+				answer := V2DecisionAnswer{Verdict: "authorize"}
+				challenge := f.issue(t, "operator-counted-vote", assignment.ID, "operator", answer)
+				if _, err := f.decide(t, challenge, answer); err != nil {
+					t.Fatal(err)
+				}
+				v2RoleTestUpdateAssignment(t, f, assignment.ID, "reroute-operator-voter", func(seat *V2Assignment) {
+					seat.Owner, seat.Alternates = "rev1", nil
+				})
+			},
+		},
+	}
+	for _, tc := range prepare {
+		t.Run(tc.name, func(t *testing.T) {
+			f := v2ViewFixture(t)
+			route := f.scopeRoute(t, "route-scope")
+			assignment := v2RouteAssignment(t, route, "operator")
+			if assignment.Owner != "operator" || assignment.Role != "operator" {
+				t.Fatalf("unexpected operator assignment: %+v", assignment)
+			}
+			tc.prepare(t, f, route)
+			v2ViewPublishCandidate(t, f)
+
+			v2RoleTestAssertReviewerAccess(t, f, route.SubjectDigest)
+			v2RoleTestAssertReaderDenied(t, f)
+
+			// Removing the live operator role denies the next read even while
+			// the owner, alternate or vote record and frozen envelope remain.
+			person := f.desk.policy.Approvals.People["operator"]
+			person.Roles = slices.DeleteFunc(slices.Clone(person.Roles), func(role string) bool { return role == "operator" })
+			f.desk.policy.Approvals.People["operator"] = person
+			if _, err := f.desk.V2ViewFor(f.order.ID, "operator", V2RoleReviewer); !errors.Is(err, ErrV2ViewAccess) {
+				t.Fatalf("revoked operator kept reviewer access: %v", err)
+			}
+			order, proposal, decisions := v2RoleTestLoadState(t, f)
+			if got := f.desk.v2RoleClass(order, proposal, decisions, "operator"); got == V2RoleReviewer {
+				t.Fatalf("revoked operator kept reviewer class %q", got)
+			}
+			if f.desk.v2MayReviewSubject(proposal, decisions, "operator", route.SubjectDigest) {
+				t.Fatal("revoked operator was allowed to review the subject")
+			}
+			v2RoleTestAssertReaderDenied(t, f)
+		})
+	}
+}
+
+func TestV2ViewAssignmentRoleRequiresLiveAndFrozenRole(t *testing.T) {
+	f := v2ViewFixture(t)
+	route := f.scopeRoute(t, "route-scope")
+	assignment := v2RouteAssignment(t, route, "operator")
+	order, proposal, decisions := v2RoleTestLoadState(t, f)
+	seat := decisions.Assignments[assignment.ID]
+	seat.Owner, seat.Alternates = "rev1", []string{"operator"}
+	decisions.Assignments = maps.Clone(decisions.Assignments)
+	decisions.Assignments[assignment.ID] = seat
+	if got := f.desk.v2RoleClass(order, proposal, decisions, "operator"); got != V2RoleReviewer {
+		t.Fatalf("live operator alternate class = %q", got)
+	}
+	if !f.desk.v2MayReviewSubject(proposal, decisions, "operator", route.SubjectDigest) {
+		t.Fatal("live operator alternate was refused the subject")
+	}
+
+	// The live policy must still grant the assignment role.
+	person := f.desk.policy.Approvals.People["operator"]
+	roles := slices.Clone(person.Roles)
+	person.Roles = []string{"owner"}
+	f.desk.policy.Approvals.People["operator"] = person
+	if got := f.desk.v2RoleClass(order, proposal, decisions, "operator"); got == V2RoleReviewer {
+		t.Fatalf("revoked operator alternate kept reviewer class %q", got)
+	}
+	if f.desk.v2MayReviewSubject(proposal, decisions, "operator", route.SubjectDigest) {
+		t.Fatal("revoked operator alternate was allowed to review the subject")
+	}
+
+	// The frozen envelope must also name a non-reviewer assignment role.
+	person.Roles = roles
+	f.desk.policy.Approvals.People["operator"] = person
+	env := proposal.Envelope
+	env.People = maps.Clone(env.People)
+	delete(env.People, "operator")
+	proposal.Envelope = env
+	if got := f.desk.v2RoleClass(order, proposal, decisions, "operator"); got == V2RoleReviewer {
+		t.Fatalf("operator absent from the frozen envelope kept reviewer class %q", got)
+	}
+	if f.desk.v2MayReviewSubject(proposal, decisions, "operator", route.SubjectDigest) {
+		t.Fatal("operator absent from the frozen envelope was allowed to review the subject")
+	}
+
+	// Retired and blocked assignments never derive reviewer access.
+	env.People["operator"] = spec.V2Person{Roles: []string{"operator"}}
+	proposal.Envelope = env
+	retiredSeat := seat
+	retiredSeat.Retired = "reassigned"
+	decisions.Assignments[assignment.ID] = retiredSeat
+	if got := f.desk.v2RoleClass(order, proposal, decisions, "operator"); got == V2RoleReviewer {
+		t.Fatalf("retired assignment derived reviewer class %q", got)
+	}
+	if f.desk.v2MayReviewSubject(proposal, decisions, "operator", route.SubjectDigest) {
+		t.Fatal("retired assignment authorized the subject")
+	}
+	blockedSeat := seat
+	blockedSeat.Blocked = "role removed"
+	decisions.Assignments[assignment.ID] = blockedSeat
+	if got := f.desk.v2RoleClass(order, proposal, decisions, "operator"); got == V2RoleReviewer {
+		t.Fatalf("blocked assignment derived reviewer class %q", got)
+	}
+	if f.desk.v2MayReviewSubject(proposal, decisions, "operator", route.SubjectDigest) {
+		t.Fatal("blocked assignment authorized the subject")
+	}
+}
+
+func TestV2ViewNonReviewerCountedVoteMustBeCurrent(t *testing.T) {
+	f := v2ViewFixture(t)
+	route := f.scopeRoute(t, "route-scope")
+	assignment := v2RouteAssignment(t, route, "operator")
+	answer := V2DecisionAnswer{Verdict: "authorize"}
+	challenge := f.issue(t, "operator-vote-validity", assignment.ID, "operator", answer)
+	if _, err := f.decide(t, challenge, answer); err != nil {
+		t.Fatal(err)
+	}
+	order, proposal, decisions := v2RoleTestLoadState(t, f)
+	votes := decisions.Votes[assignment.ID]
+	if len(votes) == 0 || votes[0].Principal == "" {
+		t.Fatalf("operator vote was not retained: %+v", votes)
+	}
+	seat := decisions.Assignments[assignment.ID]
+	seat.Owner, seat.Alternates = "rev1", nil
+	decisions.Assignments = maps.Clone(decisions.Assignments)
+	decisions.Assignments[assignment.ID] = seat
+	if got := f.desk.v2RoleClass(order, proposal, decisions, "operator"); got != V2RoleReviewer {
+		t.Fatalf("operator counted voter class = %q", got)
+	}
+	if !f.desk.v2MayReviewSubject(proposal, decisions, "operator", route.SubjectDigest) {
+		t.Fatal("operator counted voter was refused the subject")
+	}
+
+	expired := decisions
+	expiredVotes := slices.Clone(votes)
+	expiredVotes[0].Event.Challenge.Deadline = f.now().Add(-time.Minute)
+	expired.Votes = maps.Clone(decisions.Votes)
+	expired.Votes[assignment.ID] = expiredVotes
+	if got := f.desk.v2RoleClass(order, proposal, expired, "operator"); got == V2RoleReviewer {
+		t.Fatalf("expired operator vote derived reviewer class %q", got)
+	}
+	if f.desk.v2MayReviewSubject(proposal, expired, "operator", route.SubjectDigest) {
+		t.Fatal("expired operator vote authorized the subject")
+	}
+
+	retired := decisions
+	retired.Retired = []V2RetiredVote{{Assignment: assignment.ID, Reviewer: "operator", Reason: "revoked", At: f.now()}}
+	if got := f.desk.v2RoleClass(order, proposal, retired, "operator"); got == V2RoleReviewer {
+		t.Fatalf("retired operator vote derived reviewer class %q", got)
+	}
+	if f.desk.v2MayReviewSubject(proposal, retired, "operator", route.SubjectDigest) {
+		t.Fatal("retired operator vote authorized the subject")
+	}
+
+	invalid := decisions
+	invalidVotes := slices.Clone(votes)
+	invalidVotes[0].Event.Challenge.Binding.Role = V2RoleReviewer
+	invalid.Votes = maps.Clone(decisions.Votes)
+	invalid.Votes[assignment.ID] = invalidVotes
+	if got := f.desk.v2RoleClass(order, proposal, invalid, "operator"); got == V2RoleReviewer {
+		t.Fatalf("invalid operator vote derived reviewer class %q", got)
+	}
+	if f.desk.v2MayReviewSubject(proposal, invalid, "operator", route.SubjectDigest) {
+		t.Fatal("invalid operator vote authorized the subject")
+	}
+}
+
+func TestV2ViewTrialClassRequiresLiveRole(t *testing.T) {
+	f := v2ViewFixture(t)
+	f.scopeRoute(t, "route-scope")
+
+	// A frozen envelope trial entry alone never derives the trial class.
+	order, proposal, decisions := v2RoleTestLoadState(t, f)
+	env := proposal.Envelope
+	env.People = maps.Clone(env.People)
+	env.People["quiet"] = spec.V2Person{Roles: []string{V2RoleTrial}}
+	proposal.Envelope = env
+	if got := f.desk.v2RoleClass(order, proposal, decisions, "quiet"); got == V2RoleTrial {
+		t.Fatalf("envelope-only trial holder got class %q", got)
+	}
+
+	// The live trial role grants the trial class, and removing it denies the
+	// next read.
+	person := f.desk.policy.Approvals.People["operator"]
+	person.Roles = append(slices.Clone(person.Roles), V2RoleTrial)
+	f.desk.policy.Approvals.People["operator"] = person
+	view, err := f.desk.V2ViewFor(f.order.ID, "operator", V2RoleTrial)
+	if err != nil || view.Role != V2RoleTrial {
+		t.Fatalf("live trial operator view = %q, %v", view.Role, err)
+	}
+	person.Roles = slices.DeleteFunc(slices.Clone(person.Roles), func(role string) bool { return role == V2RoleTrial })
+	f.desk.policy.Approvals.People["operator"] = person
+	if _, err := f.desk.V2ViewFor(f.order.ID, "operator", V2RoleTrial); !errors.Is(err, ErrV2ViewAccess) {
+		t.Fatalf("revoked trial role kept the trial class: %v", err)
+	}
+	if reader, err := f.desk.V2ViewFor(f.order.ID, "operator", V2RoleReader); err != nil || reader.Role != V2RoleReader {
+		t.Fatalf("revoked trial operator reader view = %q, %v", reader.Role, err)
+	}
+}

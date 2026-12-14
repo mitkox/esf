@@ -836,6 +836,19 @@ func TestV2OrderConsoleRoleFilteredProjection(t *testing.T) {
 	if trialView.Role != factory.V2RoleTrial || trialView.Trial == nil || !trialView.Trial.Available {
 		t.Fatalf("trial projection is missing instructions: %+v %+v", trialView.Role, trialView.Trial)
 	}
+	// Removing the live trial role denies the next read even though the frozen
+	// envelope still names the trial role.
+	trialPolicy := f.policy
+	trialist := trialPolicy.Approvals.People["trialist"]
+	trialist.Roles = []string{}
+	trialPolicy.Approvals.People["trialist"] = trialist
+	writeOrderPolicy(t, f.cfg, trialPolicy)
+	revokedTrial := v2Assertion(t, f.readKey, now, map[string]any{
+		"path": detailPath, "role": factory.V2RoleTrial, "user": "trialist", "head": head,
+	})
+	if response, _ := v2Get(t, server, detailPath, v2ReadHeaders{assertion: revokedTrial, head: head}); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("revoked trial role kept the trial class, status %d", response.StatusCode)
+	}
 
 	download := func(role, user, name, projection, subject string) (*http.Response, []byte) {
 		t.Helper()
@@ -960,6 +973,134 @@ func TestV2OrderConsoleRoleFilteredProjection(t *testing.T) {
 	for _, secret := range []string{f.requestText, "console-private-expectation", testToken} {
 		if strings.Contains(log.String(), secret) {
 			t.Error("V2 access log leaked a credential or private content")
+		}
+	}
+}
+
+func TestV2OrderConsoleLiveAssignmentRoleAccess(t *testing.T) {
+	now := time.Now().UTC()
+	f := v2ConsoleFixture(t, now)
+	// Reroute the seat to the non-reviewer owner role. The live policy grants
+	// owner to this person and the frozen envelope names it too.
+	order, _, err := f.desk.Load(f.orderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decisions factory.V2DecisionState
+	if err := order.Unit("decisions", &decisions); err != nil {
+		t.Fatal(err)
+	}
+	seat := decisions.Assignments["seat"]
+	subject := seat.SubjectDigest
+	seat.Role, seat.Owner, seat.Alternates = "owner", "owner", nil
+	decisions.Assignments["seat"] = seat
+	for id, delivery := range decisions.Deliveries {
+		if delivery.Assignment == "seat" {
+			delivery.Role, delivery.Recipient = "owner", "owner"
+			decisions.Deliveries[id] = delivery
+		}
+	}
+	if open, ok := decisions.Opens[subject]; ok {
+		open.Roles = []string{"owner"}
+		decisions.Opens[subject] = open
+	}
+	reroute, err := factory.NewV2Event("route", "owner", "power", now, map[string]string{"step": "console-reroute-owner"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = reroute.WithEventID("console-reroute-owner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.desk.Update(f.orderID, reroute, func(o *factory.V2Order) (string, error) {
+		return "rerouted", o.PutUnit("decisions", decisions)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var log bytes.Buffer
+	console, err := New(Config{
+		Factory: f.cfg, DataDir: f.cfg.Storage.DataDir, ReadToken: testToken,
+		Logger: slog.New(slog.NewJSONHandler(&log, nil)), Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(console.Close)
+	server := httptest.NewServer(console.Handler())
+	t.Cleanup(server.Close)
+
+	orderID, head := v2IndexHead(t, server)
+	if orderID != f.orderID {
+		t.Fatalf("index order = %q, want %q", orderID, f.orderID)
+	}
+	detailPath := ordersPath + "/" + orderID
+	artifactPath := detailPath + "/artifacts/"
+	read := func(role, user string) (*http.Response, []byte, factory.V2TeamView) {
+		t.Helper()
+		assertion := v2Assertion(t, f.readKey, now, map[string]any{
+			"path": detailPath, "role": role, "user": user, "head": head,
+		})
+		response, body := v2Get(t, server, detailPath, v2ReadHeaders{assertion: assertion, head: head})
+		var view factory.V2TeamView
+		if response.StatusCode == http.StatusOK {
+			decode(t, body, &view)
+		}
+		return response, body, view
+	}
+
+	response, body, reviewer := read(factory.V2RoleReviewer, "owner")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("owner reviewer detail = %d %s", response.StatusCode, body)
+	}
+	if reviewer.Role != factory.V2RoleReviewer || reviewer.Person != "owner" {
+		t.Fatalf("owner reviewer projection = %q %q", reviewer.Role, reviewer.Person)
+	}
+	artifacts := map[string]factory.V2ArtifactView{}
+	for _, artifact := range reviewer.Artifacts {
+		artifacts[artifact.Name] = artifact
+	}
+	for _, name := range []string{"proof-restart.bin", "fixture-restart.bin"} {
+		if _, ok := artifacts[name]; !ok {
+			t.Fatalf("owner reviewer is missing %s: %+v", name, reviewer.Artifacts)
+		}
+	}
+	proofAssertion := v2Assertion(t, f.readKey, now, map[string]any{
+		"path": artifactPath + "proof-restart.bin", "role": factory.V2RoleReviewer, "user": "owner",
+		"head": head, "projection": reviewer.Projection,
+	})
+	response, data := v2Get(t, server, artifactPath+"proof-restart.bin", v2ReadHeaders{
+		assertion: proofAssertion, head: head, projection: reviewer.Projection,
+	})
+	if response.StatusCode != http.StatusOK || !bytes.Equal(data, f.proof) {
+		t.Fatalf("owner reviewer proof download = %d %q", response.StatusCode, data)
+	}
+	response, body, reader := read(factory.V2RoleReader, "owner")
+	if response.StatusCode != http.StatusOK || reader.Role != factory.V2RoleReader {
+		t.Fatalf("owner reader detail = %d %s", response.StatusCode, body)
+	}
+	for _, artifact := range reader.Artifacts {
+		if artifact.Name == "proof-restart.bin" || artifact.Name == "fixture-restart.bin" {
+			t.Fatalf("owner reader saw reviewer-only artifact %q", artifact.Name)
+		}
+	}
+
+	// Removing the live owner role denies the next read and drops the derived
+	// reviewer artifacts even though the frozen envelope still names owner.
+	policy := f.policy
+	owner := policy.Approvals.People["owner"]
+	owner.Roles = []string{}
+	policy.Approvals.People["owner"] = owner
+	writeOrderPolicy(t, f.cfg, policy)
+	if response, body, _ := read(factory.V2RoleReviewer, "owner"); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("revoked owner kept reviewer access = %d %s", response.StatusCode, body)
+	}
+	response, body, reader = read(factory.V2RoleReader, "owner")
+	if response.StatusCode != http.StatusOK || reader.Role != factory.V2RoleReader {
+		t.Fatalf("revoked owner reader detail = %d %s", response.StatusCode, body)
+	}
+	for _, artifact := range reader.Artifacts {
+		if artifact.Name == "proof-restart.bin" || artifact.Name == "fixture-restart.bin" {
+			t.Fatalf("revoked owner reader saw reviewer-only artifact %q", artifact.Name)
 		}
 	}
 }

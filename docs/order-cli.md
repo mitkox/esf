@@ -111,6 +111,62 @@ V2 lifecycle wiring is not available in this build; V2 is a library preview
 The chart refuses any `orders.v2Mode` other than `disabled` with the same
 message; see [deploy protected work order workers](order-deployment.md).
 
+The `order v2 cutover`, `order v2 health` and `order v2 restore` commands open
+the local V2 journal through `OpenV2OrderDesk`. Their `--config` file must be a
+local library-preview operator configuration with a non-disabled
+`[orders].v2_mode` (`shadow`, `protected` or `drain`) and explicit V2 queues; an
+empty or `disabled` `[orders].v2_mode` fails with `V2 work orders disabled`.
+The chart intentionally refuses every non-disabled `orders.v2Mode`, so use this
+configuration only on a trusted local operator host; it does not deploy V2
+workers. For example, `/etc/esf/v2-reader.toml` can contain this `[orders]`
+section (merge it into a working factory configuration if you run
+`factory config validate`):
+
+```toml
+[orders]
+mode = "disabled"
+repositories = ["https://github.com/acme/api.git"]
+policy_file = "/etc/esf/credentials/power.json"
+public_key = "/etc/esf/credentials/journal-public.pem"
+root = "/var/lib/esf/orders/private"
+audit_root = "/var/lib/esf/order-audit/private"
+v2_mode = "shadow"
+v2_queue = "power-v2"
+v2_execution_queue = "power-v2-execution"
+v2_verification_queue = "power-v2-verification"
+```
+
+Use `v2_mode = "shadow"` for a read-only reader; the `protected` row also
+requires `key_file`. The journal root and audit root must be existing canonical
+private directories (`0700`), and the policy and public key must be regular
+owner-only files (`chmod 600`). `order v2 health`, `order v2 restore baseline`,
+`order v2 restore check` and `order v2 cutover status` open the desk read-only
+and do not need `key_file`. `order v2 cutover bind` opens a writer desk and also
+needs `key_file` pointing to the coordinator journal signing key plus a policy
+whose `options.v2_budget` names the billable account.
+
+```sh
+factory --config /etc/esf/v2-reader.toml order v2 health power-1 45m --authority-window 2h
+factory --config /etc/esf/v2-reader.toml order v2 cutover status
+umask 077
+factory --config /etc/esf/v2-reader.toml order v2 restore baseline > order-baseline.json
+chmod 600 order-baseline.json
+factory --config /etc/esf/v2-reader.toml order v2 restore check order-baseline.json --guests /run/esf-guests.json
+```
+
+For `order v2 cutover bind`, copy the reader file to `/etc/esf/v2-writer.toml`
+and add `key_file = "/etc/esf/credentials/journal-private.pem"` to its
+`[orders]` section:
+
+```sh
+factory --config /etc/esf/v2-writer.toml order v2 cutover bind cutover.json
+```
+
+The restore baseline and the `--guests` guest inventory must be regular,
+non-symlinked, owner-only files (`chmod 600`); keep them outside the restored
+volumes. The `restore` commands use a read-only desk and cannot act as the
+coordinator.
+
 ### Verify a V2 export offline
 
 Export production is library-only in this release: obtain the signed bundle

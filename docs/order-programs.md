@@ -269,10 +269,20 @@ func (d *V2Desk) QualifyOrderV2(ctx context.Context, provider sandbox.Provider, 
 task captures, the trusted assembled projection, the trial instructions, the
 program pins and the current grant. It returns the sealed candidate, the
 bundle, the factory `OrderV2CandidateRef` and a coordinator-facing decision.
-The seam performs no journal transition and starts no repair: the caller
-commits the result. It runs only in protected V2 mode and the provider must be
-the admitted V2 guest provider, so the admitted budget and first-use admission
-stay outside this function.
+The seam runs only in protected V2 mode on a writer desk holding the
+coordinator journal signing key. The provider must be the admitted V2 guest
+provider and implement `V2GuardedProvider` (for example through the
+factory-owned `NewV2GuardedProvider` wrapper); an unguarded provider is refused
+before any guest is created.
+
+The seam validates the approved `BudgetPolicy`, then for each qualification
+phase reserves a bounded verification-phase journal entry through `V2Desk` and
+settles it once teardown is confirmed. Every guest is created through
+`V2CreationAdapter` with `v2CreateGuardFor`, which claims and begins first use
+before the provider call; an unconfirmed teardown invalidates the
+qualification. The seam writes only those per-phase budget reservations and
+settlements through `V2Desk`; it commits no candidate journal transition and
+starts no repair. The caller still commits the sealed candidate result.
 
 ### What remains a site gate
 

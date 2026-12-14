@@ -1389,9 +1389,10 @@ func TestV1OrderWorkflowNamesPinned(t *testing.T) {
 }
 
 // TestV2OrderWorkflowHistoryReplay replays a representative V2 history offline
-// with the production registration. It proves the coordinator's first commands
-// (the reconciliation reread and the journal snapshot) are replay-stable and
-// that no live activity is needed to reconstruct that state.
+// with the workflow registered directly in the replayer. It proves the
+// coordinator's first commands (the reconciliation reread and the journal
+// snapshot) are replay-stable and that no live activity is needed to
+// reconstruct that state.
 func TestV2OrderWorkflowHistoryReplay(t *testing.T) {
 	order := "v2-" + strings.Repeat("a", 24)
 	in := V2FlowInput{Schema: v2FlowInputSchema, Order: order, ExecutionQueue: "orders-v2-execution"}
@@ -1493,7 +1494,7 @@ func TestV2FlowStagingAppliesAuthorizedPatch(t *testing.T) {
 	}
 }
 
-// ── production worker wiring (H1) ───────────────────────────────────────────
+// ── library preview worker wiring (H1) ──────────────────────────────────────
 
 const (
 	v2WorkerHarnessName = "order-agent"

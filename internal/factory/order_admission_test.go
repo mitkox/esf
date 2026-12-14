@@ -220,7 +220,7 @@ func TestV2CreateGuardWithCubeProvider(t *testing.T) {
 	guard := NewV2CreateGuard()
 	provider, err := cube.New(cube.Config{
 		APIURL: server.URL, TemplateID: "test-template", ProxyNodeIP: "127.0.0.1", ProxyPortHTTP: 80,
-	}, cube.WithCreateGuard(guard.Check))
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,15 +232,28 @@ func TestV2CreateGuardWithCubeProvider(t *testing.T) {
 			v2MetadataOrigin: v2OriginV2, v2MetadataOrder: order.ID, v2MetadataEffect: "effect-cube",
 		},
 	}
-	if _, err := provider.Create(t.Context(), direct); err == nil {
-		t.Fatal("cube provider admitted an unclaimed V2 create")
+	if _, err := v2CreateGuardFor(provider); err == nil {
+		t.Fatal("unguarded cube provider satisfied the guard proof even with a known guard value")
+	}
+	wrapped, err := NewV2GuardedProvider(provider, guard)
+	if err != nil {
+		t.Fatalf("wrap cube provider with factory guard: %v", err)
+	}
+	if _, err := NewV2GuardedProvider(nil, guard); err == nil {
+		t.Fatal("guarded provider wrapper accepted a missing provider")
+	}
+	if _, err := NewV2GuardedProvider(provider, nil); err == nil {
+		t.Fatal("guarded provider wrapper accepted a missing guard")
+	}
+	if _, err := wrapped.Create(t.Context(), direct); err == nil {
+		t.Fatal("wrapped cube provider admitted an unclaimed V2 create")
 	}
 	if requests.Load() != 0 {
 		t.Fatalf("unclaimed create reached the Cube API %d times", requests.Load())
 	}
 
 	adapter := V2CreationAdapter{
-		Provider: provider, Authority: desk, Guard: guard, Now: func() time.Time { return v2TestClock },
+		Provider: wrapped, Authority: desk, Guard: guard, Now: func() time.Time { return v2TestClock },
 	}
 	guest, err := adapter.Create(t.Context(), order.ID, "effect-cube", V2PhaseAttempt, "lease-effect-cube",
 		sandbox.Spec{Template: "test-template"})
@@ -250,7 +263,7 @@ func TestV2CreateGuardWithCubeProvider(t *testing.T) {
 	if guest.ID() != "test-sandbox" || requests.Load() != 1 {
 		t.Fatalf("claimed creation did not reach the Cube API exactly once: guest=%s requests=%d", guest.ID(), requests.Load())
 	}
-	if _, err := provider.Create(t.Context(), direct); err == nil {
+	if _, err := wrapped.Create(t.Context(), direct); err == nil {
 		t.Fatal("used first-use claim accepted a second direct create")
 	}
 	if requests.Load() != 1 {

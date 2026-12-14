@@ -451,7 +451,9 @@ type OrderV2QualifyAuthorization struct {
 // OrderV2QualifyInput is everything one V2 qualification run may use. The
 // coordinator supplies the signed scope, the trusted assembly projection and
 // captures, and the operator program pins; the untrusted worker report is
-// never an input.
+// never an input. The provider must implement V2GuardedProvider (for example
+// through NewV2GuardedProvider); an unguarded provider is refused before any
+// guest is created.
 type OrderV2QualifyInput struct {
 	OrderID         string
 	Revision        uint64
@@ -470,10 +472,6 @@ type OrderV2QualifyInput struct {
 	Documents         map[string][]byte
 	Pins              OrderV2QualifyPins
 	Authorization     OrderV2QualifyAuthorization
-	// Guard is the V2CreateGuard installed on provider. When nil, the provider
-	// must implement V2GuardedProvider; an unguarded provider is refused before
-	// any guest is created.
-	Guard *V2CreateGuard
 }
 
 // OrderV2CandidateRef is the factory's addressable reference to one sealed
@@ -636,8 +634,13 @@ type orderV2QualifAssembled struct {
 // QualifyOrderV2 runs the complete KTD8 qualification pipeline for one
 // authorized generation and returns the sealed candidate, the protected V2
 // bundle, the factory reference and the coordinator-facing decision. The
-// provider must be the admitted V2 guest provider (KTD4 wiring is the caller's
-// responsibility); this seam never talks to Cube on its own.
+// provider must implement V2GuardedProvider (for example through the
+// factory-owned NewV2GuardedProvider wrapper) so every guest creation consumes
+// a provider-side single-use claim; an unguarded provider is refused before
+// any guest is created. Each qualification phase reserves a bounded share of
+// the verification phase, claims its first-use right through V2CreationAdapter
+// and settles the reservation after a confirmed teardown; the caller still
+// commits the sealed candidate to the order journal.
 func (d *V2Desk) QualifyOrderV2(ctx context.Context, provider sandbox.Provider, in OrderV2QualifyInput) (out OrderV2Qualification, err error) {
 	if provider == nil || ctx.Err() != nil {
 		return out, fmt.Errorf("%w: missing context or admitted V2 guest provider", ErrOrderV2Qualification)
@@ -646,7 +649,7 @@ func (d *V2Desk) QualifyOrderV2(ctx context.Context, provider sandbox.Provider, 
 	if err != nil {
 		return out, err
 	}
-	guard, err := v2CreateGuardFor(provider, in.Guard)
+	guard, err := v2CreateGuardFor(provider)
 	if err != nil {
 		return out, fmt.Errorf("%w: %v", ErrOrderV2Qualification, err)
 	}
@@ -1456,8 +1459,11 @@ func (d *V2Desk) orderV2QualifRunPhase(ctx context.Context, provider sandbox.Pro
 		return result, err
 	}
 	if err := run(phaseCtx, sb); err != nil {
-		_, _ = d.orderV2QualifCloseGuest(phaseCtx, provider, plan, phase, sb)
-		return result, fmt.Errorf("%w: %s phase failed: %v", ErrOrderV2Qualification, phase, err)
+		phaseErr := fmt.Errorf("%w: %s phase failed: %v", ErrOrderV2Qualification, phase, err)
+		if _, closeErr := d.orderV2QualifCloseGuest(phaseCtx, provider, plan, phase, sb); closeErr != nil {
+			return result, errors.Join(phaseErr, closeErr)
+		}
+		return result, phaseErr
 	}
 	ended, err := d.orderV2QualifCloseGuest(phaseCtx, provider, plan, phase, sb)
 	if err != nil {
@@ -1495,8 +1501,11 @@ func (d *V2Desk) orderV2QualifOpenGuest(ctx context.Context, provider sandbox.Pr
 		return nil, started, fmt.Errorf("%w: cannot create the %s guest: %v", ErrOrderV2Qualification, phase, err)
 	}
 	if sb.Template() != plan.pins.Template {
-		_, _ = d.orderV2QualifCloseGuest(ctx, provider, plan, phase, sb)
-		return nil, started, fmt.Errorf("%w: %s guest came from the wrong template", ErrOrderV2Qualification, phase)
+		templateErr := fmt.Errorf("%w: %s guest came from the wrong template", ErrOrderV2Qualification, phase)
+		if _, closeErr := d.orderV2QualifCloseGuest(ctx, provider, plan, phase, sb); closeErr != nil {
+			return nil, started, errors.Join(templateErr, closeErr)
+		}
+		return nil, started, templateErr
 	}
 	return sb, started, nil
 }

@@ -375,18 +375,26 @@ inspection (`order v2 serve`, `submit`, `contribute`, `inspect`,
 lifecycle-only V2 package review, export, stop and worker commands stay hidden
 and are not part of the shipped operator flow.
 
+The `order v2 health`, `restore` and `cutover` commands open the local V2
+journal, so their `--config` file must be a local library-preview reader
+configuration with a non-disabled `[orders].v2_mode` and explicit V2 queues; the
+chart intentionally refuses every non-disabled `orders.v2Mode`. Commands with an
+empty or `disabled` `v2_mode` fail with `V2 work orders disabled`. See the
+[example reader configuration](order-deployment.md#monitor-v2-orders).
+
 Run the health probe from a trusted scheduler with a read-only configuration:
 
 ```sh
-factory --config /etc/esf/reader.toml order v2 health ORDER 45m --authority-window 2h
-factory --config /etc/esf/reader.toml order v2 health ORDER 45m --guests guests.json
+factory --config /etc/esf/v2-reader.toml order v2 health ORDER 45m --authority-window 2h
+factory --config /etc/esf/v2-reader.toml order v2 health ORDER 45m --guests guests.json
 ```
 
 The JSON contains the stage, mode, timestamps, counts and alert codes only; it
 never carries prompts, people, account names, leases, guest identities or raw
-evidence. It exits nonzero whenever an alert remains. These alerts describe V2
-journal records produced by the library seams; the chart deploys no V2 worker
-to act on them. Route `stale_dispatch`, `notification_dropped` and
+evidence. The `--guests` inventory must be a regular, non-symlinked, owner-only
+file (`chmod 600`). It exits nonzero whenever an alert remains. These alerts
+describe V2 journal records produced by the library seams; the chart deploys no
+V2 worker to act on them. Route `stale_dispatch`, `notification_dropped` and
 `observer_stalled` separately: a stale start request needs workflow recovery,
 an unacknowledged invitation needs redelivery, and a stalled observer needs the
 signed final bill. Block admission on
@@ -402,12 +410,16 @@ library and tests. Capture the baseline from the fenced state and keep it
 outside the snapshots:
 
 ```sh
-factory --config /etc/esf/coordinator.toml order v2 restore baseline > order-baseline.json
-factory --config /etc/esf/coordinator.toml order v2 restore check order-baseline.json --guests guests.json
+umask 077
+factory --config /etc/esf/v2-reader.toml order v2 restore baseline > order-baseline.json
+chmod 600 order-baseline.json
+factory --config /etc/esf/v2-reader.toml order v2 restore check order-baseline.json --guests guests.json
 ```
 
-`restore check` compares order anchors, balances, grants and owned guests. It
-reports a missing order separately from an older decision or grant, and exits
-nonzero unless everything matches or advanced beyond the baseline. Reconcile
-every mismatch and revalidate current human authority before reopening
-admission. Restore and replay alone never recreate an expired authorization.
+Both commands use a read-only desk. The baseline and the `--guests` inventory
+must be regular, non-symlinked, owner-only files (`chmod 600`). `restore check`
+compares order anchors, balances, grants and owned guests. It reports a missing
+order separately from an older decision or grant, and exits nonzero unless
+everything matches or advanced beyond the baseline. Reconcile every mismatch
+and revalidate current human authority before reopening admission. Restore and
+replay alone never recreate an expired authorization.

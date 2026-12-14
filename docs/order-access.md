@@ -98,11 +98,17 @@ every request.
 | --- | --- | --- |
 | `reader` | Any enrolled person with both linked identities | Shared exports, package, patches, sanitized media and published trial instructions |
 | `contributor` | The request author or an author of a recorded contribution | The reader set |
-| `reviewer` | A person holding the reviewer role, an assignment owner or alternate, or a counted voter | The reader set plus raw proof, fixtures and the sealed decision packet for a subject they may review |
-| `trial` | A person holding the trial role | The reader set and the published trial instructions |
+| `reviewer` | A person holding the `reviewer` role in the live policy, or a current assignment owner, alternate or valid counted voter whose assignment role the live policy still grants and, for any role other than `reviewer`, the frozen envelope names | The reader set plus raw proof, fixtures and the sealed decision packet for a subject they may review |
+| `trial` | A person holding the `trial` role in the live policy | The reader set and the published trial instructions |
 
 A lower class may be requested deliberately: a reviewer can read as `reader`.
-A higher class is refused. Removing the person or the role from the live policy
+A higher class is refused. Assignment ownership, alternates and counted votes
+derive the `reviewer` class only while the live policy still grants the role
+required by the assignment or vote; for a non-`reviewer` role the frozen
+envelope must still name it. Retired or blocked assignments, retired, expired
+or invalid votes and roles removed from the live policy grant nothing. The
+`trial` class likewise requires the live `trial` role; a frozen envelope entry
+alone never grants it. Removing the person or the role from the live policy
 denies the next read without restarting the console.
 
 ### Sign a V2 request

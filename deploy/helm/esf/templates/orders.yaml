@@ -3,11 +3,11 @@
 {{- if ne $v2Mode "disabled" -}}
 {{- fail "V2 lifecycle wiring is not available in this build; V2 is a library preview" -}}
 {{- end -}}
-{{- if $ordersEnabled }}
-{{- $orders := .Values.orders -}}
-{{- if or $orders.v2Queue $orders.v2ExecutionQueue $orders.v2VerificationQueue -}}
+{{- if or .Values.orders.v2Queue .Values.orders.v2ExecutionQueue .Values.orders.v2VerificationQueue -}}
 {{- fail "V2 lifecycle wiring is not available in this build; V2 is a library preview" -}}
 {{- end -}}
+{{- if $ordersEnabled }}
+{{- $orders := .Values.orders -}}
 {{- $factory := .Values.factory -}}
 {{- $base := include "esf.name" . -}}
 {{- $app := printf "%s-order" $base -}}
