@@ -34,8 +34,10 @@ type OrderRuntime struct {
 // explicitly denied. The specification carries no gateway credential or
 // coordinator key; the guest receives its one-time channel ticket separately.
 //
-// U12 owns the production launch wiring. This helper only describes the guest
-// boundary so the transport tests can prove it without creating a guest.
+// The production launch path is V2Desk.LaunchOrderV2Trial (order_trial.go),
+// which verifies the sealed candidate, instructions and assignment before it
+// creates this guest. The helper only describes the guest boundary so the
+// transport tests can prove it without creating a guest.
 func (r OrderRuntime) V2TrialGuestSpec(relay, orderID, effectID string) (sandbox.Spec, error) {
 	var spec sandbox.Spec
 	if r.Template == "" || r.TimeoutSeconds <= 0 || r.TimeoutSeconds > 7200 {

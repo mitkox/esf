@@ -214,3 +214,43 @@ records. The console uses its configured logger or the process default.
 
 V2 grants record the same fields plus the opaque head and projection digest.
 They never log the assertion, private text, proof bytes or a protected filename.
+
+## Reviewer trials
+
+A reviewer trial is a separate typed effect, not a work job. The coordinator
+launches one with `V2Desk.LaunchOrderV2Trial` only after checking the sealed
+scope, the sealed candidate, the exact trial instructions and a live reviewer
+assignment. The checked path then records an `artifact_ready` trial lease,
+creates a fresh disposable guest, installs the exact candidate bytes and trial
+instructions, authorizes a short-lived signed session grant and only then makes
+the committed KTD9 transport reachable. A substituted package, changed
+instructions, missing assignment, withdrawn reviewer or expired reviewer role
+launches no guest. `ESF_ORDER_V2_TRIAL_LAUNCH=off` is the guarded operator off
+switch for a qualification run; it disables the external effect, never the
+checks.
+
+Each session is bound to the assignment, the reviewer's registered identity,
+the approved input set, the candidate digest and generation, the instructions
+digest, the candidate's machine evidence digest and the owned cube identifiers.
+Two assigned reviewers receive separate sessions and guests and cannot read
+each other's records. Opening, actual access, closure, usage and confirmed
+teardown are recorded under the durable `trial` unit key; they never become
+verifier evidence, so a trial observer cannot write a machine result.
+
+Session states are `artifact_ready` (an authorized lease with no completed
+access), `closed` (a signed receipt), `launch_failed`, `revoked`, `expired` and
+`replaced`. A retryable launch failure is recorded separately from feature
+evidence and blocks acceptance until a later session succeeds. Reviewer
+withdrawal, the session deadline or a candidate replacement retires the receipt
+and tears down the owned guest before the retirement is durable; a stale
+reconnect is refused without creating another guest. If teardown cannot be
+confirmed, the trial keeps that uncertainty visible and acceptance stays
+blocked until `ReconcileOrderV2Trial` recovers the owned guest by its V2
+ownership marker and records confirmed cleanup.
+
+`V2Desk.CheckOrderV2Trial` is the trial part of the acceptance gate. It requires
+one verifiable signed receipt for every assignment in the sealed scope with
+confirmed cleanup, the same current candidate and a currently linked reviewer.
+A clean receipt remains usable for an asynchronous decision after teardown
+while those conditions hold; a lost required access, an unfinished attempt or a
+retired receipt withholds acceptance.
