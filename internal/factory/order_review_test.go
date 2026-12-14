@@ -1,9 +1,12 @@
 package factory
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -654,4 +657,69 @@ func TestV2DispositionRaceLastVoteVersusReturn(t *testing.T) {
 			t.Fatalf("held order accepted: %q %v", order.Stage, err)
 		}
 	})
+}
+
+// TestV2DispositionReloadContentionCommitsOnce forces the journal head to move
+// between the decision's validation and its conditional write. The bounded
+// reload retry must revalidate the challenge, subject and current authority and
+// commit exactly one disposition instead of denying the confirmation.
+func TestV2DispositionReloadContentionCommitsOnce(t *testing.T) {
+	f := newV2CloseFixture(t, 1, trialV2Assignments())
+	route := f.route("route-package")
+	ana := f.assignment(route, "ana")
+	answer := V2PackageAnswer{Verdict: "reject", Reason: "the export misses the selected site"}
+	challenge := f.issue("reload-dispose", ana, answer)
+	event := f.sign(challenge, "reject")
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var proofs int32
+	var once sync.Once
+	f.access.onProof = func() {
+		atomic.AddInt32(&proofs, 1)
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	type disposed struct {
+		out V2PackageOutcome
+		err error
+	}
+	done := make(chan disposed, 1)
+	go func() {
+		out, err := f.desk.V2Dispose(context.Background(), f.access, f.orderID, V2PackageResponse{Event: event, Answer: answer})
+		done <- disposed{out: out, err: err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the disposition never reached its authority check")
+	}
+	// Move the head while the decision is between validation and the write.
+	f.update("reload-contention", func(order *V2Order) (string, error) {
+		return "touched", order.PutUnit("test_contention", map[string]string{"step": "reload"})
+	})
+	close(release)
+	got := <-done
+	if got.err != nil {
+		t.Fatalf("a contended disposition was denied instead of retried: %v", got.err)
+	}
+	if got.out.Outcome != evidence.OrderV2OutcomeRejected || got.out.Stage != V2StageRejected {
+		t.Fatalf("unexpected disposition: %+v", got.out)
+	}
+	if atomic.LoadInt32(&proofs) < 2 {
+		t.Fatalf("the reload path did not recheck authority: %d checks", proofs)
+	}
+	// The same signed event now returns the recorded outcome, and the closed
+	// stage remains unchanged.
+	f.events["reload-dispose"], f.answers["reload-dispose"] = event, answer
+	replayed, err := f.replay("reload-dispose")
+	if err != nil || replayed.Outcome != evidence.OrderV2OutcomeRejected || replayed.Seal.Digest != got.out.Seal.Digest {
+		t.Fatalf("recorded outcome: %+v %v", replayed, err)
+	}
+	order, _, err := f.desk.Load(f.orderID)
+	if err != nil || order.Stage != V2StageRejected {
+		t.Fatalf("closed order stage: %q %v", order.Stage, err)
+	}
 }

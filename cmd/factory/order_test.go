@@ -1046,3 +1046,25 @@ func TestOrderV2CutoverFileStrict(t *testing.T) {
 		t.Fatalf("missing configuration was not unavailable: %v", err)
 	}
 }
+
+func TestOrderV2DisposeReloadClassifiedStale(t *testing.T) {
+	config, _, _ := v2CLIConfig(t)
+	cfg, err := loadConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desk, err := factory.OpenV2OrderDesk(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := chat.V2DecisionBinding{OrderID: "missing-order", Generation: 7}
+	for name, wrapped := range map[string]error{
+		"stale subject":     fmt.Errorf("decision: %w", factory.ErrV2DecisionStale),
+		"reload contention": fmt.Errorf("decision: %w", factory.ErrV2DecisionReload),
+		"reload exhaustion": fmt.Errorf("decision: %w: reload attempts exhausted", factory.ErrV2DecisionStale),
+	} {
+		if got := orderExitCode(classifyV2DisposeError(desk, binding, wrapped)); got != orderExitStale {
+			t.Errorf("%s: got exit %d want stale", name, got)
+		}
+	}
+}

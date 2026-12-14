@@ -769,6 +769,9 @@ func classifyV2PackageError(desk *factory.V2Desk, order string, err error) error
 	if status, statusErr := desk.V2PackageStatusFor(order); statusErr == nil && status.Outcome != "" {
 		return orderClosed(err)
 	}
+	if factory.IsV2DecisionStale(err) {
+		return orderStale(err)
+	}
 	message := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(message, "not awaiting"), strings.Contains(message, "no published candidate"),
@@ -792,6 +795,9 @@ func classifyV2DisposeError(desk *factory.V2Desk, binding chat.V2DecisionBinding
 		case factory.V2StageAccepted, factory.V2StageReturned, factory.V2StageRejected:
 			return orderClosed(err)
 		}
+	}
+	if factory.IsV2DecisionStale(err) {
+		return orderStale(err)
 	}
 	message := strings.ToLower(err.Error())
 	switch {

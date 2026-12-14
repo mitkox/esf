@@ -445,6 +445,29 @@ var (
 	errV2PackageEvidence = errors.New("V2 candidate evidence is incomplete")
 )
 
+// ErrV2DecisionStale and ErrV2DecisionReload expose the V2 decision write
+// classes to CLI and gateway callers. A decision that exhausted its bounded
+// reload attempts is reported as stale, never as an unclassified refusal.
+var (
+	ErrV2DecisionStale  = errV2DecisionStale
+	ErrV2DecisionReload = errV2DecisionReload
+)
+
+// IsV2DecisionStale reports whether err belongs to the V2 decision
+// stale/contention class. Contention that exhausted its bounded reloads maps to
+// the stale exit class; an unavailable authority or a closed subject remains
+// distinct.
+func IsV2DecisionStale(err error) bool {
+	return errors.Is(err, errV2DecisionStale) || errors.Is(err, errV2DecisionReload) || errors.Is(err, errV2Stale)
+}
+
+// v2DisposeRetryable reports whether a package decision write should reload the
+// head and revalidate instead of denying the action.
+func v2DisposeRetryable(err error) bool {
+	return errors.Is(err, errV2DecisionStale) || errors.Is(err, errV2PackageClosed) ||
+		errors.Is(err, errV2DecisionReload) || errors.Is(err, errV2Stale)
+}
+
 // V2PackageAnswer is the frozen package-review answer. A return names the
 // failed obligation and the concrete correction; an acceptance covers exactly
 // the manual judgments assigned to the reviewer's role and every one is
@@ -1172,7 +1195,7 @@ func (d *V2Desk) V2Dispose(ctx context.Context, a OrderAuthority, id string, res
 		return V2PackageOutcome{}, errV2DecisionUnavailable
 	}
 	var last error
-	for attempt := 0; attempt < 8; attempt++ {
+	for attempt := 0; attempt < v2DecisionRetryLimit; attempt++ {
 		out, retry, err := d.v2DisposeOnce(ctx, a, id, res)
 		if err == nil {
 			return out, nil
@@ -1181,9 +1204,18 @@ func (d *V2Desk) V2Dispose(ctx context.Context, a OrderAuthority, id string, res
 		if !retry {
 			return out, err
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return out, ctxErr
+		}
+		// Another order write moved the head between validation and the
+		// conditional append. Reload and fully revalidate the current head.
+		time.Sleep(time.Duration(attempt+1) * v2DecisionRetryBackoff)
 	}
 	if last == nil {
 		last = errV2DecisionStale
+	}
+	if errors.Is(last, errV2DecisionReload) || errors.Is(last, errV2Stale) {
+		return V2PackageOutcome{}, fmt.Errorf("%w: %v", errV2DecisionStale, last)
 	}
 	return V2PackageOutcome{}, last
 }
@@ -1309,7 +1341,7 @@ func (d *V2Desk) v2DisposeOnce(ctx context.Context, a OrderAuthority, id string,
 		if !complete {
 			receipt, voteErr := d.v2PackagePendingVote(mem, res, expected, retired, retained, assignment, candidate, lifetime, pending, counted)
 			if voteErr != nil {
-				return out, false, voteErr
+				return out, v2DisposeRetryable(voteErr), voteErr
 			}
 			out = V2PackageOutcome{
 				Order: id, Candidate: candidate.Digest, Generation: candidate.Generation, Stage: mem.order.Stage,
@@ -1366,7 +1398,7 @@ func (d *V2Desk) v2DisposeOnce(ctx context.Context, a OrderAuthority, id string,
 	now = d.Now()
 	receipt, err := d.v2DecisionMutate(mem, d.v2PackageEvent(v2ClosureDecide, dispositionSeal.Digest), func(o *V2Order, state *V2DecisionState) (string, error) {
 		if o.Revision != mem.order.Revision {
-			return "", errV2DecisionStale
+			return "", errV2DecisionReload
 		}
 		if digestOf(d.policy) != assignment.PolicyDigest {
 			return "", errV2DecisionStale
@@ -1509,7 +1541,7 @@ func (d *V2Desk) v2DisposeOnce(ctx context.Context, a OrderAuthority, id string,
 		return outcome, nil
 	})
 	if err != nil {
-		return out, errors.Is(err, errV2DecisionStale) || errors.Is(err, errV2PackageClosed), err
+		return out, v2DisposeRetryable(err), err
 	}
 	out.Receipt = receipt
 	if out.Outcome != "" {
@@ -1936,7 +1968,7 @@ func (d *V2Desk) v2PackagePendingVote(mem v2DecisionMem, res V2PackageResponse, 
 	reviewer := res.Event.Challenge.Binding.Reviewer
 	return d.v2DecisionMutate(mem, d.v2PackageEvent(v2ClosureDecide, digestOf(res.Event)), func(o *V2Order, state *V2DecisionState) (string, error) {
 		if o.Revision != mem.order.Revision {
-			return "", errV2DecisionStale
+			return "", errV2DecisionReload
 		}
 		if digestOf(d.policy) != assignment.PolicyDigest {
 			return "", errV2DecisionStale
