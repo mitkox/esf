@@ -18,8 +18,10 @@ import (
 
 func v2TestDesk(t *testing.T) (*V2Desk, Config) {
 	t.Helper()
-	root := t.TempDir()
-	audit := t.TempDir()
+	// macOS t.TempDir() lives under /var, a symlink to /private/var, while the
+	// V2 desk requires canonical storage roots. Canonicalize before opening.
+	root := v2TestDir(t)
+	audit := v2TestDir(t)
 	for _, dir := range []string{root, audit} {
 		if err := os.Chmod(dir, 0700); err != nil {
 			t.Fatal(err)
@@ -81,6 +83,16 @@ func v2TestDesk(t *testing.T) (*V2Desk, Config) {
 	fixed := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
 	desk.now = func() time.Time { return fixed }
 	return desk, cfg
+}
+
+func v2TestDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return real
 }
 
 func v2CreateEvent(t *testing.T, action, principal, project, id string) V2Event {
