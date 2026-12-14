@@ -25,11 +25,73 @@ changing a pin or an external authority.
 | 5. Competing votes | Race a final attestation with a return. Replay both after losing the response. Withdraw evidence access before a second vote. | Exactly one disposition commits for the original subject. Stale or revoked votes cannot count. Verify the signed receipt offline against an independent checkpoint. Confirm no publication, merge, deployment or release effect. |
 
 [Compiler fixtures](../internal/spec/testdata/telemetry-v1.json) and the
-[coordinator tests](../internal/factory/order_integration_test.go) provide
-repeatable examples. They supply a proposed question, program outputs and
-test identities. The [Temporal integration test](../internal/factory/integration_test.go)
-also exercises the two worker registrations with the real service. These
-tests cannot establish model judgment or live gateway behavior.
+[V2 compiler fixture](../internal/spec/testdata/telemetry-v2.json) supply the
+same recorded request, contributions, pinned revisions and citations the
+qualification exercises use. The
+[coordinator tests](../internal/factory/order_integration_test.go) and the
+[team delivery exercise](../internal/factory/order_team_delivery_test.go)
+provide repeatable examples; the latter supplies a plain prompt, two pinned
+synthetic repositories, a deterministic planner and fake Cube providers. The
+[Temporal integration test](../internal/factory/integration_test.go) also
+exercises the two worker registrations with the real service. These tests
+cannot establish model judgment, identity delivery or live gateway behavior.
+
+## Record the team delivery exercise
+
+The deterministic exercise in
+[order_team_delivery_test.go](../internal/factory/order_team_delivery_test.go)
+runs the complete V2 team journey on two pinned synthetic Git repositories. It
+replaces only the external boundary: local commits stand in for the enrolled
+repositories, a deterministic planner for the pinned model, a fixture clock
+for wall time, deterministic providers for Cube, and generated keys for the
+gateway and decision signatures. It proves integration and failure behavior,
+not model judgment, identity delivery or site enforcement.
+
+| Stage | Deterministic observation | Live evidence still missing |
+| --- | --- | --- |
+| Intake | The recorded request is the plain prompt; no task list, path or agent prompt reaches the planner. Both repositories are discovered at their exact pinned commits and every citation comes from that revision. | A real gateway delivers a person's request and the installed model finds both consumers. |
+| Agreement | The frozen proposal carries the owner's event-key choice, the affected tasks and the plan; exactly one grant is issued for the exact frozen revision. | Shadow planning adjudication on identical inputs, including omitted and invented clauses. |
+| Work | Two attempts run in parallel; one settles, one is interrupted and stays uncertain until cleanup is confirmed, and a restart resumes only confirmed work with the same billed totals. | A real worker disappears, a real queue is replaced and operator recovery is timed. |
+| Feedback | Two reports of one defect produce one signed correction retaining both authors and examples; an interpretation dispute holds affected work and resumes it without a second charge. | Independent people report the same defect through different examples during a live run. |
+| Scope change | A comment leaves the frozen format intact; a scope request freezes the difference, retires old attempts and requires fresh authorization. An old checkpoint answer and a late attempt cannot satisfy the new generation. | The owner's actual decision and the cost of rework are measured. |
+| Qualification | A clean package seals ready; a duplicated event identity and withheld mandatory evidence both seal but never become ready, and every modeled guest is destroyed. | Independent verification of a real installed package with the real fixture and tool. |
+| Trial | A reviewer opens the exact candidate bytes and trial instructions on an isolated guest and teardown is confirmed. | A real browser, relay and reviewer, including keyboard operation and the downloaded file. |
+| Returns | Two returns retain two corrections; a third package that breaks quoting is refused and returned again; only the corrected replacement with a fresh trial is accepted. | The reviewer's own corrections and manual rubric on the real client. |
+| Decision race | A valid return and the last acceptance vote produce exactly one disposition; the loser replays historically and cannot reopen the candidate. | The real Teams gateway with lost responses and revoked identities. |
+
+Record every deterministic run with the fields below. A deterministic exercise
+is a controlled case, not a matched comparison; keep it separate from the
+protected pilot in the signed index.
+
+| Field | What to record |
+| --- | --- |
+| Participant | Each person's name or stable pseudonym and role for the attempt, including reviewers, operators and anyone who repaired a misunderstanding. |
+| Activity | The exact work (request, review, decision, retry, repair, operator assist, setup) and the order or test it relates to. |
+| Active minutes | Hands-on minutes per activity, summed separately for each concurrent participant. Waiting time is recorded separately and excluded from the total. |
+| Setup or repeat | Whether the attempt used first-use setup (enrollment, programs, fixtures) or repeat use of already prepared capabilities. |
+| Elapsed | Wall-clock start and end for the attempt and for the whole run. |
+| Cost | Billed and settled spend from the signed usage records, including failed, cancelled and uncertain attempts. |
+| Result | Accepted, returned, rejected, held or blocked, with the deciding actor and the exact package digest. |
+| Escaped defects | Defects that passed the independent check, by severity class, plus defects found later by a reviewer or user. |
+
+## Match the effort comparison
+
+Freeze both arms before either starts: requests, starting revisions,
+acceptance checks, limits, severity definitions and the observation window.
+One arm uses the team-assisted process, the other uses ESF. Record the
+worksheet above for every attempt in both arms.
+
+Total person-minutes are the sum of every participant's active minutes,
+including concurrent participants, failed attempts and rework. Divide that
+total by accepted features in the same arm. Report the ratio, the acceptance
+fraction and defects per accepted feature by severity class. Show first-use
+setup and repeat work separately so preparation cannot hide inside repeat use.
+
+Flag the comparison incomplete and withhold the 10x claim when any worksheet
+field is missing, the observation windows differ, an arm has zero accepted
+work, the baseline was not run on matched requests and starting revisions, or
+an operator correction is not counted. Report a measured result below the
+target; withholding the claim is not optional.
 
 ## Qualify planning and execution
 
