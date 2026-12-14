@@ -898,3 +898,42 @@ func TestV2AttemptAdmissionRequiresCurrentGrant(t *testing.T) {
 		}
 	})
 }
+
+// A creation claim that never crossed BeginFirstUse provably started nothing.
+// The safe crash state closes with a signed no-start; without that evidence the
+// ceiling stays held.
+func TestV2ReconcileCreationAcceptsClaimedNeverBegun(t *testing.T) {
+	desk, fixture := v2BudgetDesk(t, v2Policy(nil))
+	order := v2ApprovedOrder(t, desk, "claimed-never-begun")
+	admission := v2CreationReservation(t, desk, order.ID, "effect-claimed", 40)
+	claim, err := desk.ClaimFirstUse(order.ID, v2CreationRequest("effect-claimed"))
+	if err != nil || claim.Status != V2FirstUseClaimed {
+		t.Fatalf("claim: %v %+v", err, claim)
+	}
+	// No signed no-start means the ceiling must stay held.
+	if _, err := desk.ReconcileCreation(order.ID, "effect-claimed", nil, nil); err == nil {
+		t.Fatal("the claimed-never-begun state was released without evidence")
+	}
+	noStart := v2NoStartEvidence(t, fixture, order.ID, admission.Reservation, V2ClaimCreation)
+	closed, err := desk.ReconcileCreation(order.ID, "effect-claimed", nil, noStart)
+	if err != nil || closed.Status != V2FirstUseClosed {
+		t.Fatalf("reconcile claimed-never-begun: %v %+v", err, closed)
+	}
+	status := v2MustBudget(t, desk)
+	if status.OpenMicros != 0 || status.SettledMicros != 0 {
+		t.Fatalf("no-start left the reservation open: %+v", status)
+	}
+	// A guessed or mismatched no-start is still refused on a current claim.
+	other := v2ApprovedOrder(t, desk, "wrong-no-start")
+	otherAdmission := v2CreationReservation(t, desk, other.ID, "effect-wrong", 40)
+	if _, err := desk.ClaimFirstUse(other.ID, v2CreationRequest("effect-wrong")); err != nil {
+		t.Fatal(err)
+	}
+	wrong := v2NoStartEvidence(t, fixture, other.ID, otherAdmission.Reservation, V2ClaimMetering)
+	if _, err := desk.ReconcileCreation(other.ID, "effect-wrong", nil, wrong); err == nil {
+		t.Fatal("a metering no-start closed a creation claim")
+	}
+	if held, err := desk.FirstUseStatus(other.ID, V2ClaimCreation, "effect-wrong"); err != nil || held.Status != V2FirstUseClaimed {
+		t.Fatalf("a refused no-start changed the claim: %v %+v", err, held)
+	}
+}

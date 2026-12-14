@@ -38,6 +38,8 @@ import (
 
 	"github.com/mitkox/esf/internal/chat"
 	"github.com/mitkox/esf/internal/forge"
+	"github.com/mitkox/esf/internal/repository"
+	"github.com/mitkox/esf/internal/sandbox/cube"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
@@ -1614,16 +1616,20 @@ func V2AttemptWorkflow(ctx workflow.Context, job V2FlowAttemptJob) (V2FlowOutcom
 // no terminal report instead of assuming a retry is safe.
 type V2FlowRunner struct {
 	Desk *V2Desk
-	// Stage returns the trusted staging adapter for one attempt.
-	Stage func(attempt V2Attempt) (V2Stager, error)
-	// Execute returns the installed harness adapter for one attempt.
+	// Environment is the production seam: one trusted environment creates the
+	// admitted guest, stages the approved projection and runs the pinned
+	// installed harness, then confirms teardown. Settlement stays here.
+	Environment V2AttemptEnvironmentFactory
+	// Stage and Execute are the split test seams. Production wiring uses
+	// Environment so the guest lifecycle is owned by one callout.
+	Stage   func(attempt V2Attempt) (V2Stager, error)
 	Execute func(attempt V2Attempt) (V2AttemptExecutor, error)
 }
 
 // V2RunFlowAttempt implements V2FlowAttemptRunner.
 func (r V2FlowRunner) V2RunFlowAttempt(ctx context.Context, req V2FlowOutcomeRequest) (V2FlowOutcome, error) {
 	out := V2FlowOutcome{Schema: v2FlowOutcomeSchema, Order: req.Order, Attempt: req.Attempt}
-	if r.Desk == nil || r.Stage == nil || r.Execute == nil {
+	if r.Desk == nil || (r.Environment == nil && (r.Stage == nil || r.Execute == nil)) {
 		return out, errV2FlowUnavailable
 	}
 	attempt, err := r.Desk.v2FlowAttemptFor(req.Order, req.Attempt)
@@ -1647,15 +1653,30 @@ func (r V2FlowRunner) V2RunFlowAttempt(ctx context.Context, req V2FlowOutcomeReq
 	default:
 		return out, errV2FlowUnavailable
 	}
-	stager, err := r.Stage(attempt)
-	if err != nil || stager == nil {
-		return out, errV2FlowUnavailable
+	var stager V2Stager
+	var executor V2AttemptExecutor
+	if r.Environment != nil {
+		environment, openErr := r.Environment(ctx, attempt)
+		if openErr != nil || environment == nil {
+			return out, errV2FlowUnavailable
+		}
+		// The environment owns the guest even when staging or settlement fails
+		// before V2RunAttempt takes its cleanup path.
+		defer func() { _ = environment.V2Release(context.WithoutCancel(ctx)) }()
+		stager, executor = environment, v2FlowBoundPacket{inner: environment}
+	} else {
+		var stageErr, executeErr error
+		stager, stageErr = r.Stage(attempt)
+		if stageErr != nil || stager == nil {
+			return out, errV2FlowUnavailable
+		}
+		executed, executeErr := r.Execute(attempt)
+		if executeErr != nil || executed == nil {
+			return out, errV2FlowUnavailable
+		}
+		executor = v2FlowBoundPacket{inner: executed}
 	}
-	executor, err := r.Execute(attempt)
-	if err != nil || executor == nil {
-		return out, errV2FlowUnavailable
-	}
-	settlement, err := r.Desk.V2RunAttempt(ctx, req.Order, req.Attempt, stager, v2FlowBoundPacket{inner: executor})
+	settlement, err := r.Desk.V2RunAttempt(ctx, req.Order, req.Attempt, stager, executor)
 	if err != nil {
 		// The activity boundary replaces this detail with a bounded error; it
 		// stays available to the trusted runner for its own diagnostics.
@@ -1776,6 +1797,71 @@ func (b v2FlowDeskBudget) V2FundFlow(_ context.Context, ref V2FlowAttemptRef, or
 	return err
 }
 
+// ── production worker wiring ────────────────────────────────────────────────
+
+// v2FlowAttemptRunner builds the attempt seam from explicit host dependencies.
+// Tests inject a fake provider and harness through the same constructor the
+// shipped worker uses.
+func v2FlowAttemptRunner(deps V2AttemptHostDeps) (V2FlowRunner, error) {
+	factory, err := NewV2AttemptEnvironmentFactory(deps)
+	if err != nil {
+		return V2FlowRunner{}, err
+	}
+	return V2FlowRunner{Desk: deps.Desk, Environment: factory}, nil
+}
+
+// v2FlowDefaultAttemptHost builds the shipped execution dependencies: the
+// admitted KTD4 Cube provider with its creation guard, the pinned harness
+// registry, the projection provider over registered local mirrors, and the
+// observer meter carried by the order policy.
+func v2FlowDefaultAttemptHost(cfg Config, desk *V2Desk) (V2AttemptHostDeps, error) {
+	var deps V2AttemptHostDeps
+	guard := NewV2CreateGuard()
+	provider, err := cube.New(cfg.Cube, cube.WithCreateGuard(guard.Check))
+	if err != nil {
+		return deps, errors.New("V2 execution requires a reachable admitted Cube provider")
+	}
+	harnesses, err := cfg.BuildHarnesses()
+	if err != nil {
+		return deps, err
+	}
+	repos := repository.New(cfg.Repositories.Allowed, repository.WithLocalPaths(cfg.Repositories.LocalPaths))
+	return V2AttemptHostDeps{
+		Desk: desk, Config: cfg, Provider: provider, Repos: repos, Harnesses: harnesses, Guard: guard,
+		RequireFundingSettlement: true,
+		SettleFunds: func(ctx context.Context, orderID string, attempt V2Attempt, usage OrderUsage) error {
+			_, err := desk.Settle(V2Settlement{
+				Order: orderID, EffectID: attempt.ID, Final: true,
+				Usage: &usage, LeaseToken: attempt.Lease, Model: desk.Policy().Runtime.Model,
+			})
+			return err
+		},
+	}, nil
+}
+
+// v2FlowWorkerWiring assembles the coordinator activity set exactly as the
+// shipped worker does. Execution is wired only for protected mode, where the
+// journal admits guests; shadow/drain keep a nil attempt seam and therefore
+// fail closed with a visible fence instead of inventing a result.
+func v2FlowWorkerWiring(cfg Config, desk *V2Desk, host V2AttemptHostDeps) (*V2FlowActivities, error) {
+	acts := &V2FlowActivities{Desk: desk, Budget: v2FlowDeskBudget{desk: desk}}
+	gate, err := v2FlowAuthority(cfg)
+	if err != nil {
+		return nil, err
+	}
+	acts.Gates = gate
+	if !desk.Protected() {
+		return acts, nil
+	}
+	host.Desk, host.Config = desk, cfg
+	runner, err := v2FlowAttemptRunner(host)
+	if err != nil {
+		return nil, err
+	}
+	acts.Attempts = runner
+	return acts, nil
+}
+
 // ── worker registration ─────────────────────────────────────────────────────
 
 // registerWorker installs the activities and workflows for one V2 role. It is
@@ -1856,10 +1942,22 @@ func runV2OrderWorker(ctx context.Context, cfg Config, role string, activities *
 	}
 	acts := activities
 	if acts == nil {
-		acts = &V2FlowActivities{Desk: desk}
-		if writer {
-			acts.Budget = v2FlowDeskBudget{desk: desk}
-			acts.Gates, err = v2FlowAuthority(cfg)
+		if !writer {
+			// The execution role holds no journal key and registers only the
+			// attempt workflow; journal-write settlement stays on the
+			// coordinator queue defined by V2FlowAttemptJob.ControlQueue.
+			acts = &V2FlowActivities{Desk: desk}
+		} else if cfg.Orders.V2Mode == V2Protected {
+			host, hostErr := v2FlowDefaultAttemptHost(cfg, desk)
+			if hostErr != nil {
+				return hostErr
+			}
+			acts, err = v2FlowWorkerWiring(cfg, desk, host)
+			if err != nil {
+				return err
+			}
+		} else {
+			acts, err = v2FlowWorkerWiring(cfg, desk, V2AttemptHostDeps{})
 			if err != nil {
 				return err
 			}

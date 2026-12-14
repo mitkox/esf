@@ -303,6 +303,38 @@ Changing a producer retires the sample and the decision that approved it, so the
 integration task waits for a fresh sample and a fresh owner response. V1 work
 orders keep their existing execution and join behavior.
 
+### Production execution wiring
+
+A protected coordinator wires the attempt activity at startup. It builds the
+admitted Cube provider with the creation guard, the pinned installed-harness
+registry, the projection provider over registered local mirrors and the
+observer meter from the order policy. Missing or inconsistent execution pins
+fail the worker at startup, so it never advertises attempts it cannot run.
+Shadow and drain modes keep the attempt seam unset and fence with a visible
+code instead of inventing a result. The execution-role worker registers only
+the attempt workflow and holds no journal key, so every journal write and the
+settlement stay on the coordinator queue.
+
+For one admitted attempt the coordinator creates the KTD4 guest, materializes
+the approved KTD3 projection from the pinned revision as a single local Git
+commit (no history, remote or submodule content), stages the credited
+dependency deltas, verifies the pinned agent and harness, and runs the installed
+harness with the bound packet on an stdin file. Only the strict JSON stdout
+report is read back; the factory replays the proposed patch against the staged
+input tree, so the worker's own workspace is never evidence. The observer meter
+books the signed measurement in the project ledger, then the attempt settles
+with bound usage and confirmed teardown.
+
+Projection currently requires a registered local staging mirror for each
+enrolled repository: an enrollment whose source is a remote URL fails closed
+until the operator registers a mirror path. Read-only and capture task kinds
+also have no production executor yet; U11/U12 own those programs. Dependency
+deltas replay against the full repository tree recorded at capture time, so a
+projection that intentionally omits unrelated files fences the dependent
+attempt instead of crediting an unproven patch; widening capture to
+projection-relative proofs is a follow-up. The empty attempt seam therefore
+means "not configured", never "best effort".
+
 ## Monitor and roll back
 
 [Poll for problems](order-cli.md#poll-for-problems) on each open order.

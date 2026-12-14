@@ -1,9 +1,11 @@
 package factory
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -30,7 +32,9 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 
+	"github.com/mitkox/esf/internal/agentharness"
 	"github.com/mitkox/esf/internal/chat"
+	"github.com/mitkox/esf/internal/ordertest"
 	"github.com/mitkox/esf/internal/repository"
 	"github.com/mitkox/esf/internal/sandbox"
 	"github.com/mitkox/esf/internal/spec"
@@ -1251,5 +1255,432 @@ func TestV2FlowStagingAppliesAuthorizedPatch(t *testing.T) {
 	}
 	if len(delta.Paths) == 0 || delta.OutputTree == staged.InputTree {
 		t.Fatalf("capture did not change the tree: %+v", delta)
+	}
+}
+
+// ── production worker wiring (H1) ───────────────────────────────────────────
+
+const (
+	v2WorkerHarnessName = "order-agent"
+	v2WorkerModel       = "v2-worker-model"
+	v2WorkerTemplate    = "v2-worker-template"
+	v2WorkerAgentPath   = "/opt/esf/agents/order-agent"
+	v2WorkerAgentBody   = "#!/bin/sh\necho v2-agent\n"
+)
+
+// v2WorkerFixtureFor builds the same protected order fixture as the workflow
+// tests, but pins the execution settings before the scope is authorized so the
+// production environment admits the same grant the worker sees.
+func v2WorkerFixtureFor(t *testing.T) (*v2FlowFixture, Config, *v2WorkerTestHarness) {
+	t.Helper()
+	base := v2DecisionFixtureFor(t)
+	harnessConfig := HarnessConfig{
+		Type: "generic", Executable: v2WorkerAgentPath,
+		Args: []string{"run", "{{model}}"}, Model: v2WorkerModel,
+		PromptMode: string(agentharness.PromptStdinFile),
+	}
+	rt := &base.desk.policy.Runtime
+	rt.Template, rt.TimeoutSeconds, rt.AllowOut = v2WorkerTemplate, 60, []string{"proxy.test:443"}
+	rt.Model, rt.Harness, rt.HarnessDigest = v2WorkerModel, v2WorkerHarnessName, digestOf(harnessConfig)
+	rt.AgentDigest = digestOfBytes([]byte(v2WorkerAgentBody))
+	rt.SampleProbe = OrderProgram{Path: "/opt/esf/sample-probe", Digest: digestOfBytes([]byte("v2-worker-sample"))}
+	fixture := &v2AttemptFixture{v2DecisionFixture: base, probeDigest: rt.SampleProbe.Digest}
+	fixture.bindSampleFixture(t)
+	base.authorizeScope(t, base.scopeRoute(t, "route-scope"))
+	base.startRunning(t)
+	flow := &v2FlowFixture{v2AttemptFixture: fixture, patches: map[string][]byte{}}
+	client := v2FlowSource(t, base.desk, "client")
+	service := v2FlowSource(t, base.desk, "service")
+	flow.patches["client-site"] = v2PatchFiles(t, client, map[string]string{"web/src/site-selector.jsx": v2ClientSiteTactic})
+	flow.patches["service-replay"] = v2PatchFiles(t, service, map[string]string{"internal/ingest/replay.go": v2ReplayTacticOne})
+	flow.patches["client-export"] = v2PatchFiles(t, client, map[string]string{"web/src/export.js": v2ExportTactic})
+	cfg := base.desk.cfg
+	cfg.Harnesses = map[string]HarnessConfig{v2WorkerHarnessName: harnessConfig}
+	harness := &v2WorkerTestHarness{model: v2WorkerModel, patch: func(task string) []byte { return flow.patches[task] }}
+	return flow, cfg, harness
+}
+
+// v2WorkerTestHarness is the installed harness peer. It receives only a Task
+// and the guest handle; it writes the packet to the stdin file and returns the
+// strict JSON report on stdout, exactly as the shipped generic adapter does.
+type v2WorkerTestHarness struct {
+	model       string
+	patch       func(task string) []byte
+	lastPrompt  string
+	lastPath    string
+	lastPacket  string
+	failRun     bool
+	failStartup error
+}
+
+func (h *v2WorkerTestHarness) Name() string  { return v2WorkerHarnessName }
+func (h *v2WorkerTestHarness) Model() string { return h.model }
+
+func (h *v2WorkerTestHarness) Provision(context.Context, sandbox.Sandbox) error {
+	return h.failStartup
+}
+
+func (h *v2WorkerTestHarness) Run(ctx context.Context, sb sandbox.Sandbox, task agentharness.Task) (agentharness.Result, error) {
+	if h.failRun {
+		return agentharness.Result{}, errors.New("worker start failed")
+	}
+	if err := sb.WriteFile(ctx, task.PromptPath, []byte(task.Prompt)); err != nil {
+		return agentharness.Result{}, err
+	}
+	h.lastPrompt, h.lastPath = task.Prompt, task.PromptPath
+	var packet V2WorkerPacket
+	if err := json.Unmarshal([]byte(task.Prompt), &packet); err != nil {
+		return agentharness.Result{}, err
+	}
+	h.lastPacket = packet.Digest
+	patch := h.patch(packet.Task)
+	report := V2WorkerReport{
+		Schema: v2WorkerReportSchema, Attempt: packet.Attempt, Packet: packet.Digest,
+		Lease: packet.Lease, Outcome: V2OutcomeChange, Patch: patch,
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return agentharness.Result{}, err
+	}
+	return agentharness.Result{
+		Harness: h.Name(), Executable: v2WorkerAgentPath, Model: task.Model,
+		StartedAt: time.Now().UTC(), CompletedAt: time.Now().UTC(), Stdout: string(raw),
+	}, nil
+}
+
+// v2WorkerTestProvider is a local Cube peer: commands execute on the host
+// inside a per-guest root, and /workspace and /opt paths are translated so the
+// production staging commands need no test-only branch.
+type v2WorkerTestProvider struct {
+	mu         sync.Mutex
+	root       string
+	live       map[string]*v2WorkerTestSandbox
+	created    int
+	failCreate error
+}
+
+func newV2WorkerTestProvider(t *testing.T) *v2WorkerTestProvider {
+	t.Helper()
+	return &v2WorkerTestProvider{root: t.TempDir(), live: map[string]*v2WorkerTestSandbox{}}
+}
+
+func (p *v2WorkerTestProvider) Name() string                       { return "test-cubes" }
+func (p *v2WorkerTestProvider) Capabilities() sandbox.Capabilities { return sandbox.Capabilities{} }
+func (p *v2WorkerTestProvider) Ping(context.Context) error         { return nil }
+
+func (p *v2WorkerTestProvider) Create(_ context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.failCreate != nil {
+		return nil, p.failCreate
+	}
+	p.created++
+	id := fmt.Sprintf("cube-%d", p.created)
+	sb := &v2WorkerTestSandbox{provider: p, id: id, template: spec.Template, root: filepath.Join(p.root, id)}
+	if err := os.MkdirAll(filepath.Join(sb.root, "workspace"), 0700); err != nil {
+		return nil, err
+	}
+	agent := filepath.Join(sb.root, "opt", "esf", "agents", "order-agent")
+	if err := os.MkdirAll(filepath.Dir(agent), 0700); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(agent, []byte(v2WorkerAgentBody), 0600); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(sb.root, "opt", "esf"), 0700); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(sb.root, "opt", "esf", "sample-probe"), []byte("sample\n"), 0600); err != nil {
+		return nil, err
+	}
+	p.live[id] = sb
+	return sb, nil
+}
+
+func (p *v2WorkerTestProvider) Reattach(_ context.Context, id string) (sandbox.Sandbox, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if sb, ok := p.live[id]; ok {
+		return sb, nil
+	}
+	return nil, errors.New("unknown sandbox")
+}
+
+func (p *v2WorkerTestProvider) Destroy(_ context.Context, id string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.live, id)
+	return nil
+}
+
+func (p *v2WorkerTestProvider) List(context.Context) ([]sandbox.Info, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	info := make([]sandbox.Info, 0, len(p.live))
+	for id := range p.live {
+		info = append(info, sandbox.Info{ID: id})
+	}
+	return info, nil
+}
+
+func (p *v2WorkerTestProvider) liveCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.live)
+}
+
+func (p *v2WorkerTestProvider) createdCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.created
+}
+
+type v2WorkerTestSandbox struct {
+	provider *v2WorkerTestProvider
+	id       string
+	template string
+	root     string
+}
+
+func (s *v2WorkerTestSandbox) ID() string       { return s.id }
+func (s *v2WorkerTestSandbox) Template() string { return s.template }
+
+func (s *v2WorkerTestSandbox) translate(name string) string {
+	if name == "/workspace" {
+		return filepath.Join(s.root, "workspace")
+	}
+	if strings.HasPrefix(name, "/workspace/") {
+		return filepath.Join(s.root, "workspace", filepath.FromSlash(strings.TrimPrefix(name, "/workspace/")))
+	}
+	if strings.HasPrefix(name, "/opt/") {
+		return filepath.Join(s.root, filepath.FromSlash(strings.TrimPrefix(name, "/")))
+	}
+	return name
+}
+
+func (s *v2WorkerTestSandbox) Execute(ctx context.Context, cmd sandbox.Command) (sandbox.Execution, error) {
+	local := cmd
+	if local.Dir != "" {
+		local.Dir = s.translate(local.Dir)
+	}
+	local.Argv = slices.Clone(cmd.Argv)
+	for i := range local.Argv {
+		arg := local.Argv[i]
+		if eq := strings.Index(arg, "="); eq > 0 && strings.HasPrefix(arg[eq+1:], "/workspace/") {
+			arg = arg[:eq+1] + s.translate(arg[eq+1:])
+		} else {
+			arg = s.translate(arg)
+		}
+		local.Argv[i] = arg
+	}
+	run := ordertest.LocalCommand(ctx, local.Argv)
+	run.Dir = local.Dir
+	var stdout, stderr bytes.Buffer
+	run.Stdout, run.Stderr = &stdout, &stderr
+	err := run.Run()
+	if _, ok := err.(*exec.ExitError); ok {
+		err = nil
+	}
+	exit := -1
+	if run.ProcessState != nil {
+		exit = run.ProcessState.ExitCode()
+	}
+	out := strings.ReplaceAll(stdout.String(), s.root, "")
+	errs := strings.ReplaceAll(stderr.String(), s.root, "")
+	return sandbox.Execution{Stdout: out, Stderr: errs, ExitCode: exit}, err
+}
+
+func (s *v2WorkerTestSandbox) WriteFile(_ context.Context, name string, data []byte) error {
+	full := s.translate(name)
+	if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(full, data, 0600)
+}
+
+func (s *v2WorkerTestSandbox) ReadFile(_ context.Context, name string) ([]byte, error) {
+	return os.ReadFile(s.translate(name))
+}
+
+func (s *v2WorkerTestSandbox) Destroy(ctx context.Context) error {
+	return s.provider.Destroy(ctx, s.id)
+}
+
+// v2WorkerMeter is a fake observer window: it runs the workload and returns a
+// synthetic journal usage. Funding settlement is not required for this peer.
+func v2WorkerMeter(micros int64) V2AttemptMeter {
+	return func(ctx context.Context, _ sandbox.Sandbox, _ string, _ int64, run func(context.Context) error) (V2AttemptUsage, *OrderUsage, error) {
+		err := run(ctx)
+		return V2AttemptUsage{Micros: micros, Receipt: digestOfBytes([]byte("v2-worker-usage"))}, nil, err
+	}
+}
+
+// v2WorkerActivities drives the production wiring helper with an injected
+// fake provider and harness; this is exactly the activity set runV2OrderWorker
+// builds for a protected coordinator.
+func v2WorkerActivities(t *testing.T, cfg Config, flow *v2FlowFixture, provider sandbox.Provider, harness agentharness.Harness, meter V2AttemptMeter) *V2FlowActivities {
+	t.Helper()
+	registry := agentharness.NewRegistry()
+	if err := registry.Register(harness); err != nil {
+		t.Fatal(err)
+	}
+	repos := repository.New(cfg.Repositories.Allowed, repository.WithLocalPaths(cfg.Repositories.LocalPaths))
+	acts, err := v2FlowWorkerWiring(cfg, flow.desk, V2AttemptHostDeps{
+		Provider: provider, Repos: repos, Harnesses: registry, Guard: NewV2CreateGuard(), Meter: meter,
+	})
+	if err != nil {
+		t.Fatalf("worker wiring: %v", err)
+	}
+	return acts
+}
+
+func TestV2WorkerActivityRunsInstalledAttempt(t *testing.T) {
+	flow, cfg, harness := v2WorkerFixtureFor(t)
+	provider := newV2WorkerTestProvider(t)
+	acts := v2WorkerActivities(t, cfg, flow, provider, harness, v2WorkerMeter(100_000))
+	admission, err := acts.V2FlowAdmit(t.Context(), V2FlowAdmitRequest{Order: flow.order.ID, Seed: "worker-admit-1", At: flow.now()})
+	if err != nil || admission.Reason != "" || len(admission.Attempts) != 2 {
+		t.Fatalf("admission: %+v %v", admission, err)
+	}
+	var target V2FlowAttemptRef
+	for _, ref := range admission.Attempts {
+		if ref.Task == "service-replay" {
+			target = ref
+		}
+	}
+	if target.ID == "" {
+		t.Fatal("admission did not start the service task")
+	}
+	outcome, err := acts.V2FlowRunAttempt(t.Context(), V2FlowOutcomeRequest{Order: flow.order.ID, Attempt: target.ID})
+	if err != nil || outcome.Status != V2AttemptSucceeded || !outcome.Credited {
+		status := flow.status(t)
+		t.Fatalf("attempt activity: %+v %v failures=%+v attempts=%+v", outcome, err, status.Failures, status.Attempts)
+	}
+	status := flow.status(t)
+	if len(status.Outputs) != 1 || status.Outputs[0].Task != "service-replay" || outcome.UsageMicros != 100_000 {
+		t.Fatalf("journal did not credit the measured attempt: %+v", status)
+	}
+	// The packet was delivered as the installed harness's stdin file, not argv.
+	attempt := flow.attempt(t, "service-replay")
+	if harness.lastPrompt == "" || harness.lastPath != "/workspace/.esf-task.json" || harness.lastPacket != attempt.Packet {
+		t.Fatalf("packet delivery: path=%q matched=%v", harness.lastPath, harness.lastPacket == attempt.Packet)
+	}
+	if provider.liveCount() != 0 {
+		t.Fatal("attempt guest survived settlement")
+	}
+}
+
+func TestV2WorkerActivityFailsClosedOnRefusedStart(t *testing.T) {
+	flow, cfg, harness := v2WorkerFixtureFor(t)
+	provider := newV2WorkerTestProvider(t)
+	provider.failCreate = errors.New("provider refused the guest")
+	acts := v2WorkerActivities(t, cfg, flow, provider, harness, v2WorkerMeter(1_000))
+	admission, err := acts.V2FlowAdmit(t.Context(), V2FlowAdmitRequest{Order: flow.order.ID, Seed: "worker-admit-fail", At: flow.now()})
+	if err != nil || len(admission.Attempts) != 2 {
+		t.Fatalf("admission: %+v %v", admission, err)
+	}
+	var target V2FlowAttemptRef
+	for _, ref := range admission.Attempts {
+		if ref.Task == "service-replay" {
+			target = ref
+		}
+	}
+	if _, err = acts.V2FlowRunAttempt(t.Context(), V2FlowOutcomeRequest{Order: flow.order.ID, Attempt: target.ID}); err == nil {
+		t.Fatal("a refused guest start was reported as success")
+	}
+	status := flow.status(t)
+	if len(status.Outputs) != 0 || provider.liveCount() != 0 {
+		t.Fatalf("refused start left work or a guest: %+v", status)
+	}
+}
+
+func TestV2WorkerActivityFailsClosedOnLostClaim(t *testing.T) {
+	flow, cfg, harness := v2WorkerFixtureFor(t)
+	provider := newV2WorkerTestProvider(t)
+	acts := v2WorkerActivities(t, cfg, flow, provider, harness, v2WorkerMeter(1_000))
+	admission, err := acts.V2FlowAdmit(t.Context(), V2FlowAdmitRequest{Order: flow.order.ID, Seed: "worker-admit-lost", At: flow.now()})
+	if err != nil || len(admission.Attempts) != 2 {
+		t.Fatalf("admission: %+v %v", admission, err)
+	}
+	var target V2FlowAttemptRef
+	for _, ref := range admission.Attempts {
+		if ref.Task == "service-replay" {
+			target = ref
+		}
+	}
+	// A previous invocation held the claim and recorded no packet.
+	if _, err = flow.desk.v2ClaimAttempt(flow.order.ID, target.ID); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	outcome, err := acts.V2FlowRunAttempt(t.Context(), V2FlowOutcomeRequest{Order: flow.order.ID, Attempt: target.ID})
+	if err != nil || outcome.Status != V2AttemptFailed || outcome.Credited {
+		t.Fatalf("lost claim: %+v %v", outcome, err)
+	}
+	if provider.createdCount() != 0 || provider.liveCount() != 0 {
+		t.Fatalf("a lost claim started a guest: created=%d live=%d", provider.createdCount(), provider.liveCount())
+	}
+	if len(flow.status(t).Outputs) != 0 {
+		t.Fatal("a lost claim earned credit")
+	}
+}
+
+// TestV2WorkerProductionStageMaterializesProjection isolates the projection
+// step the worker-level success test depends on, so a staging refusal reports
+// its own reason instead of a generic stage-failed settlement.
+func TestV2WorkerProductionStageMaterializesProjection(t *testing.T) {
+	flow, cfg, harness := v2WorkerFixtureFor(t)
+	provider := newV2WorkerTestProvider(t)
+	acts := v2WorkerActivities(t, cfg, flow, provider, harness, v2WorkerMeter(1_000))
+	admission, err := acts.V2FlowAdmit(t.Context(), V2FlowAdmitRequest{Order: flow.order.ID, Seed: "worker-stage", At: flow.now()})
+	if err != nil || len(admission.Attempts) != 2 {
+		t.Fatalf("admission: %+v %v", admission, err)
+	}
+	var target V2FlowAttemptRef
+	for _, ref := range admission.Attempts {
+		if ref.Task == "service-replay" {
+			target = ref
+		}
+	}
+	attempt, err := flow.desk.v2FlowAttemptFor(flow.order.ID, target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, ok := acts.Attempts.(V2FlowRunner)
+	if !ok || runner.Environment == nil {
+		t.Fatal("worker did not build the production environment seam")
+	}
+	environment, err := runner.Environment(t.Context(), attempt)
+	if err != nil {
+		t.Fatalf("open environment: %v", err)
+	}
+	defer func() { _ = environment.V2Release(t.Context()) }()
+	staged, err := environment.V2Stage(t.Context(), V2StageRequest{
+		Order: flow.order.ID, Attempt: attempt.ID, Task: attempt.Task, Repository: attempt.Repository,
+		Base: attempt.Base, Reads: attempt.Reads, Writes: attempt.Writes,
+	})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	if staged.InputTree == "" || staged.Base != attempt.Base || staged.Projection == "" {
+		t.Fatalf("stage did not bind the approved base: %+v", staged)
+	}
+	if provider.liveCount() != 1 {
+		t.Fatalf("staging left the guest lifecycle inconsistent: %d", provider.liveCount())
+	}
+	packet := V2WorkerPacket{
+		Schema: v2PacketSchema, Order: flow.order.ID, Attempt: attempt.ID, Task: attempt.Task, Kind: attempt.Kind,
+		Repository: attempt.Repository, Base: attempt.Base, Lease: attempt.Lease, OutputSchema: v2WorkerReportSchema,
+	}
+	packet.seal()
+	result, err := environment.V2Execute(t.Context(), V2AttemptExecution{Attempt: attempt, Packet: packet, Directory: staged.Directory})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if result.Outcome != V2OutcomeChange || len(result.Patch) == 0 {
+		t.Fatalf("execute returned no change: %+v", result)
+	}
+	delta, err := environment.V2Apply(t.Context(), staged, result.Patch)
+	if err != nil || delta.OutputTree == staged.InputTree {
+		t.Fatalf("apply: %+v %v", delta, err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 )
 
 type testAccess struct {
+	mu                                      sync.Mutex
 	revoke, minimum, revokeProof, denyProof string
 	readErr                                 bool
 	onProof                                 func()
@@ -38,7 +40,9 @@ func (a *testAccess) ReadPermission(_ context.Context, q forge.PermissionQuery) 
 	if a.readErr {
 		return forge.PermissionFact{}, errors.New("permission service unavailable")
 	}
+	a.mu.Lock()
 	a.minimum = q.MinimumPermission
+	a.mu.Unlock()
 	return forge.PermissionFact{Provider: forge.ProviderGitHub, Actor: q.Actor, Repository: q.Repository, AccountType: "User", Verified: true, Permission: "write", MeetsRequirement: a.revoke != q.Actor}, nil
 }
 

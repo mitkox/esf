@@ -412,3 +412,117 @@ func (r orderRepo) run(ctx context.Context, args ...string) (string, error) {
 	}
 	return result.Stdout, nil
 }
+
+// ── approved KTD3 projection staging ────────────────────────────────────────
+
+const (
+	orderProjectionMaxFiles = 4096
+	orderProjectionMaxBytes = 128 << 20
+)
+
+// OrderProjectionFile is one verified file of an approved KTD3 projection.
+// Data is the exact permitted content and Digest binds it.
+type OrderProjectionFile struct {
+	Path   string
+	Digest string
+	Data   []byte
+}
+
+// OrderProjectedBase is one projection materialized as a single-commit Git
+// base. The commit is synthetic and local to the staging guest: it carries the
+// approved files only, with no history, remote or submodule content. Manifest
+// binds the exact path and content digest set.
+type OrderProjectedBase struct {
+	Commit       string
+	Tree         string
+	ConfigSHA256 string
+	Manifest     string
+}
+
+// PrepareOrderProjection writes one approved projection into a fresh Git
+// repository and commits it as the attempt's staginng base. Every path, digest
+// and byte is rechecked before the commit; ignored files are force-added so the
+// staged tree equals the manifest. The returned commit is then usable with
+// StageOrder for the dependency deltas.
+func PrepareOrderProjection(ctx context.Context, sb sandbox.Sandbox, dest string, files []OrderProjectionFile) (OrderProjectedBase, error) {
+	var base OrderProjectedBase
+	if !path.IsAbs(dest) || path.Clean(dest) != dest || dest == "/" {
+		return base, errOrderGit
+	}
+	if len(files) == 0 || len(files) > orderProjectionMaxFiles {
+		return base, OrderRejection("empty or oversized projection")
+	}
+	seen := map[string]bool{}
+	var total int64
+	manifest := make([]string, 0, len(files))
+	for _, file := range files {
+		if !projectionPathOK(file.Path) || seen[file.Path] || len(file.Digest) != 71 ||
+			!strings.HasPrefix(file.Digest, "sha256:") || "sha256:"+orderHash(file.Data) != file.Digest {
+			return base, OrderRejection("unbound or duplicate projection file")
+		}
+		total += int64(len(file.Data))
+		if total > orderProjectionMaxBytes {
+			return base, OrderRejection("oversized projection")
+		}
+		seen[file.Path] = true
+		manifest = append(manifest, file.Path+"\x00"+file.Digest)
+	}
+	slices.Sort(manifest)
+	base.Manifest = "sha256:" + orderHash([]byte(strings.Join(manifest, "\n")))
+	if exec, err := sb.Execute(ctx, sandbox.Command{Argv: []string{"mkdir", "-p", "--", dest}, Description: "create projected base"}); err != nil || !exec.Succeeded() {
+		return OrderProjectedBase{}, errOrderGit
+	}
+	init, err := sb.Execute(ctx, sandbox.Command{
+		Argv:        []string{"env", "-i", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "git", "init", "-q", dest},
+		Description: "initialize projected base",
+	})
+	if err != nil || !init.Succeeded() {
+		return OrderProjectedBase{}, errOrderGit
+	}
+	for _, file := range files {
+		if err := sb.WriteFile(ctx, path.Join(dest, file.Path), file.Data); err != nil {
+			return OrderProjectedBase{}, errOrderGit
+		}
+	}
+	r, err := openOrderRepo(ctx, sb, dest, "")
+	if err != nil {
+		return OrderProjectedBase{}, err
+	}
+	defer r.close(ctx)
+	// Commit through the repository's real index so the checkout git status and
+	// StageOrder inspect is clean. The scratch index exists only for proofs.
+	actual := r
+	actual.index = ""
+	if _, err = actual.git(ctx, "add", "--force", "--all", "--", "."); err != nil {
+		return OrderProjectedBase{}, err
+	}
+	if _, err = actual.git(ctx, "-c", "user.name=esf-projection", "-c", "user.email=projection@localhost", "commit", "-qm", "projected base"); err != nil {
+		return OrderProjectedBase{}, err
+	}
+	if status, err := actual.git(ctx, "status", "--porcelain", "--ignored", "--untracked-files=all"); err != nil || status != "" {
+		return OrderProjectedBase{}, errOrderProof
+	}
+	base.Commit, base.ConfigSHA256 = "", r.config
+	if base.Tree, err = actual.tree(ctx, "rev-parse", "HEAD^{tree}"); err != nil {
+		return OrderProjectedBase{}, err
+	}
+	if base.Commit, err = actual.tree(ctx, "rev-parse", "HEAD"); err != nil {
+		return OrderProjectedBase{}, err
+	}
+	return base, nil
+}
+
+// projectionPathOK rechecks the projected path class. It never widens what the
+// projection manifest already selected.
+func projectionPathOK(name string) bool {
+	if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\\x00\r\n\t") {
+		return false
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		switch strings.ToLower(part) {
+		case ".git", ".gitconfig", ".gitattributes", ".gitmodules":
+			return false
+		}
+	}
+	return true
+}

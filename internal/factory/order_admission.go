@@ -467,7 +467,18 @@ func (d *V2Desk) ReconcileCreation(orderID, effectID string, inventory []sandbox
 	case V2FirstUseClosed, V2FirstUseStarted:
 		return claim, nil
 	case V2FirstUseClaimed:
-		return claim, errors.New("V2 first use was claimed but never begun")
+		// Claimed but never begun is the safe crash state: the adapter calls
+		// BeginFirstUse before it asks the provider for a guest, so this right
+		// provably started nothing. Close it with a signed no-start instead of
+		// holding the reservation forever. Without that evidence the ceiling
+		// stays held and the caller must keep the visible hold.
+		if evidence == nil || evidence.Kind != V2EvidenceNoStart || evidence.ClaimKind != V2ClaimCreation {
+			return claim, errors.New("V2 claimed creation needs a signed no-start")
+		}
+		if _, err = d.Settle(V2Settlement{Order: orderID, EffectID: effectID, NoStart: true, Evidence: evidence}); err != nil {
+			return claim, err
+		}
+		return d.FirstUseStatus(orderID, V2ClaimCreation, effectID)
 	}
 	var matches []sandbox.Info
 	for _, info := range inventory {

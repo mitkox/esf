@@ -2,9 +2,11 @@ package factory
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -273,6 +275,11 @@ const (
 	v2AttemptSchema  = "esf/order/attempt/v2"
 	v2PacketSchema   = "esf/order/packet/v2"
 	v2MaxFailureText = 512
+
+	// v2WorkerReportSchema is the strict stdout result of the installed runner.
+	// The packet names it in OutputSchema; anything else is malformed output.
+	v2WorkerReportSchema   = "esf/order/worker-result/v2"
+	v2WorkerReportMaxBytes = 1 << 20
 )
 
 // Attempt states. A settled attempt is terminal; a duplicate settlement is
@@ -559,26 +566,27 @@ func v2MinMicros(values ...int64) int64 {
 // choices, prior corrections and sanitized failures. It never carries a private
 // expected result, fixture, tool or trial input; those stay in trusted staging.
 type V2WorkerPacket struct {
-	Schema      string               `json:"schema"`
-	Order       string               `json:"order"`
-	Attempt     string               `json:"attempt"`
-	Task        string               `json:"task"`
-	Kind        string               `json:"kind"`
-	Repository  string               `json:"repository"`
-	Base        string               `json:"base"`
-	Lease       string               `json:"lease"`
-	Objective   string               `json:"objective"`
-	Reads       []string             `json:"reads,omitempty"`
-	Writes      []string             `json:"writes,omitempty"`
-	Interfaces  map[string]string    `json:"interfaces,omitempty"`
-	Checks      []V2WorkerCheck      `json:"checks,omitempty"`
-	Choices     map[string]string    `json:"choices,omitempty"`
-	Corrections []string             `json:"corrections,omitempty"`
-	Failures    []V2SanitizedFailure `json:"failures,omitempty"`
-	Guidance    []string             `json:"guidance,omitempty"`
-	Artifacts   []string             `json:"artifacts,omitempty"`
-	Limits      V2WorkerLimits       `json:"limits"`
-	Digest      string               `json:"digest"`
+	Schema       string               `json:"schema"`
+	Order        string               `json:"order"`
+	Attempt      string               `json:"attempt"`
+	Task         string               `json:"task"`
+	Kind         string               `json:"kind"`
+	Repository   string               `json:"repository"`
+	Base         string               `json:"base"`
+	Lease        string               `json:"lease"`
+	Objective    string               `json:"objective"`
+	Reads        []string             `json:"reads,omitempty"`
+	Writes       []string             `json:"writes,omitempty"`
+	Interfaces   map[string]string    `json:"interfaces,omitempty"`
+	Checks       []V2WorkerCheck      `json:"checks,omitempty"`
+	Choices      map[string]string    `json:"choices,omitempty"`
+	Corrections  []string             `json:"corrections,omitempty"`
+	Failures     []V2SanitizedFailure `json:"failures,omitempty"`
+	Guidance     []string             `json:"guidance,omitempty"`
+	Artifacts    []string             `json:"artifacts,omitempty"`
+	Limits       V2WorkerLimits       `json:"limits"`
+	OutputSchema string               `json:"output_schema"`
+	Digest       string               `json:"digest"`
 }
 
 // V2WorkerCheck is the public half of one bound check. Expected, Measure,
@@ -861,7 +869,8 @@ func (d *V2Desk) v2AttemptPacket(order V2Order, state V2ExecutionState, attempt 
 	packet := V2WorkerPacket{
 		Schema: v2PacketSchema, Order: order.ID, Attempt: attempt.ID, Task: task.ID, Kind: task.Kind,
 		Repository: task.Repository, Base: attempt.Base, Lease: attempt.Lease, Objective: task.Summary,
-		Reads: slices.Clone(task.Reads), Writes: slices.Clone(task.Writes),
+		OutputSchema: v2WorkerReportSchema,
+		Reads:        slices.Clone(task.Reads), Writes: slices.Clone(task.Writes),
 		Interfaces: map[string]string{}, Choices: map[string]string{},
 		Corrections: []string{}, Failures: slices.Clone(state.Failures[task.ID]),
 		Guidance: slices.Clone(state.Guidance[task.ID]), Artifacts: slices.Clone(task.Artifacts),
@@ -1181,7 +1190,11 @@ type V2StageResult struct {
 	Directory string
 	InputTree string
 	Allowed   []string
-	Staged    repository.OrderDelta
+	// Base and Projection are set by production projection staging: the real
+	// pinned commit the attempt names and the approved projection manifest.
+	Base       string
+	Projection string
+	Staged     repository.OrderDelta
 }
 
 // V2Stager keeps StageOrder/CaptureOrder inside trusted staging. Implementations
@@ -1313,6 +1326,10 @@ func (d *V2Desk) V2RunAttempt(ctx context.Context, id, attemptID string, stager 
 	if err != nil {
 		return settleFailure("stage-failed", "")
 	}
+	if staged.Directory == "" || staged.InputTree == "" ||
+		staged.Projection != "" && (staged.Base != attempt.Base || !evidenceDigestShapePattern.MatchString(staged.Projection)) {
+		return settleFailure("stage-failed", "")
+	}
 	cleanup := func(staged V2StageResult) bool {
 		return stager.V2Cleanup(ctx, staged) == nil
 	}
@@ -1348,21 +1365,22 @@ func (d *V2Desk) V2RunAttempt(ctx context.Context, id, attemptID string, stager 
 		_ = cleanup(staged)
 		return settleFailure("execution-failed", "")
 	}
-	if !cleanup(staged) {
-		result.Observation.Cleanup = false
-	}
 	result.Attempt = attemptID
 	if result.Packet == "" && (result.Outcome == V2OutcomeChange || result.Outcome == V2OutcomeSample || result.Outcome == V2OutcomeCheck) {
 		result.Packet = packet.Digest
 	}
+	// Replay the worker's proposal against the staging guest before teardown:
+	// the capture and its proof live only in the approved staged tree.
 	if result.Outcome == V2OutcomeChange || result.Outcome == V2OutcomeSample || result.Outcome == V2OutcomeCheck {
 		switch {
 		case task.Kind == "code" && result.Outcome == V2OutcomeChange:
 			if len(result.Patch) == 0 {
+				_ = cleanup(staged)
 				return settleFailure("empty-patch", "")
 			}
 			capture, captureErr := stager.V2Apply(ctx, staged, result.Patch)
 			if captureErr != nil {
+				_ = cleanup(staged)
 				class, _ := v2DeltaFailure(captureErr)
 				return settleFailure(class, "")
 			}
@@ -1370,15 +1388,21 @@ func (d *V2Desk) V2RunAttempt(ctx context.Context, id, attemptID string, stager 
 			result.Capture = &capture
 		case task.Kind == "sample" && result.Outcome == V2OutcomeSample:
 			if result.Sample == nil {
+				_ = cleanup(staged)
 				return settleFailure("probe-failed", "")
 			}
 		case task.Kind == "check" || task.Kind == "readonly" || task.Kind == "capture":
 			if result.Outcome != V2OutcomeCheck {
+				_ = cleanup(staged)
 				return settleFailure("malformed-output", "")
 			}
 		default:
+			_ = cleanup(staged)
 			return settleFailure("malformed-output", "")
 		}
+	}
+	if !cleanup(staged) {
+		result.Observation.Cleanup = false
 	}
 	receiptEvent := d.v2InternalEvent("settle", attemptID, map[string]string{"attempt": attemptID})
 	return d.V2SettleAttempt(id, receiptEvent, result)
@@ -2240,4 +2264,589 @@ func (d *V2Desk) V2ExecutionStatusFor(id string) (V2ExecutionStatus, error) {
 	}
 	slices.SortFunc(status.Samples, func(a, b V2SampleRecord) int { return strings.Compare(a.Checkpoint, b.Checkpoint) })
 	return status, nil
+}
+
+// ── production attempt environment ──────────────────────────────────────────
+//
+// The production environment is the only component that creates a V2 guest for
+// an attempt. It uses the admitted KTD4 creation adapter, materializes the
+// approved KTD3 projection as one local commit (no history, remote or submodule
+// content), stages the dependency deltas, runs the pinned installed harness
+// with the bound packet on stdin, and confirms guest teardown. Journal writes
+// stay in V2RunAttempt/V2SettleAttempt on the coordinator side.
+
+// V2WorkerReport is the installed runner's strict stdout result. The factory
+// derives the patch, observation and usage itself; the worker only proposes a
+// change, names a blocker or reports a failure class.
+type V2WorkerReport struct {
+	Schema  string            `json:"schema"`
+	Attempt string            `json:"attempt"`
+	Packet  string            `json:"packet"`
+	Lease   string            `json:"lease"`
+	Outcome string            `json:"outcome"`
+	Patch   []byte            `json:"patch,omitempty"`
+	Blocker *V2AttemptBlocker `json:"blocker,omitempty"`
+	Failure string            `json:"failure,omitempty"`
+	Detail  string            `json:"detail,omitempty"`
+}
+
+// V2AttemptMeter runs one workload inside the observer's metered window. It
+// returns the journal usage, the signed measurement when one was issued, and
+// the workload error. Production uses OrderRuntime.Meter; tests inject a fake
+// peer through the same seam.
+type V2AttemptMeter func(ctx context.Context, guest sandbox.Sandbox, lease string, limit int64, run func(context.Context) error) (V2AttemptUsage, *OrderUsage, error)
+
+// V2AttemptEnvironment is one admitted attempt's trusted execution boundary.
+// V2Cleanup and V2Release are idempotent and must confirm the guest is gone.
+type V2AttemptEnvironment interface {
+	V2Stager
+	V2AttemptExecutor
+	V2Release(ctx context.Context) error
+}
+
+// V2AttemptEnvironmentFactory opens the trusted environment for one attempt.
+type V2AttemptEnvironmentFactory func(ctx context.Context, attempt V2Attempt) (V2AttemptEnvironment, error)
+
+// V2AttemptHostDeps is the operator configuration the production environment
+// uses. Tests inject a fake provider and harness registry through the same
+// struct so the worker wiring is exercised end to end.
+type V2AttemptHostDeps struct {
+	Desk      *V2Desk
+	Config    Config
+	Provider  sandbox.Provider
+	Repos     *repository.Provider
+	Harnesses *agentharness.Registry
+	Guard     *V2CreateGuard
+	Meter     V2AttemptMeter
+	// SettleFunds books the signed project-ledger measurement once. Production
+	// always sets it; a test peer may omit it and RequireFundingSettlement.
+	SettleFunds              func(ctx context.Context, orderID string, attempt V2Attempt, usage OrderUsage) error
+	RequireFundingSettlement bool
+	Now                      func() time.Time
+}
+
+const (
+	v2HostMaxProjectionFiles = 4096
+	v2HostMaxProjectionFile  = 8 << 20
+	v2HostMaxProjectionBytes = 128 << 20
+	v2HostMaxPacketBytes     = 4 << 20
+	v2HostMaxPatchBytes      = 64 << 20
+)
+
+// NewV2AttemptEnvironmentFactory validates every execution pin before a worker
+// advertises attempts. A protected coordinator with missing execution
+// configuration fails at startup instead of fencing each attempt later.
+func NewV2AttemptEnvironmentFactory(deps V2AttemptHostDeps) (V2AttemptEnvironmentFactory, error) {
+	if deps.Desk == nil || deps.Provider == nil || deps.Repos == nil || deps.Harnesses == nil {
+		return nil, errors.New("V2 attempt execution needs a provider, projection source and harness registry")
+	}
+	if !deps.Desk.Protected() {
+		return nil, errors.New("V2 attempt execution requires protected V2 mode")
+	}
+	rt := deps.Desk.Policy().Runtime
+	if rt.Template == "" || rt.TimeoutSeconds <= 0 || rt.TimeoutSeconds > 7200 || len(rt.AllowOut) == 0 ||
+		rt.Model == "" || !evidenceDigestShapePattern.MatchString(rt.AgentDigest) {
+		return nil, errors.New("invalid protected V2 execution settings")
+	}
+	pin, err := deps.Config.OrderHarnessDigest(rt.Harness)
+	if err != nil || pin != rt.HarnessDigest {
+		return nil, errors.New("V2 harness pin does not match the grant")
+	}
+	declared, ok := deps.Config.Harnesses[rt.Harness]
+	if !ok || declared.Model != rt.Model {
+		return nil, errors.New("V2 harness model does not match the grant")
+	}
+	if _, err = rt.agentProgram(deps.Config); err != nil {
+		return nil, errors.New("V2 agent program is not approved")
+	}
+	if _, err := deps.Harnesses.Resolve(rt.Harness); err != nil {
+		return nil, err
+	}
+	if len(rt.SampleProbe.Digest) != 0 && !evidenceDigestShapePattern.MatchString(rt.SampleProbe.Digest) {
+		return nil, errors.New("V2 sample probe pin is invalid")
+	}
+	if rt.SampleProbe.Path != "" && !strings.HasPrefix(rt.SampleProbe.Path, "/opt/") {
+		return nil, errors.New("V2 sample probe must be operator-installed")
+	}
+	meter := deps.Meter
+	if meter == nil {
+		if !filepath.IsAbs(rt.SocketPath) || len(rt.ObserverKey) != ed25519.PublicKeySize ||
+			!evidenceDigestShapePattern.MatchString(rt.PolicyDigest) || rt.Model == "" {
+			return nil, errors.New("V2 attempt execution needs a pinned observer meter")
+		}
+		meter = v2OrderRuntimeMeter(rt)
+	}
+	now := deps.Now
+	if now == nil {
+		now = deps.Desk.Now
+	}
+	return func(ctx context.Context, attempt V2Attempt) (V2AttemptEnvironment, error) {
+		return openV2AttemptHost(ctx, deps, meter, now, attempt)
+	}, nil
+}
+
+// v2AttemptHost is one live attempt guest plus its staged projection.
+type v2AttemptHost struct {
+	deps     V2AttemptHostDeps
+	meter    V2AttemptMeter
+	now      func() time.Time
+	attempt  V2Attempt
+	proposal V2ProposalState
+	harness  agentharness.Harness
+	agent    OrderProgram
+	guest    sandbox.Sandbox
+	dest     string
+
+	mirror     string
+	expect     string
+	staged     bool
+	stage      V2StageResult
+	released   bool
+	releaseErr error
+}
+
+func openV2AttemptHost(ctx context.Context, deps V2AttemptHostDeps, meter V2AttemptMeter, now func() time.Time, attempt V2Attempt) (*v2AttemptHost, error) {
+	if !orderName.MatchString(attempt.Order) || !orderName.MatchString(attempt.ID) || !v2AttemptKind(attempt.Kind) ||
+		attempt.Base == "" || attempt.Lease == "" || attempt.Generation == 0 && attempt.TaskGeneration == 0 {
+		return nil, errors.New("invalid V2 attempt admission")
+	}
+	order, _, err := deps.Desk.Load(attempt.Order)
+	if err != nil {
+		return nil, errors.New("V2 attempt journal is unavailable")
+	}
+	if order.Stage != V2StageRunning || order.Hold != "" {
+		return nil, errors.New("V2 attempt order is not admitting execution")
+	}
+	proposal, err := v2AttemptProposal(order)
+	if err != nil {
+		return nil, err
+	}
+	approved, ok := proposal.Envelope.Repositories[attempt.Repository]
+	if !ok || approved.Base != attempt.Base {
+		return nil, errors.New("V2 attempt repository is not pinned")
+	}
+	if _, err = v2CurrentGrant(order, now().UTC()); err != nil {
+		return nil, err
+	}
+	harness, err := deps.Harnesses.Resolve(deps.Desk.Policy().Runtime.Harness)
+	if err != nil {
+		return nil, errors.New("V2 installed harness is unavailable")
+	}
+	agent, err := deps.Desk.Policy().Runtime.agentProgram(deps.Config)
+	if err != nil {
+		return nil, errors.New("V2 agent program is not approved")
+	}
+	if validator, ok := harness.(agentharness.ModelValidator); ok {
+		if err = validator.ValidateModel(deps.Desk.Policy().Runtime.Model); err != nil {
+			return nil, errors.New("V2 installed harness does not accept the model")
+		}
+	}
+	budget, err := deps.Desk.BudgetPolicy()
+	if err != nil {
+		return nil, err
+	}
+	rt := deps.Desk.Policy().Runtime
+	internet := false
+	timeout := time.Duration(rt.TimeoutSeconds) * time.Second
+	adapter := V2CreationAdapter{Provider: deps.Provider, Authority: deps.Desk, Guard: deps.Guard, Account: budget.Account, Now: now}
+	guest, err := adapter.Create(ctx, attempt.Order, attempt.ID, deps.Desk.v2FlowAttemptPhase(attempt), attempt.Lease, sandbox.Spec{
+		Template:    rt.Template,
+		IdleTimeout: timeout,
+		Metadata:    map[string]string{v2MetadataPurpose: "attempt"},
+		Network:     sandbox.Network{AllowInternet: &internet, AllowOut: slices.Clone(rt.AllowOut)},
+	})
+	if err != nil {
+		return nil, errors.New("V2 attempt guest was not admitted")
+	}
+	host := &v2AttemptHost{
+		deps: deps, meter: meter, now: now, attempt: attempt, proposal: proposal,
+		harness: harness, agent: agent, guest: guest, dest: "/workspace/repo",
+	}
+	if guest.Template() != rt.Template {
+		_ = host.V2Release(ctx)
+		return nil, errors.New("V2 attempt guest came from the wrong template")
+	}
+	return host, nil
+}
+
+// V2Stage materializes the approved projection and stages the dependency
+// deltas. The guest's Git repository contains one local base commit with only
+// the projected files: no history, remote or submodule content.
+func (h *v2AttemptHost) V2Stage(ctx context.Context, req V2StageRequest) (V2StageResult, error) {
+	if h.released {
+		return V2StageResult{}, errors.New("V2 attempt guest is gone")
+	}
+	if h.staged {
+		return h.stage, nil
+	}
+	if req.Order != h.attempt.Order || req.Attempt != h.attempt.ID || req.Base != h.attempt.Base ||
+		req.Repository != h.attempt.Repository || req.Task != h.attempt.Task {
+		return V2StageResult{}, errors.New("V2 staging request does not bind the attempt")
+	}
+	files, err := h.projectedFiles(ctx)
+	if err != nil {
+		return V2StageResult{}, err
+	}
+	base, err := repository.PrepareOrderProjection(ctx, h.guest, h.dest, files)
+	if err != nil {
+		return V2StageResult{}, fmt.Errorf("V2 projection staging failed: %w", err)
+	}
+	combined, err := repository.StageOrder(ctx, h.guest, h.dest, base.Commit, req.Dependencies)
+	if err != nil {
+		// The text stays inside trusted staging; V2RunAttempt settles only the
+		// bounded stage-failed class.
+		return V2StageResult{}, fmt.Errorf("V2 dependency staging failed: %w", err)
+	}
+	if combined.OutputTree == "" || combined.InputTree == "" || combined.ConfigSHA256 != base.ConfigSHA256 {
+		return V2StageResult{}, fmt.Errorf("V2 dependency staging proof mismatch: trees=%s/%s config=%s/%s", combined.InputTree, combined.OutputTree, combined.ConfigSHA256, base.ConfigSHA256)
+	}
+	h.staged = true
+	h.stage = V2StageResult{
+		Directory: h.dest, InputTree: combined.OutputTree, Allowed: slices.Clone(req.Writes),
+		Base: h.attempt.Base, Projection: base.Manifest, Staged: combined,
+	}
+	return h.stage, nil
+}
+
+// projectedFiles reads the host projection through its verified manifest. It
+// prefers the enrolled local source and a registered staging mirror; a remote
+// enrollment without a mirror fails closed.
+func (h *v2AttemptHost) projectedFiles(ctx context.Context) ([]repository.OrderProjectionFile, error) {
+	roots, err := v2ProjectionRoots(h.proposal, h.attempt)
+	if err != nil {
+		return nil, err
+	}
+	mirror, expect, err := h.mirrorFor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	projection, err := h.deps.Repos.Project(ctx, repository.ProjectionRequest{
+		Kind: repository.SourceLocal, LocalPath: mirror, ExpectOrigin: expect,
+		Revision: h.attempt.Base, Roots: roots,
+		MaxFiles: v2HostMaxProjectionFiles, MaxFileBytes: v2HostMaxProjectionFile, MaxTotalBytes: v2HostMaxProjectionBytes,
+	})
+	if err != nil {
+		return nil, errors.New("V2 approved source projection is unavailable")
+	}
+	defer projection.Close()
+	if projection.Revision != h.attempt.Base || !evidenceDigestShapePattern.MatchString(projection.TreeDigest) {
+		return nil, errors.New("V2 source projection does not match the pinned base")
+	}
+	files := make([]repository.OrderProjectionFile, 0, len(projection.Files))
+	for _, entry := range projection.Files {
+		data, readErr := projection.Read(entry.Path)
+		if readErr != nil || digestOfBytes(data) != entry.Digest {
+			return nil, errors.New("V2 source projection content changed after materialization")
+		}
+		files = append(files, repository.OrderProjectionFile{Path: entry.Path, Digest: entry.Digest, Data: data})
+	}
+	if len(files) == 0 {
+		return nil, errors.New("V2 source projection is empty")
+	}
+	return files, nil
+}
+
+// mirrorFor resolves the enrolled repository to one registered local staging
+// mirror. A remote enrollment has no mirror map in the shipped config yet, so
+// this fails closed with the exact remaining projection gap.
+func (h *v2AttemptHost) mirrorFor(ctx context.Context) (string, string, error) {
+	repo := h.deps.Desk.Policy().Repositories[h.attempt.Repository]
+	source := strings.TrimPrefix(repo.Source, "local:")
+	if strings.HasPrefix(repo.Source, "local:") {
+		for _, root := range h.deps.Config.Repositories.LocalPaths {
+			if root == source {
+				h.mirror, h.expect = root, ""
+				return root, "", nil
+			}
+		}
+		return "", "", errors.New("V2 staging source is not a registered local mirror")
+	}
+	for _, root := range h.deps.Config.Repositories.LocalPaths {
+		probe, err := h.deps.Repos.Project(ctx, repository.ProjectionRequest{
+			Kind: repository.SourceLocal, LocalPath: root, ExpectOrigin: repo.Source,
+			Revision: h.attempt.Base, Roots: []string{"."},
+		})
+		if err == nil {
+			_ = probe.Close()
+			h.mirror, h.expect = root, repo.Source
+			return root, repo.Source, nil
+		}
+	}
+	return "", "", errors.New("V2 staging needs a registered local mirror for the enrolled remote")
+}
+
+func v2ProjectionRoots(proposal V2ProposalState, attempt V2Attempt) ([]string, error) {
+	repo, ok := proposal.Envelope.Repositories[attempt.Repository]
+	if !ok {
+		return nil, errors.New("V2 attempt repository is not in the frozen envelope")
+	}
+	roots := append(slices.Clone(repo.Read), repo.Write...)
+	slices.Sort(roots)
+	roots = slices.Compact(roots)
+	if len(roots) == 0 {
+		return nil, errors.New("V2 frozen envelope has no readable roots")
+	}
+	return roots, nil
+}
+
+// V2Apply replays the worker's proposed patch against the staged input tree in
+// trusted staging and returns the authoritative capture.
+func (h *v2AttemptHost) V2Apply(ctx context.Context, staged V2StageResult, patch []byte) (repository.OrderDelta, error) {
+	if !h.staged || staged.InputTree != h.stage.InputTree || h.released {
+		return repository.OrderDelta{}, fmt.Errorf("V2 staging result is not bound: staged=%q prepared=%q ready=%v released=%v", staged.InputTree, h.stage.InputTree, h.staged, h.released)
+	}
+	delta, err := repository.ApplyOrderPatch(ctx, h.guest, h.dest, repository.OrderDelta{OutputTree: staged.InputTree, ConfigSHA256: staged.Staged.ConfigSHA256}, patch, staged.Allowed)
+	if err != nil {
+		return repository.OrderDelta{}, err
+	}
+	if delta.InputTree != staged.InputTree || delta.OutputTree == "" {
+		return repository.OrderDelta{}, errors.New("V2 captured change does not replay against the staged base")
+	}
+	return delta, nil
+}
+
+// V2Execute runs the pinned installed harness or the pinned sample probe inside
+// the metered guest. The worker packet is delivered as a file; only the strict
+// stdout report is read back.
+func (h *v2AttemptHost) V2Execute(ctx context.Context, req V2AttemptExecution) (V2AttemptResult, error) {
+	if h.released || !h.staged {
+		return V2AttemptResult{}, errors.New("V2 attempt environment is not ready")
+	}
+	if req.Attempt.ID != h.attempt.ID || req.Attempt.Order != h.attempt.Order || req.Directory != h.dest ||
+		req.Packet.Attempt != h.attempt.ID || req.Packet.OutputSchema != v2WorkerReportSchema {
+		return V2AttemptResult{}, errors.New("V2 worker packet does not bind the attempt")
+	}
+	switch h.attempt.Kind {
+	case "code":
+		return h.executeHarness(ctx, req)
+	case "sample":
+		return h.executeSample(ctx, req)
+	default:
+		return V2AttemptResult{}, errors.New("V2 attempt kind has no production executor")
+	}
+}
+
+func (h *v2AttemptHost) executeHarness(ctx context.Context, req V2AttemptExecution) (V2AttemptResult, error) {
+	rt := h.deps.Desk.Policy().Runtime
+	limit := h.attempt.ReservedMicros
+	if limit <= 0 {
+		return V2AttemptResult{}, errors.New("V2 attempt has no funded ceiling")
+	}
+	var result V2AttemptResult
+	usage, signed, meterErr := h.meter(ctx, h.guest, h.attempt.Lease, limit, func(runCtx context.Context) error {
+		if verifyErr := h.agent.verify(runCtx, h.guest); verifyErr != nil {
+			return errors.New("V2 installed agent integrity check failed")
+		}
+		if provErr := h.harness.Provision(runCtx, h.guest); provErr != nil {
+			return errors.New("V2 installed harness provisioning failed")
+		}
+		packet, marshalErr := json.Marshal(req.Packet)
+		if marshalErr != nil || len(packet) == 0 || len(packet) > v2HostMaxPacketBytes {
+			return errors.New("V2 worker packet exceeds its bound")
+		}
+		out, runErr := h.harness.Run(runCtx, h.guest, agentharness.Task{
+			RunID: h.attempt.ID, Prompt: string(packet), PromptPath: "/workspace/.esf-task.json",
+			RepositoryDir: req.Directory, Model: rt.Model, Timeout: time.Duration(rt.TimeoutSeconds) * time.Second,
+		})
+		if runErr != nil {
+			return errors.New("V2 installed harness did not run")
+		}
+		if !out.Succeeded() || out.Model != rt.Model || out.Harness != h.harness.Name() {
+			return errors.New("V2 installed harness failed")
+		}
+		report, reportErr := v2ParseWorkerReport(out.Stdout, req.Packet, h.attempt)
+		if reportErr != nil {
+			return reportErr
+		}
+		result = V2AttemptResult{
+			Attempt: h.attempt.ID, Outcome: report.Outcome, Packet: report.Packet,
+			Patch: report.Patch, Blocker: report.Blocker, Failure: report.Failure, FailureDetail: report.Detail,
+			Observation: v2HarnessObservation(out),
+		}
+		return nil
+	})
+	if settleErr := h.settleFunding(ctx, signed); settleErr != nil {
+		return V2AttemptResult{}, errors.Join(meterErr, settleErr)
+	}
+	if meterErr != nil {
+		if signed == nil {
+			return V2AttemptResult{}, meterErr
+		}
+		// The observer charged for a workload that failed after it began. Book
+		// the measured usage and let the loop admit a repair.
+		return V2AttemptResult{
+			Attempt: h.attempt.ID, Outcome: V2OutcomeFailure, Failure: "execution-failed", Usage: usage,
+			Observation: V2AttemptObservation{Receipt: digestOf([]string{"esf/order/attempt/failure/v2", h.attempt.ID}), Phases: []string{"agent"}, Cleanup: true},
+		}, nil
+	}
+	result.Usage = usage
+	return result, nil
+}
+
+func (h *v2AttemptHost) executeSample(ctx context.Context, req V2AttemptExecution) (V2AttemptResult, error) {
+	if req.Sample == nil {
+		return V2AttemptResult{}, errors.New("V2 sample attempt has no probe request")
+	}
+	rt := h.deps.Desk.Policy().Runtime
+	limit := h.attempt.ReservedMicros
+	if limit <= 0 || !evidenceDigestShapePattern.MatchString(rt.SampleProbe.Digest) {
+		return V2AttemptResult{}, errors.New("V2 sample probe is not pinned")
+	}
+	probe := V2PinnedSampleProbe{Sandbox: h.guest, Program: rt.SampleProbe}
+	var result V2AttemptResult
+	usage, signed, meterErr := h.meter(ctx, h.guest, h.attempt.Lease, limit, func(runCtx context.Context) error {
+		out, probeErr := probe.V2ProbeSample(runCtx, *req.Sample)
+		if probeErr != nil {
+			return probeErr
+		}
+		result = V2AttemptResult{
+			Attempt: h.attempt.ID, Outcome: V2OutcomeSample, Packet: req.Packet.Digest, Sample: &out,
+			Observation: V2AttemptObservation{
+				Receipt: digestOf([]string{"esf/order/attempt/sample/v2", out.Sample, out.ProducerTree, out.Probe}),
+				Phases:  []string{"sample"}, Cleanup: true,
+			},
+		}
+		return nil
+	})
+	if settleErr := h.settleFunding(ctx, signed); settleErr != nil {
+		return V2AttemptResult{}, errors.Join(meterErr, settleErr)
+	}
+	if meterErr != nil {
+		if signed == nil {
+			return V2AttemptResult{}, meterErr
+		}
+		return V2AttemptResult{
+			Attempt: h.attempt.ID, Outcome: V2OutcomeFailure, Failure: "execution-failed", Usage: usage,
+			Observation: V2AttemptObservation{Receipt: digestOf([]string{"esf/order/attempt/failure/v2", h.attempt.ID}), Phases: []string{"agent"}, Cleanup: true},
+		}, nil
+	}
+	result.Usage = usage
+	return result, nil
+}
+
+// V2Cleanup destroys the guest and confirms it is gone.
+func (h *v2AttemptHost) V2Cleanup(ctx context.Context, _ V2StageResult) error {
+	return h.V2Release(ctx)
+}
+
+// V2Release is idempotent; it never reports success for an unconfirmed guest.
+func (h *v2AttemptHost) V2Release(ctx context.Context) error {
+	if h.released {
+		return h.releaseErr
+	}
+	h.released = true
+	if h.guest == nil {
+		return nil
+	}
+	id := h.guest.ID()
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	if err := h.deps.Provider.Destroy(cleanup, id); err != nil {
+		h.releaseErr = errors.New("V2 attempt guest teardown is unconfirmed")
+		return h.releaseErr
+	}
+	live, err := h.deps.Provider.List(cleanup)
+	if err != nil {
+		h.releaseErr = errors.New("V2 attempt guest teardown is unconfirmed")
+		return h.releaseErr
+	}
+	for _, info := range live {
+		if info.ID == id {
+			h.releaseErr = errors.New("V2 attempt guest teardown is unconfirmed")
+			return h.releaseErr
+		}
+	}
+	return nil
+}
+
+// v2OrderRuntimeMeter is the production meter seam: observe around the whole
+// guest workload and require the signed final measurement.
+func v2OrderRuntimeMeter(rt OrderRuntime) V2AttemptMeter {
+	return func(ctx context.Context, guest sandbox.Sandbox, lease string, limit int64, run func(context.Context) error) (V2AttemptUsage, *OrderUsage, error) {
+		usage, err := rt.Meter(ctx, guest.ID(), lease, rt.Model, limit, run)
+		if len(usage.Reservation.Signature) == 0 || len(usage.Completion.Signature) == 0 {
+			return V2AttemptUsage{}, nil, errors.New("V2 attempt meter returned no signed measurement")
+		}
+		micros := usage.Completion.Report.SpentMicros
+		if micros < 0 || micros > limit {
+			return V2AttemptUsage{}, nil, errors.New("V2 attempt meter returned an out-of-range measurement")
+		}
+		return V2AttemptUsage{Micros: micros, Receipt: digestOf(usage)}, &usage, err
+	}
+}
+
+// settleFunding books the project-ledger measurement once. A protected worker
+// fails closed when the signed measurement or its settlement is missing.
+func (h *v2AttemptHost) settleFunding(ctx context.Context, usage *OrderUsage) error {
+	if usage == nil {
+		if h.deps.RequireFundingSettlement {
+			return errors.New("V2 attempt has no signed funding settlement")
+		}
+		return nil
+	}
+	if h.deps.SettleFunds == nil {
+		if h.deps.RequireFundingSettlement {
+			return errors.New("V2 attempt funding settlement is not wired")
+		}
+		return nil
+	}
+	return h.deps.SettleFunds(ctx, h.attempt.Order, h.attempt, *usage)
+}
+
+func v2HarnessObservation(result agentharness.Result) V2AttemptObservation {
+	return V2AttemptObservation{
+		Receipt: digestOf([]string{
+			"esf/order/attempt/observation/v2", result.Harness, result.Executable,
+			digestOfBytes([]byte(result.Stdout)),
+			result.StartedAt.UTC().Format(time.RFC3339Nano), result.CompletedAt.UTC().Format(time.RFC3339Nano),
+		}),
+		Phases: []string{"agent"}, Cleanup: true,
+	}
+}
+
+// v2ParseWorkerReport is the strict stdout contract. It rejects unknown fields,
+// trailing bytes, oversized output and any result that does not bind the exact
+// attempt, packet digest and lease.
+func v2ParseWorkerReport(stdout string, packet V2WorkerPacket, attempt V2Attempt) (V2WorkerReport, error) {
+	var report V2WorkerReport
+	if len(stdout) == 0 || len(stdout) > v2WorkerReportMaxBytes {
+		return report, errors.New("V2 worker result is empty or oversized")
+	}
+	decoder := json.NewDecoder(strings.NewReader(stdout))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&report); err != nil {
+		return V2WorkerReport{}, errors.New("V2 worker result is malformed")
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return V2WorkerReport{}, errors.New("V2 worker result has trailing data")
+	}
+	if report.Schema != v2WorkerReportSchema || report.Attempt != attempt.ID ||
+		report.Packet != packet.Digest || report.Lease != attempt.Lease {
+		return V2WorkerReport{}, errors.New("V2 worker result does not bind its attempt")
+	}
+	switch report.Outcome {
+	case V2OutcomeChange:
+		if len(report.Patch) == 0 || len(report.Patch) > v2HostMaxPatchBytes {
+			return V2WorkerReport{}, errors.New("V2 worker proposed an empty or oversized change")
+		}
+	case V2OutcomeBlocker:
+		if report.Blocker == nil || strings.TrimSpace(report.Blocker.Question) == "" || len(report.Blocker.Question) > 2048 ||
+			len(report.Blocker.Options) > 8 || len(report.Blocker.Recommendation) > 2048 {
+			return V2WorkerReport{}, errors.New("V2 worker reported an invalid blocker")
+		}
+	case V2OutcomeFailure:
+		if report.Failure == "" {
+			return V2WorkerReport{}, errors.New("V2 worker reported a failure without a class")
+		}
+		if !slices.Contains(v2FailureClasses, report.Failure) {
+			report.Failure = "execution-failed"
+		}
+		if len(report.Detail) > 4096 {
+			report.Detail = report.Detail[:4096]
+		}
+	default:
+		return V2WorkerReport{}, errors.New("V2 worker reported an unknown outcome")
+	}
+	return report, nil
 }
