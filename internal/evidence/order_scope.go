@@ -45,7 +45,13 @@ type OrderSupersession struct {
 }
 
 func orderKind(kind string) bool {
-	return kind == "scope" || kind == "candidate" || kind == "receipt"
+	switch kind {
+	case "scope", "candidate", "receipt":
+		return true
+	}
+	// V2 subjects carry their own kinds, so their signed domain strings never
+	// collide with a V1 scope, candidate or receipt.
+	return orderV2Kind(kind)
 }
 
 func (s OrderSeal) message() []byte {
