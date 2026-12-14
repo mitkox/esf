@@ -523,8 +523,16 @@ func v2ConsoleFixture(t *testing.T, now time.Time) v2ConsoleSetup {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if order, _, err = desk.Load(order.ID); err != nil {
+		t.Fatal(err)
+	}
+	scope := evidence.OrderV2Scope{OrderID: order.ID, Revision: order.Revision, Generation: 1}
+	scopeSeal, err := evidence.SealOrder(evidence.OrderKindScopeV2, scope, key)
+	if err != nil {
+		t.Fatal(err)
+	}
 	candidate := evidence.OrderV2Candidate{
-		OrderID: order.ID, Revision: order.Revision, ScopeDigest: frozen.Digest, Generation: 1,
+		OrderID: order.ID, Revision: order.Revision, ScopeDigest: scopeSeal.Digest, Generation: 1,
 		Challenge: "challenge-1", Repositories: map[string]evidence.OrderV2CombinedTree{},
 		Phases: map[string]evidence.OrderV2PhaseReceipt{}, PackageDigest: pkg,
 		Manifest:      map[string]string{"package.bin": pkg, "trial.md": trial, "proof-restart.bin": proof, "fixture-restart.bin": fixture},
@@ -541,16 +549,15 @@ func v2ConsoleFixture(t *testing.T, now time.Time) v2ConsoleSetup {
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidateBlob, err := desk.StoreBlob(mustJSON(t, seal))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ref := factory.V2CandidateRef{Digest: candidateBlob, Generation: 1, At: now}
+	ref := factory.V2CandidateRef{Digest: seal.Digest, Generation: 1, At: now}
 	publish, _ := factory.NewV2Event("publish_candidate", "owner", "power", now, map[string]string{"step": "candidate"})
 	if err = publish.WithEventID("console-candidate"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = desk.PublishCandidate(order.ID, publish, ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.V2RecordCandidate(order.ID, scopeSeal, seal); err != nil {
 		t.Fatal(err)
 	}
 	start, _ := factory.NewV2Event("start", "owner", "power", now, map[string]string{"step": "start"})
@@ -569,15 +576,6 @@ func v2ConsoleFixture(t *testing.T, now time.Time) v2ConsoleSetup {
 		proof: []byte("raw programmatic proof bytes"), trial: []byte("# Trial\nChoose a permitted site."),
 		frozen: frozen, candidate: ref, requestText: requestText,
 	}
-}
-
-func mustJSON(t *testing.T, value any) []byte {
-	t.Helper()
-	raw, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
 }
 
 func v2Assertion(t *testing.T, key ed25519.PrivateKey, now time.Time, fields map[string]any) string {

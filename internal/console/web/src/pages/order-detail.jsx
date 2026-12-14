@@ -267,7 +267,36 @@ function v2Purpose(purpose) {
   if (purpose === "scope") return "Scope decision";
   if (purpose === "checkpoint") return "Checkpoint decision";
   if (purpose === "dispute") return "Dispute decision";
+  if (purpose === "package") return "Package decision";
   return "Decision";
+}
+
+function v2OutcomeLabel(outcome) {
+  if (outcome === "accepted") return "Accepted";
+  if (outcome === "returned") return "Returned";
+  if (outcome === "rejected") return "Rejected";
+  return outcome || "Undecided";
+}
+
+function v2EvidenceTone(evidence) {
+  if (!evidence || evidence.error || !evidence.integrity) return "danger";
+  if (evidence.trusted && evidence.machine_ready && (evidence.current || evidence.historical)) return "success";
+  return "warning";
+}
+
+function v2EvidenceText(evidence) {
+  if (!evidence) return "No signed evidence verdict is recorded.";
+  if (evidence.error) return `Evidence · ${evidence.error}`;
+  const freshness = evidence.current ? "current" : evidence.historical ? "historical" : evidence.freshness || "unanchored";
+  const parts = [
+    evidence.trusted ? "trusted signer" : "untrusted signer",
+    evidence.integrity ? "intact" : "integrity failed",
+    evidence.complete ? "complete" : "incomplete",
+    evidence.machine_ready ? "machine-ready" : "machine evidence blocks",
+    freshness,
+  ];
+  if (evidence.outcome) parts.push(`outcome ${evidence.outcome}`);
+  return `Evidence · ${parts.join(" · ")}`;
 }
 
 function v2Owners(owners) {
@@ -316,6 +345,7 @@ function V2OrderDetail({ orderID, data, error, onRetry }) {
   const judgments = data.judgments || [];
   const corrections = data.corrections || [];
   const candidates = data.candidates || [];
+  const pkg = data.package;
   const sources = data.sources || [];
   const exclusions = data.exclusions || [];
   const download = (file) => <V2Attachment file={file} downloads={downloads} />;
@@ -372,6 +402,21 @@ function V2OrderDetail({ orderID, data, error, onRetry }) {
             <p className="text-muted-foreground">
               Eligible gateway actions · {data.actions.map((action) => action.kind).join(", ")}
             </p>
+          ) : null}
+          {pkg ? (
+            <Notice
+              tone={pkg.error ? "danger" : pkg.outcome ? "info" : pkg.ready ? "success" : "warning"}
+              title={`Package · ${pkg.error ? "unavailable" : pkg.outcome ? v2OutcomeLabel(pkg.outcome) : pkg.ready ? "Ready for a decision" : "Open"}`}>
+              <p>
+                {pkg.candidate ? `Candidate ${pkg.candidate} · generation ${pkg.generation}` : "No candidate is recorded"}
+                {pkg.counted ? ` · ${pkg.counted} counted` : ""}
+                {pkg.pending?.length ? ` · waiting for ${pkg.pending.join(", ")}` : ""}
+              </p>
+              {pkg.corrections?.length ? <p>Retained corrections · {pkg.corrections.join(", ")}</p> : null}
+              {pkg.trial_blockers?.length ? <p className="font-semibold text-warning">Trial blockers · {pkg.trial_blockers.join("; ")}</p> : null}
+              {pkg.evidence ? <p className={v2EvidenceTone(pkg.evidence) === "danger" ? "font-semibold text-danger" : "font-semibold"}>{v2EvidenceText(pkg.evidence)}</p> : null}
+              {pkg.error ? <p className="font-semibold text-danger">{pkg.error}</p> : null}
+            </Notice>
           ) : null}
           {holds.map((hold, index) => (
             <Notice key={`${hold.kind}-${index}`} tone={hold.kind === "failed" ? "danger" : hold.kind === "missing_evidence" ? "warning" : "info"}
@@ -505,12 +550,20 @@ function V2OrderDetail({ orderID, data, error, onRetry }) {
           ) : null}
           {corrections.length ? (
             <Card>
-              <CardHeader title="Corrections" />
+              <CardHeader title="Corrections" description="A retained correction binds every later candidate until an explicit supersession." />
               <ul className="divide-y divide-border">
                 {corrections.map((correction) => (
                   <li key={correction.id} className="space-y-1 px-4 py-3">
-                    <p className="font-semibold">{correction.kind}{correction.pending ? " · pending" : ""}{correction.scopeChange ? " · scope change" : ""}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold">{correction.id}</span>
+                      <Badge variant={correction.supersededBy ? "muted" : correction.pending ? "warning" : "info"}>{correction.kind}</Badge>
+                      {correction.supersededBy ? <Badge variant="muted">superseded</Badge> : null}
+                      {correction.scopeChange ? <Badge variant="warning">scope change</Badge> : null}
+                    </div>
+                    {correction.requirement ? <p className="font-semibold">{correction.requirement}{correction.check ? ` · ${correction.check}` : ""}</p> : null}
                     {correction.text ? <p className="whitespace-pre-wrap">{correction.text}</p> : null}
+                    {correction.authors?.length ? <p className="text-muted-foreground">Authors · {correction.authors.join(", ")}</p> : null}
+                    {correction.supersededBy ? <p className="mono text-[11px] text-muted-foreground">Superseded by {correction.supersededBy}</p> : null}
                     <p className="mono text-[11px] text-muted-foreground">{correction.digest || correction.id}</p>
                   </li>
                 ))}
@@ -519,17 +572,53 @@ function V2OrderDetail({ orderID, data, error, onRetry }) {
           ) : null}
           {candidates.length ? (
             <Card>
-              <CardHeader title="Candidates" />
+              <CardHeader title="Candidates" description="Every generation keeps its signed outcome; only the head is current." />
               <ul className="divide-y divide-border">
                 {candidates.map((candidate) => (
                   <li key={candidate.digest} className="space-y-1 px-4 py-3">
-                    <p className="font-semibold">
-                      Generation {candidate.generation}{candidate.current ? " · current" : ""}
-                      {candidate.disposition ? ` · ${candidate.disposition}` : ""}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold">Generation {candidate.generation}</span>
+                      {candidate.current ? <Badge variant="primary">current</Badge> : null}
+                      {candidate.historical ? <Badge variant="muted">historical</Badge> : null}
+                      {candidate.disposition ? (
+                        <Badge variant={candidate.disposition === "accepted" ? "success" : candidate.disposition === "rejected" ? "danger" : "warning"}>
+                          {v2OutcomeLabel(candidate.disposition)}
+                        </Badge>
+                      ) : null}
+                      <Badge variant={candidate.sealed ? "info" : "muted"}>{candidate.sealed ? "signed" : "unsealed"}</Badge>
+                    </div>
                     <p className="mono text-[11px] text-muted-foreground">{candidate.digest}</p>
                     {candidate.phases ? <p className="text-muted-foreground">{Object.entries(candidate.phases).map(([phase, outcome]) => `${phase} ${outcome}`).join(" · ")}</p> : null}
                     {candidate.missing?.length ? <p className="font-semibold text-warning">Missing · {candidate.missing.join(", ")}</p> : null}
+                    {candidate.disposition_detail ? (
+                      <div className="space-y-1 rounded-lg bg-muted/60 p-2">
+                        <p className="font-semibold">
+                          Winning disposition · {v2OutcomeLabel(candidate.disposition_detail.outcome)} ·{" "}
+                          {candidate.disposition_detail.signed ? "signature verified" : candidate.disposition_detail.error || "unverified"}
+                        </p>
+                        {candidate.disposition_detail.previous_receipt ? (
+                          <p className="mono text-[11px] text-muted-foreground">Previous receipt · {candidate.disposition_detail.previous_receipt}</p>
+                        ) : null}
+                        {candidate.disposition_detail.human_events?.map((event) => (
+                          <p key={event.id}>
+                            Judgment · {event.actor || "unknown"}{event.role ? ` (${event.role})` : ""} · {event.purpose} · <span className="font-semibold">{event.answer}</span>
+                          </p>
+                        ))}
+                        {candidate.disposition_detail.corrections?.map((correction) => (
+                          <p key={correction.id}>
+                            Correction · {correction.criterion}{correction.check ? ` · ${correction.check}` : ""}{correction.supersededBy ? " · superseded" : ""}
+                          </p>
+                        ))}
+                        {candidate.disposition_detail.trial_refs?.length ? (
+                          <p className="text-muted-foreground">Trial receipts · {candidate.disposition_detail.trial_refs.length}</p>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {candidate.evidence ? (
+                      <p className={v2EvidenceTone(candidate.evidence) === "danger" ? "font-semibold text-danger" : "font-semibold"}>
+                        {v2EvidenceText(candidate.evidence)}
+                      </p>
+                    ) : null}
                   </li>
                 ))}
               </ul>
@@ -537,11 +626,66 @@ function V2OrderDetail({ orderID, data, error, onRetry }) {
           ) : null}
           {trial ? (
             <Card>
-              <CardHeader title="Trial" icon={<PackageCheck />} />
+              <CardHeader title="Trial" icon={<PackageCheck />}
+                description={trial.ready ? "Every trial receipt is current." : "Trial evidence is incomplete."} />
               <CardBody className="space-y-2">
                 {trial.available && trial.instructions ? download(trial.instructions) : (
                   <p className="text-muted-foreground">{trial.reason || "Trial instructions are not available"}</p>
                 )}
+                {trial.assignments?.length ? (
+                  <div>
+                    <p className="font-semibold">Assignments</p>
+                    <ul className="space-y-1">
+                      {trial.assignments.map((assignment) => (
+                        <li key={assignment.id}>
+                          {assignment.reviewer} ({assignment.role}) · {assignment.status}
+                          {assignment.session ? ` · ${assignment.session}` : ""}
+                          {assignment.reason ? ` · ${assignment.reason}` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+                {trial.blockers?.length ? <p className="font-semibold text-warning">Blockers · {trial.blockers.join("; ")}</p> : null}
+                {trial.receipts?.length ? (
+                  <div>
+                    <p className="font-semibold">Signed receipts</p>
+                    <ul className="space-y-1">
+                      {trial.receipts.map((receipt) => (
+                        <li key={receipt.session}>
+                          {receipt.reviewer} ({receipt.role}) · {receipt.signed ? "signed" : "unverified"}
+                          {receipt.retired ? ` · retired: ${receipt.retire_reason || "unknown"}` : ""}
+                          {receipt.opened_at ? ` · opened ${formatDateTime(receipt.opened_at)}` : ""}
+                          {receipt.closed_at ? ` · closed ${formatDateTime(receipt.closed_at)}` : ""}
+                          {receipt.usage ? ` · ${receipt.usage.sessions || 0} session(s), ${receipt.usage.seconds || 0}s` : ""}
+                          {receipt.display_frames || receipt.input_frames
+                            ? ` · ${receipt.display_frames || 0} display / ${receipt.input_frames || 0} input frames`
+                            : ""}
+                          {receipt.allowed_inputs?.length ? ` · ${receipt.allowed_inputs.length} allowed input(s)` : ""}
+                          {" · teardown "}{receipt.destroyed ? "destroyed" : "unconfirmed"}
+                          {receipt.remaining?.length ? ` · ${receipt.remaining.length} guest(s) remaining` : ""}
+                          {" · cleanup "}{receipt.cleanup_confirmed ? "confirmed" : "unconfirmed"}
+                          {receipt.error ? ` · ${receipt.error}` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+                {trial.sessions?.length ? (
+                  <div>
+                    <p className="font-semibold">Attempts</p>
+                    <ul className="space-y-1">
+                      {trial.sessions.map((session) => (
+                        <li key={session.session}>
+                          {session.reviewer || "unknown"} · {session.state}
+                          {session.launch_failure ? ` · launch failed: ${session.launch_failure}` : ""}
+                          {session.cleanup_uncertainty ? ` · cleanup uncertain: ${session.cleanup_uncertainty}` : ""}
+                          {session.retired ? ` · retired: ${session.retire_reason || "unknown"}` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
               </CardBody>
             </Card>
           ) : null}

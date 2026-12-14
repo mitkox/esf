@@ -235,6 +235,11 @@ const v2Packet = {
   subject: v2Subject,
 };
 const v2Trial = { name: "trial.md", digest: "sha256:" + "f".repeat(64), kind: "trial" };
+const v2Evidence = {
+  trusted: true, integrity: true, complete: true, machine_ready: true,
+  current: true, historical: false, freshness: "current", revocation: "not_revoked",
+  as_of: "2026-12-14T10:05:00Z",
+};
 const v2Order = {
   schema: "esf/order/view/v2",
   id: "v2-abc",
@@ -282,14 +287,57 @@ const v2Order = {
     status: "pending", rubric: "Every row, quote and date matches the request.",
   }],
   corrections: [{ id: "c2-1", kind: "sample", text: "Quote the field value", pending: true }],
-  candidates: [{
-    digest: "sha256:" + "e".repeat(64), generation: 2, current: true, disposition: "returned",
-    sealed: true, phases: { target: "fail" }, missing: [],
-  }],
-  trial: { available: true, instructions: v2Trial },
+  package: {
+    candidate: "sha256:" + "e".repeat(64), generation: 2, revision: 4, pending: ["reviewer"],
+    counted: 1, corrections: ["cr2-1"], trial_blockers: ["reviewer ana has no trial attempt"],
+    ready: false, evidence: v2Evidence,
+  },
+  candidates: [
+    {
+      digest: "sha256:" + "9".repeat(64), generation: 1, historical: true, disposition: "returned",
+      sealed: true, phases: { target: "pass" }, missing: [],
+      disposition_detail: {
+        outcome: "returned", candidate: "sha256:" + "9".repeat(64), generation: 1,
+        signed: true, current: false, previous_receipt: "sha256:" + "7".repeat(64),
+        human_events: [{ id: "e2-old", actor: "ana", role: "reviewer", purpose: "package", subject: "pkg", answer: "return", digest: "sha256:" + "8".repeat(64) }],
+        corrections: [{ id: "cr2-old", criterion: "replay", check: "replay", digest: "sha256:" + "6".repeat(64) }],
+        trial_refs: ["sha256:" + "5".repeat(64)],
+      },
+      evidence: { ...v2Evidence, current: false, historical: true, freshness: "historical" },
+    },
+    {
+      digest: "sha256:" + "e".repeat(64), generation: 2, current: true, disposition: "accepted",
+      sealed: true, phases: { target: "pass" }, missing: [],
+      disposition_detail: {
+        outcome: "accepted", candidate: "sha256:" + "e".repeat(64), generation: 2,
+        signed: true, current: true, previous_receipt: "sha256:" + "7".repeat(64),
+        human_events: [{ id: "e2-new", actor: "ana", role: "reviewer", purpose: "package", subject: "pkg", answer: "accept", digest: "sha256:" + "4".repeat(64) }],
+        corrections: [], trial_refs: ["sha256:" + "3".repeat(64)],
+      },
+      evidence: v2Evidence,
+    },
+  ],
+  trial: {
+    available: true, instructions: v2Trial, ready: false,
+    assignments: [{ id: "trial-ana", reviewer: "ana", role: "reviewer", status: "artifact_ready", session: "trial-session-1", reason: "no completed access and teardown" }],
+    receipts: [{
+      session: "trial-session-0", assignment: "trial-ana", reviewer: "ana", role: "reviewer",
+      signed: true, opened_at: "2026-12-14T09:00:00Z", closed_at: "2026-12-14T09:02:00Z",
+      allowed_inputs: ["sha256:" + "a".repeat(64)], cleanup_confirmed: true, destroyed: true,
+      usage: { sessions: 1, seconds: 120, inputs: ["sha256:" + "a".repeat(64)] },
+    }],
+    sessions: [{ session: "trial-session-1", reviewer: "ana", state: "artifact_ready" }],
+    blockers: ["the trial for ana did not complete: artifact_ready"],
+  },
   revision_view: { scope_digest: "sha256:" + "1".repeat(64) },
   actions: [{ kind: "decide", role: "reviewer" }],
-  artifacts: [v2Proof, v2Packet, v2Trial, { name: "request.json", digest: "sha256:" + "2".repeat(64), kind: "request" }],
+  artifacts: [
+    v2Proof, v2Packet, v2Trial,
+    { name: "request.json", digest: "sha256:" + "2".repeat(64), kind: "request" },
+    { name: "trial.json", digest: "sha256:" + "b".repeat(64), kind: "trial_record" },
+    { name: "package.json", digest: "sha256:" + "c".repeat(64), kind: "package_record" },
+    { name: "disposition.json", digest: "sha256:" + "d".repeat(64), kind: "disposition" },
+  ],
 };
 const v2Detail = (updates = {}, props = {}) => render(OrderDetail, {
   orderID: v2Order.id,
@@ -313,7 +361,7 @@ test("the V2 detail shows goal, decision owner, holds and evidence first", () =>
     "candidate evidence is not published", "Can clear · operator",
     "Behavior and evidence", "Fail", "2 duplicate event identity", "0 duplicate event identity",
     "proof-restart.bin", v2Subject, "Quote the field value", "sample",
-    "Every row, quote and date matches the request.", "Generation 2 · current",
+    "Every row, quote and date matches the request.", "Generation 2",
     v2Head, v2Projection, "trial.md", "request.json",
   ]) {
     assert.ok(html.includes(value), value);
@@ -322,6 +370,28 @@ test("the V2 detail shows goal, decision owner, holds and evidence first", () =>
   assert.doesNotMatch(html, /<script|<img/);
   assert.doesNotMatch(html, /href="\/review|decision_url|javascript:/i);
   assert.doesNotMatch(html, /<form|>Attest<|>Authorize</);
+});
+
+test("the V2 detail renders package evidence, signed trials and dispositions", () => {
+  const html = v2Detail();
+  for (const value of [
+    "Package · Open",
+    "Trial blockers · reviewer ana has no trial attempt",
+    "Evidence · trusted signer · intact · complete · machine-ready · current",
+    "Trial evidence is incomplete.",
+    "Assignments", "ana (reviewer) · artifact_ready", "no completed access and teardown",
+    "Signed receipts", "ana (reviewer) · signed", "1 session(s), 120s",
+    "· teardown destroyed", "· cleanup confirmed", "Attempts", "artifact_ready",
+    "Winning disposition · Returned · signature verified",
+    "Judgment · ana (reviewer) · package",
+    ">return</span>",
+    "Correction · replay · replay",
+    "historical", "Winning disposition · Accepted · signature verified",
+    ">accept</span>",
+    "trial.json", "package.json", "disposition.json",
+  ]) {
+    assert.ok(html.includes(value), value);
+  }
 });
 
 test("the V2 detail displays the winning status of a settled duplicate", () => {

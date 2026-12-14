@@ -47,6 +47,41 @@ winner of a repeated decision; and the artifact allowlist.
 Private expectations, fixture and tool digests, raw proof and private reviewer
 inputs never enter the projection or its generated exports.
 
+The final U14 projection also reports the committed trial and closure state:
+
+- The package obligation set: the recorded candidate and generation, the
+  winning outcome when one exists, counted principals, roles still pending,
+  retained corrections, trial blockers and the recorded hold.
+- The online evidence verdict for the current candidate. The console exports
+  the same signed bundle an offline reader can request and re-derives it with
+  `VerifyV2OrderEvidence`, using the independently read active head from
+  `V2ActiveHead` rather than the bundle's own anchor. `trusted`, `integrity`,
+  `complete`, `machine_ready` and `current`/`historical` stay separate; a
+  failed chain is reported as unverified and is never displayed as a pass.
+- Every signed trial receipt for the current candidate, joined to its durable
+  access and teardown records: assignment, reviewer, role, allowed input
+  digests (never content), instructions digest, session counts and seconds,
+  open/close times, display/input frame counts, close reason, cleanup
+  confirmation and any retirement. Trial attempts whose launch failed, whose
+  cleanup is uncertain or which were revoked/expired/replaced remain visible;
+  a launch failure is never feature evidence.
+- Candidate history: each generation keeps its signed outcome
+  (`accepted`/`returned`/`rejected`), its disposition and its checkpoint. The
+  head candidate is current; an older candidate is historical.
+- The winning disposition: outcome, previous receipt, attributable human
+  events (actor, role, purpose, subject, answer and digest), retained
+  corrections and trial receipt references. A repeated decision resolves to
+  the recorded winner rather than a second outcome.
+- The correction chain: signed retained corrections, sample corrections and
+  disposition corrections with their requirement, check, rubric, attribution,
+  digest, prior event and explicit supersession.
+
+The downloadable `trial.json`, `package.json` and `disposition.json` exports
+carry the same role-filtered records as the view; they are bound by the same
+head, projection digest and server-side allowlist as every other artifact.
+Raw proof, fixtures, private expectations and trial input content never enter
+them.
+
 ### Read roles
 
 The gateway derives the class for the verified person and signs it. Never take

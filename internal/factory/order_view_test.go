@@ -271,8 +271,13 @@ func v2ViewPublishCandidate(t *testing.T, f *v2DecisionFixture) v2ViewEvidence {
 		"../escape": proof, "<script>alert(1)</script>": proof, "proof-../../x": proof,
 	}
 	generation := order.Generation + 1
+	scope := evidence.OrderV2Scope{OrderID: order.ID, Revision: order.Revision, Generation: generation}
+	scopeSeal, err := evidence.SealOrder(evidence.OrderKindScopeV2, scope, f.desk.journal.key)
+	if err != nil {
+		t.Fatal(err)
+	}
 	candidate := evidence.OrderV2Candidate{
-		OrderID: order.ID, Revision: order.Revision, ScopeDigest: f.frozen.Digest,
+		OrderID: order.ID, Revision: order.Revision, ScopeDigest: scopeSeal.Digest,
 		Generation: generation, Challenge: "challenge-1",
 		Repositories:  map[string]evidence.OrderV2CombinedTree{},
 		Phases:        map[string]evidence.OrderV2PhaseReceipt{},
@@ -285,12 +290,11 @@ func v2ViewPublishCandidate(t *testing.T, f *v2DecisionFixture) v2ViewEvidence {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blob, err := f.desk.StoreBlob(orderJSON(seal))
-	if err != nil {
+	ref := V2CandidateRef{Digest: seal.Digest, Generation: generation, At: *f.clock}
+	if _, err = f.desk.PublishCandidate(order.ID, f.event(t, "publish_candidate", "publish-candidate"), ref); err != nil {
 		t.Fatal(err)
 	}
-	ref := V2CandidateRef{Digest: blob, Generation: generation, At: *f.clock}
-	if _, err = f.desk.PublishCandidate(order.ID, f.event(t, "publish_candidate", "publish-candidate"), ref); err != nil {
+	if _, err = f.desk.V2RecordCandidate(order.ID, scopeSeal, seal); err != nil {
 		t.Fatal(err)
 	}
 	f.reload(t)
@@ -413,6 +417,127 @@ func TestV2ViewBindsProjectionCandidateAndRoleFiles(t *testing.T) {
 	}
 	if data, err := f.desk.V2Attachment(contributor, "trial.md", ""); err != nil || string(data) != string(evidenceFixture.Trial) {
 		t.Fatalf("contributor could not fetch trial instructions: %v", err)
+	}
+}
+
+func TestV2ViewShowsTrialReceiptsAndDisposition(t *testing.T) {
+	f := newV2CloseFixture(t, 1, trialV2Assignments())
+	f.mustLaunch("trial-ana", "launch-view-1")
+	route := f.route("route-view-package")
+	accept := V2PackageAnswer{Verdict: "accept", Answers: map[string]bool{"review": true}}
+	out, err := f.vote(route, "ana", accept, "accept-view")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.desk.now = func() time.Time { return time.Now().UTC() }
+	view, err := f.desk.V2ViewFor(f.orderID, "ana", V2RoleTrial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Package == nil || view.Package.Outcome != evidence.OrderV2OutcomeAccepted ||
+		len(view.Package.TrialBlockers) != 0 || view.Package.Evidence == nil {
+		t.Fatalf("package projection: %+v", view.Package)
+	}
+	if view.State.Class != "closed" || !view.Closed {
+		t.Fatalf("accepted order is not closed: %+v", view.State)
+	}
+	candidate := view.Candidate
+	if candidate == nil || !candidate.Sealed || !candidate.Current || candidate.Disposition != evidence.OrderV2OutcomeAccepted {
+		t.Fatalf("current candidate: %+v", candidate)
+	}
+	if candidate.DispositionDetail == nil || !candidate.DispositionDetail.Signed ||
+		candidate.DispositionDetail.Outcome != evidence.OrderV2OutcomeAccepted ||
+		len(candidate.DispositionDetail.HumanEvents) == 0 {
+		t.Fatalf("signed disposition: %+v", candidate.DispositionDetail)
+	}
+	if len(candidate.Trials) != 1 || candidate.Trials[0].Reviewer != "ana" ||
+		!candidate.Trials[0].Signed || !candidate.Trials[0].CleanupConfirmed ||
+		len(candidate.Trials[0].AllowedInputs) == 0 || candidate.Trials[0].Usage == nil {
+		t.Fatalf("trial receipt: %+v", candidate.Trials)
+	}
+	if candidate.Evidence == nil || !candidate.Evidence.Trusted || !candidate.Evidence.Integrity ||
+		!candidate.Evidence.Current || candidate.Evidence.Outcome != evidence.OrderV2OutcomeAccepted ||
+		candidate.Evidence.Error != "" {
+		t.Fatalf("evidence verdict: %+v", candidate.Evidence)
+	}
+	if view.Trial == nil || !view.Trial.Available || !view.Trial.Ready ||
+		len(view.Trial.Receipts) != 1 || len(view.Trial.Assignments) != 1 ||
+		view.Trial.Assignments[0].Status != "ready" || len(view.Trial.Sessions) == 0 {
+		t.Fatalf("trial projection: %+v", view.Trial)
+	}
+	session := view.Trial.Sessions[0]
+	if session.State != V2TrialClosed || !session.CleanupConfirmed || session.Session == "" {
+		t.Fatalf("trial session: %+v", session)
+	}
+	artifacts := map[string]V2ArtifactView{}
+	for _, artifact := range view.Artifacts {
+		artifacts[artifact.Name] = artifact
+	}
+	for _, name := range []string{"trial.md", "trial.json", "package.json", "disposition.json", "request.json", "proposal.json"} {
+		if _, ok := artifacts[name]; !ok {
+			t.Errorf("missing trial/disposition artifact %s", name)
+		}
+	}
+	if data, err := f.desk.V2Attachment(view, "disposition.json", ""); err != nil {
+		t.Fatalf("disposition download: %v", err)
+	} else if !strings.Contains(string(data), evidence.OrderV2OutcomeAccepted) {
+		t.Fatalf("disposition artifact is not the signed outcome: %s", data)
+	}
+	if out.Candidate != candidate.Digest {
+		t.Fatalf("projection names another candidate: %s vs %s", candidate.Digest, out.Candidate)
+	}
+}
+
+func TestV2ViewShowsRetainedCorrectionsAndHistoricalCandidate(t *testing.T) {
+	f := newV2CloseFixture(t, 1, trialV2Assignments())
+	f.mustLaunch("trial-ana", "launch-return-1")
+	route := f.route("route-return-package")
+	answer := V2PackageAnswer{Verdict: "return", Criterion: "replay", Correction: "quote embedded commas and quotes"}
+	out, err := f.vote(route, "ana", answer, "return-view")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Correction == nil {
+		t.Fatal("return recorded no correction")
+	}
+	replacementSeal, _ := f.replacement(2, out.Seal.Digest, []string{out.Correction.ID})
+	f.publishReplacement("replacement-view", replacementSeal, 2)
+	f.desk.now = func() time.Time { return time.Now().UTC() }
+	view, err := f.desk.V2ViewFor(f.orderID, "ana", V2RoleReviewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Package == nil || len(view.Package.Pending) != 0 {
+		t.Fatalf("package after replacement: %+v", view.Package)
+	}
+	var historical, current *V2CandidateView
+	for i := range view.Candidates {
+		switch view.Candidates[i].Digest {
+		case out.Candidate:
+			copied := view.Candidates[i]
+			historical = &copied
+		case replacementSeal.Digest:
+			copied := view.Candidates[i]
+			current = &copied
+		}
+	}
+	if historical == nil || !historical.Historical || historical.DispositionDetail == nil ||
+		historical.DispositionDetail.Outcome != evidence.OrderV2OutcomeReturned {
+		t.Fatalf("returned candidate history: %+v", historical)
+	}
+	if current == nil || !current.Current || current.Disposition != "" {
+		t.Fatalf("replacement candidate: %+v", current)
+	}
+	var retained *V2CorrectionView
+	for i := range view.Corrections {
+		if view.Corrections[i].ID == out.Correction.ID {
+			retained = &view.Corrections[i]
+		}
+	}
+	if retained == nil || retained.Kind != "retained" ||
+		retained.Text != answer.Correction || retained.Requirement != "replay" ||
+		retained.Digest == "" || retained.SupersededBy != "" {
+		t.Fatalf("retained correction chain: %+v", view.Corrections)
 	}
 }
 

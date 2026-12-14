@@ -354,6 +354,7 @@ type V2TeamView struct {
 	Candidate    *V2CandidateView   `json:"candidate,omitempty"`
 	Candidates   []V2CandidateView  `json:"candidates,omitempty"`
 	Trial        *V2TrialView       `json:"trial,omitempty"`
+	Package      *V2PackageView     `json:"package,omitempty"`
 	RevisionView V2RevisionView     `json:"revision_view"`
 	Actions      []V2ActionView     `json:"actions,omitempty"`
 	Artifacts    []V2ArtifactView   `json:"artifacts,omitempty"`
@@ -504,16 +505,24 @@ type V2JudgmentView struct {
 
 // V2CorrectionView retains one correction and whether it still applies.
 type V2CorrectionView struct {
-	ID           string    `json:"id"`
-	Kind         string    `json:"kind"`
-	Checkpoint   string    `json:"checkpoint,omitempty"`
-	Subject      string    `json:"subject,omitempty"`
-	Text         string    `json:"text,omitempty"`
-	ScopeChange  bool      `json:"scope_change,omitempty"`
-	Pending      bool      `json:"pending,omitempty"`
-	At           time.Time `json:"at,omitempty"`
-	Digest       string    `json:"digest,omitempty"`
-	SupersededBy string    `json:"superseded_by,omitempty"`
+	ID            string    `json:"id"`
+	Kind          string    `json:"kind"`
+	Checkpoint    string    `json:"checkpoint,omitempty"`
+	Subject       string    `json:"subject,omitempty"`
+	Text          string    `json:"text,omitempty"`
+	ScopeChange   bool      `json:"scope_change,omitempty"`
+	Pending       bool      `json:"pending,omitempty"`
+	At            time.Time `json:"at,omitempty"`
+	Digest        string    `json:"digest,omitempty"`
+	SupersededBy  string    `json:"superseded_by,omitempty"`
+	Requirement   string    `json:"requirement,omitempty"`
+	Check         string    `json:"check,omitempty"`
+	Rubric        string    `json:"rubric,omitempty"`
+	Manual        bool      `json:"manual,omitempty"`
+	Authors       []string  `json:"authors,omitempty"`
+	Contributions []string  `json:"contributions,omitempty"`
+	Examples      []string  `json:"examples,omitempty"`
+	Prior         string    `json:"prior,omitempty"`
 }
 
 // V2WinnerView is the recorded outcome a repeated decision resolves to.
@@ -553,27 +562,182 @@ type V2DecisionView struct {
 	Actions     []V2ActionView `json:"actions,omitempty"`
 }
 
-// V2CandidateView is one published candidate generation and its disposition.
+// V2CandidateView is one published candidate generation, its disposition and
+// the signed evidence chain recorded for it.
 type V2CandidateView struct {
-	Digest            string            `json:"digest"`
-	Generation        uint64            `json:"generation"`
-	At                time.Time         `json:"at,omitempty"`
-	Disposition       string            `json:"disposition,omitempty"`
-	Current           bool              `json:"current,omitempty"`
-	Sealed            bool              `json:"sealed,omitempty"`
-	Package           string            `json:"package,omitempty"`
-	TrialInstructions string            `json:"trial_instructions,omitempty"`
-	Phases            map[string]string `json:"phases,omitempty"`
-	Failed            bool              `json:"failed,omitempty"`
-	Missing           []string          `json:"missing,omitempty"`
+	Digest            string               `json:"digest"`
+	Generation        uint64               `json:"generation"`
+	Revision          uint64               `json:"revision,omitempty"`
+	At                time.Time            `json:"at,omitempty"`
+	Disposition       string               `json:"disposition,omitempty"`
+	Current           bool                 `json:"current,omitempty"`
+	Historical        bool                 `json:"historical,omitempty"`
+	Sealed            bool                 `json:"sealed,omitempty"`
+	Package           string               `json:"package,omitempty"`
+	TrialInstructions string               `json:"trial_instructions,omitempty"`
+	Phases            map[string]string    `json:"phases,omitempty"`
+	Failed            bool                 `json:"failed,omitempty"`
+	Missing           []string             `json:"missing,omitempty"`
+	Checkpoint        string               `json:"checkpoint,omitempty"`
+	Evidence          *V2EvidenceView      `json:"evidence,omitempty"`
+	DispositionDetail *V2DispositionView   `json:"disposition_detail,omitempty"`
+	Trials            []V2TrialReceiptView `json:"trials,omitempty"`
 }
 
-// V2TrialView exposes the trial instructions only when the exact candidate
-// published them.
+// V2TrialView exposes the signed trial records for the current candidate. The
+// instructions artifact is present only when the candidate published them.
 type V2TrialView struct {
-	Instructions *V2ArtifactView `json:"instructions,omitempty"`
-	Available    bool            `json:"available"`
-	Reason       string          `json:"reason,omitempty"`
+	Instructions *V2ArtifactView         `json:"instructions,omitempty"`
+	Available    bool                    `json:"available"`
+	Reason       string                  `json:"reason,omitempty"`
+	Ready        bool                    `json:"ready,omitempty"`
+	Assignments  []V2TrialAssignmentView `json:"assignments,omitempty"`
+	Receipts     []V2TrialReceiptView    `json:"receipts,omitempty"`
+	Sessions     []V2TrialLeaseView      `json:"sessions,omitempty"`
+	Blockers     []string                `json:"blockers,omitempty"`
+	Pending      []string                `json:"pending,omitempty"`
+}
+
+// V2TrialAssignmentView is one authorized trial reviewer and its coverage.
+type V2TrialAssignmentView struct {
+	ID       string `json:"id"`
+	Reviewer string `json:"reviewer"`
+	Role     string `json:"role"`
+	Status   string `json:"status"`
+	Session  string `json:"session,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// V2TrialReceiptView is one signed trial receipt joined to the access and
+// teardown records it binds. Trial inputs stay separate from candidate proof.
+type V2TrialReceiptView struct {
+	Session            string            `json:"session"`
+	Assignment         string            `json:"assignment"`
+	Reviewer           string            `json:"reviewer"`
+	Role               string            `json:"role"`
+	Candidate          string            `json:"candidate,omitempty"`
+	Generation         uint64            `json:"generation,omitempty"`
+	Signed             bool              `json:"signed"`
+	OpenedAt           time.Time         `json:"opened_at,omitempty"`
+	ClosedAt           time.Time         `json:"closed_at,omitempty"`
+	AllowedInputs      []string          `json:"allowed_inputs,omitempty"`
+	InstructionsDigest string            `json:"instructions_digest,omitempty"`
+	Usage              *V2TrialUsageView `json:"usage,omitempty"`
+	DisplayFrames      int               `json:"display_frames,omitempty"`
+	InputFrames        int               `json:"input_frames,omitempty"`
+	CloseReason        string            `json:"close_reason,omitempty"`
+	CleanupConfirmed   bool              `json:"cleanup_confirmed"`
+	Destroyed          bool              `json:"destroyed"`
+	Remaining          []string          `json:"remaining,omitempty"`
+	CleanupUncertainty string            `json:"cleanup_uncertainty,omitempty"`
+	Retired            bool              `json:"retired,omitempty"`
+	RetireReason       string            `json:"retire_reason,omitempty"`
+	At                 time.Time         `json:"at,omitempty"`
+	Error              string            `json:"error,omitempty"`
+}
+
+// V2TrialUsageView is what one reviewer session actually used.
+type V2TrialUsageView struct {
+	Sessions int      `json:"sessions,omitempty"`
+	Seconds  int64    `json:"seconds,omitempty"`
+	Inputs   []string `json:"inputs,omitempty"`
+}
+
+// V2TrialLeaseView is one durable trial attempt, including failures and
+// retired sessions. It never turns a launch failure into feature evidence.
+type V2TrialLeaseView struct {
+	Session            string    `json:"session"`
+	Assignment         string    `json:"assignment,omitempty"`
+	Reviewer           string    `json:"reviewer,omitempty"`
+	Role               string    `json:"role,omitempty"`
+	Candidate          string    `json:"candidate,omitempty"`
+	Generation         uint64    `json:"generation,omitempty"`
+	State              string    `json:"state"`
+	AllowedInputs      []string  `json:"allowed_inputs,omitempty"`
+	Fixtures           []string  `json:"fixtures,omitempty"`
+	IssuedAt           time.Time `json:"issued_at,omitempty"`
+	ExpiresAt          time.Time `json:"expires_at,omitempty"`
+	AbsoluteDeadline   time.Time `json:"absolute_deadline,omitempty"`
+	OpenedAt           time.Time `json:"opened_at,omitempty"`
+	ClosedAt           time.Time `json:"closed_at,omitempty"`
+	CleanupConfirmed   bool      `json:"cleanup_confirmed"`
+	CleanupUncertainty string    `json:"cleanup_uncertainty,omitempty"`
+	LaunchFailure      string    `json:"launch_failure,omitempty"`
+	RevokedAt          time.Time `json:"revoked_at,omitempty"`
+	RevokeReason       string    `json:"revoke_reason,omitempty"`
+	Retired            bool      `json:"retired,omitempty"`
+	RetireReason       string    `json:"retire_reason,omitempty"`
+}
+
+// V2DispositionView is the single winning decision for one candidate.
+type V2DispositionView struct {
+	Outcome         string                        `json:"outcome"`
+	Candidate       string                        `json:"candidate,omitempty"`
+	Generation      uint64                        `json:"generation,omitempty"`
+	Revision        uint64                        `json:"revision,omitempty"`
+	PreviousReceipt string                        `json:"previous_receipt,omitempty"`
+	HumanEvents     []V2HumanEventView            `json:"human_events,omitempty"`
+	Corrections     []V2DispositionCorrectionView `json:"corrections,omitempty"`
+	TrialRefs       []string                      `json:"trial_refs,omitempty"`
+	Signed          bool                          `json:"signed"`
+	Current         bool                          `json:"current,omitempty"`
+	At              time.Time                     `json:"at,omitempty"`
+	Error           string                        `json:"error,omitempty"`
+}
+
+// V2HumanEventView is one attributable human judgment in a disposition.
+type V2HumanEventView struct {
+	ID      string `json:"id"`
+	Actor   string `json:"actor"`
+	Role    string `json:"role"`
+	Purpose string `json:"purpose"`
+	Subject string `json:"subject"`
+	Answer  string `json:"answer"`
+	Digest  string `json:"digest"`
+}
+
+// V2DispositionCorrectionView is one retained correction in a disposition.
+type V2DispositionCorrectionView struct {
+	ID           string `json:"id"`
+	Criterion    string `json:"criterion"`
+	Check        string `json:"check,omitempty"`
+	Source       string `json:"source,omitempty"`
+	Digest       string `json:"digest"`
+	SupersededBy string `json:"superseded_by,omitempty"`
+}
+
+// V2EvidenceView is the online result of the same verification an offline
+// reader can repeat from the signed export. Integrity is separate from current
+// authority: a valid historical package is not the active candidate.
+type V2EvidenceView struct {
+	Trusted      bool      `json:"trusted"`
+	Integrity    bool      `json:"integrity"`
+	Complete     bool      `json:"complete"`
+	MachineReady bool      `json:"machine_ready"`
+	Historical   bool      `json:"historical"`
+	Current      bool      `json:"current"`
+	Outcome      string    `json:"outcome,omitempty"`
+	Freshness    string    `json:"freshness,omitempty"`
+	Revocation   string    `json:"revocation,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	AsOf         time.Time `json:"-"` // verifier clock; never part of a projection
+}
+
+// V2PackageView is the current package obligation set: quorum, corrections,
+// trial blockers and the retained hold. It grants no decision authority.
+type V2PackageView struct {
+	Candidate     string          `json:"candidate,omitempty"`
+	Generation    uint64          `json:"generation,omitempty"`
+	Revision      uint64          `json:"revision,omitempty"`
+	Outcome       string          `json:"outcome,omitempty"`
+	Pending       []string        `json:"pending,omitempty"`
+	Counted       int             `json:"counted,omitempty"`
+	Corrections   []string        `json:"corrections,omitempty"`
+	TrialBlockers []string        `json:"trial_blockers,omitempty"`
+	Hold          string          `json:"hold,omitempty"`
+	Ready         bool            `json:"ready,omitempty"`
+	Evidence      *V2EvidenceView `json:"evidence,omitempty"`
+	Error         string          `json:"error,omitempty"`
 }
 
 // V2RevisionView records the binding differences a reader can compare without
@@ -708,7 +872,8 @@ func (d *V2Desk) v2ViewAccess(order V2Order, proposal V2ProposalState, decisions
 	}
 	// A higher class never trusts the caller's word; a lower one may be chosen
 	// deliberately because it grants strictly less.
-	if role != class && role != V2RoleReader {
+	held := slices.Contains(person.Roles, role) || v2RoleHolder(proposal.Envelope, user, role)
+	if role != class && role != V2RoleReader && !held {
 		return "", ErrV2ViewAccess
 	}
 	return role, nil
@@ -752,18 +917,32 @@ func (d *V2Desk) v2RoleClass(order V2Order, proposal V2ProposalState, decisions 
 // v2ViewFacts is the bounded input to the projection. Keeping it separate from
 // the wire types lets the state classifier be tested with explicit evidence.
 type v2ViewFacts struct {
-	Order        V2Order
-	Proposal     V2ProposalState
-	HasProposal  bool
-	Decisions    V2DecisionState
-	Current      V2CandidateRef
-	HasCandidate bool
-	Document     *evidence.OrderV2Candidate
-	CandidateErr string
-	Now          time.Time
-	User         string
-	Role         string
-	ReviewerRole bool
+	Order            V2Order
+	Proposal         V2ProposalState
+	HasProposal      bool
+	Decisions        V2DecisionState
+	Current          V2CandidateRef
+	HasCandidate     bool
+	Document         *evidence.OrderV2Candidate
+	Record           V2CandidateEvidence
+	HasRecord        bool
+	Scope            *evidence.OrderV2Scope
+	ScopeSeal        evidence.OrderSeal
+	CandidateSeal    evidence.OrderSeal
+	CandidateErr     string
+	CandidateMissing bool
+	Closure          v2ClosureState
+	Impact           V2ImpactState
+	TrialState       V2TrialState
+	Package          *V2PackageStatus
+	PackageErr       string
+	Evidence         *V2EvidenceView
+	Disposition      *V2DispositionView
+	Receipts         []V2TrialReceiptView
+	Now              time.Time
+	User             string
+	Role             string
+	ReviewerRole     bool
 }
 
 func (f v2ViewFacts) frozen() spec.V2Frozen { return f.Proposal.Frozen }
@@ -855,22 +1034,66 @@ func (d *V2Desk) V2ViewFor(id, user, role string) (V2TeamView, error) {
 	if err != nil {
 		return V2TeamView{}, err
 	}
+	closure, err := v2ClosureStateFor(&order)
+	if err != nil {
+		return V2TeamView{}, err
+	}
+	impact, err := v2ImpactStateFor(&order)
+	if err != nil {
+		return V2TeamView{}, err
+	}
+	trialState, err := order.trialState()
+	if err != nil {
+		return V2TeamView{}, err
+	}
 	var document *evidence.OrderV2Candidate
+	var scope *evidence.OrderV2Scope
+	var record V2CandidateEvidence
+	var scopeSeal, candidateSeal evidence.OrderSeal
 	candidateErr := ""
+	candidateMissing := false
 	if hasCandidate {
-		document, err = d.v2CandidateDocument(order, current)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
+		if stored, ok := closure.Candidates[current.Digest]; ok {
+			record = stored
+			verifiedScope, verifiedCandidate, verifiedScopeSeal, verifiedCandidateSeal, docErr := d.v2PackageDocs(stored)
+			switch {
+			case docErr != nil:
 				candidateErr = "candidate evidence failed its integrity check"
+			case verifiedCandidate.Generation != current.Generation || verifiedCandidateSeal.Digest != current.Digest:
+				candidateErr = "candidate evidence names another generation"
+			default:
+				scope, document = &verifiedScope, &verifiedCandidate
+				scopeSeal, candidateSeal = verifiedScopeSeal, verifiedCandidateSeal
 			}
-			document = nil
+		} else {
+			candidateErr = "candidate evidence is not recorded"
+			candidateMissing = true
 		}
+	}
+	var packageStatus *V2PackageStatus
+	packageErr := ""
+	if status, statusErr := d.V2PackageStatusFor(id); statusErr == nil {
+		packageStatus = &status
+	} else {
+		packageErr = "package obligations are unavailable"
 	}
 	facts := v2ViewFacts{
 		Order: order, Proposal: proposal, HasProposal: hasProposal, Decisions: decisions,
 		Current: current, HasCandidate: hasCandidate, Document: document,
-		CandidateErr: candidateErr, Now: d.Now(), User: user, Role: granted,
+		Record: record, HasRecord: document != nil, Scope: scope,
+		ScopeSeal: scopeSeal, CandidateSeal: candidateSeal,
+		CandidateErr: candidateErr, CandidateMissing: candidateMissing,
+		Closure: closure, Impact: impact, TrialState: trialState,
+		Package: packageStatus, PackageErr: packageErr,
+		Now: d.Now(), User: user, Role: granted,
 		ReviewerRole: slices.Contains(d.policy.Approvals.People[user].Roles, V2RoleReviewer),
+	}
+	if document != nil {
+		facts.Evidence = d.v2ViewEvidence(order, current)
+		if record.Disposition != "" {
+			facts.Disposition = d.v2ViewDisposition(record)
+		}
+		facts.Receipts = d.v2ViewTrialReceipts(record, trialState)
 	}
 	view := V2TeamView{
 		Schema: V2ViewSchema, ID: order.ID, Version: V2ViewVersion, Project: order.Project,
@@ -904,11 +1127,23 @@ func (d *V2Desk) V2ViewFor(id, user, role string) (V2TeamView, error) {
 	view.Spend = v2ViewSpend(facts)
 	view.Deadlines = v2ViewDeadlines(facts)
 	view.Corrections = v2ViewCorrections(facts)
-	view.Candidates, view.Candidate = v2ViewCandidates(facts, history)
+	view.Candidates, view.Candidate = d.v2ViewCandidates(facts, history)
+	view.Package = v2ViewPackage(facts)
 	view.Actions = v2ViewActions(facts)
+	view.Trial = d.v2ViewTrial(facts, nil)
 	generated, allow, manifest := d.v2ViewArtifacts(facts, view)
 	view.generated, view.manifest = generated, manifest
-	view.Trial = v2ViewTrial(facts, allow)
+	if view.Trial != nil {
+		for _, artifact := range allow {
+			if artifact.Kind != "trial" {
+				continue
+			}
+			copied := artifact
+			view.Trial.Instructions = &copied
+			view.Trial.Available, view.Trial.Reason = true, ""
+			break
+		}
+	}
 	view.State, view.Holds = v2ViewState(facts, view)
 	for _, entry := range allow {
 		view.Artifacts = append(view.Artifacts, entry)
@@ -950,27 +1185,32 @@ func (v *V2TeamView) sealProjection() {
 	}{v.Schema, v.ID, v.Head, v.Person, v.Role, refs})
 }
 
-// v2CandidateDocument resolves one published candidate reference through the
-// immutable blob store and verifies the coordinator signature before any of its
-// evidence is shown. A missing blob is missing evidence, not an empty result.
-func (d *V2Desk) v2CandidateDocument(order V2Order, ref V2CandidateRef) (*evidence.OrderV2Candidate, error) {
-	raw, err := d.Blob(ref.Digest)
+// v2ViewEvidence runs the same signed verification an offline reader repeats
+// from V2ExportEvidence. The trusted head comes from V2ActiveHead, never from
+// the bundle itself. A failed check is reported, never treated as a pass.
+func (d *V2Desk) v2ViewEvidence(order V2Order, current V2CandidateRef) *V2EvidenceView {
+	view := &V2EvidenceView{AsOf: d.Now(), Freshness: "unknown", Revocation: "unknown"}
+	bundle, err := d.V2ExportEvidence(order.ID, current.Digest)
 	if err != nil {
-		return nil, err
+		view.Error = "signed evidence export is unavailable"
+		return view
 	}
-	var seal evidence.OrderSeal
-	if err = json.Unmarshal(raw, &seal); err != nil {
-		return nil, errors.New("candidate evidence is not a signed record")
+	active, generation, err := d.V2ActiveHead(order.ID)
+	if err != nil {
+		view.Error = "the active evidence head is unavailable"
+		return view
 	}
-	var document evidence.OrderV2Candidate
-	keys := []ed25519.PublicKey{d.journal.pub}
-	if err = evidence.VerifyOrderSeal(seal, evidence.OrderKindCandidateV2, keys, &document); err != nil {
-		return nil, err
+	verdict, err := VerifyV2OrderEvidence(bundle, V2EvidenceTrust{
+		PublicKeys: []ed25519.PublicKey{d.journal.pub}, AsOf: d.Now(),
+		ActiveCandidate: active, ActiveGeneration: generation,
+	})
+	view.Trusted, view.Integrity, view.Complete = verdict.Trusted, verdict.Integrity, verdict.Complete
+	view.MachineReady, view.Historical, view.Current = verdict.MachineReady, verdict.Historical, verdict.Current
+	view.Outcome, view.Freshness, view.Revocation = verdict.Outcome, verdict.Freshness, verdict.Revocation
+	if err != nil {
+		view.Error = "signed evidence chain does not verify"
 	}
-	if document.OrderID != order.ID || document.Generation != ref.Generation || document.Revision > order.Revision {
-		return nil, errors.New("candidate evidence names another order or generation")
-	}
-	return &document, nil
+	return view
 }
 
 // v2ViewSources attributes every recorded contribution and links it to the
@@ -1548,6 +1788,11 @@ func v2ViewActions(f v2ViewFacts) []V2ActionView {
 	for _, open := range f.Decisions.Opens {
 		actions = append(actions, f.decisionActions(open.SubjectDigest)...)
 	}
+	if f.Package != nil && f.Role == V2RoleReviewer {
+		for _, role := range f.Package.Pending {
+			actions = append(actions, V2ActionView{Kind: "decide", Role: role, Subject: f.Package.Candidate})
+		}
+	}
 	if f.Role == V2RoleTrial && f.HasCandidate {
 		actions = append(actions, V2ActionView{Kind: "trial", Subject: f.Current.Digest})
 	}
@@ -1641,18 +1886,50 @@ func v2ViewDeadlines(f v2ViewFacts) []V2DeadlineView {
 	return deadlines
 }
 
-// v2ViewCorrections retains sample corrections and the corrections a later
-// candidate must still carry.
+// v2ViewCorrections retains the signed correction chain, sample corrections
+// and the corrections the winning disposition carries. A superseded correction
+// stays visible as history with its supersession named.
 func v2ViewCorrections(f v2ViewFacts) []V2CorrectionView {
 	seen := map[string]bool{}
 	var views []V2CorrectionView
+	superseded := map[string]string{}
+	for _, item := range f.Impact.Supersessions {
+		superseded[item.Correction] = item.Digest
+	}
+	for _, correction := range f.Impact.Corrections {
+		seen[correction.ID] = true
+		views = append(views, V2CorrectionView{
+			ID: correction.ID, Kind: "retained", Text: correction.Text,
+			At: correction.At, Digest: correction.Digest, SupersededBy: superseded[correction.ID],
+			Requirement: correction.Requirement, Check: correction.Check,
+			Rubric: correction.Rubric, Manual: correction.Manual,
+			Authors: slices.Clone(correction.Authors), Contributions: slices.Clone(correction.Contributions),
+			Examples: slices.Clone(correction.Examples), Prior: correction.Prior,
+		})
+	}
 	for _, correction := range f.Decisions.Corrections {
+		if seen[correction.ID] {
+			continue
+		}
 		seen[correction.ID] = true
 		views = append(views, V2CorrectionView{
 			ID: correction.ID, Kind: "sample", Checkpoint: correction.Checkpoint,
 			Subject: correction.SubjectDigest, Text: correction.Text,
 			ScopeChange: correction.ScopeChange, Pending: correction.Pending, At: correction.At,
 		})
+	}
+	if f.Disposition != nil {
+		for _, correction := range f.Disposition.Corrections {
+			if seen[correction.ID] {
+				continue
+			}
+			seen[correction.ID] = true
+			views = append(views, V2CorrectionView{
+				ID: correction.ID, Kind: "disposition", Check: correction.Check,
+				Digest: correction.Digest, SupersededBy: correction.SupersededBy,
+				At: f.Disposition.At,
+			})
+		}
 	}
 	if f.Document != nil {
 		for _, id := range f.Document.Corrections {
@@ -1672,39 +1949,191 @@ func v2ViewCorrections(f v2ViewFacts) []V2CorrectionView {
 	return views
 }
 
-// v2ViewCandidates records every published generation and the current one.
-func v2ViewCandidates(f v2ViewFacts, history []V2CandidateRef) ([]V2CandidateView, *V2CandidateView) {
-	if len(history) == 0 && f.HasCandidate {
-		history = []V2CandidateRef{f.Current}
-	}
-	var views []V2CandidateView
-	for _, ref := range history {
-		view := V2CandidateView{
-			Digest: ref.Digest, Generation: ref.Generation, At: ref.At,
-			Disposition: ref.Disposition, Current: f.HasCandidate && ref.Digest == f.Current.Digest && ref.Generation == f.Current.Generation,
+// v2ViewDisposition loads and verifies the winning disposition for one
+// recorded candidate. A missing or altered seal keeps the outcome visible but
+// never as verified evidence.
+func (d *V2Desk) v2ViewDisposition(record V2CandidateEvidence) *V2DispositionView {
+	seal, err := d.v2ClosureLoadSeal(record.Disposition)
+	if err != nil {
+		return &V2DispositionView{
+			Outcome: record.Outcome, Candidate: record.Candidate, Generation: record.Generation,
+			Error: "the signed disposition is unavailable",
 		}
-		if view.Current && f.Document != nil {
-			view.Sealed = true
-			view.Package = f.Document.PackageDigest
-			view.TrialInstructions = f.Document.TrialInstructions
-			view.Phases = map[string]string{}
-			for _, phase := range slices.Sorted(maps.Keys(f.Document.Phases)) {
-				view.Phases[phase] = f.Document.Phases[phase].Outcome
-			}
-			for _, result := range f.Document.Results {
-				switch result.Status {
-				case evidence.OrderV2StatusFail:
-					view.Failed = true
-				case evidence.OrderV2StatusMissing, evidence.OrderV2StatusInconclusive:
-					view.Missing = append(view.Missing, result.ID)
-				}
-			}
-			slices.Sort(view.Missing)
-			if view.Missing == nil {
-				view.Missing = []string{}
-			}
+	}
+	var disposition evidence.OrderV2Disposition
+	if err = d.v2ClosureSeal(seal, evidence.OrderKindDispositionV2, &disposition); err != nil {
+		return &V2DispositionView{
+			Outcome: record.Outcome, Candidate: record.Candidate, Generation: record.Generation,
+			Error: "the signed disposition does not verify",
+		}
+	}
+	view := &V2DispositionView{
+		Outcome: disposition.Outcome, Candidate: disposition.CandidateDigest,
+		Generation: disposition.Generation, Revision: disposition.Revision,
+		PreviousReceipt: disposition.PreviousReceipt, Signed: true,
+		Current: true, At: seal.SignedAt,
+		TrialRefs: slices.Clone(disposition.TrialRefs),
+	}
+	for _, event := range disposition.HumanEvents {
+		view.HumanEvents = append(view.HumanEvents, V2HumanEventView{
+			ID: event.ID, Actor: event.Actor, Role: event.Role, Purpose: event.Purpose,
+			Subject: event.Subject, Answer: event.Answer, Digest: event.Digest,
+		})
+	}
+	for _, correction := range disposition.Corrections {
+		view.Corrections = append(view.Corrections, V2DispositionCorrectionView{
+			ID: correction.ID, Criterion: correction.Criterion, Check: correction.Check,
+			Source: correction.Source, Digest: correction.Digest, SupersededBy: correction.SupersededBy,
+		})
+	}
+	return view
+}
+
+// v2ViewTrialReceipts joins the signed trial seals for one candidate to the
+// durable access and teardown records. Only a receipt whose durable bytes
+// match its signed digests is marked verified.
+func (d *V2Desk) v2ViewTrialReceipts(record V2CandidateEvidence, state V2TrialState) []V2TrialReceiptView {
+	chain := map[string]bool{}
+	for _, blob := range record.Trials {
+		seal, err := d.v2ClosureLoadSeal(blob)
+		if err != nil {
+			continue
+		}
+		chain[seal.Digest] = true
+	}
+	views := []V2TrialReceiptView{}
+	for _, receipt := range state.Receipts {
+		if receipt.CandidateDigest != record.Candidate || receipt.Generation != record.Generation {
+			continue
+		}
+		if len(chain) > 0 && !chain[receipt.Seal.Digest] {
+			continue
+		}
+		var trial evidence.OrderV2Trial
+		if err := d.v2ClosureSeal(receipt.Seal, evidence.OrderKindTrialV2, &trial); err != nil {
+			continue
+		}
+		view := V2TrialReceiptView{
+			Session: receipt.Session, Assignment: trial.Assignment, Reviewer: trial.Reviewer,
+			Role: trial.Role, Candidate: trial.CandidateDigest, Generation: trial.Generation,
+			Signed: true, OpenedAt: trial.OpenedAt, ClosedAt: trial.ClosedAt,
+			AllowedInputs:      slices.Clone(trial.AllowedInputs),
+			InstructionsDigest: trial.InstructionsDigest,
+			Usage: &V2TrialUsageView{
+				Sessions: trial.Usage.Sessions, Seconds: trial.Usage.Seconds,
+				Inputs: slices.Clone(trial.Usage.Inputs),
+			},
+			DisplayFrames: receipt.Access.DisplayFrames, InputFrames: receipt.Access.InputFrames,
+			CloseReason: receipt.Access.CloseReason, CleanupConfirmed: trial.CleanupConfirmed,
+			Destroyed: receipt.Teardown.Destroyed, Remaining: slices.Clone(receipt.Teardown.Remaining),
+			CleanupUncertainty: receipt.Teardown.Uncertainty,
+			Retired:            receipt.Retired, RetireReason: receipt.RetireReason, At: receipt.At,
+		}
+		if digestOf(receipt.Access) != trial.AccessLog || digestOf(receipt.Teardown) != trial.Teardown {
+			view.Signed = false
+			view.Error = "the durable access or teardown record differs from its signed receipt"
 		}
 		views = append(views, view)
+	}
+	slices.SortFunc(views, func(a, b V2TrialReceiptView) int {
+		if a.OpenedAt != b.OpenedAt {
+			return a.OpenedAt.Compare(b.OpenedAt)
+		}
+		return strings.Compare(a.Session, b.Session)
+	})
+	return views
+}
+
+// v2ViewCandidates reconstructs every published generation from the closure
+// evidence and the gateway candidate references. Current and historical
+// candidates keep their recorded outcome; only the current one is reverified
+// against the live head.
+func (d *V2Desk) v2ViewCandidates(f v2ViewFacts, history []V2CandidateRef) ([]V2CandidateView, *V2CandidateView) {
+	type candidateKey struct {
+		digest     string
+		generation uint64
+	}
+	rows := map[candidateKey]*V2CandidateView{}
+	var order []candidateKey
+	add := func(key candidateKey) *V2CandidateView {
+		if row, ok := rows[key]; ok {
+			return row
+		}
+		row := &V2CandidateView{Digest: key.digest, Generation: key.generation}
+		rows[key] = row
+		order = append(order, key)
+		return row
+	}
+	for _, digest := range f.Closure.Sequence {
+		record, ok := f.Closure.Candidates[digest]
+		if !ok {
+			continue
+		}
+		row := add(candidateKey{digest, record.Generation})
+		row.Revision = record.Revision
+		row.Sealed = record.validate() == nil
+		row.Disposition = record.Outcome
+		row.Checkpoint = record.Checkpoint
+	}
+	for _, ref := range history {
+		row := add(candidateKey{ref.Digest, ref.Generation})
+		if row.At.IsZero() {
+			row.At = ref.At
+		}
+		if row.Disposition == "" {
+			row.Disposition = ref.Disposition
+		}
+	}
+	if f.HasCandidate && len(order) == 0 {
+		add(candidateKey{f.Current.Digest, f.Current.Generation})
+	}
+	var views []V2CandidateView
+	for _, key := range order {
+		row := rows[key]
+		record, hasRecord := f.Closure.Candidates[key.digest]
+		row.Current = f.HasCandidate && key.digest == f.Current.Digest && key.generation == f.Current.Generation
+		row.Historical = f.HasCandidate && !row.Current && key.generation <= f.Current.Generation
+		if hasRecord {
+			row.Disposition = record.Outcome
+			row.Checkpoint = record.Checkpoint
+			if !row.Current && record.Disposition != "" {
+				row.DispositionDetail = d.v2ViewDisposition(record)
+				row.DispositionDetail.Current = false
+			}
+		}
+		if row.Current {
+			row.DispositionDetail = f.Disposition
+			if f.Disposition != nil {
+				row.DispositionDetail.Current = true
+			}
+			row.Evidence = f.Evidence
+			row.Trials = slices.Clone(f.Receipts)
+			if f.Document != nil {
+				row.Sealed = true
+				row.Package = f.Document.PackageDigest
+				row.TrialInstructions = f.Document.TrialInstructions
+				row.Phases = map[string]string{}
+				for _, phase := range slices.Sorted(maps.Keys(f.Document.Phases)) {
+					row.Phases[phase] = f.Document.Phases[phase].Outcome
+				}
+				for _, result := range f.Document.Results {
+					switch result.Status {
+					case evidence.OrderV2StatusFail:
+						row.Failed = true
+					case evidence.OrderV2StatusMissing, evidence.OrderV2StatusInconclusive:
+						row.Missing = append(row.Missing, result.ID)
+					}
+				}
+				slices.Sort(row.Missing)
+				if row.Missing == nil {
+					row.Missing = []string{}
+				}
+			}
+		}
+		if row.Missing == nil {
+			row.Missing = []string{}
+		}
+		views = append(views, *row)
 	}
 	slices.SortFunc(views, func(a, b V2CandidateView) int {
 		if a.Generation != b.Generation {
@@ -1734,10 +2163,34 @@ func v2ViewCandidates(f v2ViewFacts, history []V2CandidateRef) ([]V2CandidateVie
 	return views, &current
 }
 
-// v2ViewTrial exposes the sealed trial instructions to every read class. Raw
-// proof and fixture files stay reviewer-only.
-func v2ViewTrial(f v2ViewFacts, allow []V2ArtifactView) *V2TrialView {
-	if !f.HasCandidate && !v2EvidenceStage(f.Order.Stage) && f.Order.Stage != V2StageTrial {
+// v2ViewPackage reports the current package obligations, the trial blockers and
+// the online evidence verdict. It grants no authority.
+func v2ViewPackage(f v2ViewFacts) *V2PackageView {
+	if f.Package == nil && f.PackageErr == "" && !f.HasCandidate {
+		return nil
+	}
+	view := &V2PackageView{Evidence: f.Evidence, Error: f.PackageErr}
+	if f.Package != nil {
+		view.Candidate = f.Package.Candidate
+		view.Generation = f.Package.Generation
+		view.Revision = f.Package.Revision
+		view.Outcome = f.Package.Outcome
+		view.Pending = slices.Clone(f.Package.Pending)
+		view.Counted = f.Package.Counted
+		view.Corrections = slices.Clone(f.Package.Corrections)
+		view.TrialBlockers = slices.Clone(f.Package.Trials)
+		view.Hold = f.Package.Hold
+		view.Ready = view.Outcome == "" && len(view.Pending) == 0 &&
+			len(view.TrialBlockers) == 0 && view.Hold == ""
+	}
+	return view
+}
+
+// v2ViewTrial exposes the trial instructions and every signed trial record for
+// the current candidate. Raw proof and fixture files stay reviewer-only.
+func (d *V2Desk) v2ViewTrial(f v2ViewFacts, allow []V2ArtifactView) *V2TrialView {
+	if !f.HasCandidate && len(f.TrialState.Sessions) == 0 && len(f.TrialState.Receipts) == 0 &&
+		!v2EvidenceStage(f.Order.Stage) && f.Order.Stage != V2StageTrial {
 		return nil
 	}
 	view := &V2TrialView{Reason: "trial instructions are not published"}
@@ -1748,6 +2201,66 @@ func v2ViewTrial(f v2ViewFacts, allow []V2ArtifactView) *V2TrialView {
 		copied := artifact
 		view.Instructions, view.Available, view.Reason = &copied, true, ""
 		break
+	}
+	view.Receipts = slices.Clone(f.Receipts)
+	assignments := []evidence.OrderV2TrialAssignment{}
+	if f.Scope != nil {
+		assignments = f.Scope.Trials
+	}
+	latest := map[string]V2TrialLease{}
+	for _, session := range slices.Sorted(maps.Keys(f.TrialState.Sessions)) {
+		lease := f.TrialState.Sessions[session]
+		view.Sessions = append(view.Sessions, V2TrialLeaseView{
+			Session: lease.Session, Assignment: lease.Assignment, Reviewer: lease.Reviewer,
+			Role: lease.Role, Candidate: lease.CandidateDigest, Generation: lease.Generation,
+			State: lease.State, AllowedInputs: slices.Clone(lease.AllowedInputs),
+			Fixtures: slices.Clone(lease.Fixtures), IssuedAt: lease.IssuedAt,
+			ExpiresAt: lease.ExpiresAt, AbsoluteDeadline: lease.AbsoluteDeadline,
+			OpenedAt: lease.OpenedAt, ClosedAt: lease.ClosedAt,
+			CleanupConfirmed: lease.CleanupConfirmed, CleanupUncertainty: lease.CleanupUncertainty,
+			LaunchFailure: lease.LaunchFailure, RevokedAt: lease.RevokedAt,
+			RevokeReason: lease.RevokeReason, Retired: lease.Retired, RetireReason: lease.RetireReason,
+		})
+		if lease.CandidateDigest != f.Current.Digest {
+			continue
+		}
+		if previous, ok := latest[lease.Assignment]; !ok || lease.IssuedAt.After(previous.IssuedAt) ||
+			(lease.IssuedAt.Equal(previous.IssuedAt) && lease.Attempt > previous.Attempt) {
+			latest[lease.Assignment] = lease
+		}
+	}
+	receipts := map[string]V2TrialReceiptView{}
+	for _, receipt := range view.Receipts {
+		if receipt.Retired || !receipt.Signed {
+			continue
+		}
+		if previous, ok := receipts[receipt.Assignment]; !ok || receipt.OpenedAt.After(previous.OpenedAt) {
+			receipts[receipt.Assignment] = receipt
+		}
+	}
+	for _, assignment := range assignments {
+		item := V2TrialAssignmentView{ID: assignment.ID, Reviewer: assignment.Reviewer, Role: assignment.Role, Status: "missing"}
+		if receipt, ok := receipts[assignment.ID]; ok {
+			item.Status, item.Session = "ready", receipt.Session
+		} else if lease, ok := latest[assignment.ID]; ok {
+			item.Status, item.Session = lease.State, lease.Session
+			switch {
+			case lease.LaunchFailure != "":
+				item.Reason = "launch failed: " + lease.LaunchFailure
+			case lease.CleanupUncertainty != "":
+				item.Reason = "cleanup uncertain: " + lease.CleanupUncertainty
+			case lease.RetireReason != "":
+				item.Reason = "retired: " + lease.RetireReason
+			case lease.State != V2TrialClosed:
+				item.Reason = "no completed access and teardown"
+			}
+		}
+		view.Assignments = append(view.Assignments, item)
+	}
+	if f.Package != nil {
+		view.Blockers = slices.Clone(f.Package.Trials)
+		view.Pending = slices.Clone(f.Package.Pending)
+		view.Ready = len(view.Blockers) == 0
 	}
 	return view
 }
@@ -1805,6 +2318,21 @@ func (d *V2Desk) v2ViewArtifacts(f v2ViewFacts, view V2TeamView) (map[string][]b
 	}
 	if data, err := json.Marshal(view.Decisions); err == nil {
 		addGenerated("decisions.json", "decisions", "", data)
+	}
+	if view.Package != nil {
+		if data, err := json.Marshal(view.Package); err == nil {
+			addGenerated("package.json", "package_record", "", data)
+		}
+	}
+	if view.Trial != nil {
+		if data, err := json.Marshal(view.Trial); err == nil {
+			addGenerated("trial.json", "trial_record", "", data)
+		}
+	}
+	if view.Candidate != nil && view.Candidate.DispositionDetail != nil {
+		if data, err := json.Marshal(view.Candidate.DispositionDetail); err == nil {
+			addGenerated("disposition.json", "disposition", "", data)
+		}
 	}
 	manifest := map[string]string{}
 	if f.Document != nil {
@@ -1974,7 +2502,23 @@ func v2ViewState(f v2ViewFacts, view V2TeamView) (V2StateView, []V2HoldView) {
 		add(V2HoldView{Kind: "missing_evidence", Detail: "candidate evidence is not published", Owners: roleOwner(capability)})
 	}
 	if f.HasCandidate && f.Document == nil && f.CandidateErr == "" {
-		add(V2HoldView{Kind: "missing_evidence", Detail: "the published candidate record is not available", Owners: roleOwner(capability)})
+		detail := "the published candidate record is not available"
+		if f.CandidateMissing {
+			detail = "candidate evidence is not recorded"
+		}
+		add(V2HoldView{Kind: "missing_evidence", Detail: detail, Owners: roleOwner(capability)})
+	}
+	if f.Evidence != nil && f.Evidence.Error != "" {
+		add(V2HoldView{Kind: "failed", Detail: f.Evidence.Error, Owners: roleOwner(capability)})
+	}
+	if f.PackageErr != "" {
+		add(V2HoldView{Kind: "missing_evidence", Detail: f.PackageErr, Owners: roleOwner(capability)})
+	}
+	if view.Trial != nil && len(view.Trial.Blockers) > 0 {
+		owners := v2OwnersOr(f.trialOwners(), roleOwner("operator"))
+		for _, blocker := range view.Trial.Blockers {
+			add(V2HoldView{Kind: "missing_evidence", Detail: "trial: " + blocker, Owners: owners})
+		}
 	}
 	if f.Document != nil {
 		for _, result := range f.Document.Results {
@@ -2141,6 +2685,39 @@ func (f v2ViewFacts) taskOwners(criterion string) []V2OwnerView {
 	return out
 }
 
+// trialOwners names the authorized trial reviewers who can clear a blocker.
+func (f v2ViewFacts) trialOwners() []V2OwnerView {
+	seen := map[string]bool{}
+	var owners []V2OwnerView
+	if f.Scope != nil {
+		for _, assignment := range f.Scope.Trials {
+			key := assignment.Reviewer + "\x00" + assignment.Role
+			if assignment.Reviewer == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			owners = append(owners, V2OwnerView{Person: assignment.Reviewer, Role: assignment.Role})
+		}
+	}
+	if len(owners) == 0 {
+		for _, session := range f.TrialState.Sessions {
+			key := session.Reviewer + "\x00" + session.Role
+			if session.Reviewer == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			owners = append(owners, V2OwnerView{Person: session.Reviewer, Role: session.Role})
+		}
+	}
+	slices.SortFunc(owners, func(a, b V2OwnerView) int {
+		if a.Person != b.Person {
+			return strings.Compare(a.Person, b.Person)
+		}
+		return strings.Compare(a.Role, b.Role)
+	})
+	return owners
+}
+
 // v2ViewMissing summarizes evidence gaps without pretending they are results.
 func v2ViewMissing(f v2ViewFacts, view V2TeamView) []string {
 	missing := []string{}
@@ -2162,7 +2739,20 @@ func v2ViewMissing(f v2ViewFacts, view V2TeamView) []string {
 		add("candidate evidence is not published")
 	}
 	if f.HasCandidate && f.Document == nil && f.CandidateErr == "" {
-		add("the published candidate record is not available")
+		if f.CandidateMissing {
+			add("candidate evidence is not recorded")
+		} else {
+			add("the published candidate record is not available")
+		}
+	}
+	if f.Evidence != nil && f.Evidence.Error != "" {
+		add(f.Evidence.Error)
+	}
+	if f.PackageErr != "" {
+		add(f.PackageErr)
+	}
+	if view.Trial != nil && len(view.Trial.Blockers) > 0 {
+		add("trial receipts are incomplete")
 	}
 	for _, example := range view.Examples {
 		if example.ProofRestricted {
