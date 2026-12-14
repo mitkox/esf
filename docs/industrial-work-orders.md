@@ -308,16 +308,29 @@ orders keep their existing execution and join behavior.
 A protected coordinator wires the attempt activity at startup and is the
 attempt host. It builds the admitted Cube provider with the creation guard, the
 pinned installed-harness registry, the projection provider over registered
-local mirrors and the observer meter from the order policy. The chart therefore
-mounts the observer socket and approved projections on the coordinator and
-gives it Cube data-plane and private trial-relay egress; guest creation still
-requires the single-use `V2CreateGuard` claim. Missing or inconsistent
-execution pins fail the worker at startup, so it never advertises attempts it
-cannot run. Shadow and drain modes keep the attempt seam unset and fence with a
-visible code instead of inventing a result. The execution-role worker registers
-only the attempt workflow, mounts no observer or projection volume and holds no
-journal key, so every journal write and the settlement stay on the coordinator
-queue.
+local Git mirrors (`[repositories].local_paths`) and the observer meter from
+the order policy. The chart therefore mounts the observer socket and a reserved
+projection volume on the coordinator and gives it Cube data-plane and private
+trial-relay egress; guest creation still requires the single-use
+`V2CreateGuard` claim. The reserved `/var/lib/esf/projections` mount is not
+read by current code: approved material comes from the registered local Git
+mirrors. Missing or inconsistent execution pins fail the worker at startup, so
+it never advertises attempts it cannot run. Shadow and drain modes keep the
+attempt seam unset and fence with a visible code instead of inventing a result.
+The execution-role worker registers only the attempt workflow, mounts no
+observer or projection volume and holds no journal key, so every journal write
+and the settlement stay on the coordinator queue.
+
+The host deliberately runs on the coordinator: one `V2FlowRunAttempt` activity
+claims the journal attempt, binds the packet, stages, executes and settles it,
+so claim, bind and settlement are journal transitions under the coordinator's
+signing key. Moving the host to the execution role would either hand execution
+journal authority or add a second cross-queue trusted boundary. The security
+consequence is that the coordinator is the high-trust V2 data-plane role: it
+can create guests only through the guard, read the observer meter socket and
+approved material, and sign the journal. The execution role stays a
+journal-free attempt-workflow host; its compromise cannot sign a transition,
+create a guest or read approved sources.
 
 For one admitted attempt the coordinator creates the KTD4 guest, materializes
 the approved KTD3 projection from the pinned revision as a single local Git
@@ -331,7 +344,8 @@ with bound usage and confirmed teardown.
 
 Projection currently requires a registered local staging mirror for each
 enrolled repository: an enrollment whose source is a remote URL fails closed
-until the operator registers a mirror path. Read-only and capture task kinds
+until the operator registers a mirror path in `[repositories].local_paths`. The
+chart's reserved projection mount does not satisfy that requirement by itself. Read-only and capture task kinds
 also have no production executor yet; U11/U12 own those programs. Dependency
 deltas replay against the full repository tree recorded at capture time, so a
 projection that intentionally omits unrelated files fences the dependent
@@ -369,14 +383,17 @@ enforce that.
 
 Each role carries only its own authority. The coordinator signs journal
 transitions and mounts the private gateway command socket, proof service socket
-and read-only permission snapshot. Execution mounts the observer socket,
-read-only approved projections and its scoped writable order subdirectories. The
+and read-only permission snapshot. In protected mode it is also the guarded
+attempt host: it mounts the observer socket and the reserved projection volume
+and may create guests only through the single-use guard. Execution hosts only
+the attempt workflow; it mounts no observer or projection volume, holds no
+journal key and has no guest-creation or Cube data-plane access. The
 independent verifier runs `order v2 worker verification` on the verification
-queue with a read-only candidate, audit, projection and verifier-input set; it
-carries no signing key, permission token, command socket or source fetch.
-`order v2 worker coordinator|execution` serves a V2 role without the V1 worker.
-Every role checks `ESF_EXPECT_V2_MODE` and the `ESF_EXPECT_V2_*_QUEUE` values
-before registering a poller.
+queue with a read-only candidate, audit, reserved projection and verifier-input
+set; it carries no signing key, permission token, command socket or source
+fetch. `order v2 worker coordinator|execution` serves a V2 role without the V1
+worker. Every role checks `ESF_EXPECT_V2_MODE` and the `ESF_EXPECT_V2_*_QUEUE`
+values before registering a poller.
 
 Run the health probe from a trusted scheduler with a read-only configuration:
 

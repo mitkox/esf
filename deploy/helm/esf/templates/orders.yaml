@@ -233,8 +233,8 @@ spec:
             - {name: credentials, mountPath: /etc/esf/credentials, subPath: private, readOnly: true}
             - {name: tmp, mountPath: /tmp}
             {{- if $verification }}
-            # The independent verifier reads the sealed candidate, the approved
-            # projections and its own verifier inputs; it never writes the
+            # The independent verifier reads the sealed candidate, a reserved
+            # projection volume and its own verifier inputs; it never writes the
             # journal or fetches pinned sources.
             - {name: data, mountPath: /var/lib/esf/orders, readOnly: true}
             - {name: audit, mountPath: /var/lib/esf/order-audit, readOnly: true}
@@ -251,8 +251,10 @@ spec:
             {{- else if $v2 }}
             # The coordinator is the protected attempt host: it holds the
             # private decision sockets and permission snapshot, and mounts the
-            # observer socket plus the approved projections read-only. Guest
-            # creation still requires the single-use V2CreateGuard claim.
+            # observer socket plus the reserved projection volume read-only.
+            # Approved material is read from local Git mirrors registered in
+            # [repositories].local_paths. Guest creation still requires the
+            # single-use V2CreateGuard claim.
             - {name: command, mountPath: /run/esf-command, readOnly: true}
             - {name: proof, mountPath: /run/esf-proof, readOnly: true}
             - {name: permission, mountPath: /run/esf-permission, readOnly: true}

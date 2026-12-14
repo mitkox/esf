@@ -59,10 +59,11 @@ orders:
     proofClaim: ""
     permissionClaim: ""
     # The protected coordinator is the V2 attempt host: it creates every guest
-    # through the single-use V2CreateGuard claim, mounts the observer socket and
-    # the approved read-only projections, and keeps the journal signing key.
+    # through the single-use V2CreateGuard claim, mounts the observer socket,
+    # and keeps the journal signing key. Approved source material is read from
+    # local Git mirrors registered in [repositories].local_paths.
     observerClaim: "" # pre-provisioned socket volume, mounted read-only
-    projectionClaim: ""
+    projectionClaim: "" # reserved staging volume; current code does not read it
     # Cube data plane, Temporal and OTLP only. Put the private trial relay in
     # relayEgress so it cannot be confused with a source or control origin.
     egress: []
@@ -75,12 +76,13 @@ orders:
     # receives Temporal egress only and no observer or projection volume.
     egress: []
   # The independent verifier runs only when V2 is active. It gets its own
-  # queue, read-only projections and read-only verifier inputs, and no journal
+  # queue, a reserved read-only projection mount and read-only verifier inputs,
+  # and no journal
   # signing key, command socket, permission snapshot or observer socket.
   verification:
     configSecret: ""
     credentialSecret: ""
-    projectionClaim: ""
+    projectionClaim: "" # reserved; no verifier code reads it yet
     verifierClaim: ""
     egress: []
 

@@ -168,8 +168,9 @@ done
 
 # Coordinator authority: the protected coordinator is the attempt host. It
 # keeps the journal key and private decision sockets, and also mounts the
-# observer socket and approved projections read-only. Guest creation is still
-# gated by the single-use V2CreateGuard claim.
+# observer socket and a reserved projection volume read-only. Approved material
+# comes from [repositories].local_paths mirrors, not that mount. Guest creation
+# is still gated by the single-use V2CreateGuard claim.
 grep -q 'mountPath: /run/esf-command, readOnly: true' "$tmp/coordinator"
 grep -q 'mountPath: /run/esf-proof, readOnly: true' "$tmp/coordinator"
 grep -q 'mountPath: /run/esf-permission, readOnly: true' "$tmp/coordinator"
@@ -200,8 +201,8 @@ if grep -Eq 'esf-observer|esf/projections|esf-command|esf-proof|esf-permission|c
   exit 1
 fi
 
-# Verification authority: a read-only sealed candidate, read-only projections
-# and its own verifier inputs. It has no journal key, command/proof/permission
+# Verification authority: a read-only sealed candidate, a reserved projection
+# mount and its own verifier inputs. It has no journal key, command/proof/permission
 # socket, observer socket, writable order volume or source fetch.
 grep -q 'mountPath: /var/lib/esf/projections, readOnly: true' "$tmp/verification"
 grep -q 'mountPath: /var/lib/esf/verifier, readOnly: true' "$tmp/verification"
@@ -292,9 +293,9 @@ if render --set orders.v2Mode=disabled --set orders.v2ExecutionQueue=other >/dev
   exit 1
 fi
 
-# N1 role render: the protected coordinator is the single attempt host. The
-# execution role registers the attempt workflow without journal signing, guest
-# creation, observer/projection mounts or Cube data-plane egress.
+# N1 role render: the protected coordinator is the single guarded attempt host.
+# The execution role registers the attempt workflow without journal signing,
+# guest creation, observer/reserved-projection mounts or Cube data-plane egress.
 render --show-only templates/orders.yaml >"$tmp/n1"
 awk 'BEGIN {RS="---"} /kind: Deployment/ && index($0, "name: esf-esf-order-coordinator\n") {print}' "$tmp/n1" >"$tmp/n1-coordinator"
 awk 'BEGIN {RS="---"} /kind: Deployment/ && index($0, "name: esf-esf-order-execution\n") {print}' "$tmp/n1" >"$tmp/n1-execution"

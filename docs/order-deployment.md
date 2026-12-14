@@ -98,10 +98,13 @@ The coordinator and execution workers need Temporal. The protected coordinator
 is also the attempt host, so it needs the approved Cube data-plane endpoints
 and the private trial relay; put those destinations in `coordinator.relayEgress`,
 never in `coordinator.egress`. Execution needs Temporal only and must not
-receive Cube, relay, observer or source access. The coordinator must not
-receive a source origin either: the trusted staging service is the only
-component that fetches pinned sources and it writes the approved projections,
-which the coordinator consumes read-only at `/var/lib/esf/projections`. Verify
+receive Cube, relay, observer or source access. Neither worker fetches a pinned
+source revision. The protected attempt host reads approved material from local
+Git mirrors registered in `[repositories].local_paths`, and the staging service
+(outside this chart) is responsible for making those mirrors available. The
+chart's `/var/lib/esf/projections` mount is reserved for that integration and
+is not consumed by current code: register each approved mirror in
+`[repositories].local_paths` (the path may be on that volume). Verify
 enforcement by the site CNI and account for any other policies selecting these
 pods.
 
@@ -121,11 +124,11 @@ files from that role's Secret, up to 64 KiB each and 1 MiB total.
 
 | Worker | Additional access |
 | --- | --- |
-| Coordinator | Journal signing key under `[orders].key_file`, write access to order state and checkpoints, the private gateway command socket (read-only mount `/run/esf-command`), the proof service socket (`/run/esf-proof`) and the read-only permission snapshot (`/run/esf-permission`). In protected mode it is also the attempt host: the observer socket (`/run/esf-observer`, read-only), approved source projections (`/var/lib/esf/projections`, read-only), Cube data-plane and private trial relay egress, and guest creation strictly through the single-use `V2CreateGuard` claim. |
+| Coordinator | Journal signing key under `[orders].key_file`, write access to order state and checkpoints, the private gateway command socket (read-only mount `/run/esf-command`), the proof service socket (`/run/esf-proof`) and the read-only permission snapshot (`/run/esf-permission`). In protected mode it is also the attempt host: the observer socket (`/run/esf-observer`, read-only), approved material from local Git mirrors registered in `[repositories].local_paths`, Cube data-plane and private trial relay egress, and guest creation strictly through the single-use `V2CreateGuard` claim. The `/var/lib/esf/projections` mount is reserved for the staging integration and is not read by current code. |
 | Execution | The V2 attempt workflow only. It holds no journal signing key, no observer or projection volume, no permission snapshot and no Cube data-plane access. Leave `key_file` and `permission_token_file` empty. |
-| Verification | The verification queue, read-only sealed candidate and audit volumes, read-only approved projections and its own read-only verifier inputs. It neither signs journal transitions, holds the coordinator's permission token, mounts the observer socket nor fetches sources. The chart renders this worker only when V2 is active. |
-| Staging (outside this chart) | The only role allowed to fetch pinned source revisions. It publishes approved projections and shares no worker credential or writable order volume. |
-| Creation adapter | Runs inside the coordinator's attempt host. It requests a new V2 guest only after admission records the effect and a single-use creation claim exists; a direct Cube `Create` without the claim is denied by `V2CreateGuard`. |
+| Verification | The verification queue, read-only sealed candidate and audit volumes, a reserved read-only projection mount and its own read-only verifier inputs. It neither signs journal transitions, holds the coordinator's permission token, mounts the observer socket nor fetches sources. The chart renders this worker only when V2 is active. |
+| Staging (outside this chart) | The only role allowed to fetch pinned source revisions. It populates the approved local Git mirrors that the attempt host reads through `[repositories].local_paths`; the chart's projection mount is reserved for it. It shares no worker credential or writable order volume. |
+| Creation adapter | Runs inside the coordinator's attempt host; no separate creation service exists. It requests a new V2 guest only after admission records the effect and a single-use creation claim exists; a direct Cube `Create` without the claim is denied by `V2CreateGuard`. |
 
 The chart enforces the surface it can see: the coordinator mounts the observer
 and approved projection volumes and is the only role with guest-host and
@@ -139,8 +142,10 @@ credentials out of all three configurations and Secrets. Protect the
 Secret contents and access controls; a chart render is not proof of separation.
 
 The chart starts the coordinator, execution and verification workers. It does
-not start the staging or creation services; those are separate authorities at
-the site.
+not start the staging service; that remains a separate site authority. There
+is no separate V2 creation service: the creation adapter runs in-process in the
+coordinator's attempt host and can only create a guest after admission records
+a funded effect and the single-use guard claim exists.
 
 The coordinator and execution workers use the `esf.io/order-v2-journal-signing`
 annotation to make the signing split visible from `kubectl describe`. The
@@ -149,6 +154,27 @@ coordinator records `esf.io/order-v2-guest-ops: "host"` and
 `esf.io/order-v2-guest-ops: "denied"`,
 `esf.io/order-v2-guest-create: "denied"` and
 `esf.io/order-v2-source-fetch: "denied"`.
+
+### V2 attempt host role split
+
+The protected V2 attempt host deliberately runs in the **coordinator**
+process, not in the execution worker (N6). One `V2FlowRunAttempt` activity
+claims the journal attempt, binds the packet, stages the approved material,
+runs the pinned harness and settles the attempt, so claim, bind and settlement
+are journal transitions under the coordinator's signing key. Moving the host
+to the execution role would either hand that role journal authority or add a
+second cross-queue callout and trusted boundary for no security gain.
+
+The coordinator therefore carries the highest-trust V2 data-plane surface: the
+single-use `V2CreateGuard` creation claim, the observer meter socket, and
+read-only approved source material. Treat it as a trusted coordinator, not as
+a low-privilege dispatcher. The execution worker hosts only the per-attempt
+workflow: it polls its queue, delivers the attempt reference and activity
+result, and has no journal key, no observer or projection mount, no
+guest-creation capability and no Cube data-plane egress. A compromise of the
+execution worker cannot sign a journal transition, create a guest or read
+approved source material. The guard keeps even the coordinator from creating a
+guest outside a claimed, funded effect.
 
 ## Prepare and test the volumes
 
@@ -167,19 +193,22 @@ starting either pod.
 | `coordinator.commandClaim` | Provide the gateway command socket volume. Point the gateway process (`factory order v2 serve SOCKET`) at a socket under `/run/esf-command`; the volume is read-only in the coordinator. |
 | `coordinator.proofClaim` | Provide the proof service socket volume and set the policy's `Approvals.ProofSocket` under `/run/esf-proof`. |
 | `coordinator.permissionClaim` | Provide a read-only permission snapshot and set `[orders].permission_token_file` under `/run/esf-permission`. The coordinator rechecks current permissions for every counted decision; an unavailable authority denies. |
-| `coordinator.projectionClaim` | Provide the staging service's approved source projections under `/var/lib/esf/projections`, read-only in the coordinator attempt host. |
-| `verification.projectionClaim` | Provide the same approved projections (or a verifier-scoped copy) under `/var/lib/esf/projections`, read-only in verification. |
+| `coordinator.projectionClaim` | Reserved staging-integration volume, mounted read-only at `/var/lib/esf/projections` in the coordinator attempt host; current code does not read it. Register the approved local Git mirrors in `[repositories].local_paths` (they may live on this volume) so the attempt host can materialize approved material. |
+| `verification.projectionClaim` | Reserved for the independent verifier's read-only approved projections at `/var/lib/esf/projections`; no verifier code reads it yet. |
 | `verification.verifierClaim` | Provide the independent verifier's own read-only inputs and tooling under `/var/lib/esf/verifier`; keep expected results and fixture keys out of the worker configuration and logs. |
 
 Execution mounts the data and audit roots read-only. Only the project's
 `blobs`, `claims` and `isolation` subdirectories receive writable mounts.
-The observer and projection volumes are read-only and exclusive to the
-coordinator attempt host. The command, proof and permission volumes are also
-read-only and exclusive to the coordinator. Verification mounts the data and
-audit roots, projections and its verifier inputs read-only; it has no writable
-order volume. The chart provides no host path, privileged container or
-observer service. Leave the workers disabled if the site cannot supply the
-sockets and approved storage.
+The observer volume is read-only and exclusive to the coordinator attempt host.
+The projection volumes are mounted read-only for the coordinator and
+verification but are reserved: current code does not consume
+`/var/lib/esf/projections`; approved material comes from local Git mirrors
+registered in `[repositories].local_paths`. The command, proof and permission
+volumes are read-only and exclusive to the coordinator. Verification mounts
+the data and audit roots, the reserved projection volume and its verifier
+inputs read-only; it has no writable order volume. The chart provides no host
+path, privileged container or observer service. Leave the workers disabled if
+the site cannot supply the sockets and approved storage.
 
 Before admission, verify the mounted permissions, file locking, durable
 writes, observer identity, enforcement probes, queue isolation and separation
