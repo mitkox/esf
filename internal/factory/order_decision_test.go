@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -869,5 +870,163 @@ func TestV2DecisionDisputeUpheldResumesImpactWork(t *testing.T) {
 	}
 	if got := len(f.decisionState(t).Deliveries); got != deliveries {
 		t.Fatalf("replaying the uphold repeated its effects: %d deliveries -> %d", deliveries, got)
+	}
+}
+
+func TestV2DecisionUpheldDisputeWaitsForSecondSubject(t *testing.T) {
+	f := v2ImpactFixtureFor(t, v2ImpactExtraMappings)
+	carol := f.contribute(t, "fb-second-subject", "carol", "A 00:30 reading belongs to the local date, not the UTC date.")
+	claim := V2FeedbackClaim{
+		Contributions: []string{carol.ID}, Kind: "interpretation", Requirement: "date-boundary",
+		Options:  []string{"site-local date", "UTC date"},
+		Boundary: &V2FeedbackBoundary{At: time.Date(2026, 12, 13, 22, 30, 0, 0, time.UTC), OffsetMinutes: 120},
+		Example:  "a reading at 00:30 site time on 14 December",
+	}
+	out := f.reconcile(t, "reconcile-second-subject", claim, V2FeedbackAdvice{
+		Recommendation: "Keep site-local dates and record UTC only as an implementation detail.",
+		Recipient:      "operator",
+	})
+	if out.Stage != V2StageHeld || out.Hold == "" {
+		t.Fatalf("the dispute did not pause affected work: %+v", out)
+	}
+	impactRoute, err := f.desk.V2AskOwner(t.Context(), f.access, f.order.ID, f.event(t, "decision_route", "ask-second-subject"), out.Report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second owner question stays open while the impact dispute is upheld.
+	if _, err = f.route(t, "route-second-subject", V2DecisionTarget{Purpose: chat.V2DecisionDispute, Dispute: V2DisputeSubject{
+		Question: "Should a 23:30 UTC reading appear on the local date?", Options: []string{"local", "utc"},
+		Affected: []string{"date filtering"}, Consequence: "Rows move between dates.",
+		Recommendation: "Use the site's UTC offset.", Team: "ops",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	assignment := v2RouteAssignment(t, impactRoute, "operator")
+	uphold := V2DecisionAnswer{Verdict: "uphold", Reason: "The approved promise stands."}
+	challenge := f.issue(t, "issue-first-of-two", assignment.ID, assignment.Owner, uphold)
+	decided, err := f.decide(t, challenge, uphold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.reload(t)
+	if decided.Stage != V2StageHeld || f.order.Stage != V2StageHeld || f.order.Hold == "" {
+		t.Fatalf("an upheld dispute resumed while another subject stayed open: %+v stage=%s hold=%q", decided, f.order.Stage, f.order.Hold)
+	}
+	if !strings.HasPrefix(f.order.Hold, "decision:") {
+		t.Fatalf("the remaining blocker was not surfaced: %q", f.order.Hold)
+	}
+	if report := f.impactState(t).Reports[out.Report]; report.Resolved != "uphold" {
+		t.Fatalf("the upheld report was not recorded: %+v", report)
+	}
+	// A confirmation replay still reports acceptance blocked behind the second
+	// subject rather than claiming a resumed order.
+	resolved, err := f.desk.V2ResolveFeedback(f.order.ID, f.event(t, v2ImpactResolve, "resolve-second-subject"), V2FeedbackResolution{
+		Report: out.Report, Verdict: "uphold", Reason: "The approved promise stands.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Resumed || resolved.Stage != V2StageHeld || resolved.Hold == "" {
+		t.Fatalf("acceptance was reported clear while a second subject remained open: %+v", resolved)
+	}
+	// Settling the second subject resumes the recorded stage.
+	second := f.decisionState(t)
+	secondAssignment := V2Assignment{}
+	for _, stored := range second.Assignments {
+		if stored.SubjectDigest != impactRoute.SubjectDigest && stored.Purpose == chat.V2DecisionDispute && stored.Retired == "" && !stored.Resolved {
+			secondAssignment = stored
+		}
+	}
+	if secondAssignment.ID == "" {
+		t.Fatal("the second dispute assignment was not found")
+	}
+	secondAnswer := V2DecisionAnswer{Verdict: "uphold"}
+	secondChallenge := f.issue(t, "issue-second-uphold", secondAssignment.ID, secondAssignment.Owner, secondAnswer)
+	if _, err = f.decide(t, secondChallenge, secondAnswer); err != nil {
+		t.Fatal(err)
+	}
+	f.reload(t)
+	if f.order.Stage != V2StageRunning || f.order.Hold != "" {
+		t.Fatalf("the last open subject did not resume the recorded stage: %s %q", f.order.Stage, f.order.Hold)
+	}
+}
+
+// v2BarrierAccess makes two concurrent confirmations reach their authority
+// checks before either writes, then shares one proof authority per goroutine.
+type v2BarrierAccess struct {
+	*testAccess
+	arrivals *int32
+	release  chan struct{}
+}
+
+func (a *v2BarrierAccess) confirmProof(ctx context.Context, req orderProofRequest) (string, error) {
+	if atomic.AddInt32(a.arrivals, 1) <= 2 {
+		if atomic.LoadInt32(a.arrivals) == 2 {
+			select {
+			case <-a.release:
+			default:
+				close(a.release)
+			}
+		}
+		select {
+		case <-a.release:
+		case <-time.After(10 * time.Second):
+			return "", errors.New("concurrent confirmation barrier timed out")
+		}
+	}
+	return a.testAccess.confirmProof(ctx, req)
+}
+
+func TestV2DecisionConcurrentConfirmationRetriesLockedHead(t *testing.T) {
+	f := v2DecisionFixtureFor(t)
+	route := f.scopeRoute(t, "route-scope")
+	operator := v2RouteAssignment(t, route, "operator")
+	reviewer := v2RouteAssignment(t, route, "reviewer")
+	answer := V2DecisionAnswer{Verdict: "authorize"}
+	events := []chat.V2DecisionEvent{
+		f.sign(t, f.issue(t, "issue-concurrent-operator", operator.ID, operator.Owner, answer), answer.Verdict),
+		f.sign(t, f.issue(t, "issue-concurrent-reviewer", reviewer.ID, reviewer.Owner, answer), answer.Verdict),
+	}
+	var arrivals int32
+	release := make(chan struct{})
+	ctx := t.Context()
+	results := make([]V2DecisionOutcome, len(events))
+	errs := make([]error, len(events))
+	var wg sync.WaitGroup
+	for i, event := range events {
+		wg.Add(1)
+		go func(i int, event chat.V2DecisionEvent) {
+			defer wg.Done()
+			access := &v2BarrierAccess{testAccess: &testAccess{}, arrivals: &arrivals, release: release}
+			results[i], errs[i] = f.desk.V2Decide(ctx, access, f.order.ID, V2DecisionResponse{Event: event, Answer: answer})
+		}(i, event)
+	}
+	wg.Wait()
+	for i := range errs {
+		if errs[i] != nil {
+			t.Fatalf("concurrent confirmation %d was denied instead of retried: %v", i, errs[i])
+		}
+	}
+	f.reload(t)
+	if f.order.Stage != V2StageApproved {
+		t.Fatalf("concurrent confirmations did not settle the scope: %s", f.order.Stage)
+	}
+	status := f.status(t)
+	if len(status.Grants) != 1 {
+		t.Fatalf("concurrent confirmations issued %d grants, want 1", len(status.Grants))
+	}
+	granted := 0
+	for _, out := range results {
+		if out.Grant != nil {
+			granted++
+		}
+	}
+	if granted != 1 {
+		t.Fatalf("grant was reported by %d confirmations, want 1", granted)
+	}
+	// Both confirmations passed the initial precheck at the barrier, so at
+	// least one of them had to reload and revalidate before its vote counted.
+	if atomic.LoadInt32(&arrivals) <= 2 {
+		t.Fatalf("the concurrent confirmations did not exercise the reload path: %d authority checks", arrivals)
 	}
 }

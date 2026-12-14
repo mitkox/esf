@@ -48,12 +48,18 @@ const (
 	v2DecisionMaxAnswerIDs   = 64
 	v2DecisionMaxCorrection  = 4096
 	v2DecisionAlternates     = 4
+	// v2DecisionRetryLimit bounds reload-and-revalidate attempts when another
+	// writer moves the journal head between validation and the conditional
+	// append (KTD2).
+	v2DecisionRetryLimit   = 8
+	v2DecisionRetryBackoff = 2 * time.Millisecond
 )
 
 var (
 	errV2DecisionUnavailable = errors.New("V2 decision authority is unavailable")
 	errV2DecisionUnrouted    = errors.New("V2 decision cannot be routed to an eligible owner")
 	errV2DecisionStale       = errors.New("V2 decision subject or authority changed")
+	errV2DecisionReload      = errors.New("V2 decision needs a reload after concurrent contention")
 	errV2DecisionExpired     = errors.New("V2 decision authorization expired")
 	errV2DecisionIneligible  = errors.New("person is not eligible to decide this subject")
 	errV2DecisionSample      = errors.New("sample is not the current sample for this checkpoint")
@@ -474,7 +480,7 @@ func (d *V2Desk) v2DecisionMutate(mem v2DecisionMem, ev V2Event, fn func(*V2Orde
 	}
 	receipt, err := d.Update(mem.order.ID, ev, func(o *V2Order) (string, error) {
 		if o.Revision != mem.order.Revision {
-			return "", errV2DecisionStale
+			return "", errV2DecisionReload
 		}
 		var state V2DecisionState
 		if unitErr := o.Unit(v2DecisionUnit, &state); unitErr != nil && !errors.Is(unitErr, os.ErrNotExist) {
@@ -1778,6 +1784,25 @@ func v2OpenHold(state V2DecisionState) string {
 	return ""
 }
 
+// v2ResumeBlocker reports why a resolved impact hold still cannot resume the
+// recorded stage: another open subject that is not a stage-local checkpoint
+// gate, or a pending correction. A checkpoint gate stays pending by design
+// while the resumed stage continues and blocks only its dependent work.
+func v2ResumeBlocker(state V2DecisionState) string {
+	for _, subject := range slices.Sorted(maps.Keys(state.Opens)) {
+		if state.Opens[subject].Purpose == chat.V2DecisionCheckpoint {
+			continue
+		}
+		return "decision:" + subject
+	}
+	for _, correction := range state.Corrections {
+		if correction.Pending {
+			return "checkpoint-correction:" + correction.ID
+		}
+	}
+	return ""
+}
+
 // v2SettleHold resumes the order only when no subject or correction remains.
 func v2SettleHold(order *V2Order, state *V2DecisionState, ev V2Event, reason string) error {
 	hold := v2OpenHold(*state)
@@ -1803,7 +1828,27 @@ func v2SettleHold(order *V2Order, state *V2DecisionState, ev V2Event, reason str
 // V2Decide accepts one explicit decision. It verifies the exact stored
 // challenge, recomputes the frozen answer, rechecks every counted voter and the
 // risk policy, then commits one atomic transition with its receipt.
+//
+// A concurrent writer can move the journal head between validation and the
+// conditional append. Instead of denying that legitimate confirmation, the
+// call reloads the current head and revalidates the sequence, challenge, frozen
+// subject and current eligibility a bounded number of times. A replay of the
+// same signed event returns its recorded outcome; an authority failure, a
+// changed subject or an exhausted retry budget still denies.
 func (d *V2Desk) V2Decide(ctx context.Context, a OrderAuthority, id string, res V2DecisionResponse) (V2DecisionOutcome, error) {
+	for attempt := 0; ; attempt++ {
+		out, err := d.v2DecideOnce(ctx, a, id, res)
+		if err == nil || (!errors.Is(err, errV2DecisionReload) && !errors.Is(err, errV2Stale)) || attempt >= v2DecisionRetryLimit {
+			return out, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return out, ctxErr
+		}
+		time.Sleep(time.Duration(attempt+1) * v2DecisionRetryBackoff)
+	}
+}
+
+func (d *V2Desk) v2DecideOnce(ctx context.Context, a OrderAuthority, id string, res V2DecisionResponse) (V2DecisionOutcome, error) {
 	var out V2DecisionOutcome
 	if a == nil {
 		return out, errV2DecisionUnavailable

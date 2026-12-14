@@ -1997,11 +1997,23 @@ func (d *V2Desk) v2ResolveDisputeImpact(order *V2Order, decisions *V2DecisionSta
 	switch verdict {
 	case "uphold":
 		record.Resolution = "approved behavior upheld"
-		order.Hold = ""
 		resume := record.ResumeStage
 		if resume == "" {
 			resume = V2StageRunning
 		}
+		if blocker := v2ResumeBlocker(*decisions); blocker != "" {
+			// Another open decision or pending correction still blocks the
+			// order. Keep it held and surface the remaining blocker instead of
+			// resuming a stage the team cannot use yet.
+			order.Hold = blocker
+			if order.Stage != V2StageHeld {
+				if err = order.Transition(V2StageHeld, "remaining decision blocks resume", ev); err != nil {
+					return false, nil, err
+				}
+			}
+			break
+		}
+		order.Hold = ""
 		if len(decisions.Opens) == 0 {
 			decisions.Resume = ""
 		}
