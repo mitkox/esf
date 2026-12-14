@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mitkox/esf/internal/chat"
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/factory"
 	"github.com/mitkox/esf/internal/forge"
@@ -45,6 +47,96 @@ func TestOrderCommands(t *testing.T) {
 				t.Error("worker must select a specific order queue")
 			}
 		}
+	}
+}
+
+func TestOrderV2Commands(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args   []string
+		count  int
+		socket bool
+	}{
+		"submit":      {[]string{"order", "v2", "submit"}, 1, true},
+		"contribute":  {[]string{"order", "v2", "contribute"}, 2, true},
+		"inspect":     {[]string{"order", "v2", "inspect"}, 2, true},
+		"team-import": {[]string{"order", "v2", "team-import"}, 2, true},
+		"serve":       {[]string{"order", "v2", "serve"}, 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd, _, err := rootCommand().Find(tc.args)
+			if err != nil || cmd.Name() != name {
+				t.Fatalf("missing order v2 %s command: %v", name, err)
+			}
+			if cmd.Args == nil || cmd.Args(cmd, make([]string, tc.count-1)) == nil || cmd.Args(cmd, make([]string, tc.count+1)) == nil {
+				t.Fatalf("order v2 %s must require exactly %d arguments", name, tc.count)
+			}
+			flag := cmd.InheritedFlags().Lookup("socket")
+			if flag == nil {
+				flag = cmd.Flags().Lookup("socket")
+			}
+			if tc.socket && flag == nil {
+				t.Fatalf("order v2 %s does not accept a private gateway socket", name)
+			}
+		})
+	}
+}
+
+func TestOrderV2SignedFilesAreStrict(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"duplicate keys": `{"version":"esf/order/intake/v2","version":"esf/order/intake/v2"}`,
+		"unknown field":  `{"version":"esf/order/intake/v2","owner":"alice"}`,
+		"trailing value": `{"version":"esf/order/intake/v2"}{}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, strings.ReplaceAll(name, " ", "-")+".json")
+			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var intake chat.OrderIntake
+			if err := readV2SignedFile(path, &intake); err == nil {
+				t.Fatal("accepted a non-canonical signed object")
+			}
+		})
+	}
+}
+
+func TestOrderV2SubmitRefusesReadAssertionBeforeReadingConfig(t *testing.T) {
+	dir := t.TempDir()
+	submit := func(path string) error {
+		root := rootCommand()
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		root.SetArgs([]string{"order", "v2", "submit", path})
+		return root.Execute()
+	}
+	// A correctly shaped inspect-purpose envelope is refused as a command
+	// before any configuration or gateway is opened.
+	intake := chat.OrderIntake{Version: chat.OrderIntakeVersion, Purpose: chat.OrderPurposeInspect, Text: "Add a CSV export."}
+	raw, err := json.Marshal(intake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "inspect-envelope.json")
+	if err = os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = submit(path); err == nil || !strings.Contains(err.Error(), "request envelope") {
+		t.Fatalf("inspect envelope was not refused as a submit: %v", err)
+	}
+	// A raw read assertion is not an intake envelope at all; the strict file
+	// boundary refuses it before configuration is read.
+	assertion := chat.OrderReadAssertion{Version: chat.OrderReadVersion, Purpose: chat.OrderPurposeInspect}
+	raw, err = json.Marshal(assertion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.Join(dir, "assertion.json")
+	if err = os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = submit(path); err == nil {
+		t.Fatal("raw read assertion was accepted as an intake envelope")
 	}
 }
 

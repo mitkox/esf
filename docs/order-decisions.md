@@ -129,3 +129,142 @@ wrong recipient, expired and replayed actions, and live permission readback.
 Revoke proof access after a first vote and verify the next vote cannot
 complete quorum. The [socket tests](../internal/factory/order_authority_test.go)
 use synthetic identities and keys. Live coverage requires the operator service.
+
+## V2 intake: requests, contributions and private reads
+
+V2 work orders add a separate signed intake exchange for ordinary-language
+requests and ongoing team feedback. It starts or updates an order; it never
+authorizes scope, a decision, a trial, acceptance, merge or publication.
+
+The operator gateway observes a human action, verifies the provider activity,
+derives the tenant, person and provider user, signs one envelope and sends it
+over a private local socket. ESF maps the claimed person onto the enrolled
+project before recording anything. Text is untrusted data: it is bounded,
+stored with its author, never interpreted as a command and never echoed in an
+error or log.
+
+### Purpose-bound keys
+
+Pin **public** gateway keys in the order policy, one per signed purpose:
+
+```json
+{"v2_intake_keys": {
+  "request": "<base64 Ed25519 public key>",
+  "contribute": "<base64 Ed25519 public key>",
+  "inspect": "<base64 Ed25519 public key>"
+}}
+```
+
+`request` and `contribute` authorize commands. `inspect` authorizes a private
+read and nothing else, and must differ from both command keys. An envelope
+signed for one purpose cannot satisfy another, and a read assertion replayed
+as a command is refused. The matching private keys stay at the operator
+gateway; they never enter ESF and never travel over the socket.
+
+The coordinator also requires a registered tenant (`Approvals.Tenant`) and the
+current person registry (`Approvals.People`). A gateway signature proves the
+operator asserted a person; it does not enroll them.
+
+### Signed bytes, version 2
+
+Use the version 1 encoding rules: compact UTF-8 JSON, Go `encoding/json`
+escaping, UTC RFC 3339 timestamps and unsigned decimal integers. Ed25519
+signatures use standard padded base64.
+
+| Object | Version value | Signing bytes |
+|---|---|---|
+| Intake envelope | `esf/order/intake/v2` | ASCII prefix `esf.order.intake.v2`, one NUL byte, then the `sha256:` content digest |
+| Read assertion | `esf/order/read/v2` | ASCII prefix `esf.order.read.v2`, one LF byte, then the JSON content object without `signature` |
+
+The intake content digest is SHA-256 over the JSON encoding of exactly these
+fields, in this order, with empty values present:
+
+`Version, Purpose, Project, TenantID, Person, TeamsUserID, AccountType,
+ConversationID, Team, Sponsor, Order, Parent, Revision, CandidateDigest,
+Generation, RequestID, MessageID, Text, IssuedAt`
+
+The read content object carries:
+
+`Version, Purpose, Project, TenantID, Person, TeamsUserID, ConversationID,
+Team, Role, Order, Revision, Generation, Head, IssuedAt, ExpiresAt`
+
+The coordinator recomputes the digest and signature independently. Every
+authority-bearing field is covered, so changing a person, team, sponsor,
+order, revision, candidate binding, text or timestamp invalidates the
+envelope.
+
+### Enrolled mapping and bounds
+
+| Envelope fact | Coordinator check |
+|---|---|
+| `project`, `tenant_id` | Must equal the current project and configured tenant. |
+| `person`, `teams_user_id` | Must exist in `Approvals.People` with the same provider user. |
+| `team`, `sponsor` | Team must be enrolled; the person must be its owner, requester or sponsor; a named sponsor must match. The role is derived, never claimed. |
+| `account_type` | Must be `User`; automated accounts are refused. |
+| `purpose` | Must match the operation; `inspect` is read-only. |
+| `issued_at` | Not in the future and inside the replay window (1s–1h; default 5m). |
+| `text` | Non-empty valid UTF-8, at most 8192 bytes. |
+| `request_id`, `message_id` | Required stable request ID and provider message ID. |
+
+A new request (`request` purpose) carries no order, parent, revision or
+candidate binding. It must be ordinary language: the coordinator refuses task
+lists, file paths, code, links, execution-tool selectors and agent prompts.
+A contribution (`contribute` purpose) binds `order` and the `revision` its
+author saw. A revision from the future is refused; an older view is accepted
+as feedback. A trial comment also binds the displayed `candidate_digest` and
+`generation`.
+
+### Retry, stale and closed outcomes
+
+- The stable `request_id` derives one bounded event ID. The same signed bytes
+  retried after a lost response recover the recorded receipt, one request or
+  one contribution. Different bytes under the same ID fail with a conflict.
+- Different people with similar wording remain distinct records, each with
+  its own author, team, role and revision.
+- A trial comment for a returned or replaced candidate returns that
+  candidate's recorded disposition, and does not hold or retarget the
+  replacement. Targeting a replacement requires a deliberate new envelope
+  bound to its digest and generation. A general order contribution still
+  reaches the team during planning, work and trial.
+- `Accepted`, `Rejected` and `Cancelled` orders are closed: a late envelope
+  returns the recorded stage and changes nothing. `Returned` is not closed;
+  it still accepts feedback while the replacement is prepared.
+- An imported team statement stays attributed to `team:<id>`; it never
+  invents an individual author and cannot satisfy a personal action.
+
+### Private socket
+
+The coordinator listens on an absolute Unix stream socket inside a private
+canonical directory. The socket is mode `0600` and is removed on shutdown.
+On Linux every accepted peer is checked with `SO_PEERCRED` against the
+coordinator's effective user; other platforms must provide an explicit peer
+policy (tests inject one). A refused peer is closed before any frame is read.
+
+Each connection carries exactly one request and one response, with no bearer
+token, URL, reusable session or credential:
+
+1. A 4-byte big-endian body length, then a canonical JSON body of at most
+   2 MiB. Larger or empty frames are refused before content is read.
+2. Request fields: `version` (`esf/order/gateway/v2`), `operation`
+   (`submit`, `contribute`, `inspect` or `team-import`), and exactly the
+   matching payload: `intake` envelope, `read` assertion, or `order` plus
+   a base64 `team_input`.
+3. Response fields: `version`, `ok`, an optional stable `error` class and the
+   `result` or `view`. Error classes never contain text, identity, keys or a
+   probe result.
+
+### CLI
+
+```sh
+factory order v2 submit     envelope.json            [--socket PATH]
+factory order v2 contribute ORDER envelope.json      [--socket PATH]
+factory order v2 inspect    ORDER assertion.json     [--socket PATH]
+factory order v2 team-import ORDER export.json       [--socket PATH]
+factory order v2 serve      SOCKET
+```
+
+Without `--socket` the command drives the local coordinator desk; `serve`
+exposes the private socket. The CLI only reads signed files: it never signs an
+envelope and never handles a gateway private key. The [gateway tests](../internal/factory/order_gateway_test.go)
+cover the refusals, retries and socket exchange with synthetic keys; a real
+gateway, tenant and enrolled person remain a site qualification step.

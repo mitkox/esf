@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/mitkox/esf/internal/chat"
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/factory"
 	"github.com/mitkox/esf/internal/forge"
@@ -18,6 +19,7 @@ import (
 
 func newOrderCommand(path *string) *cobra.Command {
 	root := &cobra.Command{Use: "order", Short: "Prepare and inspect protected work orders"}
+	root.AddCommand(newOrderV2Command(path))
 	root.AddCommand(&cobra.Command{Use: "sign-input FILE TEAM_KEY", Short: "Sign an offline planning team submission", Args: cobra.ExactArgs(2), RunE: signOrderInput})
 	root.AddCommand(&cobra.Command{Use: "harness-digest NAME", Short: "Print the SHA-256 pin for a configured harness", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := loadConfig(*path)
@@ -109,6 +111,177 @@ func newOrderCommand(path *string) *cobra.Command {
 		Args: cobra.ExactArgs(2), RunE: verifyOrderExport,
 	})
 	return root
+}
+
+// newOrderV2Command exposes the private V2 intake path. Envelopes are signed
+// by the operator gateway; this CLI never handles a gateway private key.
+// Without --socket it drives the local coordinator desk directly, which keeps
+// fixture tests independent of the live socket.
+func newOrderV2Command(path *string) *cobra.Command {
+	v2 := &cobra.Command{Use: "v2", Short: "Submit, contribute to and inspect V2 team work orders"}
+	var socket string
+	v2.PersistentFlags().StringVar(&socket, "socket", "", "private V2 gateway socket; omit to use the coordinator desk")
+	v2.AddCommand(&cobra.Command{
+		Use: "serve SOCKET", Short: "Serve the private V2 gateway socket",
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+			gateway, err := openV2Gateway(*path)
+			if err != nil {
+				return err
+			}
+			return gateway.Serve(cmd.Context(), args[0])
+		},
+	})
+	v2.AddCommand(&cobra.Command{
+		Use: "submit ENVELOPE", Short: "Submit one gateway-signed feature request",
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+			var intake chat.OrderIntake
+			if err := readV2SignedFile(args[0], &intake); err != nil {
+				return err
+			}
+			if intake.Purpose != chat.OrderPurposeRequest {
+				return errors.New("submit needs a request envelope")
+			}
+			return runV2Intake(cmd, *path, socket, intake)
+		},
+	})
+	v2.AddCommand(&cobra.Command{
+		Use: "contribute ORDER ENVELOPE", Short: "Add one gateway-signed contribution to an order",
+		Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
+			var intake chat.OrderIntake
+			if err := readV2SignedFile(args[1], &intake); err != nil {
+				return err
+			}
+			if intake.Purpose != chat.OrderPurposeContribute || intake.Order != args[0] {
+				return errors.New("contribution envelope does not bind this order")
+			}
+			return runV2Intake(cmd, *path, socket, intake)
+		},
+	})
+	v2.AddCommand(&cobra.Command{
+		Use: "inspect ORDER ASSERTION", Short: "Inspect one order through a signed read assertion",
+		Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
+			var assertion chat.OrderReadAssertion
+			if err := readV2SignedFile(args[1], &assertion); err != nil {
+				return err
+			}
+			if assertion.Purpose != chat.OrderPurposeInspect || assertion.Order != args[0] {
+				return errors.New("read assertion does not bind this order")
+			}
+			return runV2Inspect(cmd, *path, socket, assertion)
+		},
+	})
+	v2.AddCommand(&cobra.Command{
+		Use: "team-import ORDER FILE", Short: "Import one signed team statement into an order",
+		Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
+			raw, err := readOrderFile(args[1], forge.MaxTeamInputBytes)
+			if err != nil {
+				return err
+			}
+			if socket != "" {
+				result, err := factory.TeamImportV2Gateway(cmd.Context(), socket, args[0], raw)
+				if err != nil {
+					return err
+				}
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+			}
+			gateway, err := openV2Gateway(*path)
+			if err != nil {
+				return err
+			}
+			result, err := gateway.SubmitTeam(args[0], raw)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+		},
+	})
+	return v2
+}
+
+func openV2Gateway(path string) (*factory.V2Gateway, error) {
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return nil, err
+	}
+	desk, err := factory.OpenV2OrderDesk(cfg, true)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := factory.V2GatewayKeysFromPolicy(desk.Policy())
+	if err != nil {
+		return nil, err
+	}
+	return factory.NewV2Gateway(desk, keys)
+}
+
+func runV2Intake(cmd *cobra.Command, path, socket string, intake chat.OrderIntake) error {
+	var (
+		result factory.V2GatewayResult
+		err    error
+	)
+	if socket != "" {
+		switch intake.Purpose {
+		case chat.OrderPurposeRequest:
+			result, err = factory.SubmitV2Gateway(cmd.Context(), socket, intake)
+		case chat.OrderPurposeContribute:
+			result, err = factory.ContributeV2Gateway(cmd.Context(), socket, intake)
+		default:
+			return errors.New("unsupported intake purpose")
+		}
+	} else {
+		gateway, openErr := openV2Gateway(path)
+		if openErr != nil {
+			return openErr
+		}
+		switch intake.Purpose {
+		case chat.OrderPurposeRequest:
+			result, err = gateway.Submit(intake)
+		case chat.OrderPurposeContribute:
+			result, err = gateway.Contribute(intake)
+		default:
+			return errors.New("unsupported intake purpose")
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+}
+
+func runV2Inspect(cmd *cobra.Command, path, socket string, assertion chat.OrderReadAssertion) error {
+	var (
+		view factory.V2GatewayView
+		err  error
+	)
+	if socket != "" {
+		view, err = factory.InspectV2Gateway(cmd.Context(), socket, assertion)
+	} else {
+		gateway, openErr := openV2Gateway(path)
+		if openErr != nil {
+			return openErr
+		}
+		view, err = gateway.Inspect(assertion)
+	}
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(cmd.OutOrStdout()).Encode(view)
+}
+
+// readV2SignedFile reads one canonical signed object. The signature covers the
+// decoded fields; duplicate keys and unknown fields are refused first.
+func readV2SignedFile(path string, value any) error {
+	raw, err := secretfile.Read(path, chat.MaxOrderIntakeBytes)
+	if err != nil {
+		return err
+	}
+	data, err := evidence.Canonicalize(raw)
+	if err != nil || len(data) == 0 || data[0] != '{' {
+		return errors.New("expected a single signed V2 gateway object")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(value)
 }
 
 func runOrderCommand(cmd *cobra.Command, cfg factory.Config, args []string) error {

@@ -35,6 +35,10 @@ type OrderPolicy struct {
 	Project                           string
 	Teams                             map[string]forge.TeamPolicy
 	AllowedClassifications            map[string][]string
+	// V2IntakeKeys pins one Ed25519 gateway key per signed purpose for the
+	// private V2 intake socket. Public keys only; the gateway's private keys
+	// stay outside ESF.
+	V2IntakeKeys map[string][]byte `json:"v2_intake_keys,omitempty"`
 }
 type WorkOrder struct {
 	Scope, Candidate, Receipt  evidence.OrderSeal
