@@ -1829,6 +1829,9 @@ func (d *V2Desk) V2ResolveFeedback(id string, ev V2Event, res V2FeedbackResoluti
 	}
 	var refreshed []V2Delivery
 	var resumed bool
+	var replayed bool
+	var replayResolved string
+	var replayRefreshed []V2Delivery
 	_, err := d.Update(id, ev, func(order *V2Order) (string, error) {
 		state, err := v2ImpactStateFor(order)
 		if err != nil {
@@ -1838,12 +1841,18 @@ func (d *V2Desk) V2ResolveFeedback(id string, ev V2Event, res V2FeedbackResoluti
 		if !ok {
 			return "", errors.New("unknown V2 feedback report")
 		}
-		if record.Resolved != "" {
-			return "replayed", nil
-		}
 		var decisions V2DecisionState
 		_ = order.Unit(v2DecisionUnit, &decisions)
 		decisions.init()
+		if record.Resolved != "" {
+			// The owner's decision already settled the report atomically. Report
+			// the same durable state so a retried resolution stays idempotent.
+			replayed, replayResolved = true, record.Resolved
+			if frozen, frozenOK := v2FrozenOf(*order); frozenOK {
+				replayRefreshed = d.v2AffectedActiveDeliveries(decisions, frozen, record.Impact.Held)
+			}
+			return "replayed", nil
+		}
 		switch res.Verdict {
 		case "uphold":
 			if err = d.v2RequireUpheld(decisions, record); err != nil {
@@ -1895,6 +1904,9 @@ func (d *V2Desk) V2ResolveFeedback(id string, ev V2Event, res V2FeedbackResoluti
 		Schema: v2ImpactSchema, Order: id, Report: res.Report, Resumed: resumed,
 		Refreshed: refreshed, Resolved: res.Verdict,
 	}
+	if replayed {
+		out.Replayed, out.Resolved, out.Refreshed = true, replayResolved, replayRefreshed
+	}
 	order, _, loadErr := d.Load(id)
 	if loadErr == nil {
 		out.Stage = order.Stage
@@ -1903,6 +1915,13 @@ func (d *V2Desk) V2ResolveFeedback(id string, ev V2Event, res V2FeedbackResoluti
 	if state, loadErr := d.v2FeedbackState(id); loadErr == nil {
 		if record, ok := state.Reports[res.Report]; ok {
 			out.Class, out.Reason, out.Impact = record.Class, record.Reason, record.Impact
+			if replayed {
+				resume := record.ResumeStage
+				if resume == "" {
+					resume = V2StageRunning
+				}
+				out.Resumed = replayResolved == "uphold" && out.Stage == resume && out.Hold == ""
+			}
 		}
 	}
 	return out, nil
@@ -1944,6 +1963,100 @@ func (d *V2Desk) v2ClearImpactCorrection(state *V2DecisionState, correction stri
 	}
 }
 
+// v2ResolveDisputeImpact settles the impact report linked to a completed
+// dispute decision inside the same journal transition. It clears the mirrored
+// pending hold, records the owner's resolution and, for an upheld promise,
+// refreshes the affected invitations. That lets independent work resume from
+// the decision itself instead of waiting for a later resolve call. A decision
+// with no impact report is a no-op.
+func (d *V2Desk) v2ResolveDisputeImpact(order *V2Order, decisions *V2DecisionState, subject, verdict, reason string, ev V2Event, now time.Time) (bool, []V2Delivery, error) {
+	state, err := v2ImpactStateFor(order)
+	if err != nil {
+		return false, nil, err
+	}
+	report := ""
+	for id, record := range state.Reports {
+		if record.DecisionSubject != subject {
+			continue
+		}
+		if report != "" {
+			return false, nil, errors.New("multiple V2 feedback reports share one decision subject")
+		}
+		report = id
+	}
+	if report == "" {
+		return false, nil, nil
+	}
+	record := state.Reports[report]
+	if record.Resolved != "" {
+		return true, nil, nil
+	}
+	d.v2ClearImpactCorrection(decisions, record.Correction)
+	d.v2ClearImpactCorrection(decisions, record.Marker)
+	record.Resolved = verdict
+	switch verdict {
+	case "uphold":
+		record.Resolution = "approved behavior upheld"
+		order.Hold = ""
+		resume := record.ResumeStage
+		if resume == "" {
+			resume = V2StageRunning
+		}
+		if len(decisions.Opens) == 0 {
+			decisions.Resume = ""
+		}
+		if order.Stage != resume {
+			if err = order.Transition(resume, "approved behavior upheld", ev); err != nil {
+				return false, nil, err
+			}
+		}
+	case "change":
+		record.Resolution = "revised scope required"
+		record.Class = V2FeedbackNewScope
+	default:
+		return false, nil, errors.New("invalid V2 dispute verdict")
+	}
+	if trimmed := strings.TrimSpace(reason); trimmed != "" {
+		record.Reason = v2BoundedReason(record.Reason + "; " + trimmed)
+	}
+	var refreshed []V2Delivery
+	if verdict == "uphold" {
+		if frozen, ok := v2FrozenOf(*order); ok {
+			if refreshed, err = d.v2RefreshInvitations(decisions, frozen, record.Impact.Held, now); err != nil {
+				return false, nil, err
+			}
+		}
+	}
+	state.Reports[report] = record
+	state.At = now
+	if err = state.store(order); err != nil {
+		return false, nil, err
+	}
+	return true, refreshed, nil
+}
+
+// v2AffectedActiveDeliveries returns the invitations already issued for the
+// affected tasks without creating new deliveries. A replayed resolution uses it
+// to report the same state after a lost reply.
+func (d *V2Desk) v2AffectedActiveDeliveries(state V2DecisionState, frozen spec.V2Frozen, held []string) []V2Delivery {
+	var deliveries []V2Delivery
+	for _, assignment := range state.Assignments {
+		if assignment.Retired != "" || assignment.Resolved || assignment.Purpose == "scope" {
+			continue
+		}
+		if !v2InvitationAffected(state, assignment, frozen, held) {
+			continue
+		}
+		delivery, ok := state.Deliveries[assignment.Delivery]
+		if !ok || delivery.Retired != "" {
+			continue
+		}
+		deliveries = append(deliveries, delivery)
+	}
+	slices.SortFunc(deliveries, func(a, b V2Delivery) int { return strings.Compare(a.ID, b.ID) })
+	return deliveries
+}
+
 func (d *V2Desk) v2RefreshInvitations(state *V2DecisionState, frozen spec.V2Frozen, held []string, now time.Time) ([]V2Delivery, error) {
 	var refreshed []V2Delivery
 	ids := make([]string, 0, len(state.Assignments))
@@ -1967,6 +2080,7 @@ func (d *V2Desk) v2RefreshInvitations(state *V2DecisionState, frozen spec.V2Froz
 		if err != nil {
 			return refreshed, err
 		}
+		assignment.Delivery = delivery.ID
 		state.Assignments[id] = assignment
 		refreshed = append(refreshed, delivery)
 	}

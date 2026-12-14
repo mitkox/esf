@@ -1361,10 +1361,6 @@ func (d *V2Desk) V2Issue(ctx context.Context, a OrderAuthority, id string, ev V2
 	if _, err = d.v2Authority(ctx, a, mem.order, proposal.Frozen, proposal.Envelope, person, assignment.Role, assignment.SubjectDigest); err != nil {
 		return empty, delivery, receipt, err
 	}
-	gatewayKey, err := d.v2DecisionGatewayKey()
-	if err != nil {
-		return empty, delivery, receipt, err
-	}
 	registered := d.policy.Approvals.People[person]
 	request, ok, err := mem.order.Request()
 	if err != nil || !ok {
@@ -1383,7 +1379,6 @@ func (d *V2Desk) V2Issue(ctx context.Context, a OrderAuthority, id string, ev V2
 	if err != nil {
 		return empty, delivery, receipt, err
 	}
-	_ = gatewayKey
 	receipt, err = d.v2DecisionMutate(mem, ev, func(o *V2Order, state *V2DecisionState) (string, error) {
 		if o.Revision != mem.order.Revision {
 			return "", errV2DecisionStale
@@ -1822,20 +1817,29 @@ func (d *V2Desk) V2Decide(ctx context.Context, a OrderAuthority, id string, res 
 		if handled.EventDigest != digestOf(res.Event) {
 			return out, errV2Conflict
 		}
-		// Recheck current access before exposing the prior result. A changed
-		// frozen revision keeps the outcome historical instead.
-		if prior, known := mem.state.Assignments[handled.Assignment]; known {
-			if proposal, proposalErr := d.ProposalStatus(id); proposalErr == nil && proposal.Frozen.Digest == prior.ScopeDigest {
-				if _, authorityErr := d.v2Authority(ctx, a, mem.order, proposal.Frozen, proposal.Envelope, res.Event.Challenge.Binding.Reviewer, prior.Role, prior.SubjectDigest); authorityErr != nil {
-					return out, authorityErr
-				}
-				fresh, _, loadErr := d.Load(id)
-				if loadErr != nil {
-					return out, loadErr
-				}
-				mem.order = fresh
-			}
+		// Recheck current access before exposing the prior result. This holds
+		// even after a scope revision: a voter who is no longer eligible does
+		// not get a stale outcome, while a still-eligible voter keeps the
+		// lost-reply recovery path.
+		prior, known := mem.state.Assignments[handled.Assignment]
+		if !known {
+			return out, errV2DecisionStale
 		}
+		proposal, proposalErr := d.ProposalStatus(id)
+		if proposalErr != nil {
+			return out, proposalErr
+		}
+		if proposal.Frozen.Digest == "" || !proposal.Frozen.Sealed() {
+			return out, errV2DecisionStale
+		}
+		if _, authorityErr := d.v2Authority(ctx, a, mem.order, proposal.Frozen, proposal.Envelope, res.Event.Challenge.Binding.Reviewer, prior.Role, prior.SubjectDigest); authorityErr != nil {
+			return out, authorityErr
+		}
+		fresh, _, loadErr := d.Load(id)
+		if loadErr != nil {
+			return out, loadErr
+		}
+		mem.order = fresh
 		return d.v2HandledOutcome(mem, handled)
 	}
 	if b.OrderID != id || b.Project != mem.order.Project {
@@ -2028,7 +2032,11 @@ func (d *V2Desk) V2Decide(ctx context.Context, a OrderAuthority, id string, res 
 		v2RetireChallenge(state, current.ID, b.Reviewer, b.Role)
 		switch {
 		case !positive:
-			resolution, correction = d.v2ApplyImmediate(o, state, current, res.Answer, confirm)
+			var applyErr error
+			resolution, correction, applyErr = d.v2ApplyImmediate(o, state, current, res.Answer, confirm)
+			if applyErr != nil {
+				return "", applyErr
+			}
 			complete = true
 		case !allResolved:
 			complete = false
@@ -2073,8 +2081,18 @@ func (d *V2Desk) V2Decide(ctx context.Context, a OrderAuthority, id string, res 
 			case chat.V2DecisionDispute:
 				resolution = "existing scope upheld"
 				v2CloseSubject(state, current.SubjectDigest, "upheld")
-				if settleErr := v2SettleHold(o, state, confirm, "dispute upheld"); settleErr != nil {
-					return "", settleErr
+				// A dispute opened from team feedback carries a mirrored impact
+				// hold. Settle that report in this same transition so the
+				// approved promise resumes independent work without a later
+				// resolve call.
+				impactResolved, _, impactErr := d.v2ResolveDisputeImpact(o, state, current.SubjectDigest, "uphold", res.Answer.Reason, confirm, writeNow)
+				if impactErr != nil {
+					return "", impactErr
+				}
+				if !impactResolved {
+					if settleErr := v2SettleHold(o, state, confirm, "dispute upheld"); settleErr != nil {
+						return "", settleErr
+					}
 				}
 				complete = true
 			}
@@ -2128,28 +2146,37 @@ func correctionID(correction *V2SampleCorrection) string {
 }
 
 // v2ApplyImmediate applies a revise, decline, correction or change verdict.
-func (d *V2Desk) v2ApplyImmediate(o *V2Order, state *V2DecisionState, assignment V2Assignment, answer V2DecisionAnswer, ev V2Event) (string, *V2SampleCorrection) {
+func (d *V2Desk) v2ApplyImmediate(o *V2Order, state *V2DecisionState, assignment V2Assignment, answer V2DecisionAnswer, ev V2Event) (string, *V2SampleCorrection, error) {
 	switch answer.Verdict {
 	case "revise":
 		v2CloseSubject(state, assignment.SubjectDigest, "revise")
 		state.Resume = ""
 		o.Hold = ""
-		o.Transition(V2StageDraft, "scope returned to planning", ev)
-		return "scope returned to planning", nil
+		if err := o.Transition(V2StageDraft, "scope returned to planning", ev); err != nil {
+			return "", nil, err
+		}
+		return "scope returned to planning", nil, nil
 	case "decline":
 		v2CloseSubject(state, assignment.SubjectDigest, "declined")
 		state.Resume = ""
 		o.Hold = ""
-		o.Transition(V2StageRejected, "scope declined", ev)
-		return "scope rejected", nil
+		if err := o.Transition(V2StageRejected, "scope declined", ev); err != nil {
+			return "", nil, err
+		}
+		return "scope rejected", nil, nil
 	case "change":
 		for subject := range state.Opens {
 			v2CloseSubject(state, subject, "scope-change")
 		}
+		if _, _, impactErr := d.v2ResolveDisputeImpact(o, state, assignment.SubjectDigest, "change", answer.Reason, ev, d.Now()); impactErr != nil {
+			return "", nil, impactErr
+		}
 		state.Resume = ""
 		o.Hold = ""
-		o.Transition(V2StageDraft, "dispute requires revised scope", ev)
-		return "revised scope required", nil
+		if err := o.Transition(V2StageDraft, "dispute requires revised scope", ev); err != nil {
+			return "", nil, err
+		}
+		return "revised scope required", nil, nil
 	case "correct":
 		packet := state.Presentations[assignment.SubjectDigest]
 		sample := ""
@@ -2173,16 +2200,20 @@ func (d *V2Desk) v2ApplyImmediate(o *V2Order, state *V2DecisionState, assignment
 			}
 			state.Resume = ""
 			o.Hold = ""
-			o.Transition(V2StageDraft, "sample correction requires revised scope", ev)
-			return "revised scope required", &correction
+			if err := o.Transition(V2StageDraft, "sample correction requires revised scope", ev); err != nil {
+				return "", nil, err
+			}
+			return "revised scope required", &correction, nil
 		}
 		o.Hold = "checkpoint-correction:" + correction.ID
 		if o.Stage != V2StageHeld {
-			o.Transition(V2StageHeld, "sample correction keeps integration paused", ev)
+			if err := o.Transition(V2StageHeld, "sample correction keeps integration paused", ev); err != nil {
+				return "", nil, err
+			}
 		}
-		return "sample correction recorded", &correction
+		return "sample correction recorded", &correction, nil
 	}
-	return "no-op", nil
+	return "no-op", nil, nil
 }
 
 // v2FinalizeScope issues exactly one grant and one recoverable start request

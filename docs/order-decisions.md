@@ -388,8 +388,10 @@ that remains a site qualification requirement.
 - Scope authorization commits one grant and one recoverable start request in
   the same signed transition. The grant expires at the earlier of the order's
   lifetime cap and the earliest counted approval deadline. Retrying the
-  original signed event after a lost reply returns the recorded grant and start
-  request; it never issues a second grant.
+  original signed event after a lost reply rechecks the voter's current
+  eligibility, including after a scope revision, and only then returns the
+  recorded grant and start request; it never issues a second grant and a
+  no-longer-eligible voter does not receive the stale outcome.
 
 ### Package review and disposition
 
@@ -435,6 +437,16 @@ scope, envelope and evidence. The checkpoint packet binds the sample, producer
 tree and fixture digests plus its assigned manual judgments. The dispute packet
 binds the question, alternatives, affected requirements, consequence and
 recommendation.
+
+When a dispute was opened from recorded team feedback, the owner's decision
+also settles that impact report in the same signed transition: an `uphold`
+clears the mirrored pending hold and refreshes the affected invitations before
+resuming the recorded stage, and a `change` records the revised-scope path.
+That removes any dependency on a later separate resolution call. The
+feedback-resolution operation remains an idempotent confirmation surface for
+the gateway and workflow: after the decision has settled the report it reports
+the recorded resolution, resumed stage and refreshed invitations instead of
+applying the verdict again.
 
 `revise` returns the order to planning; `decline` closes it as rejected.
 A checkpoint `approve` releases integration only when no other subject or

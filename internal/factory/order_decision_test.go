@@ -815,3 +815,55 @@ func TestV2DecisionInboxRedeliveryAndReassignment(t *testing.T) {
 		t.Fatalf("retired delivery remained in the old inbox: %+v", inbox)
 	}
 }
+
+func TestV2DecisionDisputeUpheldResumesImpactWork(t *testing.T) {
+	f := v2ImpactFixtureFor(t, v2ImpactExtraMappings)
+	carol := f.contribute(t, "fb-decision-boundary", "carol", "A 00:30 reading belongs to the local date, not the UTC date.")
+	claim := V2FeedbackClaim{
+		Contributions: []string{carol.ID}, Kind: "interpretation", Requirement: "date-boundary",
+		Options:  []string{"site-local date", "UTC date"},
+		Boundary: &V2FeedbackBoundary{At: time.Date(2026, 12, 13, 22, 30, 0, 0, time.UTC), OffsetMinutes: 120},
+		Example:  "a reading at 00:30 site time on 14 December",
+	}
+	out := f.reconcile(t, "reconcile-decision-boundary", claim, V2FeedbackAdvice{
+		Recommendation: "Keep site-local dates and record UTC only as an implementation detail.",
+		Recipient:      "operator",
+	})
+	if out.Stage != V2StageHeld || out.Hold == "" {
+		t.Fatalf("the dispute did not pause affected work: %+v", out)
+	}
+	route, err := f.desk.V2AskOwner(t.Context(), f.access, f.order.ID, f.event(t, "decision_route", "ask-decision-boundary"), out.Report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment := v2RouteAssignment(t, route, "operator")
+	uphold := V2DecisionAnswer{Verdict: "uphold", Reason: "The approved promise stands."}
+	challenge := f.issue(t, "issue-decision-boundary", assignment.ID, assignment.Owner, uphold)
+	decided, err := f.decide(t, challenge, uphold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.reload(t)
+	// The owner's decision settles the linked impact report and the mirrored
+	// hold in the same transition; no separate V2ResolveFeedback call is needed.
+	if decided.Stage != V2StageRunning || f.order.Stage != V2StageRunning || f.order.Hold != "" {
+		t.Fatalf("an upheld dispute did not resume independent work on its own: %+v stage=%s hold=%q", decided, f.order.Stage, f.order.Hold)
+	}
+	record := f.impactState(t).Reports[out.Report]
+	if record.Resolved != "uphold" || record.Resolution == "" {
+		t.Fatalf("the upheld report was not recorded: %+v", record)
+	}
+	for _, correction := range f.decisionState(t).Corrections {
+		if correction.ID == record.Marker && correction.Pending {
+			t.Fatalf("the mirrored impact hold survived the decision: %+v", correction)
+		}
+	}
+	deliveries := len(f.decisionState(t).Deliveries)
+	replay, err := f.desk.V2Decide(t.Context(), f.access, f.order.ID, V2DecisionResponse{Event: f.sign(t, challenge, "uphold"), Answer: uphold})
+	if err != nil || replay.Stage != V2StageRunning {
+		t.Fatalf("lost-reply replay: %+v %v", replay, err)
+	}
+	if got := len(f.decisionState(t).Deliveries); got != deliveries {
+		t.Fatalf("replaying the uphold repeated its effects: %d deliveries -> %d", deliveries, got)
+	}
+}
