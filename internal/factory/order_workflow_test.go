@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1371,6 +1373,10 @@ const (
 func v2WorkerFixtureFor(t *testing.T) (*v2FlowFixture, Config, *v2WorkerTestHarness) {
 	t.Helper()
 	base := v2DecisionFixtureFor(t)
+	observerPub, observerKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	harnessConfig := HarnessConfig{
 		Type: "generic", Executable: v2WorkerAgentPath,
 		Args: []string{"run", "{{model}}"}, Model: v2WorkerModel,
@@ -1381,6 +1387,9 @@ func v2WorkerFixtureFor(t *testing.T) (*v2FlowFixture, Config, *v2WorkerTestHarn
 	rt.Model, rt.Harness, rt.HarnessDigest = v2WorkerModel, v2WorkerHarnessName, digestOf(harnessConfig)
 	rt.AgentDigest = digestOfBytes([]byte(v2WorkerAgentBody))
 	rt.SampleProbe = OrderProgram{Path: "/opt/esf/sample-probe", Digest: digestOfBytes([]byte("v2-worker-sample"))}
+	rt.ObserverKey = observerPub
+	rt.PolicyDigest = digestOfBytes([]byte("v2-worker-meter-policy"))
+	rt.SocketPath = filepath.Join(t.TempDir(), "observer.sock")
 	fixture := &v2AttemptFixture{v2DecisionFixture: base, probeDigest: rt.SampleProbe.Digest}
 	fixture.bindSampleFixture(t)
 	base.authorizeScope(t, base.scopeRoute(t, "route-scope"))
@@ -1393,7 +1402,10 @@ func v2WorkerFixtureFor(t *testing.T) (*v2FlowFixture, Config, *v2WorkerTestHarn
 	flow.patches["client-export"] = v2PatchFiles(t, client, map[string]string{"web/src/export.js": v2ExportTactic})
 	cfg := base.desk.cfg
 	cfg.Harnesses = map[string]HarnessConfig{v2WorkerHarnessName: harnessConfig}
-	harness := &v2WorkerTestHarness{model: v2WorkerModel, patch: func(task string) []byte { return flow.patches[task] }}
+	harness := &v2WorkerTestHarness{
+		model: v2WorkerModel, patch: func(task string) []byte { return flow.patches[task] },
+		observer: observerKey, socket: rt.SocketPath,
+	}
 	return flow, cfg, harness
 }
 
@@ -1408,6 +1420,9 @@ type v2WorkerTestHarness struct {
 	lastPacket  string
 	failRun     bool
 	failStartup error
+	// Signed observer peer used by the production-meter settlement test.
+	observer ed25519.PrivateKey
+	socket   string
 }
 
 func (h *v2WorkerTestHarness) Name() string  { return v2WorkerHarnessName }
@@ -1617,14 +1632,28 @@ func v2WorkerMeter(micros int64) V2AttemptMeter {
 // builds for a protected coordinator.
 func v2WorkerActivities(t *testing.T, cfg Config, flow *v2FlowFixture, provider sandbox.Provider, harness agentharness.Harness, meter V2AttemptMeter) *V2FlowActivities {
 	t.Helper()
+	deps := v2WorkerHostDeps(cfg, flow, provider, harness)
+	deps.Meter = meter
+	return v2WorkerActivitiesWith(t, cfg, flow, deps)
+}
+
+// v2WorkerHostDeps mirrors the deployment surface v2FlowDefaultAttemptHost
+// builds; tests inject the provider, projection source and harness registry.
+func v2WorkerHostDeps(cfg Config, flow *v2FlowFixture, provider sandbox.Provider, harness agentharness.Harness) V2AttemptHostDeps {
 	registry := agentharness.NewRegistry()
 	if err := registry.Register(harness); err != nil {
-		t.Fatal(err)
+		panic(err)
 	}
 	repos := repository.New(cfg.Repositories.Allowed, repository.WithLocalPaths(cfg.Repositories.LocalPaths))
-	acts, err := v2FlowWorkerWiring(cfg, flow.desk, V2AttemptHostDeps{
-		Provider: provider, Repos: repos, Harnesses: registry, Guard: NewV2CreateGuard(), Meter: meter,
-	})
+	return V2AttemptHostDeps{
+		Desk: flow.desk, Config: cfg, Provider: provider, Repos: repos,
+		Harnesses: registry, Guard: NewV2CreateGuard(),
+	}
+}
+
+func v2WorkerActivitiesWith(t *testing.T, cfg Config, flow *v2FlowFixture, deps V2AttemptHostDeps) *V2FlowActivities {
+	t.Helper()
+	acts, err := v2FlowWorkerWiring(cfg, flow.desk, deps)
 	if err != nil {
 		t.Fatalf("worker wiring: %v", err)
 	}
@@ -1779,5 +1808,208 @@ func TestV2WorkerProductionStageMaterializesProjection(t *testing.T) {
 	delta, err := environment.V2Apply(t.Context(), staged, result.Patch)
 	if err != nil || delta.OutputTree == staged.InputTree {
 		t.Fatalf("apply: %+v %v", delta, err)
+	}
+}
+
+// v2WorkerObserver is a fake observer peer on a real Unix socket. It signs the
+// reservation and completion reports with the policy's observer key, so the
+// test exercises the production meter and settlement path rather than a stub.
+type v2WorkerObserver struct {
+	t        *testing.T
+	key      ed25519.PrivateKey
+	reserved int64
+	spent    int64
+	listener net.Listener
+}
+
+func startV2WorkerObserver(t *testing.T, path string, key ed25519.PrivateKey, reserved, spent int64) *v2WorkerObserver {
+	t.Helper()
+	_ = os.Remove(path)
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("observer listen: %v", err)
+	}
+	observer := &v2WorkerObserver{t: t, key: key, reserved: reserved, spent: spent, listener: listener}
+	t.Cleanup(func() {
+		_ = listener.Close()
+		_ = os.Remove(path)
+	})
+	go observer.serve()
+	return observer
+}
+
+func (o *v2WorkerObserver) serve() {
+	for {
+		conn, err := o.listener.Accept()
+		if err != nil {
+			return
+		}
+		o.handle(conn)
+	}
+}
+
+func (o *v2WorkerObserver) handle(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	reader := bufio.NewReader(conn)
+	line, err := reader.ReadBytes('\n')
+	if err != nil {
+		return
+	}
+	var first meterRequest
+	if err := json.Unmarshal(line, &first); err != nil {
+		o.t.Errorf("observer decode reservation request: %v", err)
+		return
+	}
+	if err := writeV2WorkerMeterProof(conn, o.key, meterReport{
+		Request: first, At: time.Now().UTC(), ReservedMicros: o.reserved,
+		Cost: "reserved", Integrity: "armed", Behavior: "armed",
+	}); err != nil {
+		o.t.Errorf("observer write reservation: %v", err)
+		return
+	}
+	line, err = reader.ReadBytes('\n')
+	if err != nil {
+		return
+	}
+	var second meterRequest
+	if err := json.Unmarshal(line, &second); err != nil {
+		o.t.Errorf("observer decode completion request: %v", err)
+		return
+	}
+	if err := writeV2WorkerMeterProof(conn, o.key, meterReport{
+		Request: second, At: time.Now().UTC(), ReservedMicros: o.reserved, SpentMicros: o.spent,
+		Cost: "reconciled", Integrity: "pass", Behavior: "pass",
+	}); err != nil {
+		o.t.Errorf("observer write completion: %v", err)
+	}
+}
+
+func writeV2WorkerMeterProof(conn net.Conn, key ed25519.PrivateKey, report meterReport) error {
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	proof, err := json.Marshal(meterProof{Report: report, Signature: ed25519.Sign(key, raw)})
+	if err != nil {
+		return err
+	}
+	_, err = conn.Write(append(proof, '\n'))
+	return err
+}
+
+// TestV2WorkerSettlementClosesReservationAndClaims drives the production host,
+// meter and funding settlement through the real worker activity. The fake
+// observer issues a signed final measurement; the reservation must close and no
+// first-use claim may remain open (which would raise orphan_lease forever).
+func TestV2WorkerSettlementClosesReservationAndClaims(t *testing.T) {
+	flow, cfg, harness := v2WorkerFixtureFor(t)
+	if harness.socket == "" {
+		t.Fatal("worker fixture did not pin an observer socket")
+	}
+	startV2WorkerObserver(t, harness.socket, harness.observer, 1_000_000, 250_000)
+	provider := newV2WorkerTestProvider(t)
+	deps := v2WorkerHostDeps(cfg, flow, provider, harness)
+	deps.Meter = v2OrderRuntimeMeter(flow.desk.Policy().Runtime)
+	deps.RequireFundingSettlement = true
+	deps.SettleFunds = v2FlowFundSettlement(flow.desk)
+	acts := v2WorkerActivitiesWith(t, cfg, flow, deps)
+	admission, err := acts.V2FlowAdmit(t.Context(), V2FlowAdmitRequest{Order: flow.order.ID, Seed: "worker-settle", At: flow.now()})
+	if err != nil || admission.Reason != "" || len(admission.Attempts) != 2 {
+		t.Fatalf("admission: %+v %v", admission, err)
+	}
+	var target V2FlowAttemptRef
+	for _, ref := range admission.Attempts {
+		if ref.Task == "service-replay" {
+			target = ref
+		}
+	}
+	outcome, err := acts.V2FlowRunAttempt(t.Context(), V2FlowOutcomeRequest{Order: flow.order.ID, Attempt: target.ID})
+	if err != nil || outcome.Status != V2AttemptSucceeded || !outcome.Credited {
+		t.Fatalf("metered attempt: %+v %v", outcome, err)
+	}
+	if outcome.UsageMicros != 250_000 {
+		t.Fatalf("journal usage did not carry the signed measurement: %+v", outcome)
+	}
+	reservation, err := flow.desk.Reservation(flow.order.ID, target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reservation.Status != V2ReservationSettled || reservation.SettledMicros != 250_000 {
+		t.Fatalf("project reservation did not settle: %+v", reservation)
+	}
+	order, _, err := flow.desk.Load(flow.order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget, err := v2OrderBudget(&order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := 0
+	for _, claim := range budget.Claims {
+		if claim.EffectID != target.ID {
+			continue
+		}
+		claims++
+		if claim.Status != V2FirstUseClosed || claim.ClosedAt.IsZero() {
+			t.Fatalf("first-use claim stayed open: %+v", claim)
+		}
+	}
+	if claims == 0 {
+		t.Fatal("production path recorded no first-use claim")
+	}
+	health, err := flow.desk.HealthV2(flow.order.ID, V2HealthQuery{StaleAfter: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(health.Alerts, V2AlertOrphanLease) {
+		t.Fatalf("settled attempt raised orphan_lease: %+v", health)
+	}
+	if provider.liveCount() != 0 {
+		t.Fatal("settled attempt left a guest")
+	}
+}
+
+// TestV2FinalSettlementClosesClaimedFirstUse covers the same closure rule when a
+// final measurement settles an effect whose creation right was claimed but the
+// guest was never recorded (a crash between claim and record).
+func TestV2FinalSettlementClosesClaimedFirstUse(t *testing.T) {
+	desk, fixture := v2BudgetDesk(t, v2Policy(nil))
+	order := v2ApprovedOrder(t, desk, "settle-claimed")
+	admission, err := desk.Reserve(V2ReserveRequest{
+		Order: order.ID, EffectID: "effect-claimed-settle", Phase: V2PhaseAttempt,
+		Lease: "lease-claimed-settle", CubeID: "cube-claimed-settle",
+		Principal: "coordinator", Micros: 40, At: v2TestClock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, request := range []V2FirstUseRequest{
+		{EffectID: "effect-claimed-settle", Kind: V2ClaimCreation, Phase: V2PhaseAttempt, Lease: "lease-claimed-settle", At: v2TestClock},
+		{EffectID: "effect-claimed-settle", Kind: V2ClaimMetering, Phase: V2PhaseAttempt, Lease: "lease-claimed-settle", CubeID: "cube-claimed-settle", At: v2TestClock},
+	} {
+		if _, err := desk.ClaimFirstUse(order.ID, request); err != nil {
+			t.Fatalf("claim %s: %v", request.Kind, err)
+		}
+	}
+	if _, err := desk.Settle(V2Settlement{
+		Order: order.ID, EffectID: "effect-claimed-settle", Final: true,
+		Evidence: v2FinalEvidence(t, fixture, order.ID, admission.Reservation, 25),
+	}); err != nil {
+		t.Fatalf("final settlement: %v", err)
+	}
+	for _, kind := range []string{V2ClaimCreation, V2ClaimMetering} {
+		claim, err := desk.FirstUseStatus(order.ID, kind, "effect-claimed-settle")
+		if err != nil || claim.Status != V2FirstUseClosed || claim.ClosedAt.IsZero() {
+			t.Fatalf("%s claim stayed open: %v %+v", kind, err, claim)
+		}
+	}
+	health, err := desk.HealthV2(order.ID, V2HealthQuery{StaleAfter: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(health.Alerts, V2AlertOrphanLease) || health.OpenClaims != 0 {
+		t.Fatalf("final settlement left an orphan claim: %+v", health)
 	}
 }

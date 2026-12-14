@@ -305,15 +305,19 @@ orders keep their existing execution and join behavior.
 
 ### Production execution wiring
 
-A protected coordinator wires the attempt activity at startup. It builds the
-admitted Cube provider with the creation guard, the pinned installed-harness
-registry, the projection provider over registered local mirrors and the
-observer meter from the order policy. Missing or inconsistent execution pins
-fail the worker at startup, so it never advertises attempts it cannot run.
-Shadow and drain modes keep the attempt seam unset and fence with a visible
-code instead of inventing a result. The execution-role worker registers only
-the attempt workflow and holds no journal key, so every journal write and the
-settlement stay on the coordinator queue.
+A protected coordinator wires the attempt activity at startup and is the
+attempt host. It builds the admitted Cube provider with the creation guard, the
+pinned installed-harness registry, the projection provider over registered
+local mirrors and the observer meter from the order policy. The chart therefore
+mounts the observer socket and approved projections on the coordinator and
+gives it Cube data-plane and private trial-relay egress; guest creation still
+requires the single-use `V2CreateGuard` claim. Missing or inconsistent
+execution pins fail the worker at startup, so it never advertises attempts it
+cannot run. Shadow and drain modes keep the attempt seam unset and fence with a
+visible code instead of inventing a result. The execution-role worker registers
+only the attempt workflow, mounts no observer or projection volume and holds no
+journal key, so every journal write and the settlement stay on the coordinator
+queue.
 
 For one admitted attempt the coordinator creates the KTD4 guest, materializes
 the approved KTD3 projection from the pinned revision as a single local Git

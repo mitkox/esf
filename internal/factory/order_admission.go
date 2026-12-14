@@ -114,6 +114,12 @@ func (d *V2Desk) ClaimFirstUse(orderID string, request V2FirstUseRequest) (V2Fir
 				return claim, err
 			}
 			if prior.Status == V2FirstUseClosed {
+				// A final settlement closes its claims. Replaying the original
+				// claim after the effect settled is idempotent recovery; a right
+				// released by no-start evidence stays denied.
+				if reservation, ok := budget.Reservations[prior.EffectID]; ok && reservation.Status == V2ReservationSettled {
+					return prior, nil
+				}
 				return claim, errors.New("V2 first-use right is closed")
 			}
 			return prior, nil

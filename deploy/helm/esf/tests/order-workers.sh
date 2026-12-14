@@ -49,7 +49,6 @@ orders:
   execution:
     configSecret: exec-config
     credentialSecret: exec-credentials
-    observerClaim: observer
 YAML
 
 cat >"$tmp/v2.yaml" <<'YAML'
@@ -78,17 +77,18 @@ orders:
     commandClaim: coord-command
     proofClaim: coord-proof
     permissionClaim: coord-permission
-    egress:
-      - {cidr: 192.0.2.2/32, ports: [7233]}
-  execution:
-    configSecret: exec-config
-    credentialSecret: exec-credentials
     observerClaim: observer
     projectionClaim: projections
     egress:
-      - {cidr: 192.0.2.3/32, ports: [443]}
+      - {cidr: 192.0.2.2/32, ports: [7233]}
     relayEgress:
+      - {cidr: 192.0.2.3/32, ports: [443]}
       - {cidr: 192.0.2.4/32, ports: [9443]}
+  execution:
+    configSecret: exec-config
+    credentialSecret: exec-credentials
+    egress:
+      - {cidr: 192.0.2.2/32, ports: [7233]}
   verification:
     configSecret: verify-config
     credentialSecret: verify-credentials
@@ -166,33 +166,37 @@ for role in coordinator execution verification; do
   grep -q 'esf.io/order-v2-protected-dispatch: "true"' "$tmp/$role"
 done
 
-# Coordinator authority: private command/proof sockets and read-only permission
-# access. It has no observer, projection or guest capability.
+# Coordinator authority: the protected coordinator is the attempt host. It
+# keeps the journal key and private decision sockets, and also mounts the
+# observer socket and approved projections read-only. Guest creation is still
+# gated by the single-use V2CreateGuard claim.
 grep -q 'mountPath: /run/esf-command, readOnly: true' "$tmp/coordinator"
 grep -q 'mountPath: /run/esf-proof, readOnly: true' "$tmp/coordinator"
 grep -q 'mountPath: /run/esf-permission, readOnly: true' "$tmp/coordinator"
+grep -q 'mountPath: /run/esf-observer, readOnly: true' "$tmp/coordinator"
+grep -q 'mountPath: /var/lib/esf/projections, readOnly: true' "$tmp/coordinator"
 grep -q 'esf.io/order-v2-journal-signing: "true"' "$tmp/coordinator"
-grep -q 'esf.io/order-v2-guest-ops: "denied"' "$tmp/coordinator"
-if grep -Eq 'esf-observer|esf/projections|exec-config|exec-credentials' "$tmp/coordinator"; then
-  echo "coordinator inherited an execution surface" >&2
+grep -q 'esf.io/order-v2-guest-ops: "host"' "$tmp/coordinator"
+grep -q 'esf.io/order-v2-guest-create: "guarded"' "$tmp/coordinator"
+grep -q 'esf.io/order-v2-source-fetch: "denied"' "$tmp/coordinator"
+if grep -Eq 'exec-config|exec-credentials' "$tmp/coordinator"; then
+  echo "coordinator inherited an execution credential" >&2
   exit 1
 fi
 
-# Execution authority: observer socket, read-only projections and scoped guest
-# operations. It cannot mount the coordinator's signing key or permission
-# snapshot, cannot create a guest and never fetches pinned sources.
-grep -q 'mountPath: /run/esf-observer, readOnly: true' "$tmp/execution"
-grep -q 'mountPath: /var/lib/esf/projections, readOnly: true' "$tmp/execution"
+# Execution authority: the execution role registers only the per-attempt
+# workflow. It holds no journal key, no observer or projection volume, no
+# private decision socket and no Cube data-plane egress.
 grep -q 'mountPath: /var/lib/esf/orders, readOnly: true' "$tmp/execution"
 grep -q 'esf.io/order-v2-journal-signing: "false"' "$tmp/execution"
-grep -q 'esf.io/order-v2-guest-ops: "scoped"' "$tmp/execution"
+grep -q 'esf.io/order-v2-guest-ops: "denied"' "$tmp/execution"
 grep -q 'esf.io/order-v2-guest-create: "denied"' "$tmp/execution"
 grep -q 'esf.io/order-v2-source-fetch: "denied"' "$tmp/execution"
 for dir in blobs claims isolation; do
   grep -q "subPath: private/power/$dir" "$tmp/execution"
 done
-if grep -Eq 'esf-command|esf-proof|esf-permission|coord-config|coord-credentials|coord-command|coord-proof|coord-permission' "$tmp/execution"; then
-  echo "execution inherited a coordinator or signing surface" >&2
+if grep -Eq 'esf-observer|esf/projections|esf-command|esf-proof|esf-permission|coord-config|coord-credentials|coord-command|coord-proof|coord-permission' "$tmp/execution"; then
+  echo "execution inherited a host, coordinator or signing surface" >&2
   exit 1
 fi
 
@@ -212,16 +216,17 @@ if grep -Eq 'esf-command|esf-proof|esf-permission|esf-observer|coord-config|coor
   exit 1
 fi
 
-# Egress: the private trial relay and the Cube data plane belong only to
-# execution; the coordinator keeps its Temporal and permission destinations.
+# Egress: the Cube data plane and private trial relay belong to the coordinator
+# because it hosts attempts. Execution needs only Temporal; verification reaches
+# its own destination.
 grep -q '192.0.2.2/32' "$tmp/policy-coordinator"
-grep -q '192.0.2.3/32' "$tmp/policy-execution"
-grep -q '192.0.2.4/32' "$tmp/policy-execution"
+grep -q '192.0.2.3/32' "$tmp/policy-coordinator"
+grep -q '192.0.2.4/32' "$tmp/policy-coordinator"
+grep -q '192.0.2.2/32' "$tmp/policy-execution"
 grep -q '192.0.2.5/32' "$tmp/policy-verification"
-if grep -Eq '192\.0\.2\.3/32|192\.0\.2\.4/32' "$tmp/policy-coordinator" ||
-   grep -q '192.0.2.2/32' "$tmp/policy-execution" ||
-   grep -Eq '192\.0\.2\.3/32|192\.0\.2\.4/32|192\.0\.2\.2/32' "$tmp/policy-verification"; then
-  echo "relay or control-plane egress crossed worker roles" >&2
+if grep -Eq '192\.0\.2\.3/32|192\.0\.2\.4/32' "$tmp/policy-execution" ||
+   grep -Eq '192\.0\.2\.3/32|192\.0\.2\.4/32' "$tmp/policy-verification"; then
+  echo "host or verifier egress crossed worker roles" >&2
   exit 1
 fi
 
@@ -252,11 +257,12 @@ for invalid in \
   orders.coordinator.commandClaim= \
   orders.coordinator.proofClaim= \
   orders.coordinator.permissionClaim= \
-  orders.execution.projectionClaim= \
+  orders.coordinator.observerClaim= \
+  orders.coordinator.projectionClaim= \
   orders.verification.projectionClaim= \
   orders.verification.verifierClaim= \
   orders.coordinator.commandClaim=private-data \
-  orders.execution.projectionClaim=observer \
+  orders.coordinator.projectionClaim=observer \
   orders.verification.verifierClaim=verify-projections \
   orders.verification.projectionClaim=verifier \
   orders.execution.configSecret=coord-config \
@@ -283,5 +289,30 @@ fi
 # as a V1 setting would route work to the wrong worker.
 if render --set orders.v2Mode=disabled --set orders.v2ExecutionQueue=other >/dev/null 2>&1; then
   echo "accepted a V2 queue while V2 is disabled" >&2
+  exit 1
+fi
+
+# N1 role render: the protected coordinator is the single attempt host. The
+# execution role registers the attempt workflow without journal signing, guest
+# creation, observer/projection mounts or Cube data-plane egress.
+render --show-only templates/orders.yaml >"$tmp/n1"
+awk 'BEGIN {RS="---"} /kind: Deployment/ && index($0, "name: esf-esf-order-coordinator\n") {print}' "$tmp/n1" >"$tmp/n1-coordinator"
+awk 'BEGIN {RS="---"} /kind: Deployment/ && index($0, "name: esf-esf-order-execution\n") {print}' "$tmp/n1" >"$tmp/n1-execution"
+test -s "$tmp/n1-coordinator"
+test -s "$tmp/n1-execution"
+grep -q 'esf.io/order-v2-journal-signing: "true"' "$tmp/n1-coordinator"
+grep -q 'esf.io/order-v2-guest-ops: "host"' "$tmp/n1-coordinator"
+grep -q 'esf.io/order-v2-guest-create: "guarded"' "$tmp/n1-coordinator"
+grep -q 'mountPath: /run/esf-observer, readOnly: true' "$tmp/n1-coordinator"
+grep -q 'mountPath: /var/lib/esf/projections, readOnly: true' "$tmp/n1-coordinator"
+grep -q 'esf.io/order-v2-journal-signing: "false"' "$tmp/n1-execution"
+grep -q 'esf.io/order-v2-guest-ops: "denied"' "$tmp/n1-execution"
+grep -q 'esf.io/order-v2-guest-create: "denied"' "$tmp/n1-execution"
+if grep -Eq 'esf-observer|esf/projections|esf-command|esf-proof|esf-permission' "$tmp/n1-execution"; then
+  echo "execution role rendered an attempt-host surface" >&2
+  exit 1
+fi
+if grep -Eq '192\.0\.2\.3/32|192\.0\.2\.4/32' "$tmp/policy-execution"; then
+  echo "execution role rendered Cube data-plane egress" >&2
   exit 1
 fi

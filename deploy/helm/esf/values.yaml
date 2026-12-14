@@ -52,24 +52,28 @@ orders:
   coordinator:
     configSecret: ""
     credentialSecret: ""
-    # Private operator-provided volumes. All three are required whenever
-    # v2Mode is not disabled: the gateway command socket, the proof service
-    # socket and a read-only permission snapshot for decision checks.
+    # Private operator-provided volumes. All are required whenever v2Mode is
+    # not disabled: the gateway command socket, the proof service socket and a
+    # read-only permission snapshot for decision checks.
     commandClaim: ""
     proofClaim: ""
     permissionClaim: ""
+    # The protected coordinator is the V2 attempt host: it creates every guest
+    # through the single-use V2CreateGuard claim, mounts the observer socket and
+    # the approved read-only projections, and keeps the journal signing key.
+    observerClaim: "" # pre-provisioned socket volume, mounted read-only
+    projectionClaim: ""
+    # Cube data plane, Temporal and OTLP only. Put the private trial relay in
+    # relayEgress so it cannot be confused with a source or control origin.
     egress: []
+    relayEgress: []
   execution:
     configSecret: ""
     credentialSecret: ""
-    observerClaim: "" # pre-provisioned socket volume, mounted read-only
-    # Approved source projections from the trusted staging service. Execution
-    # never fetches the pinned source revisions itself.
-    projectionClaim: ""
-    # Cube data plane, Temporal and OTLP only. The private trial relay belongs
-    # in relayEgress so it cannot be confused with a source or control origin.
+    # The execution role registers only the per-attempt workflow and holds no
+    # journal key. It never hosts a guest or fetches approved sources, so it
+    # receives Temporal egress only and no observer or projection volume.
     egress: []
-    relayEgress: []
   # The independent verifier runs only when V2 is active. It gets its own
   # queue, read-only projections and read-only verifier inputs, and no journal
   # signing key, command socket, permission snapshot or observer socket.

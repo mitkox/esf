@@ -65,14 +65,14 @@ orders:
     commandClaim: power-command-socket
     proofClaim: power-proof-socket
     permissionClaim: power-permission
-    egress: []
-  execution:
-    configSecret: power-execution-config
-    credentialSecret: power-execution-credentials
     observerClaim: power-observer
     projectionClaim: power-projections
     egress: []
     relayEgress: []
+  execution:
+    configSecret: power-execution-config
+    credentialSecret: power-execution-credentials
+    egress: []
   verification:
     configSecret: power-verification-config
     credentialSecret: power-verification-credentials
@@ -94,13 +94,16 @@ registering a poller.
 
 Empty egress lists allow only cluster DNS. For each role, add only required
 TCP destinations using entries such as `{cidr: 192.0.2.10/32, ports: [7233]}`.
-Both workers need Temporal. Execution also needs the approved Cube data-plane
-endpoints; trial relay destinations belong in `relayEgress`, never in
-`execution.egress` or `coordinator.egress`. Execution must not receive a
-source origin: the trusted staging service is the only component that fetches
-pinned sources and it writes the approved projections consumed read-only at
-`/var/lib/esf/projections`. Verify enforcement by the site CNI and account for
-any other policies selecting these pods.
+The coordinator and execution workers need Temporal. The protected coordinator
+is also the attempt host, so it needs the approved Cube data-plane endpoints
+and the private trial relay; put those destinations in `coordinator.relayEgress`,
+never in `coordinator.egress`. Execution needs Temporal only and must not
+receive Cube, relay, observer or source access. The coordinator must not
+receive a source origin either: the trusted staging service is the only
+component that fetches pinned sources and it writes the approved projections,
+which the coordinator consumes read-only at `/var/lib/esf/projections`. Verify
+enforcement by the site CNI and account for any other policies selecting these
+pods.
 
 ## Separate the worker authorities
 
@@ -118,17 +121,18 @@ files from that role's Secret, up to 64 KiB each and 1 MiB total.
 
 | Worker | Additional access |
 | --- | --- |
-| Coordinator | Journal signing key under `[orders].key_file`, write access to order state and checkpoints, the private gateway command socket (read-only mount `/run/esf-command`), the proof service socket (`/run/esf-proof`) and the read-only permission snapshot (`/run/esf-permission`). |
-| Execution | Cube data-plane access, read-only source projections, the observer socket (`/run/esf-observer`, read-only) and scoped guest operations. Leave `key_file` and `permission_token_file` empty. |
+| Coordinator | Journal signing key under `[orders].key_file`, write access to order state and checkpoints, the private gateway command socket (read-only mount `/run/esf-command`), the proof service socket (`/run/esf-proof`) and the read-only permission snapshot (`/run/esf-permission`). In protected mode it is also the attempt host: the observer socket (`/run/esf-observer`, read-only), approved source projections (`/var/lib/esf/projections`, read-only), Cube data-plane and private trial relay egress, and guest creation strictly through the single-use `V2CreateGuard` claim. |
+| Execution | The V2 attempt workflow only. It holds no journal signing key, no observer or projection volume, no permission snapshot and no Cube data-plane access. Leave `key_file` and `permission_token_file` empty. |
 | Verification | The verification queue, read-only sealed candidate and audit volumes, read-only approved projections and its own read-only verifier inputs. It neither signs journal transitions, holds the coordinator's permission token, mounts the observer socket nor fetches sources. The chart renders this worker only when V2 is active. |
 | Staging (outside this chart) | The only role allowed to fetch pinned source revisions. It publishes approved projections and shares no worker credential or writable order volume. |
-| Creation adapter (outside this chart) | The only role allowed to request a new V2 guest. It obtains a single-use creation claim from coordinator admission; execution cannot create a guest, and a direct Cube `Create` without the claim is denied by `V2CreateGuard`. |
+| Creation adapter | Runs inside the coordinator's attempt host. It requests a new V2 guest only after admission records the effect and a single-use creation claim exists; a direct Cube `Create` without the claim is denied by `V2CreateGuard`. |
 
-The chart enforces the surface it can see: the coordinator mounts no observer,
-projection or guest capability; execution mounts no command, proof or
-permission volume and no coordinator Secret; verification mounts no journal,
-command, proof, permission or observer surface and no writable order volume;
-relay egress exists only on execution; every per-role NetworkPolicy sets
+The chart enforces the surface it can see: the coordinator mounts the observer
+and approved projection volumes and is the only role with guest-host and
+journal-signing capability; execution mounts no command, proof, permission,
+observer or projection volume, gets no Cube or relay egress and no coordinator
+Secret; verification mounts no journal, command, proof, permission or observer
+surface and no writable order volume; every per-role NetworkPolicy sets
 `ingress: []`. Keep merge, publication, deployment and human decision
 credentials out of all three configurations and Secrets. Protect the
 [decision CLI](order-cli.md) separately. The operator must check the actual
@@ -139,8 +143,11 @@ not start the staging or creation services; those are separate authorities at
 the site.
 
 The coordinator and execution workers use the `esf.io/order-v2-journal-signing`
-annotation to make the signing split visible from `kubectl describe`. Execution
-records `esf.io/order-v2-guest-create: "denied"` and
+annotation to make the signing split visible from `kubectl describe`. The
+coordinator records `esf.io/order-v2-guest-ops: "host"` and
+`esf.io/order-v2-guest-create: "guarded"`. Execution records
+`esf.io/order-v2-guest-ops: "denied"`,
+`esf.io/order-v2-guest-create: "denied"` and
 `esf.io/order-v2-source-fetch: "denied"`.
 
 ## Prepare and test the volumes
@@ -156,22 +163,23 @@ starting either pod.
 | --- | --- |
 | `dataClaim` | Create `private` and `private/power/{journal,blobs,claims,isolation}`. Set `[orders].root` to `/var/lib/esf/orders/private`. Substitute your project for `power`. |
 | `auditClaim` | Create `private`. Set `[orders].audit_root` to `/var/lib/esf/order-audit/private`. Provide independently retained append-only checkpoints. |
-| `execution.observerClaim` | Provide an operator-approved, same-node volume containing only the live Unix socket. Configure the policy's `Runtime.SocketPath` under `/run/esf-observer`. Keep the observer signing key outside both pods. |
+| `coordinator.observerClaim` | Provide an operator-approved, same-node volume containing only the live Unix socket. Configure the policy's `Runtime.SocketPath` under `/run/esf-observer`. Keep the observer signing key outside both pods. |
 | `coordinator.commandClaim` | Provide the gateway command socket volume. Point the gateway process (`factory order v2 serve SOCKET`) at a socket under `/run/esf-command`; the volume is read-only in the coordinator. |
 | `coordinator.proofClaim` | Provide the proof service socket volume and set the policy's `Approvals.ProofSocket` under `/run/esf-proof`. |
 | `coordinator.permissionClaim` | Provide a read-only permission snapshot and set `[orders].permission_token_file` under `/run/esf-permission`. The coordinator rechecks current permissions for every counted decision; an unavailable authority denies. |
-| `execution.projectionClaim` | Provide the staging service's approved source projections under `/var/lib/esf/projections`, read-only in execution. |
+| `coordinator.projectionClaim` | Provide the staging service's approved source projections under `/var/lib/esf/projections`, read-only in the coordinator attempt host. |
 | `verification.projectionClaim` | Provide the same approved projections (or a verifier-scoped copy) under `/var/lib/esf/projections`, read-only in verification. |
 | `verification.verifierClaim` | Provide the independent verifier's own read-only inputs and tooling under `/var/lib/esf/verifier`; keep expected results and fixture keys out of the worker configuration and logs. |
 
 Execution mounts the data and audit roots read-only. Only the project's
 `blobs`, `claims` and `isolation` subdirectories receive writable mounts.
-The observer and projection volumes are read-only and exclusive to execution.
-The command, proof and permission volumes are read-only and exclusive to the
-coordinator. Verification mounts the data and audit roots, projections and its
-verifier inputs read-only; it has no writable order volume. The chart provides
-no host path, privileged container or observer service. Leave the workers
-disabled if the site cannot supply the sockets and approved storage.
+The observer and projection volumes are read-only and exclusive to the
+coordinator attempt host. The command, proof and permission volumes are also
+read-only and exclusive to the coordinator. Verification mounts the data and
+audit roots, projections and its verifier inputs read-only; it has no writable
+order volume. The chart provides no host path, privileged container or
+observer service. Leave the workers disabled if the site cannot supply the
+sockets and approved storage.
 
 Before admission, verify the mounted permissions, file locking, durable
 writes, observer identity, enforcement probes, queue isolation and separation

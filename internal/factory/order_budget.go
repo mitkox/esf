@@ -1384,6 +1384,11 @@ func (d *V2Desk) Settle(settlement V2Settlement) (V2SettlementResult, error) {
 			budget.Reservations[settlement.EffectID] = reservation
 			budget.SettledMicros = settled
 			budget.PhaseSettled[reservation.Phase] = phaseSettled
+			if !settlement.NoStart {
+				if err = v2CloseFirstUseClaims(budget, reservation, at); err != nil {
+					return "", err
+				}
+			}
 			if err = budget.store(current); err != nil {
 				return "", err
 			}
@@ -1448,7 +1453,11 @@ func (d *V2Desk) settlementAmount(settlement V2Settlement, reservation V2Reserva
 		return settlement.Evidence.SpentMicros, settlement.Evidence.At.UTC(), nil
 	}
 	if settlement.Usage != nil {
-		if settlement.LeaseToken == "" || digestOfBytes([]byte(settlement.LeaseToken)) != reservation.Lease {
+		// reservation.Lease is the canonical lease binding. Production stores
+		// the attempt lease token verbatim; older reservations stored its digest.
+		// Accept the stored token itself and the digest form, never a third value.
+		if settlement.LeaseToken == "" ||
+			settlement.LeaseToken != reservation.Lease && digestOfBytes([]byte(settlement.LeaseToken)) != reservation.Lease {
 			return 0, time.Time{}, errors.New("V2 meter usage does not match the reservation lease")
 		}
 		if settlement.Model == "" {
@@ -1464,6 +1473,28 @@ func (d *V2Desk) settlementAmount(settlement V2Settlement, reservation V2Reserva
 		return actual, settlement.Usage.Completion.Report.At.UTC(), nil
 	}
 	return 0, time.Time{}, errors.New("V2 settlement requires a signed final measurement")
+}
+
+// v2CloseFirstUseClaims closes every open first-use claim bound to a settled
+// reservation. A final measurement proves the effect ran, so leaving its
+// creation or metering right open would raise a permanent orphan_lease alert
+// and keep health from ever reporting the order clean.
+func v2CloseFirstUseClaims(budget V2OrderBudget, reservation V2Reservation, at time.Time) error {
+	for key, claim := range budget.Claims {
+		if claim.EffectID != reservation.EffectID || claim.Lease != reservation.Lease {
+			continue
+		}
+		if claim.Status == V2FirstUseClosed {
+			continue
+		}
+		if claim.GuestID != "" && reservation.CubeID != "" && claim.GuestID != reservation.CubeID {
+			return errors.New("V2 final settlement contradicts the recorded guest start")
+		}
+		claim.Status = V2FirstUseClosed
+		claim.ClosedAt = at
+		budget.Claims[key] = claim
+	}
+	return nil
 }
 
 func v2EvidenceBindsReservation(evidence V2AdmissionEvidence, orderID string, reservation V2Reservation) error {

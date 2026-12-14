@@ -1828,15 +1828,21 @@ func v2FlowDefaultAttemptHost(cfg Config, desk *V2Desk) (V2AttemptHostDeps, erro
 	repos := repository.New(cfg.Repositories.Allowed, repository.WithLocalPaths(cfg.Repositories.LocalPaths))
 	return V2AttemptHostDeps{
 		Desk: desk, Config: cfg, Provider: provider, Repos: repos, Harnesses: harnesses, Guard: guard,
-		RequireFundingSettlement: true,
-		SettleFunds: func(ctx context.Context, orderID string, attempt V2Attempt, usage OrderUsage) error {
-			_, err := desk.Settle(V2Settlement{
-				Order: orderID, EffectID: attempt.ID, Final: true,
-				Usage: &usage, LeaseToken: attempt.Lease, Model: desk.Policy().Runtime.Model,
-			})
-			return err
-		},
+		RequireFundingSettlement: true, SettleFunds: v2FlowFundSettlement(desk),
 	}, nil
+}
+
+// v2FlowFundSettlement books the observer's signed measurement in the project
+// ledger. The reservation stores the attempt lease token verbatim, so the token
+// is the canonical binding and the meter proves it.
+func v2FlowFundSettlement(desk *V2Desk) func(context.Context, string, V2Attempt, OrderUsage) error {
+	return func(_ context.Context, orderID string, attempt V2Attempt, usage OrderUsage) error {
+		_, err := desk.Settle(V2Settlement{
+			Order: orderID, EffectID: attempt.ID, Final: true,
+			Usage: &usage, LeaseToken: attempt.Lease, Model: desk.Policy().Runtime.Model,
+		})
+		return err
+	}
 }
 
 // v2FlowWorkerWiring assembles the coordinator activity set exactly as the

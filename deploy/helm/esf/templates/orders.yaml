@@ -65,12 +65,13 @@
   (required "orders.coordinator.commandClaim is required when orders.v2Mode is enabled" $orders.coordinator.commandClaim)
   (required "orders.coordinator.proofClaim is required when orders.v2Mode is enabled" $orders.coordinator.proofClaim)
   (required "orders.coordinator.permissionClaim is required when orders.v2Mode is enabled" $orders.coordinator.permissionClaim)
-  (required "orders.execution.projectionClaim is required when orders.v2Mode is enabled" $orders.execution.projectionClaim)
+  (required "orders.coordinator.observerClaim is required when orders.v2Mode is enabled" $orders.coordinator.observerClaim)
+  (required "orders.coordinator.projectionClaim is required when orders.v2Mode is enabled" $orders.coordinator.projectionClaim)
   (required "orders.verification.projectionClaim is required when orders.v2Mode is enabled" $orders.verification.projectionClaim)
   (required "orders.verification.verifierClaim is required when orders.v2Mode is enabled" $orders.verification.verifierClaim) -}}
 {{- end -}}
 {{- $claims := list $factory.agentClaim (default (printf "%s-factory" $base) $factory.storage.existingClaim) -}}
-{{- range $claim := concat (list $orders.dataClaim $orders.auditClaim $orders.execution.observerClaim) $v2Claims }}
+{{- range $claim := concat (list $orders.dataClaim $orders.auditClaim) $v2Claims }}
 {{- if or (empty $claim) (has $claim $claims) }}
 {{- fail "work orders require distinct, non-empty data, audit, observer, command, proof, permission and projection claims independent of factory storage" }}
 {{- end }}
@@ -118,7 +119,7 @@ spec:
         - {protocol: TCP, port: {{ . }}}
         {{- end }}
     {{- end }}
-    {{- if and $execution $v2 }}
+    {{- if and $v2 (not $execution) (not $verification) }}
     {{- range $worker.relayEgress }}
     - to:
         - ipBlock:
@@ -148,7 +149,7 @@ metadata:
     esf.io/order-v2-verification-queue: {{ $v2VerifyQueue | quote }}
     {{- if $execution }}
     esf.io/order-v2-journal-signing: "false"
-    esf.io/order-v2-guest-ops: "scoped"
+    esf.io/order-v2-guest-ops: "denied"
     esf.io/order-v2-guest-create: "denied"
     esf.io/order-v2-source-fetch: "denied"
     {{- else if $verification }}
@@ -159,8 +160,8 @@ metadata:
     esf.io/order-v2-source-fetch: "denied"
     {{- else }}
     esf.io/order-v2-journal-signing: "true"
-    esf.io/order-v2-guest-ops: "denied"
-    esf.io/order-v2-guest-create: "denied"
+    esf.io/order-v2-guest-ops: "host"
+    esf.io/order-v2-guest-create: "guarded"
     esf.io/order-v2-source-fetch: "denied"
     {{- end }}
     {{- end }}
@@ -247,18 +248,16 @@ spec:
             {{- $sub := printf "private/%s/%s" $orders.project $dir }}
             - {name: data, mountPath: /var/lib/esf/orders/{{ $sub }}, subPath: {{ $sub }}}
             {{- end }}
-            - {name: observer, mountPath: /run/esf-observer, readOnly: true}
-            {{- if $v2 }}
-            # Approved projections come from the trusted staging service; the
-            # execution worker never fetches the pinned source revisions.
-            - {name: projections, mountPath: /var/lib/esf/projections, readOnly: true}
-            {{- end }}
             {{- else if $v2 }}
-            # Private gateway/proof sockets and the read-only permission
-            # snapshot are the coordinator's decision boundary.
+            # The coordinator is the protected attempt host: it holds the
+            # private decision sockets and permission snapshot, and mounts the
+            # observer socket plus the approved projections read-only. Guest
+            # creation still requires the single-use V2CreateGuard claim.
             - {name: command, mountPath: /run/esf-command, readOnly: true}
             - {name: proof, mountPath: /run/esf-proof, readOnly: true}
             - {name: permission, mountPath: /run/esf-permission, readOnly: true}
+            - {name: observer, mountPath: /run/esf-observer, readOnly: true}
+            - {name: projections, mountPath: /var/lib/esf/projections, readOnly: true}
             {{- end }}
             {{- end }}
       volumes:
@@ -280,12 +279,8 @@ spec:
         - name: verifier
           persistentVolumeClaim: {claimName: {{ $worker.verifierClaim | quote }}, readOnly: true}
         {{- else if $execution }}
-        - name: observer
-          persistentVolumeClaim: {claimName: {{ $worker.observerClaim | quote }}, readOnly: true}
-        {{- if $v2 }}
-        - name: projections
-          persistentVolumeClaim: {claimName: {{ $worker.projectionClaim | quote }}, readOnly: true}
-        {{- end }}
+        # The execution role is a journal-free workflow host only: no observer
+        # socket and no projection volume are mounted.
         {{- else if $v2 }}
         - name: command
           persistentVolumeClaim: {claimName: {{ $orders.coordinator.commandClaim | quote }}, readOnly: true}
@@ -293,6 +288,10 @@ spec:
           persistentVolumeClaim: {claimName: {{ $orders.coordinator.proofClaim | quote }}, readOnly: true}
         - name: permission
           persistentVolumeClaim: {claimName: {{ $orders.coordinator.permissionClaim | quote }}, readOnly: true}
+        - name: observer
+          persistentVolumeClaim: {claimName: {{ $orders.coordinator.observerClaim | quote }}, readOnly: true}
+        - name: projections
+          persistentVolumeClaim: {claimName: {{ $orders.coordinator.projectionClaim | quote }}, readOnly: true}
         {{- end }}
 {{- end }}
 {{- end }}
