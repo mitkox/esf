@@ -130,3 +130,149 @@ The verifier is trusted to collect observations independently and interpret
 the product protocol. ESF binds the returned bytes to the candidate. Qualify
 the programs and the proxy with a known failing package and a fixed one before
 using the profile for a product decision.
+
+## V2 qualification (work order evidence v2)
+
+V2 keeps the V1 split between build, install and observe, then adds an
+independent capture step for visible criteria. The profile pins five
+executables: `builder`, `installer`, `verifier`, `observer` and `sanitizer`.
+Every digest must equal the authorized V2 scope. A changed mandatory program
+invalidates the generation before any Cube is created.
+
+The factory runs four disposable guests in the order fixed by the signed
+scope:
+
+1. `builder` receives only the approved projection of the replayed sources,
+   builds once, and is destroyed before the target exists.
+2. `target` installs exactly the package bytes in a fresh guest and keeps
+   serving.
+3. `verifier` observes the running target from its own guest. Candidate code
+   is data here and is never executed.
+4. `capture` observes visible criteria from a separately administered browser
+   when the scope contains a visible check. It also sanitizes the capture.
+
+Each phase records one receipt bound to a fresh challenge, its program digest
+and its input digest. Every guest is distinct, cleanup is confirmed before
+sealing and a missing, failed, inconclusive or unconfirmed phase invalidates
+the attempt. The target receipt's input digest and the verifier and capture
+receipts' input digest must equal the exact package digest.
+
+### Builder projection
+
+ESF replays each approved task delta in trusted staging and gives the builder
+only the materialized KTD3 projection. The projection contains regular files
+under the approved paths, with a digest per file. There is no `.git`
+directory, no history, no submodule content and no remote to refetch. An
+excluded file is not materialized, and a projection that retains a removed
+path or omits a captured path invalidates the attempt.
+
+The builder reads one JSON object from standard input and enters it at
+`/workspace/repo-<repository>`:
+
+```json
+{"Repositories":{"api":{"Dir":"/workspace/repo-api","Base":"<commit>","Tree":"<combined tree>"}}}
+```
+
+`Base` is the approved pinned base and `Tree` is the combined tree recorded by
+assembly. The builder supplies all six artifacts from the V1 contract:
+`package.bin`, `sbom.json`, `provenance.json`, `reproduction.json`,
+`runbook.md` and `rollback.md`. The authorized scope must require all six.
+The builder returns `{"PackageDigest":"sha256:<package>"}` and ESF rehashes
+`package.bin` against it.
+
+### Installer and verifier
+
+The installer receives only `package.bin` and
+`{"PackageDigest":"sha256:<package>"}`. It verifies and installs those bytes
+without rebuilding or downloading a replacement, starts the service, and
+exits while the service remains available. A failed installer invalidates the
+attempt; no candidate is sealed from it.
+
+The verifier receives the package, the five supporting documents and the
+combined and per-task patches. It does not receive `trial.md`, the source
+projection or reviewer inputs. It reads one JSON object from standard input:
+
+```json
+{
+  "TargetCubeID": "<installed target>",
+  "Challenge": "<fresh value>",
+  "Manifest": {"package.bin": "sha256:<package>"},
+  "Checks": [
+    {"ID": "replay", "Check": "replay", "FixtureDigest": "sha256:<fixture>"}
+  ]
+}
+```
+
+It independently establishes which package is running on the target through
+the approved proxy and installation records, then writes
+`fixture-<ID>.bin` and `proof-<ID>.bin` for each measurement. The programmatic
+observation echoes `ID`, `Check`, `Actual`, `Unit`, `PackageDigest`,
+`FixtureDigest` and `ProofDigest`. A provider that cannot establish the
+subject omits the observation; omission is recorded as `MISSING` and blocks
+readiness. An explicitly undecidable measurement carries
+`"Status":"INCONCLUSIVE"`; a status of `PASS` or `FAIL` is never accepted from
+the program because ESF derives it from `Actual` and `Unit` against the
+approved check. An observation from an older package, another target, a
+swapped proof or a different fixture invalidates the attempt.
+
+### Visible capture and media sanitization
+
+When the scope contains a visible check, the observer runs in its own
+isolated browser guest and reaches the target only through the approved proxy
+that maps the target Cube ID to the installed service. It receives the target
+ID, the challenge, the package manifest and the visible checks. For each
+criterion it writes the exact `fixture-<ID>.bin` and one private raw capture
+file whose digest it reports as `RawDigest`.
+
+The sanitizer then runs in the same capture guest with
+`{"Criterion","RawFile","RawDigest","Derivative"}`. It writes the requested
+`media-<criterion>.<ext>` derivative and reports its digest and a nonempty
+redaction count. The derivative must differ from the raw proof, must be one of
+`png`, `jpg`, `jpeg`, `webp` or `mp4`, and is the only capture evidence copied
+into the export. The raw digest appears only in the private proof manifest.
+Missing sanitization, zero redactions, a derivative that is the raw proof, a
+swapped derivative or an exported raw file invalidates the attempt.
+
+### Sealing and readiness
+
+The factory seals an `evidence.OrderV2Candidate` and returns an
+`evidence.OrderV2Bundle` that `evidence.VerifyOrderV2` accepts. Negative but
+trustworthy evidence still seals: a failed check is `FAIL`, an omitted check
+is `MISSING` and an undecidable one is `INCONCLUSIVE`. These candidates
+verify offline but are never machine-ready, and a worker report cannot fill a
+gap. Operational failures such as a failed program, an unbound observation or
+an unconfirmed teardown invalidate the attempt instead.
+
+At seal the factory evaluates the cumulative captured paths, including both
+sides of a rename, with the shared `V2EvaluateCapturedRisk` helper. The
+product outcome is reported separately, so a failed check cannot hide path
+risk. When the resulting tier or required votes exceed the frozen grant, or
+the policy or grant cannot be determined, the candidate is held for
+authorization and no repair is dispatched. Only a complete product failure
+inside the approved risk and repair limits is marked repair-eligible;
+missing, stale or inconclusive evidence goes to the operator.
+
+The seam is:
+
+```go
+func (d *V2Desk) QualifyOrderV2(ctx context.Context, provider sandbox.Provider, in OrderV2QualifyInput) (OrderV2Qualification, error)
+```
+
+`OrderV2QualifyInput` carries the signed scope (or its seal), the authorized
+task captures, the trusted assembled projection, the trial instructions, the
+program pins and the current grant. It returns the sealed candidate, the
+bundle, the factory `OrderV2CandidateRef` and a coordinator-facing decision.
+The seam performs no journal transition and starts no repair: the caller
+commits the result. It runs only in protected V2 mode and the provider must be
+the admitted V2 guest provider, so KTD4 budget and first-use admission stay
+outside this function.
+
+### What remains a site gate
+
+The unit fixtures simulate the builder, installer, verifier, observer and
+sanitizer with fake adapters. They prove the ordering, binding, projection
+exclusion, media sanitization, negative evidence and risk-hold rules, not the
+real programs. A known-bad and a known-good installation must still qualify
+the actual observer, media sanitizer, fixture service, proxy mapping,
+installation records and Cube isolation at the site before the profile is used
+for a product decision.
