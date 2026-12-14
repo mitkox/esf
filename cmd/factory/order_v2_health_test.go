@@ -131,7 +131,14 @@ func TestOrderV2RestoreBaselineDecode(t *testing.T) {
 // through the real config, journal and policy paths.
 func v2CLIFixture(t *testing.T) (configPath, orderID string) {
 	t.Helper()
-	root, audit := t.TempDir(), t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, dir := range []string{root, audit} {
 		if err := os.Chmod(dir, 0700); err != nil {
 			t.Fatal(err)

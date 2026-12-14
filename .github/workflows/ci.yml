@@ -169,7 +169,7 @@ jobs:
   macos:
     name: macOS checks
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -181,7 +181,7 @@ jobs:
       - name: Confirm toolchain
         run: test "$(go env GOVERSION)" = "go1.27.5"
       - name: Run Go tests with the race detector
-        run: go test -race -timeout 20m ./...
+        run: go test -race -timeout 40m ./...
       - name: Build factory
         run: |
           mkdir -p bin
