@@ -80,6 +80,21 @@ type isolationProof struct {
 // any workload. Persist the returned record before starting work. A network
 // update or another attempt requires a fresh measurement.
 func (g OrderIsolation) Measure(ctx context.Context, sb sandbox.Sandbox, policyDigest string) (OrderIsolationRecord, error) {
+	return g.measure(ctx, sb, policyDigest, g.ControlURL)
+}
+
+// MeasureTrial verifies the disposable trial browser boundary. The allowlisted
+// relay replaces the ordinary control destination, while the public canary and
+// metadata endpoint must still be denied. It records the same signed evidence
+// as Measure and leaves the V1 control measurement unchanged.
+func (g OrderIsolation) MeasureTrial(ctx context.Context, sb sandbox.Sandbox, policyDigest, relayURL string) (OrderIsolationRecord, error) {
+	if strings.TrimSpace(relayURL) == "" {
+		return OrderIsolationRecord{}, errors.New("trial isolation requires an allowlisted relay")
+	}
+	return g.measure(ctx, sb, policyDigest, relayURL)
+}
+
+func (g OrderIsolation) measure(ctx context.Context, sb sandbox.Sandbox, policyDigest, allowedURL string) (OrderIsolationRecord, error) {
 	var empty OrderIsolationRecord
 	if sb == nil || strings.TrimSpace(sb.ID()) == "" || !evidenceDigestShapePattern.MatchString(policyDigest) {
 		return empty, errors.New("order isolation requires a Cube and an expected policy digest")
@@ -87,7 +102,7 @@ func (g OrderIsolation) Measure(ctx context.Context, sb sandbox.Sandbox, policyD
 	if !g.Hardening.EgressProbeEnabled() || g.UID <= 0 || !filepath.IsAbs(g.SocketPath) || len(g.PublicKey) != ed25519.PublicKeySize {
 		return empty, errors.New("order isolation requires enabled probes, a non-root UID and a configured observer")
 	}
-	req, err := g.request(sb.ID())
+	req, err := g.request(sb.ID(), allowedURL)
 	if err != nil {
 		return empty, err
 	}
@@ -138,13 +153,13 @@ func (g OrderIsolation) Measure(ctx context.Context, sb sandbox.Sandbox, policyD
 	return record, nil
 }
 
-func (g OrderIsolation) request(cubeID string) (isolationRequest, error) {
+func (g OrderIsolation) request(cubeID, allowedURL string) (isolationRequest, error) {
 	var nonce [16]byte
 	rand.Read(nonce[:])
 	req := isolationRequest{Version: "esf.order-isolation.v1", CubeID: cubeID, Attempt: hex.EncodeToString(nonce[:])}
 	// A denied SYN carries no HTTP headers. Arm the observer with a fresh
 	// source port per destination so it can correlate even those decisions.
-	urls := []string{g.ControlURL, g.Hardening.CanaryURL(), g.Hardening.MetadataURL()}
+	urls := []string{allowedURL, g.Hardening.CanaryURL(), g.Hardening.MetadataURL()}
 	firstPort := 49152 + int(binary.BigEndian.Uint16(nonce[:]))%(65536-49152-len(urls)+1)
 	seen := map[string]bool{}
 	for i, raw := range urls {

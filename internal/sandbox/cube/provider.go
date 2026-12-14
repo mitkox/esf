@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -379,6 +381,29 @@ func (p *Provider) commandOutputLimit() int64 {
 		return p.cfg.CommandOutputBytes
 	}
 	return DefaultCommandOutputBytes
+}
+
+// RelayNetwork returns the egress policy for a disposable trial browser.
+//
+// A trial guest may reach exactly one allowlisted relay and no public
+// internet. Refusing ambiguous addresses keeps a caller from turning the
+// relay route into a wildcard, URL, path or additional destination. The
+// returned network is explicit: a nil AllowInternet would leave the
+// deployment default (public egress) in place.
+func RelayNetwork(relay string) (sandbox.Network, error) {
+	if relay == "" || strings.TrimSpace(relay) != relay || strings.Contains(relay, "://") {
+		return sandbox.Network{}, fmt.Errorf("%w: invalid relay address", ErrInvalidSpec)
+	}
+	host, port, err := net.SplitHostPort(relay)
+	if err != nil || host == "" || strings.ContainsAny(host, "*/@\\?#[]") {
+		return sandbox.Network{}, fmt.Errorf("%w: invalid relay address", ErrInvalidSpec)
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 1 || number > 65535 || net.JoinHostPort(host, strconv.Itoa(number)) != relay {
+		return sandbox.Network{}, fmt.Errorf("%w: invalid relay port", ErrInvalidSpec)
+	}
+	deny := false
+	return sandbox.Network{AllowInternet: &deny, AllowOut: []string{relay}}, nil
 }
 
 func (s *cubeSandbox) ID() string       { return s.id }

@@ -85,3 +85,49 @@ the unexpected connection. Keep the real metadata service denied throughout.
 Record the Cube identity, policy digest, timestamps and cleanup for each run.
 The [socket tests](../internal/factory/order_isolation_test.go) use a fake
 guest and a temporary observer. Live enforcement requires separate evidence.
+
+## Trial relay boundary
+
+Trial interaction follows KTD9. A reviewer never receives a guest address or a
+Cube preview URL. The disposable browser inside the guest starts one outbound
+channel to the allowlisted relay; the relay receives the coordinator-signed,
+short-lived grant over a separate private coordinator connection. The guest
+receives only its own one-time channel ticket, never the grant, observer key or
+gateway credential.
+
+`cube.RelayNetwork` builds the guest egress policy: public internet is
+explicitly denied and the relay host and port is the only allowed destination.
+`OrderRuntime.V2TrialGuestSpec` applies that policy with no environment
+variables. The transport refuses a non-loopback plaintext relay because the
+guest channel ticket is a bearer credential; production wiring must supply a
+TLS configuration. Production trial launch remains unreachable until U12 wires
+the coordinator, package and cleanup authority; `V2TrialTransport.Launch`
+returns "V2 trial launch is not wired until U12" before any Cube or dial call.
+
+The relay enforces the rest of the boundary:
+
+- Viewer origin, session, package, instructions, evidence and permitted fixture
+  are checked at launch, at reconnect and on every forwarded frame.
+- Only bounded display, export, keyboard and pointer frames cross the display
+  path. Clipboard, local-file, host-download, control and decision frames are
+  refused there; session controls stay on the private coordinator connection.
+- Frame size, export size, input size, display bounds and per-session frame and
+  byte rates are bounded. Keyboard input is never copied into the access
+  receipt.
+- A CSV export is validated and rendered inside the guest as bounded plain
+  text. Quotes, field order and line endings are preserved and formula-like
+  cells stay text; no spreadsheet engine reads the export.
+- Renewal extends an existing session only after fresh permission and lease
+  checks and a new signed grant for the same binding. Revocation, grant expiry,
+  loss of the relay channel and loss of the coordinator connection close every
+  affected stream. A stale reconnect for a closed session is refused.
+
+The relay access record and the Cube teardown record are separate trial
+receipts, not candidate evidence. Teardown requires a successful destroy and an
+empty inventory lookup for the owned guests. A timeout or ambiguous reply is
+recorded as uncertain, stays visible, and blocks readiness.
+
+`OrderIsolation.MeasureTrial` measures this boundary on a clean Cube by using
+the relay as the single allowed destination and requiring signed denials for
+the public canary and metadata endpoint. Use it in place of `Measure` for the
+trial guest; the ordinary V1 measurement is unchanged.
