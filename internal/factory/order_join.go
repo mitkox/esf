@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mitkox/esf/internal/evidence"
+	"github.com/mitkox/esf/internal/spec"
 )
 
 func (d *OrderDesk) checkObservations(a orderAttempt, phases ...string) error {
@@ -247,4 +248,48 @@ func (d *V2Desk) V2JoinRisk(evidence V2JoinEvidence) (V2RiskAdmission, error) {
 		return V2RiskAdmission{}, err
 	}
 	return V2EvaluateCapturedRisk(d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy), d.policy.WorkType, d.policy.Project, d.policy.Environment, evidence.Paths, riskGrant), nil
+}
+
+// ── V2 reuse carry seam (U9 reauthorization → U8 execution) ─────────────────
+//
+// A scope change starts a new authorization generation. U8 discards an
+// execution record from another generation so an old lease cannot leak into the
+// new grant. U9 therefore carries only outputs it has proven equivalent (and
+// signed a reuse record for) into the new generation here. The cumulative spend
+// ledger is preserved; no attempt is admitted and no second charge is booked.
+
+// v2CarryOutput writes one proven-equivalent confirmed output into the current
+// authorization generation.
+func v2CarryOutput(state *V2ExecutionState, order V2Order, grant V2Grant, frozen spec.V2Frozen, output V2TaskOutput, task spec.V2Task) error {
+	if state.Schema != v2ExecutionSchema {
+		return errors.New("invalid V2 execution state")
+	}
+	if state.Generation != order.Generation {
+		// Keep the project's cumulative attempt ledger; retire the old
+		// generation's attempts and outputs that were not proven reusable.
+		*state = V2ExecutionState{
+			Schema: v2ExecutionSchema, Order: order.ID, Generation: order.Generation,
+			Spend:       state.Spend,
+			Attempts:    map[string]V2Attempt{},
+			Outputs:     map[string]V2TaskOutput{},
+			Generations: map[string]uint64{},
+			Failures:    map[string][]V2SanitizedFailure{},
+			Guidance:    map[string][]string{},
+			Samples:     map[string]V2SampleRecord{},
+		}
+	}
+	state.Order, state.Grant, state.ScopeDigest, state.ScopeRevision = order.ID, grant.ID, frozen.Digest, grant.ScopeRevision
+	generation := state.Generations[task.ID]
+	if generation == 0 {
+		generation = 1
+	}
+	state.Generations[task.ID] = generation
+	if existing, ok := state.Outputs[task.ID]; ok {
+		if v2OutputDigest(existing) != v2OutputDigest(output) {
+			return errors.New("V2 reuse conflicts with a confirmed output")
+		}
+		return nil
+	}
+	state.Outputs[task.ID] = output
+	return nil
 }

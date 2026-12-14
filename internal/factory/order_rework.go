@@ -24,6 +24,35 @@ func (s WorkOrder) previousReceipt() string {
 	return ""
 }
 
+// v2CorrectionObligations is the order's complete active correction chain. U9
+// files it in the decision unit so every replacement packet carries the
+// obligation even when no reviewer formally returned a package. The latest
+// signed correction for one obligation ID wins; an authorized supersession
+// removes that ID from every later candidate.
+func v2CorrectionObligations(state V2ImpactState) []V2Correction {
+	superseded := map[string]bool{}
+	for _, event := range state.Supersessions {
+		superseded[event.Correction] = true
+	}
+	latest := map[string]V2Correction{}
+	var ids []string
+	for _, correction := range state.Corrections {
+		if _, ok := latest[correction.ID]; !ok {
+			ids = append(ids, correction.ID)
+		}
+		latest[correction.ID] = correction
+	}
+	var active []V2Correction
+	for _, id := range ids {
+		if superseded[id] {
+			continue
+		}
+		active = append(active, latest[id])
+	}
+	slices.SortFunc(active, func(a, b V2Correction) int { return strings.Compare(a.ID, b.ID) })
+	return active
+}
+
 func feedbackCondition(f OrderFeedback) evidence.OrderCondition {
 	return evidence.OrderCondition{ID: f.ID, Manual: f.ManualRole != "", Details: orderJSON(f)}
 }

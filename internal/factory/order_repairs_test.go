@@ -236,3 +236,34 @@ func TestOrderProtectedAgent(t *testing.T) {
 		}
 	}
 }
+
+// U9 adds V2 types and an "impact" unit to the V2 order record. The V1 attempt
+// repair path keeps its own generation and output-retention semantics, and a V1
+// WorkOrder cannot acquire the V2 impact unit.
+func TestOrderRepairsV1ImpactIsolation(t *testing.T) {
+	s := WorkOrder{Generation: 1, Run: orderRun{
+		Generation:  1,
+		Outputs:     map[string]string{"base": "1", "left": "2", "right": "3", "join": "4"},
+		Sizes:       map[string]int{"base": 10, "left": 20, "right": 30, "join": 40},
+		OutputBytes: 100,
+	}}
+	s.Draft.Graph = []spec.Task{
+		{ID: "base"},
+		{ID: "left", Ancestors: []string{"base"}},
+		{ID: "right", Ancestors: []string{"base"}},
+		{ID: "join", Item: spec.Item{Depends: []string{"left", "right"}}, Ancestors: []string{"left", "right", "base"}},
+	}
+	s.repair(map[string]bool{"left": true})
+	ready := readyTasks(s.Draft.Graph, s.Run.Outputs, 3)
+	if s.Generation != 2 || s.Run.Outputs["right"] != "3" || s.Run.Outputs["base"] != "1" ||
+		len(ready) != 1 || ready[0] != "left" || s.Run.Previous["join"] != "4" {
+		t.Fatalf("V1 repair behavior changed: %+v %+v", s.Run, ready)
+	}
+	order := V2Order{}
+	if err := order.PutUnit(v2ImpactUnit, V2ImpactState{Schema: v2ImpactState}); err != nil {
+		t.Fatalf("V2 impact unit: %v", err)
+	}
+	if _, ok := order.Data[v2ImpactUnit]; !ok || len(order.Data) != 1 {
+		t.Fatalf("V2 impact unit is not isolated on the V2 order: %+v", order.Data)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/mitkox/esf/internal/evidence"
@@ -198,4 +199,34 @@ func (d *OrderDesk) policyDigest(id string) string {
 		p.Supersessions = map[string]map[string][]evidence.OrderSupersession{id: selected}
 	}
 	return digestOf(p)
+}
+
+// V2FeedbackContributions returns the recorded contributions a feedback claim
+// names, with their recorded author and revision. U9 classification reads only
+// these attributed records: a team statement never acquires an invented
+// individual author, and an unknown or oversized record never justifies work.
+func (o V2Order) V2FeedbackContributions(ids []string) ([]V2Contribution, error) {
+	if len(ids) == 0 || len(ids) > 16 {
+		return nil, errors.New("V2 feedback needs one to sixteen contributions")
+	}
+	seen := map[string]bool{}
+	out := make([]V2Contribution, 0, len(ids))
+	for _, id := range ids {
+		if !orderName.MatchString(id) || seen[id] {
+			return nil, errors.New("invalid or repeated V2 feedback contribution")
+		}
+		seen[id] = true
+		contribution, ok := o.Contribution(id)
+		if !ok {
+			return nil, errors.New("V2 feedback names an unknown contribution")
+		}
+		if strings.TrimSpace(contribution.Author) == "" || strings.TrimSpace(contribution.Text) == "" {
+			return nil, errors.New("V2 feedback contribution has no attributed author")
+		}
+		if len(contribution.Text) > 1<<20 {
+			return nil, errors.New("V2 feedback contribution is oversized")
+		}
+		out = append(out, contribution)
+	}
+	return out, nil
 }
