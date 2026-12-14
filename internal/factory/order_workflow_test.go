@@ -1526,7 +1526,7 @@ func v2WorkerFixtureFor(t *testing.T) (*v2FlowFixture, Config, *v2WorkerTestHarn
 	rt.SampleProbe = OrderProgram{Path: "/opt/esf/sample-probe", Digest: digestOfBytes([]byte("v2-worker-sample"))}
 	rt.ObserverKey = observerPub
 	rt.PolicyDigest = digestOfBytes([]byte("v2-worker-meter-policy"))
-	rt.SocketPath = filepath.Join(t.TempDir(), "observer.sock")
+	rt.SocketPath = filepath.Join(v2ShortSocketDir(t), "observer.sock")
 	fixture := &v2AttemptFixture{v2DecisionFixture: base, probeDigest: rt.SampleProbe.Digest}
 	fixture.bindSampleFixture(t)
 	base.authorizeScope(t, base.scopeRoute(t, "route-scope"))
@@ -1544,6 +1544,18 @@ func v2WorkerFixtureFor(t *testing.T) (*v2FlowFixture, Config, *v2WorkerTestHarn
 		observer: observerKey, socket: rt.SocketPath,
 	}
 	return flow, cfg, harness
+}
+
+// v2ShortSocketDir keeps Unix socket paths under the platform limit (104
+// bytes on macOS), where t.TempDir() is too long for bind(2).
+func v2ShortSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "esf-obs-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }
 
 // v2WorkerTestHarness is the installed harness peer. It receives only a Task
