@@ -24,6 +24,9 @@ type OrderRuntime struct {
 	ObserverKey                                               []byte
 	Planner, Builder, Installer, Verifier                     OrderProgram
 	Model, Harness, HarnessDigest, PromptVersion, AgentDigest string
+	// SampleProbe renders a checkpoint sample from a confirmed producer tree.
+	// It is a separate pinned program; a sample is never a code patch.
+	SampleProbe OrderProgram
 }
 
 // V2TrialGuestSpec builds the disposable browser guest for one trial. The only

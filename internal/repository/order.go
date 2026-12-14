@@ -43,6 +43,25 @@ var (
 	errOrderScope = errors.New("repository: work order path outside permitted scope")
 )
 
+// OrderRejection classifies a refused worker change without exposing its
+// content. The factory records only the class and its own bounded summary.
+type OrderRejection string
+
+func (e OrderRejection) Error() string {
+	return "repository: work order change refused: " + string(e)
+}
+
+const (
+	// OrderRejectEmpty is a patch that applies but changes no bytes. An empty
+	// result is not work and earns no credit.
+	OrderRejectEmpty OrderRejection = "empty change"
+	// OrderRejectMalformed is a patch that does not apply to the staged base.
+	OrderRejectMalformed OrderRejection = "unreadable change"
+	// OrderRejectScope is a patch that reaches outside its allowed paths,
+	// including either side of a rename and repository control files.
+	OrderRejectScope OrderRejection = "path outside permitted scope"
+)
+
 // StageOrder starts with a fresh, prepared clone at the authorized commit.
 // It verifies each contribution on its own inputs and separately materializes
 // the union. An empty set freezes the unmodified base for a first task.
@@ -101,6 +120,49 @@ func CaptureOrder(ctx context.Context, sb sandbox.Sandbox, dest string, staged O
 		return OrderDelta{}, errOrderProof
 	}
 	return r.delta(ctx, staged.OutputTree, output, allowed)
+}
+
+// ApplyOrderPatch replays one worker-proposed patch against the frozen staged
+// base in a scratch index and recaptures the authoritative delta. The worker's
+// working tree, index and history are never evidence: only the patch's effect
+// on the trusted base counts, and only inside the authorized paths. It reports
+// an empty, unreadable or out-of-scope change as a typed OrderRejection.
+func ApplyOrderPatch(ctx context.Context, sb sandbox.Sandbox, dest string, staged OrderDelta, patch []byte, allowed []string) (OrderDelta, error) {
+	if !orderOID.MatchString(staged.OutputTree) || len(staged.ConfigSHA256) != 64 || len(allowed) == 0 {
+		return OrderDelta{}, errOrderProof
+	}
+	if len(patch) == 0 {
+		return OrderDelta{}, OrderRejectEmpty
+	}
+	if len(patch) > orderMaxDiffBytes {
+		return OrderDelta{}, OrderRejectMalformed
+	}
+	r, err := openOrderRepo(ctx, sb, dest, staged.ConfigSHA256)
+	if err != nil {
+		return OrderDelta{}, err
+	}
+	defer r.close(ctx)
+	file := path.Join(r.scratch, "worker.patch")
+	if err := r.sb.WriteFile(ctx, file, patch); err != nil {
+		return OrderDelta{}, errOrderGit
+	}
+	output, err := r.reconstruct(ctx, staged.OutputTree, []string{file})
+	if err != nil {
+		// Failing to apply against the exact staged tree cannot become credit.
+		return OrderDelta{}, OrderRejectMalformed
+	}
+	if output == staged.OutputTree {
+		return OrderDelta{}, OrderRejectEmpty
+	}
+	delta, err := r.delta(ctx, staged.OutputTree, output, allowed)
+	if err != nil {
+		if errors.Is(err, errOrderScope) {
+			return OrderDelta{}, OrderRejectScope
+		}
+		return OrderDelta{}, err
+	}
+	delta.AllowedPaths = slices.Clone(allowed)
+	return delta, nil
 }
 
 func (r orderRepo) snapshot(ctx context.Context, input string) (string, error) {

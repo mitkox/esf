@@ -538,3 +538,47 @@ func mustJSON(t *testing.T, v any) []byte {
 	}
 	return data
 }
+
+// KTD8 gives the installed runner one bounded stdin packet and reads back one
+// strict stdout result. The packet is delivered as a file, never as argv, so a
+// multi-hundred-kilobyte V2 worker packet cannot leak into the command line.
+func TestGenericHarnessDeliversBoundedV2Packet(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, err := NewGeneric(Spec{
+		Name:       "v2-agent",
+		Executable: "agent",
+		Args:       []string{"run"},
+		Timeout:    time.Minute,
+		PromptMode: PromptStdinFile,
+	})
+	if err != nil {
+		t.Fatalf("NewGeneric: %v", err)
+	}
+	fake := sandbox.NewFake()
+	sb, err := fake.Create(ctx, sandbox.Spec{})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	packet := `{"schema":"esf/order/packet/v2","objective":"` + strings.Repeat("a", 256<<10) + `"}`
+	const packetPath = "/workspace/.esf-packet.json"
+	result, err := h.Run(ctx, sb, Task{
+		Prompt:        packet,
+		PromptPath:    packetPath,
+		RepositoryDir: "/workspace/repo",
+	})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	written, err := sb.ReadFile(ctx, packetPath)
+	if err != nil || string(written) != packet {
+		t.Fatalf("bounded packet was not delivered intact: %v", err)
+	}
+	if strings.Contains(result.CommandLine, strings.Repeat("a", 64)) {
+		t.Fatalf("packet body leaked into the command line: %q", result.CommandLine)
+	}
+	commands := fake.Commands(sb.ID())
+	if len(commands) != 1 || commands[0].StdinPath != packetPath {
+		t.Fatalf("packet was not delivered on the stdin-file channel: %+v", commands)
+	}
+}

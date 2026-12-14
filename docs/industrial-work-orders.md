@@ -261,6 +261,48 @@ A fresh final decision must bind the replacement. After attestation,
 [verify the export offline](order-cli.md#verify-the-reviewed-bytes-offline)
 and compare the subject with an independently retained checkpoint.
 
+## Settle V2 attempts
+
+V2 settles each independent task on its own. One order can run several tasks in
+parallel, but every attempt has a unique attempt ID, a lease bound to the
+authorized order and task generation, the pinned repository base, the task's
+allowed paths and its own cancellation handle. A retried admission recovers the
+same attempt IDs instead of starting duplicate work.
+
+`StageOrder` and `CaptureOrder` stay inside trusted staging. The worker receives
+only the KTD3 projection and a bounded packet: objective, approved reads and
+writes, public examples and their public expectations, resolved choices, prior
+corrections and sanitized failures. Private expected results, fixtures, tool
+digests, trial inputs and proof credentials never enter the packet, an error or
+a progress record. The worker proposes a change; the factory replays it against
+the staged base, recaptures the delta and credits only a nonempty change inside
+the allowed paths.
+
+Credit also needs the bound packet digest, the verified observation and
+confirmed cleanup. An empty patch is not work. A patch outside the allowed
+paths, an unreadable or truncated result, a wrong packet, a missing observation
+or unconfirmed cleanup is refused and recorded as a sanitized failure class.
+
+A named blocker settles the attempt's usage, keeps every dependent waiting and
+opens exactly one question. The answer returns as bounded guidance to a fresh
+attempt. A sanitized failure also feeds the next attempt so it can choose
+another tactic, and it never carries private expectations or fixtures.
+
+Risk is decided on the cumulative captured paths before credit and again on the
+combined change at assembly, including both sides of a rename. The decision
+ignores product checks: a failing check cannot skip it and a passing check
+cannot widen it. When the tier or required votes exceed the frozen grant, or the
+policy cannot be determined, the attempt is held and earns no credit; the order
+stops admitting work until the authorization is resolved. There is no automatic
+repair from a risk hold.
+
+A sample checkpoint is a typed observation effect, not a patch. It is produced
+from confirmed prerequisite outputs through the operator-pinned probe and bound
+to the producer tree, the approved fixture and the exact prerequisite digests.
+Changing a producer retires the sample and the decision that approved it, so the
+integration task waits for a fresh sample and a fresh owner response. V1 work
+orders keep their existing execution and join behavior.
+
 ## Monitor and roll back
 
 [Poll for problems](order-cli.md#poll-for-problems) on each open order.

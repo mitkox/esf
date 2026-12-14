@@ -725,20 +725,28 @@ func EvaluateRisk(snapshot RiskPolicySnapshot, facts RiskFacts) RiskDecision {
 		return snapshot.decide(higherRiskTier(provisional.Tier, RiskTierHumanApproval), facts.Scope, provisional.RequiresSpec, true, true,
 			"the captured patch records no changed paths", provisional.Evidence)
 	}
+	return snapshot.evaluateCapturedPaths(provisional, facts.Scope, facts.Environment, paths)
+}
+
+// evaluateCapturedPaths raises a provisional decision from the captured paths
+// alone. It never reads a product check. EvaluateRisk calls it only after its
+// verification gate; the V2 attempt settlement calls it directly so a failed
+// product check cannot skip the cumulative path decision.
+func (s RiskPolicySnapshot) evaluateCapturedPaths(provisional RiskDecision, scope, environment string, paths []string) RiskDecision {
 	tier := provisional.Tier
-	humanRequired := snapshot.Policy.isSensitiveEnvironment(facts.Environment)
+	humanRequired := s.Policy.isSensitiveEnvironment(environment)
 	evidence := append([]string(nil), provisional.Evidence...)
 	for _, candidate := range paths {
 		// Always-human classes win over every allowlist. A docs or test
 		// pattern that also matches a sensitive name (for example `*.md`
 		// matching `.github/README.md`) must never lower the tier.
-		if snapshot.pathAlwaysHuman(candidate) {
+		if s.pathAlwaysHuman(candidate) {
 			tier = higherRiskTier(tier, RiskTierHigh)
 			humanRequired = true
 			evidence = append(evidence, candidate+" is an always-human path class")
 			continue
 		}
-		if snapshot.pathAllowed(candidate) {
+		if s.pathAllowed(candidate) {
 			continue
 		}
 		tier = higherRiskTier(tier, RiskTierHumanApproval)
@@ -746,7 +754,72 @@ func EvaluateRisk(snapshot RiskPolicySnapshot, facts RiskFacts) RiskDecision {
 		evidence = append(evidence, candidate+" is outside the docs or test allowlist")
 	}
 	sort.Strings(evidence)
-	return snapshot.decide(tier, facts.Scope, provisional.RequiresSpec || tier == RiskTierHigh, humanRequired, false, "", evidence)
+	return s.decide(tier, scope, provisional.RequiresSpec || tier == RiskTierHigh, humanRequired, false, "", evidence)
+}
+
+// V2RiskGrant is the part of the frozen authorization a captured-path risk
+// decision compares against. Votes counts the distinct eligible principals the
+// owner approved for the scope; a change needing more approval than that has no
+// authority and must hold.
+type V2RiskGrant struct {
+	MaxRisk string `json:"max_risk"`
+	Votes   int    `json:"votes"`
+}
+
+// V2RiskAdmission is the pre-credit verdict on the cumulative captured paths.
+// Admitted is false whenever the tier, required votes or the policy facts
+// cannot be established; Hold names the operator-facing reason.
+type V2RiskAdmission struct {
+	Decision   RiskDecision `json:"decision"`
+	Admitted   bool         `json:"admitted"`
+	Hold       string       `json:"hold,omitempty"`
+	Cumulative []string     `json:"cumulative"`
+}
+
+// V2EvaluateCapturedRisk decides the risk of every path captured so far,
+// independently of any product check. Callers must pass the cumulative paths,
+// including both sides of renames. It holds when the policy or grant cannot be
+// read, when no path was captured, when the tier exceeds the grant or when the
+// required votes exceed the grant.
+func V2EvaluateCapturedRisk(snapshot RiskPolicySnapshot, workType, scope, environment string, captured []string, grant V2RiskGrant) V2RiskAdmission {
+	paths := normalizedChangedPaths(captured)
+	admission := V2RiskAdmission{Cumulative: paths}
+	maxRisk, err := ParseRiskTier(grant.MaxRisk)
+	if err != nil {
+		admission.Hold = "the frozen scope risk ceiling is unusable"
+		admission.Decision = snapshot.Provisional(workType, scope, environment)
+		return admission
+	}
+	if grant.Votes < 0 {
+		admission.Hold = "the frozen scope vote grant is unusable"
+		admission.Decision = snapshot.Provisional(workType, scope, environment)
+		return admission
+	}
+	provisional := snapshot.Provisional(workType, scope, environment)
+	if reason := snapshot.failClosedReason(); reason != "" || provisional.FailClosed {
+		admission.Decision = provisional
+		admission.Hold = "the captured-path risk policy is unavailable"
+		return admission
+	}
+	if len(paths) == 0 {
+		admission.Decision = snapshot.decide(higherRiskTier(provisional.Tier, RiskTierHumanApproval), scope, provisional.RequiresSpec, true, true,
+			"the captured change records no paths", provisional.Evidence)
+		admission.Hold = "the cumulative captured change has no paths"
+		return admission
+	}
+	decision := snapshot.evaluateCapturedPaths(provisional, scope, environment, paths)
+	admission.Decision = decision
+	switch {
+	case decision.FailClosed:
+		admission.Hold = "the captured-path risk decision could not be determined"
+	case decision.Tier.Rank() > maxRisk.Rank():
+		admission.Hold = fmt.Sprintf("risk tier %s exceeds the granted %s", decision.Tier, maxRisk)
+	case decision.RequiredApprovals > grant.Votes:
+		admission.Hold = fmt.Sprintf("%d risk approvals exceed the %d granted votes", decision.RequiredApprovals, grant.Votes)
+	default:
+		admission.Admitted = true
+	}
+	return admission
 }
 
 // pathAllowed reports whether the candidate is inside the operator's docs or

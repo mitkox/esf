@@ -529,3 +529,78 @@ func digestOfProjectionContent(content string) string {
 	sum := sha256.Sum256([]byte(content))
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
+
+// ApplyOrderPatch replays a worker-proposed patch in a scratch index against
+// the frozen staged base. Only its recaptured, in-scope effect earns proof.
+func TestOrderApplyPatchRecapturesOnlyProvenChanges(t *testing.T) {
+	src, base := orderSource(t)
+	sb := &orderSandbox{}
+	dir := orderClone(t, src)
+	staged, err := StageOrder(t.Context(), sb, dir, base, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := func(mutate func(dir string)) []byte {
+		t.Helper()
+		work := orderClone(t, src)
+		mutate(work)
+		cmd := exec.Command("git", "-C", work, "diff", "--binary", "--full-index", "HEAD")
+		out, err := cmd.Output()
+		if err != nil || len(out) == 0 {
+			t.Fatalf("build patch: %v", err)
+		}
+		return out
+	}
+	reject := func(name string, patch []byte, allowed []string, want OrderRejection) {
+		t.Helper()
+		_, err := ApplyOrderPatch(t.Context(), sb, dir, staged, patch, allowed)
+		var rejection OrderRejection
+		if !errors.As(err, &rejection) || rejection != want {
+			t.Fatalf("%s: got %v, want %v", name, err, want)
+		}
+	}
+	// An allowed write replays against the staged base and recaptures exactly
+	// the authorized path.
+	allowed := patch(func(work string) { orderWrite(t, work, "old/item", "changed\n") })
+	delta, err := ApplyOrderPatch(t.Context(), sb, dir, staged, allowed, []string{"old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta.InputTree != staged.OutputTree || !slices.Equal(delta.Paths, []string{"old/item"}) ||
+		!slices.Equal(delta.AllowedPaths, []string{"old"}) ||
+		delta.PatchSHA256 != orderHash(delta.Patch) {
+		t.Fatalf("recaptured delta disagrees with the staged inputs: %+v", delta)
+	}
+	// A second replay from a fresh scratch index is deterministic.
+	again, err := ApplyOrderPatch(t.Context(), sb, dir, staged, allowed, []string{"old"})
+	if err != nil || again.PatchSHA256 != delta.PatchSHA256 || again.OutputTree != delta.OutputTree {
+		t.Fatalf("replay is not deterministic: %+v %v", again, err)
+	}
+	reject("empty", nil, []string{"old"}, OrderRejectEmpty)
+	reject("unreadable", allowed[:len(allowed)/2], []string{"old"}, OrderRejectMalformed)
+	reject("outside scope", patch(func(work string) { orderWrite(t, work, ".gitignore", "hidden\nalso-hidden\n") }), []string{"old/item"}, OrderRejectScope)
+	reject("repository control file", patch(func(work string) {
+		orderWrite(t, work, ".gitmodules", "[submodule \"x\"]\n\tpath = old\n")
+		orderGit(t, work, "add", "-N", ".gitmodules")
+	}), []string{"old", ".gitmodules"}, OrderRejectScope)
+	// A rename is recaptured as both the deletion and the addition, so path
+	// risk sees both sides.
+	renamed := patch(func(work string) {
+		if err := os.MkdirAll(filepath.Join(work, "new"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		orderGit(t, work, "mv", "old/item", "new/item")
+	})
+	rename, err := ApplyOrderPatch(t.Context(), sb, dir, staged, renamed, []string{"old", "new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(rename.Paths, "old/item") || !slices.Contains(rename.Paths, "new/item") {
+		t.Fatalf("rename capture dropped a side: %+v", rename.Paths)
+	}
+}
+
+func digestOfPatch(patch []byte) string {
+	sum := sha256.Sum256(patch)
+	return fmt.Sprintf("%x", sum)
+}
