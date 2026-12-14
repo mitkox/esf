@@ -9,11 +9,12 @@
 {{- $base := include "esf.name" . -}}
 {{- $app := printf "%s-order" $base -}}
 {{- $image := include "esf.image" $factory.image -}}
-{{- $roles := list "coordinator" "execution" -}}
+{{- $baseRoles := list "coordinator" "execution" -}}
 {{- if not (has $v2Mode (list "disabled" "shadow" "protected" "drain")) -}}
 {{- fail "orders.v2Mode must be disabled, shadow, protected or drain" -}}
 {{- end -}}
 {{- $v2 := ne $v2Mode "disabled" -}}
+{{- $roles := ternary (append $baseRoles "verification") $baseRoles $v2 -}}
 {{- $accepts := and $v2 (ne $v2Mode "drain") -}}
 {{- $dispatch := eq $v2Mode "protected" -}}
 {{- if and (not $v2) (or $orders.v2Queue $orders.v2ExecutionQueue $orders.v2VerificationQueue) -}}
@@ -64,7 +65,9 @@
   (required "orders.coordinator.commandClaim is required when orders.v2Mode is enabled" $orders.coordinator.commandClaim)
   (required "orders.coordinator.proofClaim is required when orders.v2Mode is enabled" $orders.coordinator.proofClaim)
   (required "orders.coordinator.permissionClaim is required when orders.v2Mode is enabled" $orders.coordinator.permissionClaim)
-  (required "orders.execution.projectionClaim is required when orders.v2Mode is enabled" $orders.execution.projectionClaim) -}}
+  (required "orders.execution.projectionClaim is required when orders.v2Mode is enabled" $orders.execution.projectionClaim)
+  (required "orders.verification.projectionClaim is required when orders.v2Mode is enabled" $orders.verification.projectionClaim)
+  (required "orders.verification.verifierClaim is required when orders.v2Mode is enabled" $orders.verification.verifierClaim) -}}
 {{- end -}}
 {{- $claims := list $factory.agentClaim (default (printf "%s-factory" $base) $factory.storage.existingClaim) -}}
 {{- range $claim := concat (list $orders.dataClaim $orders.auditClaim $orders.execution.observerClaim) $v2Claims }}
@@ -76,6 +79,7 @@
 {{- range $role := $roles }}
 {{- $worker := index $orders $role -}}
 {{- $execution := eq $role "execution" -}}
+{{- $verification := eq $role "verification" -}}
 {{- $roleQueue := ternary $v1ExecQueue $queue $execution -}}
 {{- $name := printf "%s-%s" $app $role }}
 ---
@@ -131,7 +135,9 @@ kind: Deployment
 metadata:
   name: {{ $name }}
   annotations:
+    {{- if not $verification }}
     esf.io/order-task-queue: {{ $roleQueue | quote }}
+    {{- end }}
     esf.io/order-v2-mode: {{ $v2Mode | quote }}
     esf.io/order-v2-accepts-new-orders: {{ $accepts | quote }}
     esf.io/order-v2-protected-dispatch: {{ $dispatch | quote }}
@@ -142,6 +148,12 @@ metadata:
     esf.io/order-v2-verification-queue: {{ $v2VerifyQueue | quote }}
     {{- if $execution }}
     esf.io/order-v2-journal-signing: "false"
+    esf.io/order-v2-guest-ops: "scoped"
+    esf.io/order-v2-guest-create: "denied"
+    esf.io/order-v2-source-fetch: "denied"
+    {{- else if $verification }}
+    esf.io/order-v2-journal-signing: "false"
+    esf.io/order-v2-verifier: "true"
     esf.io/order-v2-guest-ops: "scoped"
     esf.io/order-v2-guest-create: "denied"
     esf.io/order-v2-source-fetch: "denied"
@@ -193,9 +205,15 @@ spec:
         - name: order-{{ $role }}
           image: {{ $image | quote }}
           command: ["/usr/local/bin/factory"]
+          {{- if $verification }}
+          args: ["--config", "/etc/esf/factory.toml", "order", "v2", "worker", "verification"]
+          {{- else }}
           args: ["--config", "/etc/esf/factory.toml", "order", "worker", {{ $role | quote }}]
+          {{- end }}
           env:
+            {{- if not $verification }}
             - {name: ESF_EXPECT_ORDER_QUEUE, value: {{ $queue | quote }}}
+            {{- end }}
             - {name: ESF_EXPECT_ORDER_PROJECT, value: {{ $orders.project | quote }}}
             {{- if $v2 }}
             - {name: ESF_EXPECT_V2_MODE, value: {{ $v2Mode | quote }}}
@@ -213,6 +231,15 @@ spec:
             - {name: config, mountPath: /etc/esf/factory.toml, subPath: factory.toml, readOnly: true}
             - {name: credentials, mountPath: /etc/esf/credentials, subPath: private, readOnly: true}
             - {name: tmp, mountPath: /tmp}
+            {{- if $verification }}
+            # The independent verifier reads the sealed candidate, the approved
+            # projections and its own verifier inputs; it never writes the
+            # journal or fetches pinned sources.
+            - {name: data, mountPath: /var/lib/esf/orders, readOnly: true}
+            - {name: audit, mountPath: /var/lib/esf/order-audit, readOnly: true}
+            - {name: projections, mountPath: /var/lib/esf/projections, readOnly: true}
+            - {name: verifier, mountPath: /var/lib/esf/verifier, readOnly: true}
+            {{- else }}
             - {name: data, mountPath: /var/lib/esf/orders, readOnly: {{ $execution }}}
             - {name: audit, mountPath: /var/lib/esf/order-audit, readOnly: {{ $execution }}}
             {{- if $execution }}
@@ -233,6 +260,7 @@ spec:
             - {name: proof, mountPath: /run/esf-proof, readOnly: true}
             - {name: permission, mountPath: /run/esf-permission, readOnly: true}
             {{- end }}
+            {{- end }}
       volumes:
         - name: config
           secret: {secretName: {{ $worker.configSecret | quote }}, defaultMode: 0440}
@@ -243,10 +271,15 @@ spec:
         - name: tmp
           emptyDir: {sizeLimit: 512Mi}
         - name: data
-          persistentVolumeClaim: {claimName: {{ $orders.dataClaim | quote }}}
+          persistentVolumeClaim: {claimName: {{ $orders.dataClaim | quote }}, readOnly: {{ $verification }}}
         - name: audit
-          persistentVolumeClaim: {claimName: {{ $orders.auditClaim | quote }}, readOnly: {{ $execution }}}
-        {{- if $execution }}
+          persistentVolumeClaim: {claimName: {{ $orders.auditClaim | quote }}, readOnly: {{ or $execution $verification }}}
+        {{- if $verification }}
+        - name: projections
+          persistentVolumeClaim: {claimName: {{ $worker.projectionClaim | quote }}, readOnly: true}
+        - name: verifier
+          persistentVolumeClaim: {claimName: {{ $worker.verifierClaim | quote }}, readOnly: true}
+        {{- else if $execution }}
         - name: observer
           persistentVolumeClaim: {claimName: {{ $worker.observerClaim | quote }}, readOnly: true}
         {{- if $v2 }}

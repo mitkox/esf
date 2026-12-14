@@ -2,11 +2,12 @@
 
 Work order workers are disabled by default. V1 workers stay off during shadow
 planning; V2 adds a separate, opt-in activation matrix. For a protected
-project, the [Helm chart](../deploy/helm/esf) can run one coordinator and one
-execution worker. Each has a separate service account, configuration Secret,
-staged credentials and NetworkPolicy. Both use the image digest and resource
-settings under `factory`. Neither worker receives the direct worker's storage,
-agents or delivery Secrets.
+project, the [Helm chart](../deploy/helm/esf) can run one coordinator, one
+execution worker and, when V2 is active, one independent verification worker.
+Each has a separate service account, configuration Secret, staged credentials
+and NetworkPolicy. All three use the image digest and resource settings under
+`factory`. None receives the direct worker's storage, agents or delivery
+Secrets.
 
 The default chart values keep V2 inactive even when the V1 order workers run:
 `orders.v2Mode: disabled` and no V2 configuration in the mounted TOMLs. An
@@ -26,10 +27,10 @@ an installation without the new keys stays on V1.
 
 `internal/factory/order_health.go` owns the matrix (`V2ActivationRowFor`,
 `V2ActivationMatrix`), the queue split (`Config.V2Queues`) and the role checks
-(`ValidateV2Activation`, `ValidateV2Worker`). The final U15 integration calls
-those checks from configuration validation and worker startup; the chart
-performs the same checks at render time and records the row in
-`esf.io/order-v2-*` annotations.
+(`ValidateV2Activation`, `ValidateV2Worker`). `Config.Validate` and V2 worker
+startup enforce them, so a bad activation, queue split or credential mix stops
+before a poller registers. The chart performs the same checks at render time
+and records the row in `esf.io/order-v2-*` annotations.
 
 Use `shadow` for the first reviewable draft. Use `protected` only after the
 site controls in [order-isolation.md](order-isolation.md),
@@ -72,6 +73,12 @@ orders:
     projectionClaim: power-projections
     egress: []
     relayEgress: []
+  verification:
+    configSecret: power-verification-config
+    credentialSecret: power-verification-credentials
+    projectionClaim: power-verifier-projections
+    verifierClaim: power-verifier
+    egress: []
 ```
 
 The three V2 queues must be distinct from each other, from the V1 base and
@@ -82,8 +89,8 @@ shared claim and a reused Secret. Set the same queue names in the mounted
 TOMLs (`[orders].v2_queue`, `[orders].v2_execution_queue` and
 `[orders].v2_verification_queue`); the chart cannot read the Secrets. Each
 worker receives `ESF_EXPECT_V2_MODE` and the three `ESF_EXPECT_V2_*_QUEUE`
-values so the final U15 worker wiring can refuse a mismatched mounted config
-before registering a poller.
+values; V2 worker startup refuses a mismatched mounted configuration before
+registering a poller.
 
 Empty egress lists allow only cluster DNS. For each role, add only required
 TCP destinations using entries such as `{cidr: 192.0.2.10/32, ports: [7233]}`.
@@ -113,23 +120,23 @@ files from that role's Secret, up to 64 KiB each and 1 MiB total.
 | --- | --- |
 | Coordinator | Journal signing key under `[orders].key_file`, write access to order state and checkpoints, the private gateway command socket (read-only mount `/run/esf-command`), the proof service socket (`/run/esf-proof`) and the read-only permission snapshot (`/run/esf-permission`). |
 | Execution | Cube data-plane access, read-only source projections, the observer socket (`/run/esf-observer`, read-only) and scoped guest operations. Leave `key_file` and `permission_token_file` empty. |
-| Verification | The verification queue and read-only proof access. It neither signs journal transitions nor holds the coordinator's permission token. The chart validates and annotates the verification queue today; it starts the independent verifier worker only when that role is integrated with the qualification pipeline. |
+| Verification | The verification queue, read-only sealed candidate and audit volumes, read-only approved projections and its own read-only verifier inputs. It neither signs journal transitions, holds the coordinator's permission token, mounts the observer socket nor fetches sources. The chart renders this worker only when V2 is active. |
 | Staging (outside this chart) | The only role allowed to fetch pinned source revisions. It publishes approved projections and shares no worker credential or writable order volume. |
 | Creation adapter (outside this chart) | The only role allowed to request a new V2 guest. It obtains a single-use creation claim from coordinator admission; execution cannot create a guest, and a direct Cube `Create` without the claim is denied by `V2CreateGuard`. |
 
 The chart enforces the surface it can see: the coordinator mounts no observer,
 projection or guest capability; execution mounts no command, proof or
-permission volume and no coordinator Secret; relay egress exists only on
-execution; both per-role NetworkPolicies set `ingress: []`. Keep merge,
-publication, deployment and human decision credentials out of both
-configurations and Secrets. Protect the [decision CLI](order-cli.md)
-separately. The operator must check the actual Secret contents and access
-controls; a chart render is not proof of separation.
+permission volume and no coordinator Secret; verification mounts no journal,
+command, proof, permission or observer surface and no writable order volume;
+relay egress exists only on execution; every per-role NetworkPolicy sets
+`ingress: []`. Keep merge, publication, deployment and human decision
+credentials out of all three configurations and Secrets. Protect the
+[decision CLI](order-cli.md) separately. The operator must check the actual
+Secret contents and access controls; a chart render is not proof of separation.
 
-The chart starts the coordinator and execution workers. It does not start a
-verification worker or the staging/creation services; those are separate
-authorities at the site. The verification queue and its read-only proof mount
-are reserved for the independent verifier that the U11/U15 integration adds.
+The chart starts the coordinator, execution and verification workers. It does
+not start the staging or creation services; those are separate authorities at
+the site.
 
 The coordinator and execution workers use the `esf.io/order-v2-journal-signing`
 annotation to make the signing split visible from `kubectl describe`. Execution
@@ -154,25 +161,58 @@ starting either pod.
 | `coordinator.proofClaim` | Provide the proof service socket volume and set the policy's `Approvals.ProofSocket` under `/run/esf-proof`. |
 | `coordinator.permissionClaim` | Provide a read-only permission snapshot and set `[orders].permission_token_file` under `/run/esf-permission`. The coordinator rechecks current permissions for every counted decision; an unavailable authority denies. |
 | `execution.projectionClaim` | Provide the staging service's approved source projections under `/var/lib/esf/projections`, read-only in execution. |
+| `verification.projectionClaim` | Provide the same approved projections (or a verifier-scoped copy) under `/var/lib/esf/projections`, read-only in verification. |
+| `verification.verifierClaim` | Provide the independent verifier's own read-only inputs and tooling under `/var/lib/esf/verifier`; keep expected results and fixture keys out of the worker configuration and logs. |
 
 Execution mounts the data and audit roots read-only. Only the project's
 `blobs`, `claims` and `isolation` subdirectories receive writable mounts.
 The observer and projection volumes are read-only and exclusive to execution.
 The command, proof and permission volumes are read-only and exclusive to the
-coordinator. The chart provides no host path, privileged container or observer
-service. Leave the workers disabled if the site cannot supply the sockets and
-approved storage.
+coordinator. Verification mounts the data and audit roots, projections and its
+verifier inputs read-only; it has no writable order volume. The chart provides
+no host path, privileged container or observer service. Leave the workers
+disabled if the site cannot supply the sockets and approved storage.
 
 Before admission, verify the mounted permissions, file locking, durable
 writes, observer identity, enforcement probes, queue isolation and separation
 of credentials. Chart rendering cannot establish these properties.
 
+## Start the V2 workers
+
+The chart starts `factory order worker coordinator` and
+`factory order worker execution` on the V1 queues and, when `v2Mode` is not
+`disabled`, the same processes also serve their V2 queues. The verification
+role uses its own command and queue:
+
+```sh
+factory --config /etc/esf/verification.toml order v2 worker verification
+```
+
+`factory order v2 worker coordinator|execution` serves a V2 role without the
+V1 worker, for a V2-only installation. Every V2 role checks its activation
+queue, project, credential split and `ESF_EXPECT_V2_MODE` /
+`ESF_EXPECT_V2_*_QUEUE` values before registering a poller, so a stale
+Deployment or a mis-mounted configuration stops instead of consuming another
+order's work. A V2 worker never feeds an active order to a V1 worker.
+
 ## Monitor V2 orders
 
 `V2Desk.HealthV2` returns a private record with counts and alert codes but no
 order or subject identifiers, people, prompts, account names, leases, guest
-IDs or raw evidence. The U15 completion wires it into the operator health
-command; call it from an alert manager and alert on any code.
+IDs or raw evidence. Run the health command from a trusted scheduler with a
+read-only configuration:
+
+```sh
+factory --config /etc/esf/reader.toml order v2 health power-1 45m --authority-window 2h
+factory --config /etc/esf/reader.toml order v2 health power-1 45m --guests /run/esf-guests.json
+```
+
+The command opens the V2 journal without the signing key, so it cannot act as
+the coordinator. It exits nonzero when any alert remains; alert on the exit
+status, timeout or missing output and route the codes below. `--guests` takes
+a bounded JSON list of `{ "id": ..., "metadata": {...} }` records exported by
+the provider; without it, a probe that holds guest claims reports
+`guest_inventory_unavailable` instead of a clean result.
 
 | Code | Meaning and first action |
 | --- | --- |
@@ -210,6 +250,15 @@ reports `missing_order`, `older_decision`, `older_grant`, `balance_mismatch`,
 `guest_inventory_unavailable`. A missing order is counted separately from an
 older decision, so a pair restored to before a funded order and a pair restored
 to before a winning vote are both visible.
+
+```sh
+factory --config /etc/esf/coordinator.toml order v2 restore baseline > order-baseline.json
+factory --config /etc/esf/coordinator.toml order v2 restore check order-baseline.json --guests /run/esf-guests.json
+```
+
+Both commands use a read-only desk. `restore check` exits nonzero unless every
+anchor, balance, grant and owned guest matches or already advanced beyond the
+baseline.
 
 1. Set `[orders].v2_mode = drain`, stop new admissions, drain active attempts
    and reconcile the Cube inventory.

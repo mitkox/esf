@@ -104,12 +104,17 @@ through a V1 reader. Activation is an explicit matrix (`disabled`, `shadow`,
 `protected`, `drain`) and the default installation stays inactive. Project
 spend is admitted and settled once under a project lock, and each human action
 is authorized against its own subject through the private coordinator
-sockets. V2 health reports stale dispatch, unfilled decisions, remaining
-authority, unknown charges, orphan leases, dropped notifications and a
-stalled observer as distinct codes without private content. Operators restore
-both order volumes together and compare order anchors, balances, grants and
-owned guests with an independently retained baseline before admission
-resumes; a missing order and an older decision are detected separately.
+sockets. The coordinator, execution and independent verification roles run on
+their own queues with the coordinator's signing and permission surfaces absent
+from execution and verification. V2 health reports stale dispatch, unfilled
+decisions, remaining authority, unknown charges, orphan leases, dropped
+notifications and a stalled observer as distinct codes without private
+content. Operators restore both order volumes together and compare order
+anchors, balances, grants and owned guests with an independently retained
+baseline before admission resumes; a missing order and an older decision are
+detected separately. The `order v2 health`, `order v2 restore` and
+`order v2 worker verification` commands expose those operator surfaces without
+granting delivery authority.
 
 The console stays a read-only projection. It shows the shared goal, current
 decision, work, spend and evidence and never mutates an order or carries a

@@ -1827,6 +1827,9 @@ func runV2OrderWorker(ctx context.Context, cfg Config, role string, activities *
 	if err := cfg.ValidateV2Worker(role); err != nil {
 		return err
 	}
+	if cfg.Lifecycle.Enabled || cfg.ForgeConnector.Enabled || cfg.ForgeConnector.GitHub.Enabled || cfg.Evidence.Enabled {
+		return errors.New("V2 order workers must not carry delivery capabilities")
+	}
 	queues, err := cfg.V2Queues()
 	if err != nil {
 		return err

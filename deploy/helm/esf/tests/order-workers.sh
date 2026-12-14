@@ -89,6 +89,13 @@ orders:
       - {cidr: 192.0.2.3/32, ports: [443]}
     relayEgress:
       - {cidr: 192.0.2.4/32, ports: [9443]}
+  verification:
+    configSecret: verify-config
+    credentialSecret: verify-credentials
+    projectionClaim: verify-projections
+    verifierClaim: verifier
+    egress:
+      - {cidr: 192.0.2.5/32, ports: [7233]}
 YAML
 
 helm lint "$chart" -f "$tmp/default.yaml" -f "$tmp/v1.yaml" >/dev/null
@@ -115,7 +122,7 @@ render() {
 
 render >"$tmp/all"
 for kind in Deployment ServiceAccount NetworkPolicy; do
-  test "$(grep -c "^kind: $kind" "$tmp/all")" = 3
+  test "$(grep -c "^kind: $kind" "$tmp/all")" = 4
 done
 render --set factory.enabled=false --show-only templates/orders.yaml >"$tmp/isolated"
 grep -q '192.0.2.2/32' "$tmp/isolated"
@@ -124,12 +131,16 @@ if grep -Eq 'shipping|direct-config|direct-credentials|192\.0\.2\.1/32|hostPath:
   exit 1
 fi
 
-for role in coordinator execution; do
+for role in coordinator execution verification; do
   awk -v role="$role" 'BEGIN {RS="---"} /kind: Deployment/ && index($0, "name: esf-esf-order-" role "\n") {print}' "$tmp/all" >"$tmp/$role"
-  grep -Fq "\"order\", \"worker\", \"$role\"" "$tmp/$role"
+  if [ "$role" = verification ]; then
+    grep -Fq '"order", "v2", "worker", "verification"' "$tmp/$role"
+  else
+    grep -Fq "\"order\", \"worker\", \"$role\"" "$tmp/$role"
+    grep -q 'ESF_EXPECT_ORDER_QUEUE' "$tmp/$role"
+  fi
   grep -q "serviceAccountName: esf-esf-order-$role" "$tmp/$role"
   grep -q 'automountServiceAccountToken: false' "$tmp/$role"
-  grep -q 'ESF_EXPECT_ORDER_QUEUE' "$tmp/$role"
   grep -q 'ESF_EXPECT_ORDER_PROJECT' "$tmp/$role"
   # No inbound connection reaches either worker.
   awk -v role="$role" 'BEGIN {RS="---"} /kind: NetworkPolicy/ && index($0, "app.kubernetes.io/component: " role) {print}' "$tmp/all" >"$tmp/policy-$role"
@@ -142,7 +153,7 @@ done
 # or lifecycle queues.
 grep -q 'esf.io/order-task-queue: "protected"' "$tmp/coordinator"
 grep -q 'esf.io/order-task-queue: "protected-execution"' "$tmp/execution"
-for role in coordinator execution; do
+for role in coordinator execution verification; do
   grep -q 'esf.io/order-v2-mode: "protected"' "$tmp/$role"
   grep -q 'esf.io/order-v2-coordinator-queue: "protected-v2"' "$tmp/$role"
   grep -q 'esf.io/order-v2-execution-queue: "protected-v2-execution"' "$tmp/$role"
@@ -185,13 +196,31 @@ if grep -Eq 'esf-command|esf-proof|esf-permission|coord-config|coord-credentials
   exit 1
 fi
 
+# Verification authority: a read-only sealed candidate, read-only projections
+# and its own verifier inputs. It has no journal key, command/proof/permission
+# socket, observer socket, writable order volume or source fetch.
+grep -q 'mountPath: /var/lib/esf/projections, readOnly: true' "$tmp/verification"
+grep -q 'mountPath: /var/lib/esf/verifier, readOnly: true' "$tmp/verification"
+grep -q 'mountPath: /var/lib/esf/orders, readOnly: true' "$tmp/verification"
+grep -q 'mountPath: /var/lib/esf/order-audit, readOnly: true' "$tmp/verification"
+grep -q 'esf.io/order-v2-journal-signing: "false"' "$tmp/verification"
+grep -q 'esf.io/order-v2-verifier: "true"' "$tmp/verification"
+grep -q 'esf.io/order-v2-guest-create: "denied"' "$tmp/verification"
+grep -q 'esf.io/order-v2-source-fetch: "denied"' "$tmp/verification"
+if grep -Eq 'esf-command|esf-proof|esf-permission|esf-observer|coord-config|coord-credentials|exec-config|exec-credentials|coord-command|coord-proof|coord-permission|subPath: private/power' "$tmp/verification"; then
+  echo "verification inherited a coordinator, execution or writable-order surface" >&2
+  exit 1
+fi
+
 # Egress: the private trial relay and the Cube data plane belong only to
 # execution; the coordinator keeps its Temporal and permission destinations.
 grep -q '192.0.2.2/32' "$tmp/policy-coordinator"
 grep -q '192.0.2.3/32' "$tmp/policy-execution"
 grep -q '192.0.2.4/32' "$tmp/policy-execution"
+grep -q '192.0.2.5/32' "$tmp/policy-verification"
 if grep -Eq '192\.0\.2\.3/32|192\.0\.2\.4/32' "$tmp/policy-coordinator" ||
-   grep -q '192.0.2.2/32' "$tmp/policy-execution"; then
+   grep -q '192.0.2.2/32' "$tmp/policy-execution" ||
+   grep -Eq '192\.0\.2\.3/32|192\.0\.2\.4/32|192\.0\.2\.2/32' "$tmp/policy-verification"; then
   echo "relay or control-plane egress crossed worker roles" >&2
   exit 1
 fi
@@ -202,7 +231,7 @@ for mode in shadow drain; do
   render --set "orders.v2Mode=$mode" >"$tmp/$mode"
   grep -q "esf.io/order-v2-mode: \"$mode\"" "$tmp/$mode"
   grep -q 'esf.io/order-v2-serves-decisions: "true"' "$tmp/$mode"
-  test "$(grep -c '^kind: Deployment' "$tmp/$mode")" = 3
+  test "$(grep -c '^kind: Deployment' "$tmp/$mode")" = 4
   if [ "$mode" = shadow ]; then
     grep -q 'esf.io/order-v2-accepts-new-orders: "true"' "$tmp/$mode"
     grep -q 'esf.io/order-v2-protected-dispatch: "false"' "$tmp/$mode"
@@ -224,11 +253,17 @@ for invalid in \
   orders.coordinator.proofClaim= \
   orders.coordinator.permissionClaim= \
   orders.execution.projectionClaim= \
+  orders.verification.projectionClaim= \
+  orders.verification.verifierClaim= \
   orders.coordinator.commandClaim=private-data \
   orders.execution.projectionClaim=observer \
+  orders.verification.verifierClaim=verify-projections \
+  orders.verification.projectionClaim=verifier \
   orders.execution.configSecret=coord-config \
+  orders.verification.configSecret=exec-config \
   orders.coordinator.credentialSecret=shipping \
   orders.execution.credentialSecret=coord-credentials \
+  orders.verification.credentialSecret=exec-credentials \
   orders.dataClaim=independent-audit \
   orders.taskQueue=factory \
   orders.project=../unsafe; do

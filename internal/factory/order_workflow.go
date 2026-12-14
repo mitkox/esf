@@ -218,12 +218,25 @@ func (a *orderActivities) register(w worker.Worker, writer bool) {
 // workflow types, activity names and queues; a V2 deployment never feeds an
 // active order to a V1 worker.
 func RunOrderWorkerGroup(ctx context.Context, cfg Config, role string) error {
+	if role == V2RoleVerification {
+		// The independent verifier role has no V1 counterpart. It runs only on
+		// its V2 verification queue and must never start a V1 order worker.
+		if cfg.Orders.V2Mode == "" || cfg.Orders.V2Mode == V2Disabled {
+			return errors.New("V2 verification worker requires an enabled V2 activation")
+		}
+		return RunV2OrderWorker(ctx, cfg, role)
+	}
 	if cfg.Orders.V2Mode == "" || cfg.Orders.V2Mode == V2Disabled {
 		return RunOrderWorker(ctx, cfg, role)
 	}
 	// Fail a misconfigured V2 role before the V1 worker starts.
 	if err := cfg.ValidateV2Worker(role); err != nil {
 		return err
+	}
+	if cfg.Orders.Mode == "" || cfg.Orders.Mode == "disabled" {
+		// A V2-only installation has no V1 worker to start. The V2 role still
+		// enforces its own queue, credential and project checks.
+		return RunV2OrderWorker(ctx, cfg, role)
 	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()

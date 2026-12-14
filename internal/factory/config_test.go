@@ -2686,3 +2686,80 @@ func TestV2ActivationDisabledKeepsEnrollment(t *testing.T) {
 		t.Fatal("drain returned an enrolled repository to automatic publication")
 	}
 }
+
+func TestV2ConfigValidateWiresActivation(t *testing.T) {
+	t.Setenv("CUBE_API_URL", "http://127.0.0.1:4000")
+	t.Setenv("CUBE_TEMPLATE_ID", "tpl-test")
+	cfg := Default()
+	cfg.Hardening.AcknowledgeOpenEgress = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("baseline configuration: %v", err)
+	}
+	// A V2 row without enrollment, policy or trust roots must fail the same
+	// configuration validation that guards the direct worker.
+	cfg.Orders.V2Mode = V2Protected
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "V2 orders enabled") {
+		t.Fatalf("Validate accepted V2 without enrollment: %v", err)
+	}
+	cfg.Orders.Repositories = []string{"https://github.com/acme/api.git"}
+	cfg.Orders.PolicyFile = "/etc/esf/policy.json"
+	cfg.Orders.PublicKey = "/etc/esf/orders.pub"
+	cfg.Orders.Root = "/var/lib/esf/orders/private"
+	cfg.Orders.AuditRoot = "/var/lib/esf/order-audit/private"
+	cfg.Orders.V2Queue = "factory" // collides with temporal.task_queue
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "colliding V2") {
+		t.Fatalf("Validate accepted a colliding V2 queue: %v", err)
+	}
+	cfg.Orders.V2Queue = "orders-v2"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate rejected a valid V2 activation: %v", err)
+	}
+	// The empty/disabled row keeps existing installations valid.
+	disabled := cfg
+	disabled.Orders.V2Mode = ""
+	if err := disabled.Validate(); err != nil {
+		t.Fatalf("Validate rejected a disabled V2 row: %v", err)
+	}
+}
+
+func TestV2WorkerStartupRejectsUnsafeRoles(t *testing.T) {
+	ctx := context.Background()
+	_, cfg := v2TestDesk(t)
+	disabled := cfg
+	disabled.Orders.V2Mode = V2Disabled
+	if err := RunOrderWorkerGroup(ctx, disabled, V2RoleVerification); err == nil {
+		t.Fatal("verification role started with V2 disabled")
+	}
+	mixed := cfg
+	mixed.Orders.PermissionTokenFile = "permission.token"
+	if err := RunOrderWorkerGroup(ctx, mixed, V2RoleVerification); err == nil || !strings.Contains(err.Error(), "must not carry") {
+		t.Fatalf("verification role accepted mixed credentials: %v", err)
+	}
+	execution := cfg
+	execution.Orders.KeyFile = ""
+	execution.Orders.PermissionTokenFile = "permission.token"
+	if err := RunOrderWorkerGroup(ctx, execution, V2RoleExecution); err == nil || !strings.Contains(err.Error(), "must not carry") {
+		t.Fatalf("execution role accepted permission credentials: %v", err)
+	}
+	if err := RunOrderWorkerGroup(ctx, cfg, "staging"); err == nil || !strings.Contains(err.Error(), "unknown V2 worker role") {
+		t.Fatalf("unknown worker role was accepted: %v", err)
+	}
+	delivery := cfg
+	delivery.Lifecycle.Enabled = true
+	if err := RunV2OrderWorker(ctx, delivery, V2RoleCoordinator); err == nil || !strings.Contains(err.Error(), "delivery capabilities") {
+		t.Fatalf("V2 worker accepted delivery capabilities: %v", err)
+	}
+	for name, env := range map[string]struct{ key, value, want string }{
+		"mode":         {"ESF_EXPECT_V2_MODE", V2Drain, "unexpected V2 orders mode"},
+		"coordinator":  {"ESF_EXPECT_V2_QUEUE", "other-v2", "unexpected V2 coordinator queue"},
+		"execution":    {"ESF_EXPECT_V2_EXECUTION_QUEUE", "other-v2-execution", "unexpected V2 execution queue"},
+		"verification": {"ESF_EXPECT_V2_VERIFICATION_QUEUE", "other-v2-verification", "unexpected V2 verification queue"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(env.key, env.value)
+			if err := RunV2OrderWorker(ctx, cfg, V2RoleCoordinator); err == nil || !strings.Contains(err.Error(), env.want) {
+				t.Fatalf("V2 worker ignored %s: %v", env.key, err)
+			}
+		})
+	}
+}

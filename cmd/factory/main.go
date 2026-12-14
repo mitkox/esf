@@ -44,7 +44,11 @@ func main() {
 	defer cancel()
 	if err := rootCommand().ExecuteContext(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "factory: %v\n", err)
-		os.Exit(1)
+		// Work order commands classify their outcome so an operator or
+		// supervisor can distinguish a stale subject, a recorded closed
+		// decision, a refusal and an unavailable dependency. Every other
+		// command error keeps the historical exit status.
+		os.Exit(orderExitCode(err))
 	}
 }
 
@@ -61,6 +65,11 @@ verification, one verified patch out.`,
 		SilenceUsage: true,
 	}
 	root.PersistentFlags().StringVar(&configPath, "config", "", "path to factory.toml (defaults to $FACTORY_CONFIG or ./factory.toml)")
+
+	// The V2 operational commands are attached here so the order command
+	// constructor (shared with another unit) keeps its existing surface.
+	orderCommand := newOrderCommand(&configPath)
+	addOrderV2Operations(orderCommand, &configPath)
 
 	root.AddCommand(
 		newVersionCommand(),
@@ -84,7 +93,7 @@ verification, one verified patch out.`,
 		newDoctorCommand(&configPath),
 		newIdentityCommand(&configPath),
 		newIntakeCommand(&configPath),
-		newOrderCommand(&configPath),
+		orderCommand,
 		newCICommand(&configPath),
 		newTeamsCommand(&configPath),
 		newEvidenceCommand(&configPath),

@@ -70,6 +70,15 @@ orders:
     # in relayEgress so it cannot be confused with a source or control origin.
     egress: []
     relayEgress: []
+  # The independent verifier runs only when V2 is active. It gets its own
+  # queue, read-only projections and read-only verifier inputs, and no journal
+  # signing key, command socket, permission snapshot or observer socket.
+  verification:
+    configSecret: ""
+    credentialSecret: ""
+    projectionClaim: ""
+    verifierClaim: ""
+    egress: []
 
 networkPolicy:
   enabled: true

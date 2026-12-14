@@ -319,3 +319,58 @@ attempts, stop the workers and snapshot both volumes. Set `mode = "disabled"`
 while preserving the registry everywhere. Restore only compatible binaries
 and verify checkpoints before reopening. Never start an older delivery
 worker that ignores enrollment.
+
+## Operate V2 workers, health and restore
+
+V2 is opt-in per project. `[orders].v2_mode` selects one row: `disabled` keeps
+the installation on V1, `shadow` accepts bounded planning and drafts without
+protected dispatch, `protected` allows new orders, and `drain` refuses new
+orders while serving decisions, cleanup, reconciliation and exports. An empty
+value means `disabled`. The three V2 queues (`v2_queue`, `v2_execution_queue`,
+`v2_verification_queue`) must be distinct from each other and from the V1,
+direct and lifecycle queues; configuration validation and worker startup
+enforce that.
+
+Each role carries only its own authority. The coordinator signs journal
+transitions and mounts the private gateway command socket, proof service socket
+and read-only permission snapshot. Execution mounts the observer socket,
+read-only approved projections and its scoped writable order subdirectories. The
+independent verifier runs `order v2 worker verification` on the verification
+queue with a read-only candidate, audit, projection and verifier-input set; it
+carries no signing key, permission token, command socket or source fetch.
+`order v2 worker coordinator|execution` serves a V2 role without the V1 worker.
+Every role checks `ESF_EXPECT_V2_MODE` and the `ESF_EXPECT_V2_*_QUEUE` values
+before registering a poller.
+
+Run the health probe from a trusted scheduler with a read-only configuration:
+
+```sh
+factory --config /etc/esf/reader.toml order v2 health ORDER 45m --authority-window 2h
+factory --config /etc/esf/reader.toml order v2 health ORDER 45m --guests guests.json
+```
+
+The JSON contains the stage, mode, timestamps, counts and alert codes only; it
+never carries prompts, people, account names, leases, guest identities or raw
+evidence. It exits nonzero whenever an alert remains. Route `stale_dispatch`,
+`notification_dropped` and `observer_stalled` separately: a stale start request
+needs workflow recovery, an unacknowledged invitation needs redelivery, and a
+stalled observer needs the signed final bill. Block admission on
+`inventory_mismatch`, `budget_unavailable`, `budget_unbalanced`,
+`charges_unknown`, `orphan_lease` or any guest alert, and keep the order held
+until the private record is reconciled. A healthy probe grants no authority.
+
+Before restoring, set `drain`, stop new admissions, drain attempts and reconcile
+the Cube inventory. Stop the workers and snapshot both order volumes together
+with Temporal state and the keys. Capture the baseline from the fenced state and
+keep it outside the snapshots:
+
+```sh
+factory --config /etc/esf/coordinator.toml order v2 restore baseline > order-baseline.json
+factory --config /etc/esf/coordinator.toml order v2 restore check order-baseline.json --guests guests.json
+```
+
+`restore check` compares order anchors, balances, grants and owned guests. It
+reports a missing order separately from an older decision or grant, and exits
+nonzero unless everything matches or advanced beyond the baseline. Reconcile
+every mismatch and revalidate current human authority before reopening
+admission. Restore and replay alone never recreate an expired authorization.
