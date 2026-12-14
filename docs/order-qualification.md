@@ -31,21 +31,36 @@ qualification exercises use. The
 [coordinator tests](../internal/factory/order_integration_test.go) and the
 [team delivery exercise](../internal/factory/order_team_delivery_test.go)
 provide repeatable examples; the latter supplies a plain prompt, two pinned
-synthetic repositories, a deterministic planner and fake Cube providers. The
+synthetic repositories, a deterministic planner and fake Cube providers. That
+exercise calls the committed V2 library packages and their test seams directly;
+it does not run the shipped binary or the deployed worker, so it establishes
+integration and failure behavior at the library boundary only. Production
+worker wiring is covered separately by the worker-level tests in
+[order_workflow_test.go](../internal/factory/order_workflow_test.go):
+`TestV2WorkerActivityRunsInstalledAttempt` runs a measured attempt through the
+installed harness, credits its usage and destroys its guest;
+`TestV2WorkerActivityFailsClosedOnRefusedStart` fails closed with no output or
+surviving guest when the provider refuses to start a guest; and
+`TestV2WorkerActivityFailsClosedOnLostClaim` fails without starting a guest or
+earning credit when another invocation holds the claim. The
 [Temporal integration test](../internal/factory/integration_test.go) also
 exercises the two worker registrations with the real service. These tests
-cannot establish model judgment, identity delivery or live gateway behavior.
+cannot establish model judgment, identity delivery, site enforcement, live
+gateway behavior or human acceptance.
 
 ## Record the team delivery exercise
 
 The deterministic exercise in
 [order_team_delivery_test.go](../internal/factory/order_team_delivery_test.go)
-runs the complete V2 team journey on two pinned synthetic Git repositories. It
-replaces only the external boundary: local commits stand in for the enrolled
-repositories, a deterministic planner for the pinned model, a fixture clock
-for wall time, deterministic providers for Cube, and generated keys for the
-gateway and decision signatures. It proves integration and failure behavior,
-not model judgment, identity delivery or site enforcement.
+is a library-boundary exercise: it drives the complete V2 team journey through
+the committed library packages on two pinned synthetic Git repositories and is
+not proof that the shipped binary or the deployed worker qualified. It replaces
+only the external boundary: local commits stand in for the enrolled
+repositories, a deterministic planner for the pinned model, a fixture clock for
+wall time, deterministic providers for Cube, and generated keys for the gateway
+and decision signatures. The production worker wiring is now covered by the
+worker-level tests named above; real model, site and human acceptance remain a
+separate gate.
 
 | Stage | Deterministic observation | Live evidence still missing |
 | --- | --- | --- |
