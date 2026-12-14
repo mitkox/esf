@@ -575,12 +575,18 @@ const (
 	V2DecisionCheckpoint V2DecisionPurpose = "checkpoint"
 	// V2DecisionDispute settles one competing interpretation.
 	V2DecisionDispute V2DecisionPurpose = "dispute"
+	// V2DecisionPackage decides one sealed candidate: accept it, return it with
+	// a concrete correction, or reject it. Acceptance needs every assigned
+	// judgment, trial receipt and accessible proof; a return needs a specific
+	// correction; a rejection closes the candidate without success.
+	V2DecisionPackage V2DecisionPurpose = "package"
 )
 
 var v2DecisionVerdicts = map[V2DecisionPurpose][]string{
 	V2DecisionScope:      {"authorize", "revise", "decline"},
 	V2DecisionCheckpoint: {"approve", "correct"},
 	V2DecisionDispute:    {"uphold", "change"},
+	V2DecisionPackage:    {"accept", "return", "reject"},
 }
 
 // VerdictAllowed reports whether one verdict belongs to this decision purpose.

@@ -502,3 +502,148 @@ func TestOrderReadAssertionWireContract(t *testing.T) {
 		})
 	}
 }
+
+// ── V2 package decisions ────────────────────────────────────────────────────
+
+func v2DecisionDigest(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func v2PackageBinding() V2DecisionBinding {
+	return V2DecisionBinding{
+		Version: OrderDecisionV2Version, Project: "proj", OrderID: "v2-order",
+		Purpose: V2DecisionPackage, Assignment: "package-1", Reviewer: "ana", Role: "reviewer",
+		TenantID: testTenant, ConversationID: "conv", UserID: testUserID,
+		PolicyDigest: v2DecisionDigest("policy"), ScopeRevision: 2, ScopeDigest: v2DecisionDigest("scope"),
+		Generation: 3, SubjectDigest: v2DecisionDigest("candidate"), AnswerDigest: v2DecisionDigest("answer"),
+		DetailDigest: v2DecisionDigest("detail"),
+	}
+}
+
+func v2Challenge(t *testing.T, signer ed25519.PrivateKey, binding V2DecisionBinding, now time.Time) V2DecisionChallenge {
+	t.Helper()
+	c, err := NewV2DecisionChallenge(binding, now, now.Add(DefaultCardExpiry), signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func v2Event(t *testing.T, challenge V2DecisionChallenge, signer ed25519.PrivateKey, verdict string) V2DecisionEvent {
+	t.Helper()
+	e := V2DecisionEvent{
+		Challenge: challenge, TenantID: challenge.Binding.TenantID,
+		ConversationID: challenge.Binding.ConversationID, UserID: challenge.Binding.UserID,
+		AccountType: AccountTypeUser, Verdict: verdict, MessageID: "reply-" + challenge.Nonce,
+		ConfirmedAt: challenge.IssuedAt.Add(time.Second),
+	}
+	payload, err := V2DecisionEventPayload(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(signer, payload))
+	return e
+}
+
+func TestOrderV2PackagePurposeVerdicts(t *testing.T) {
+	issuerPub, issuer := orderKeys(t)
+	gatewayPub, gateway := orderKeys(t)
+	now := fixedIssuedAt.Add(time.Minute)
+	for _, verdict := range []string{"accept", "return", "reject"} {
+		t.Run(verdict, func(t *testing.T) {
+			if !V2DecisionPackage.VerdictAllowed(verdict) {
+				t.Fatalf("package purpose refused its own verdict %q", verdict)
+			}
+			c := v2Challenge(t, issuer, v2PackageBinding(), fixedIssuedAt)
+			e := v2Event(t, c, gateway, verdict)
+			if err := VerifyV2DecisionEvent(e, c, issuerPub, gatewayPub, now, DefaultReplayWindow); err != nil {
+				t.Fatalf("package %q event refused: %v", verdict, err)
+			}
+		})
+	}
+	// Adding the package purpose must not change the existing purpose sets.
+	for purpose, verdicts := range map[V2DecisionPurpose][]string{
+		V2DecisionScope:      {"authorize", "revise", "decline"},
+		V2DecisionCheckpoint: {"approve", "correct"},
+		V2DecisionDispute:    {"uphold", "change"},
+	} {
+		for _, verdict := range verdicts {
+			if !purpose.VerdictAllowed(verdict) {
+				t.Fatalf("existing purpose %q lost verdict %q", purpose, verdict)
+			}
+		}
+		if purpose.VerdictAllowed("accept") {
+			t.Fatalf("existing purpose %q accepted a package verdict", purpose)
+		}
+	}
+}
+
+func TestOrderV2PackageRefusesWrongPurposeOrVerdict(t *testing.T) {
+	issuerPub, issuer := orderKeys(t)
+	gatewayPub, gateway := orderKeys(t)
+	now := fixedIssuedAt.Add(time.Minute)
+	packageChallenge := v2Challenge(t, issuer, v2PackageBinding(), fixedIssuedAt)
+	for name, verdict := range map[string]string{
+		"scope verdict":      "authorize",
+		"checkpoint verdict": "approve",
+		"dispute verdict":    "uphold",
+		"unknown verdict":    "ship",
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := v2Event(t, packageChallenge, gateway, verdict)
+			if err := VerifyV2DecisionEvent(e, packageChallenge, issuerPub, gatewayPub, now, DefaultReplayWindow); !errors.Is(err, ErrMalformedAction) {
+				t.Fatalf("want malformed action, got %v", err)
+			}
+		})
+	}
+	scopeBinding := v2PackageBinding()
+	scopeBinding.Purpose = V2DecisionScope
+	scopeChallenge := v2Challenge(t, issuer, scopeBinding, fixedIssuedAt)
+	acceptForScope := v2Event(t, scopeChallenge, gateway, "accept")
+	if err := VerifyV2DecisionEvent(acceptForScope, scopeChallenge, issuerPub, gatewayPub, now, DefaultReplayWindow); !errors.Is(err, ErrMalformedAction) {
+		t.Fatalf("scope purpose accepted a package verdict: %v", err)
+	}
+	// A package invitation can never answer a scope subject, even when every
+	// other binding field matches.
+	if err := VerifyV2DecisionEvent(v2Event(t, packageChallenge, gateway, "accept"), scopeChallenge, issuerPub, gatewayPub, now, DefaultReplayWindow); !errors.Is(err, ErrBindingMismatch) {
+		t.Fatalf("cross-purpose challenge accepted: %v", err)
+	}
+}
+
+func TestOrderV2PackageChallengeExpiryAndReplay(t *testing.T) {
+	issuerPub, issuer := orderKeys(t)
+	gatewayPub, gateway := orderKeys(t)
+	c := v2Challenge(t, issuer, v2PackageBinding(), fixedIssuedAt)
+	e := v2Event(t, c, gateway, "accept")
+	if err := VerifyV2DecisionEvent(e, c, issuerPub, gatewayPub, fixedIssuedAt.Add(DefaultReplayWindow+time.Nanosecond), DefaultReplayWindow); !errors.Is(err, ErrStaleAction) {
+		t.Fatalf("stale package challenge: %v", err)
+	}
+	if err := VerifyV2DecisionEvent(e, c, issuerPub, gatewayPub, c.Deadline, DefaultReplayWindow); !errors.Is(err, ErrExpiredCard) {
+		t.Fatalf("expired package challenge: %v", err)
+	}
+	beforeIssue := e
+	beforeIssue.ConfirmedAt = fixedIssuedAt.Add(-time.Second)
+	beforePayload, err := V2DecisionEventPayload(beforeIssue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeIssue.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(gateway, beforePayload))
+	if err := VerifyV2DecisionEvent(beforeIssue, c, issuerPub, gatewayPub, fixedIssuedAt.Add(time.Minute), DefaultReplayWindow); !errors.Is(err, ErrStaleAction) {
+		t.Fatalf("package confirmation predates issue: %v", err)
+	}
+	// A renewed invitation for the same subject carries a fresh nonce and the
+	// earlier signed event no longer binds it.
+	renewed := v2Challenge(t, issuer, c.Binding, fixedIssuedAt.Add(time.Minute))
+	if renewed.Nonce == c.Nonce {
+		t.Fatal("package renewal reused its nonce")
+	}
+	if err := VerifyV2DecisionEvent(e, renewed, issuerPub, gatewayPub, fixedIssuedAt.Add(2*time.Minute), DefaultReplayWindow); !errors.Is(err, ErrBindingMismatch) {
+		t.Fatalf("replayed package event bound a renewed invitation: %v", err)
+	}
+	tampered := e
+	tampered.Verdict = "return"
+	if err := VerifyV2DecisionEvent(tampered, c, issuerPub, gatewayPub, fixedIssuedAt.Add(time.Minute), DefaultReplayWindow); !errors.Is(err, ErrUnverifiedTransport) {
+		t.Fatalf("tampered package verdict accepted: %v", err)
+	}
+}
