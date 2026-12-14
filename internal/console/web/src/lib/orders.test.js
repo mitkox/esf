@@ -216,3 +216,210 @@ test("access loss aborts other proof requests before they can save bytes", async
   await pending;
   assert.equal(save.mock.callCount(), 0);
 });
+
+// ── V2 team view (U14) ─────────────────────────────────────────────────────
+
+const v2Subject = "sha256:" + "c".repeat(64);
+const v2Head = "h2-" + "A".repeat(32);
+const v2Projection = "sha256:" + "d".repeat(64);
+const v2Proof = {
+  name: "proof-restart.bin",
+  digest: "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  size: 3,
+  kind: "proof",
+};
+const v2Packet = {
+  name: "packet-" + "c".repeat(64) + ".json",
+  digest: "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  kind: "packet",
+  subject: v2Subject,
+};
+const v2Trial = { name: "trial.md", digest: "sha256:" + "f".repeat(64), kind: "trial" };
+const v2Order = {
+  schema: "esf/order/view/v2",
+  id: "v2-abc",
+  version: "v2",
+  head: v2Head,
+  projection: v2Projection,
+  person: "dev",
+  role: "reviewer",
+  stage: "Running",
+  revision: 4,
+  generation: 2,
+  updated: "2026-12-14T10:00:00Z",
+  state: { class: "pending_judgment" },
+  goal: { text: "Add a <script>alert('x')</script> CSV export", author: "alice", team: "core", sponsor: "bob" },
+  current_decision: {
+    subject: v2Subject, purpose: "scope", status: "pending", roles: ["reviewer"],
+    owners: [{ person: "reviewer", role: "reviewer", deadline: "2026-12-14T11:00:00Z" }],
+    actions: [{ kind: "decide", role: "reviewer", subject: v2Subject }],
+  },
+  holds: [
+    { kind: "pending_judgment", detail: "scope decision is waiting for reviewer", owners: [{ person: "reviewer", role: "reviewer" }] },
+    { kind: "missing_evidence", detail: "candidate evidence is not published", owners: [{ role: "operator" }] },
+  ],
+  sources: [{
+    id: "request", author: "alice", revision: 0, kind: "request",
+    text: "hostile <img src=x onerror=alert(1)>", disposition: "requirement",
+  }],
+  exclusions: [{ kind: "excluded", source: "request", reason: "context only" }],
+  tasks: [{
+    id: "service-replay", owner: "dev", repository: "service", state: "failed",
+    depends: ["client-site"], prerequisites: ["sample-gate"], reason: "criterion restart failed",
+    writes: ["internal/ingest/replay.go"],
+  }],
+  deadlines: [{ kind: "decision", subject: v2Subject, owner: "reviewer", at: "2026-12-14T11:00:00Z" }],
+  spend: { ceilingMicros: 100, settledMicros: 20, openMicros: 10, remainingMicros: 70, estimatedMicros: 60 },
+  examples: [{
+    id: "restart", sources: ["request"], requirement: "A restart replay keeps one row per event",
+    given: "a backlog", when: "the service restarts", then: "each identity appears once",
+    check: "restart-identities", expected: "0", unit: "duplicate event identity",
+    status: "fail", observed: "2", observedUnit: "duplicate event identity",
+    tasks: ["service-replay"], proof: v2Proof.name, decisionSubject: v2Subject,
+  }],
+  judgments: [{
+    example: "sample", role: "operator", subject: v2Subject, owner: "operator",
+    status: "pending", rubric: "Every row, quote and date matches the request.",
+  }],
+  corrections: [{ id: "c2-1", kind: "sample", text: "Quote the field value", pending: true }],
+  candidates: [{
+    digest: "sha256:" + "e".repeat(64), generation: 2, current: true, disposition: "returned",
+    sealed: true, phases: { target: "fail" }, missing: [],
+  }],
+  trial: { available: true, instructions: v2Trial },
+  revision_view: { scope_digest: "sha256:" + "1".repeat(64) },
+  actions: [{ kind: "decide", role: "reviewer" }],
+  artifacts: [v2Proof, v2Packet, v2Trial, { name: "request.json", digest: "sha256:" + "2".repeat(64), kind: "request" }],
+};
+const v2Detail = (updates = {}, props = {}) => render(OrderDetail, {
+  orderID: v2Order.id,
+  data: { ...v2Order, ...updates },
+  ...props,
+});
+
+test("the V2 list marks the version without exposing private content", () => {
+  const html = render(OrderList, { data: [v2Order] });
+  assert.match(html, /href="#\/orders\/v2-abc"/);
+  assert.match(html, />V2</);
+  assert.doesNotMatch(html, /proof-restart|packet-|v2Projection|a <script|hostile/i);
+});
+
+test("the V2 detail shows goal, decision owner, holds and evidence first", () => {
+  const html = v2Detail();
+  for (const value of [
+    "Pending human judgment", "Running", "Add a", "alice", "core", "bob",
+    "Scope decision · pending", "Waiting for · reviewer (reviewer)", "Deadline",
+    "scope decision is waiting for reviewer", "Can clear · reviewer (reviewer)",
+    "candidate evidence is not published", "Can clear · operator",
+    "Behavior and evidence", "Fail", "2 duplicate event identity", "0 duplicate event identity",
+    "proof-restart.bin", v2Subject, "Quote the field value", "sample",
+    "Every row, quote and date matches the request.", "Generation 2 · current",
+    v2Head, v2Projection, "trial.md", "request.json",
+  ]) {
+    assert.ok(html.includes(value), value);
+  }
+  assert.match(html, /&lt;script&gt;alert\(&#x27;x&#x27;\)&lt;\/script&gt;/);
+  assert.doesNotMatch(html, /<script|<img/);
+  assert.doesNotMatch(html, /href="\/review|decision_url|javascript:/i);
+  assert.doesNotMatch(html, /<form|>Attest<|>Authorize</);
+});
+
+test("the V2 detail displays the winning status of a settled duplicate", () => {
+  const settled = {
+    status: "settled",
+    handled: 2,
+    winner: {
+      verdict: "authorize", resolution: "scope authorized",
+      event_id: "e2-1", complete: true, at: "2026-12-14T10:30:00Z",
+    },
+  };
+  const html = v2Detail({
+    state: { class: "closed" },
+    current_decision: { ...v2Order.current_decision, ...settled },
+  });
+  assert.match(html, /Recorded winner · authorize · scope authorized · 2 recorded outcomes/);
+  assert.match(html, /Closed/);
+});
+
+test("a restricted proof stays hidden while its observed value remains", () => {
+  const html = v2Detail({
+    role: "contributor",
+    examples: [{ ...v2Order.examples[0], proof: "", proofRestricted: true }],
+    artifacts: v2Order.artifacts.filter((file) => file.kind !== "proof" && file.kind !== "packet"),
+  });
+  assert.match(html, /Proof restricted to assigned reviewers/);
+  assert.doesNotMatch(html, /proof-restart\.bin/);
+  assert.match(html, /2 duplicate event identity/);
+});
+
+test("failed refresh or another order hides the V2 projection and downloads", () => {
+  for (const props of [{ error: { status: 403, message: "private reason" } }, { orderID: "different" }]) {
+    const html = v2Detail({}, props);
+    assert.match(html, /access|unavailable/i);
+    assert.doesNotMatch(html, /v2-abc|Add a|proof-restart|v2Projection|private reason/i);
+  }
+});
+
+test("V2 classification helpers never grant a decision link", async () => {
+  const { decisionLink, isV2Order, v2ExampleLabel, v2HoldLabel, v2StateLabel } = await import("./orders.js");
+  assert.equal(isV2Order(v2Order), true);
+  assert.equal(isV2Order(order), false);
+  assert.equal(decisionLink(v2Order, false), "");
+  assert.equal(v2StateLabel({ class: "missing_evidence" }), "Missing evidence");
+  assert.equal(v2HoldLabel("pending_judgment"), "Human judgment");
+  assert.equal(v2ExampleLabel("pending_human"), "Pending human judgment");
+});
+
+test("V2 proof retrieval binds the head, projection and decision subject", async (t) => {
+  const { readV2OrderArtifact } = await import("./orders.js");
+  const saved = globalThis.window;
+  globalThis.window = { location: { origin: "https://console.example" } };
+  t.after(() => { clearToken(); globalThis.window = saved; });
+  setToken("read-only");
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("abc"));
+  const blob = await readV2OrderArtifact("v2-abc", v2Proof, { head: v2Head, projection: v2Projection });
+  assert.equal(await blob.text(), "abc");
+  let [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(url, "/api/v1/console/orders/v2-abc/artifacts/proof-restart.bin");
+  assert.equal(options.method, "GET");
+  assert.equal(options.headers.Authorization, "Bearer read-only");
+  assert.equal(options.headers["X-ESF-Order-Head"], v2Head);
+  assert.equal(options.headers["X-ESF-Order-Projection"], v2Projection);
+  assert.equal(options.headers["X-ESF-Order-Subject"], undefined);
+  assert.equal(options.cache, "no-store");
+  await readV2OrderArtifact("v2-abc", v2Packet, { head: v2Head, projection: v2Projection });
+  [, options] = fetch.mock.calls[1].arguments;
+  assert.equal(options.headers["X-ESF-Order-Subject"], v2Subject);
+  for (const name of [".", "..", "p/q", "p\\q", "dir:file", "bad\u007f"]) {
+    await assert.rejects(readV2OrderArtifact("v2-abc", { ...v2Proof, name }, { head: v2Head, projection: v2Projection }));
+  }
+  await assert.rejects(readV2OrderArtifact("v2-abc", v2Proof, { head: "stale", projection: v2Projection }));
+  await assert.rejects(readV2OrderArtifact("v2-abc", v2Proof, { head: v2Head, projection: "" }));
+  await assert.rejects(readV2OrderArtifact("v2-abc", { ...v2Proof, subject: "bad" }, { head: v2Head, projection: v2Projection }));
+  assert.equal(fetch.mock.callCount(), 2);
+  fetch.mock.mockImplementation(async () => new Response("abd"));
+  await assert.rejects(readV2OrderArtifact("v2-abc", v2Proof, { head: v2Head, projection: v2Projection }), /digest/i);
+  fetch.mock.mockImplementation(async () => new Response("", { status: 403 }));
+  await assert.rejects(readV2OrderArtifact("v2-abc", v2Proof, { head: v2Head, projection: v2Projection }), { status: 403 });
+});
+
+test("V2 downloads share one request per projection entry and abort cleanly", async (t) => {
+  const { createV2OrderDownloads } = await import("./orders.js");
+  const saved = globalThis.window;
+  globalThis.window = { location: { origin: "https://console.example" } };
+  t.after(() => { clearToken(); globalThis.window = saved; });
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("abc"));
+  const save = t.mock.fn();
+  const downloads = createV2OrderDownloads(v2Order.id, { head: v2Head, projection: v2Projection }, save, () => {}, assert.fail);
+  const first = downloads.start(v2Proof);
+  assert.equal(downloads.busy({ ...v2Proof }), true);
+  await Promise.all([first, downloads.start({ ...v2Proof })]);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(save.mock.callCount(), 1);
+  assert.equal(downloads.busy(v2Proof), false);
+  const pending = downloads.start(v2Packet);
+  downloads.abort();
+  await pending;
+  assert.equal(fetch.mock.calls[1].arguments[1].signal.aborted, true);
+  assert.equal(save.mock.callCount(), 1);
+});

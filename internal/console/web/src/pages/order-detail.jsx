@@ -8,9 +8,23 @@ import { Button } from "@/components/ui/button";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { EmptyState } from "@/components/ui/empty-state";
 import { formatBytes, formatDateTime } from "@/lib/format";
-import { createOrderDownloads, decisionLink, orderStage, reviewRows } from "@/lib/orders";
+import {
+  createOrderDownloads,
+  createV2OrderDownloads,
+  decisionLink,
+  isV2Order,
+  orderStage,
+  reviewRows,
+  v2ExampleLabel,
+  v2HoldLabel,
+  v2StateLabel,
+} from "@/lib/orders";
 
-export function OrderDetail({ orderID, data, error, onRetry }) {
+export function OrderDetail(props) {
+  return isV2Order(props.data) ? <V2OrderDetail {...props} /> : <OrderDetailV1 {...props} />;
+}
+
+function OrderDetailV1({ orderID, data, error, onRetry }) {
   const [failedRead, setFailedRead] = useState(null);
   const status = error?.status || failedRead?.status;
   const denied = status === 401 || status === 403;
@@ -214,6 +228,387 @@ function Jump({ to, id }) {
 }
 
 function Attachment({ file, downloads }) {
+  const busy = downloads.busy(file);
+  return (
+    <button type="button" className="flex min-w-0 items-center gap-1.5 text-left font-semibold text-primary hover:underline disabled:opacity-60"
+      onClick={() => downloads.start(file)} disabled={busy} aria-busy={busy} aria-label={`Download ${file.name}`}>
+      <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+      {file.name}
+    </button>
+  );
+}
+
+// ── V2 team view (U14) ─────────────────────────────────────────────────────
+//
+// The server sends only the role-filtered projection. This component renders
+// plain text and authentic download controls: it never builds a link, never
+// embeds proof bytes and never interprets a filename as markup.
+
+function v2Tone(state) {
+  switch (state?.class) {
+    case "failed": return "danger";
+    case "pending_judgment":
+    case "missing_evidence":
+    case "expired": return "warning";
+    case "running": return "info";
+    default: return "muted";
+  }
+}
+
+function v2TaskTone(state) {
+  if (state === "failed") return "danger";
+  if (state === "verified") return "success";
+  if (state === "running") return "info";
+  if (state === "missing_evidence") return "warning";
+  return "muted";
+}
+
+function v2Purpose(purpose) {
+  if (purpose === "scope") return "Scope decision";
+  if (purpose === "checkpoint") return "Checkpoint decision";
+  if (purpose === "dispute") return "Dispute decision";
+  return "Decision";
+}
+
+function v2Owners(owners) {
+  return (owners || []).map((owner) => {
+    const who = owner.person || owner.role || "operator";
+    const role = owner.person && owner.role ? ` (${owner.role})` : "";
+    const alternate = owner.alternate ? " · alternate" : "";
+    return `${who}${role}${alternate}`;
+  }).join(", ") || "No eligible owner is recorded";
+}
+
+function v2Micros(value) {
+  if (!Number.isFinite(value)) return "Not reported";
+  return `${value.toLocaleString("en-US")} micro-USD`;
+}
+
+function V2OrderDetail({ orderID, data, error, onRetry }) {
+  const [failedRead, setFailedRead] = useState(null);
+  const status = error?.status || failedRead?.status;
+  const denied = status === 401 || status === 403;
+  const available = !error && !denied && data?.id === orderID;
+  const [, updateButtons] = useReducer((version) => version + 1, 0);
+  const downloads = useMemo(
+    () => createV2OrderDownloads(orderID, { head: data?.head, projection: data?.projection }, downloadBlob, updateButtons, setFailedRead),
+    [orderID, data?.head, data?.projection],
+  );
+  useLayoutEffect(() => {
+    if (available) return downloads.abort;
+  }, [available, downloads]);
+  if (!available) {
+    const message = denied
+      ? "Sign in through the identity gateway with read access to this project and revision."
+      : "Refresh the work order to check availability and project access.";
+    return <ErrorPanel title={denied ? "Project access required" : "Work order unavailable"} error={{ status, message }} onRetry={onRetry} />;
+  }
+
+  const state = data.state || {};
+  const goals = data.goal || {};
+  const current = data.current_decision;
+  const holds = data.holds || [];
+  const examples = data.examples || [];
+  const tasks = data.tasks || [];
+  const artifacts = data.artifacts || [];
+  const spend = data.spend || {};
+  const trial = data.trial;
+  const judgments = data.judgments || [];
+  const corrections = data.corrections || [];
+  const candidates = data.candidates || [];
+  const sources = data.sources || [];
+  const exclusions = data.exclusions || [];
+  const download = (file) => <V2Attachment file={file} downloads={downloads} />;
+  const failed = examples.filter((example) => example.status === "fail").length;
+  const passed = examples.filter((example) => example.status === "pass").length;
+  const pending = examples.filter((example) => example.status === "pending_human").length;
+
+  return (
+    <div className="space-y-4 text-xs leading-relaxed">
+      <Card>
+        <CardBody className="space-y-3">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <Badge variant={v2Tone(state)} dot>{v2StateLabel(state)}</Badge>
+            <span className="font-semibold">
+              {orderStage(data.stage)} · Revision {data.revision} · Generation {data.generation}
+            </span>
+            <span className="text-muted-foreground">
+              Updated {formatDateTime(data.updated)}
+              {data.expires ? ` · Authority expires ${formatDateTime(data.expires)}` : ""}
+            </span>
+          </div>
+          {state.reason ? <p className="font-semibold">{state.reason}</p> : null}
+          {failedRead ? (
+            <Notice tone="danger" title="Attachment unavailable" role="alert" icon={<TriangleAlert />}>
+              The download failed or the projection changed. Refresh before continuing.
+            </Notice>
+          ) : null}
+          <Field label="Goal">
+            <span className="whitespace-pre-wrap">{goals.text || "No recorded request"}</span>
+          </Field>
+          <p className="text-muted-foreground">
+            {goals.author ? `Requested by ${goals.author}` : "Author not recorded"}
+            {goals.team ? ` · team ${goals.team}` : ""}
+            {goals.sponsor ? ` · sponsor ${goals.sponsor}` : ""}
+          </p>
+          {current ? (
+            <Notice tone={current.status === "pending" ? "warning" : "info"} title={`${v2Purpose(current.purpose)} · ${current.status}`}>
+              <p>{current.status === "pending" ? "Waiting for" : "Decided by"} · {v2Owners(current.owners)}</p>
+              {current.deadline ? <p>Deadline · {formatDateTime(current.deadline)}</p> : null}
+              {current.winner ? (
+                <p className="font-semibold">
+                  Recorded winner · {current.winner.verdict} · {current.winner.resolution}
+                  {current.handled > 1 ? ` · ${current.handled} recorded outcomes` : ""}
+                </p>
+              ) : null}
+              {current.actions?.length ? (
+                <p>Act through the operator gateway as {current.actions.map((action) => action.role || action.kind).join(" or ")}.</p>
+              ) : null}
+            </Notice>
+          ) : (
+            <p className="text-muted-foreground">No decision is recorded for this order yet.</p>
+          )}
+          {data.actions?.length ? (
+            <p className="text-muted-foreground">
+              Eligible gateway actions · {data.actions.map((action) => action.kind).join(", ")}
+            </p>
+          ) : null}
+          {holds.map((hold, index) => (
+            <Notice key={`${hold.kind}-${index}`} tone={hold.kind === "failed" ? "danger" : hold.kind === "missing_evidence" ? "warning" : "info"}
+              title={v2HoldLabel(hold.kind)}>
+              <p className="whitespace-pre-wrap">{hold.detail}</p>
+              <p>Can clear · {v2Owners(hold.owners)}</p>
+              {hold.deadline ? <p>Deadline · {formatDateTime(hold.deadline)}</p> : null}
+            </Notice>
+          ))}
+          <dl className="grid gap-2 sm:grid-cols-2 sm:gap-x-5">
+            <Field label="Journal head" mono>{data.head || "Not recorded"}</Field>
+            <Field label="Projection" mono>{data.projection || "Not sealed"}</Field>
+            <Field label="Scope" mono>{data.revision_view?.scope_digest || "Not frozen"}</Field>
+            <Field label="Previous subject" mono>{data.revision_view?.previous_digest || "None recorded"}</Field>
+          </dl>
+        </CardBody>
+      </Card>
+
+      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-3">
+        <div className="min-w-0 space-y-4 xl:col-span-2">
+          <Card>
+            <CardHeader title="Behavior and evidence" icon={<ListChecks />}
+              description={`${passed} passing · ${failed} failed · ${pending} awaiting judgment`} />
+            {examples.length ? (
+              <div className="divide-y divide-border">
+                {examples.map((example) => <V2Example key={example.id} example={example} download={download} />)}
+              </div>
+            ) : <EmptyState compact title="No examples recorded" />}
+          </Card>
+          <Card>
+            <CardHeader title="Attributed sources" icon={<GitBranch />}
+              description="Each contribution keeps its author, revision and disposition." />
+            {sources.length ? (
+              <ul className="divide-y divide-border">
+                {sources.map((source) => (
+                  <li key={source.id} className="space-y-1 px-4 py-3">
+                    <p className="font-semibold">
+                      {source.author || "Unattributed"} · {source.kind || "contribution"}
+                      {source.team ? ` · ${source.team}` : ""} · {source.id}
+                    </p>
+                    <p className="text-muted-foreground">
+                      Revision {source.revision}
+                      {source.disposition ? ` · ${source.disposition}` : " · no disposition recorded"}
+                      {source.reason ? ` · ${source.reason}` : ""}
+                      {source.duplicateOf ? ` · duplicate of ${source.duplicateOf}` : ""}
+                    </p>
+                    {source.text ? <p className="whitespace-pre-wrap">{source.text}</p> : null}
+                    {source.examples?.length ? <p className="text-muted-foreground">Examples · {source.examples.join(", ")}</p> : null}
+                  </li>
+                ))}
+              </ul>
+            ) : <EmptyState compact title="No sources recorded" />}
+          </Card>
+          {exclusions.length ? (
+            <Card>
+              <CardHeader title="Exclusions" icon={<TriangleAlert />} />
+              <ul className="divide-y divide-border">
+                {exclusions.map((exclusion, index) => (
+                  <li key={`${exclusion.source || exclusion.kind}-${index}`} className="space-y-1 px-4 py-3">
+                    <p className="font-semibold">{exclusion.kind}{exclusion.source ? ` · ${exclusion.source}` : ""}</p>
+                    <p className="whitespace-pre-wrap">{exclusion.reason}</p>
+                    {exclusion.duplicateOf ? <p className="text-muted-foreground">Duplicate of {exclusion.duplicateOf}</p> : null}
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          ) : null}
+        </div>
+
+        <div className="min-w-0 space-y-4">
+          <Card>
+            <CardHeader title="Spend and authority" />
+            <CardBody className="space-y-2">
+              <Field label="Approved ceiling">{v2Micros(spend.ceilingMicros)}</Field>
+              <Field label="Settled">{v2Micros(spend.settledMicros)}</Field>
+              <Field label="Reserved">{v2Micros(spend.openMicros)}</Field>
+              <Field label="Remaining">{v2Micros(spend.remainingMicros)}</Field>
+              {spend.unknown ? <p className="font-semibold text-warning">Spend is unreadable; do not assume zero.</p> : null}
+              {spend.estimatedMicros ? <Field label="Estimated requirement">{v2Micros(spend.estimatedMicros)}</Field> : null}
+            </CardBody>
+          </Card>
+          {(data.deadlines || []).length ? (
+            <Card>
+              <CardHeader title="Deadlines" />
+              <ul className="divide-y divide-border">
+                {(data.deadlines || []).map((deadline, index) => (
+                  <li key={`${deadline.kind}-${deadline.subject}-${index}`} className="space-y-1 px-4 py-2">
+                    <p className="font-semibold">{deadline.kind}{deadline.expired ? " · expired" : ""}</p>
+                    <p className="text-muted-foreground">{deadline.owner || "No owner recorded"} · {formatDateTime(deadline.at)}</p>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          ) : null}
+          <Card>
+            <CardHeader title="Work items" icon={<GitBranch />} />
+            {tasks.length ? (
+              <ul className="divide-y divide-border">
+                {tasks.map((task) => (
+                  <li key={task.id} className="space-y-1 px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="mono font-semibold">{task.id}</span>
+                      <Badge variant={v2TaskTone(task.state)} dot>{task.state || "waiting"}</Badge>
+                      {task.risk ? <Badge variant="muted">{task.risk}</Badge> : null}
+                    </div>
+                    <p>{task.owner || "No owner"} · {task.repository || "No repository"}</p>
+                    {task.summary ? <p className="whitespace-pre-wrap text-muted-foreground">{task.summary}</p> : null}
+                    <p>Depends on · {task.depends?.join(", ") || "None"}</p>
+                    <p>Prerequisites · {task.prerequisites?.join(", ") || "None"}</p>
+                    {task.reason ? <p className="text-muted-foreground">{task.reason}</p> : null}
+                    <p className="mono text-[11px] text-muted-foreground">{task.writes?.join(", ") || "No write paths reported"}</p>
+                  </li>
+                ))}
+              </ul>
+            ) : <EmptyState compact title="No work items recorded" />}
+          </Card>
+          {judgments.length ? (
+            <Card>
+              <CardHeader title="Pending judgments" />
+              <ul className="divide-y divide-border">
+                {judgments.map((judgment, index) => (
+                  <li key={`${judgment.example}-${judgment.role}-${index}`} className="space-y-1 px-4 py-3">
+                    <p className="font-semibold">{judgment.example} · {judgment.role} · {judgment.status}</p>
+                    <p className="text-muted-foreground">{judgment.owner || "No owner"}{judgment.alternates?.length ? ` · alternates ${judgment.alternates.join(", ")}` : ""}</p>
+                    <p className="mono text-[11px] text-muted-foreground">{judgment.subject}</p>
+                    {judgment.rubric ? <p className="whitespace-pre-wrap">{judgment.rubric}</p> : null}
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          ) : null}
+          {corrections.length ? (
+            <Card>
+              <CardHeader title="Corrections" />
+              <ul className="divide-y divide-border">
+                {corrections.map((correction) => (
+                  <li key={correction.id} className="space-y-1 px-4 py-3">
+                    <p className="font-semibold">{correction.kind}{correction.pending ? " · pending" : ""}{correction.scopeChange ? " · scope change" : ""}</p>
+                    {correction.text ? <p className="whitespace-pre-wrap">{correction.text}</p> : null}
+                    <p className="mono text-[11px] text-muted-foreground">{correction.digest || correction.id}</p>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          ) : null}
+          {candidates.length ? (
+            <Card>
+              <CardHeader title="Candidates" />
+              <ul className="divide-y divide-border">
+                {candidates.map((candidate) => (
+                  <li key={candidate.digest} className="space-y-1 px-4 py-3">
+                    <p className="font-semibold">
+                      Generation {candidate.generation}{candidate.current ? " · current" : ""}
+                      {candidate.disposition ? ` · ${candidate.disposition}` : ""}
+                    </p>
+                    <p className="mono text-[11px] text-muted-foreground">{candidate.digest}</p>
+                    {candidate.phases ? <p className="text-muted-foreground">{Object.entries(candidate.phases).map(([phase, outcome]) => `${phase} ${outcome}`).join(" · ")}</p> : null}
+                    {candidate.missing?.length ? <p className="font-semibold text-warning">Missing · {candidate.missing.join(", ")}</p> : null}
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          ) : null}
+          {trial ? (
+            <Card>
+              <CardHeader title="Trial" icon={<PackageCheck />} />
+              <CardBody className="space-y-2">
+                {trial.available && trial.instructions ? download(trial.instructions) : (
+                  <p className="text-muted-foreground">{trial.reason || "Trial instructions are not available"}</p>
+                )}
+              </CardBody>
+            </Card>
+          ) : null}
+          <Card>
+            <CardHeader title="Artifacts and proof" icon={<PackageCheck />} />
+            {artifacts.length ? (
+              <ul className="divide-y divide-border">
+                {artifacts.map((file) => (
+                  <li key={file.name} className="space-y-1 px-4 py-3">
+                    {download(file)}
+                    <p className="text-muted-foreground">{file.kind}{file.subject ? ` · decision ${file.subject}` : ""}</p>
+                    <p className="mono text-[11px] text-muted-foreground">{file.digest}</p>
+                    {file.size ? <p className="text-muted-foreground">{formatBytes(file.size)}</p> : null}
+                  </li>
+                ))}
+              </ul>
+            ) : <EmptyState compact title="No attachments available" />}
+          </Card>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function V2Example({ example, download }) {
+  const tone = example.status === "fail" ? "danger" : example.status === "pass" ? "success"
+    : example.status === "pending_human" ? "warning" : "muted";
+  const measure = (value, unit) => value === undefined || value === null || value === ""
+    ? "Not recorded" : `${value} ${unit || ""}`.trim();
+  return (
+    <article className="space-y-3 px-4 py-4 sm:px-5">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="mono font-semibold">{example.id}</h3>
+        <Badge variant={tone} dot>{v2ExampleLabel(example.status)}</Badge>
+        {example.manualRole ? <Badge variant="primary">{example.manualRole}</Badge> : null}
+      </div>
+      <p className="whitespace-pre-wrap text-[13px] font-semibold">{example.requirement}</p>
+      {example.given || example.when || example.then || example.check ? (
+        <dl className="space-y-1">
+          {example.given ? <Field label="Given">{example.given}</Field> : null}
+          {example.when ? <Field label="When">{example.when}</Field> : null}
+          {example.then ? <Field label="Then">{example.then}</Field> : null}
+          {example.check ? <Field label="Check" mono>{example.check}</Field> : null}
+        </dl>
+      ) : null}
+      <dl className="grid grid-cols-1 gap-2 rounded-lg bg-muted/60 p-3 sm:grid-cols-2">
+        <Field label="Expected">{measure(example.expected, example.unit)}</Field>
+        <Field label="Observed">{measure(example.observed, example.observedUnit)}</Field>
+      </dl>
+      {example.proposedTest ? <p className="whitespace-pre-wrap"><strong>Proposed test</strong> · {example.proposedTest}</p> : null}
+      {example.rubric ? <p className="whitespace-pre-wrap"><strong>Review question</strong> · {example.rubric}</p> : null}
+      {example.proofRestricted ? (
+        <p className="font-semibold text-warning">Proof restricted to assigned reviewers.</p>
+      ) : example.proof ? download(example.proof) : example.status !== "waiting" ? (
+        <p className="font-semibold text-danger">Proof unavailable</p>
+      ) : null}
+      {example.media ? download(example.media) : null}
+      {example.decisionSubject ? (
+        <p className="mono text-[11px] text-muted-foreground">Decision subject · {example.decisionSubject}</p>
+      ) : null}
+      {example.tasks?.length ? <p className="text-muted-foreground">Work · {example.tasks.join(", ")}</p> : null}
+      {example.sources?.length ? <p className="text-muted-foreground">Sources · {example.sources.join(", ")}</p> : null}
+    </article>
+  );
+}
+
+function V2Attachment({ file, downloads }) {
   const busy = downloads.busy(file);
   return (
     <button type="button" className="flex min-w-0 items-center gap-1.5 text-left font-semibold text-primary hover:underline disabled:opacity-60"

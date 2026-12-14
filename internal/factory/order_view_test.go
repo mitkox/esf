@@ -1,9 +1,13 @@
 package factory
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/spec"
@@ -81,5 +85,434 @@ func TestOrderIndexLoadsOnlyRequestedJournals(t *testing.T) {
 	}
 	if _, _, err := d.Index(1, 1); err == nil {
 		t.Fatal("invalid journal on the requested page was accepted")
+	}
+}
+
+// ── V2 team view (U14) ─────────────────────────────────────────────────────
+
+func v2ViewFixture(t *testing.T) *v2DecisionFixture {
+	t.Helper()
+	f := v2DecisionFixtureFor(t)
+	f.desk.policy.Approvals.People["carol"] = OrderPerson{Teams: "carol", GitHub: "carol", Roles: []string{"contributor"}}
+	f.desk.policy.Approvals.People["quiet"] = OrderPerson{Teams: "quiet", GitHub: "quiet", Roles: []string{"reader"}}
+	return f
+}
+
+func TestV2ViewShowsGoalDecisionOwnersAndAttribution(t *testing.T) {
+	f := v2ViewFixture(t)
+	route := f.scopeRoute(t, "route-scope")
+	if len(route.Assignments) == 0 {
+		t.Fatalf("unexpected scope route: %+v", route)
+	}
+	view, err := f.desk.V2ViewFor(f.order.ID, "rev1", V2RoleReviewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.Schema != V2ViewSchema || view.ID != f.order.ID || view.Version != V2ViewVersion ||
+		!strings.HasPrefix(view.Head, "h2-") || !strings.HasPrefix(view.Projection, "sha256:") {
+		t.Fatalf("incomplete projection identity: %+v", view)
+	}
+	if view.Goal.Text != discoveryRequestText || view.Goal.Author != "alice" || view.Goal.Team != "core" {
+		t.Fatalf("goal is not the recorded request: %+v", view.Goal)
+	}
+	if view.Stage != V2StageScopeReview || view.State.Class != "pending_judgment" || view.Current == nil {
+		t.Fatalf("current decision is not first: %s %+v %+v", view.Stage, view.State, view.Current)
+	}
+	if view.Current.Purpose != "scope" || view.Current.Status != "pending" || len(view.Current.Owners) < 2 {
+		t.Fatalf("unexpected current decision: %+v", view.Current)
+	}
+	owners := map[string]bool{}
+	for _, owner := range view.Current.Owners {
+		owners[owner.Person] = true
+	}
+	if !owners["operator"] || !owners["rev1"] {
+		t.Fatalf("decision owners are incomplete: %+v", view.Current.Owners)
+	}
+	if len(view.Holds) == 0 || view.Holds[0].Kind != "pending_judgment" || len(view.Holds[0].Owners) == 0 {
+		t.Fatalf("pending judgment hold is missing: %+v", view.Holds)
+	}
+	if len(view.Sources) != 2 || view.Sources[0].ID != "request" || view.Sources[0].Author != "alice" ||
+		view.Sources[1].ID != "device" || view.Sources[1].Author != "carol" {
+		t.Fatalf("attributed sources are wrong: %+v", view.Sources)
+	}
+	if len(view.Examples) != 3 || len(view.Tasks) != 4 {
+		t.Fatalf("proposal sections are incomplete: %d examples, %d tasks", len(view.Examples), len(view.Tasks))
+	}
+	if view.Examples[0].Status != "waiting" || view.Examples[0].Expected == "" {
+		t.Fatalf("example expectation is incomplete: %+v", view.Examples[0])
+	}
+	artifacts := map[string]V2ArtifactView{}
+	for _, artifact := range view.Artifacts {
+		artifacts[artifact.Name] = artifact
+	}
+	for _, name := range []string{"request.json", "proposal.json", "decisions.json"} {
+		if _, ok := artifacts[name]; !ok {
+			t.Errorf("missing generated artifact %s", name)
+		}
+	}
+	if view.Spend.CeilingMicros != 20_000_000 || view.Spend.EstimatedMicros == 0 {
+		t.Errorf("spend is not the approved budget: %+v", view.Spend)
+	}
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The private expectation and verifier digest live in the check binding,
+	// never in the public proposal or the console projection.
+	for _, secret := range []string{"private-expectation-2f9c", strings.Repeat("a", 64)} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("projection leaked private check material %q", secret)
+		}
+	}
+	// The reviewer packet is bound to the immutable decision subject.
+	var packet *V2ArtifactView
+	for _, artifact := range view.Artifacts {
+		if artifact.Kind == "packet" {
+			copied := artifact
+			packet = &copied
+		}
+	}
+	if packet == nil || packet.Subject != view.Current.Subject {
+		t.Fatalf("reviewer packet missing or bound to another subject: %+v", packet)
+	}
+	data, err := f.desk.V2Attachment(view, packet.Name, packet.Subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shown V2DecisionPresentation
+	if err := json.Unmarshal(data, &shown); err != nil || shown.SubjectDigest != view.Current.Subject {
+		t.Fatalf("packet does not carry the immutable subject: %v", err)
+	}
+	if _, err := f.desk.V2Attachment(view, packet.Name, "sha256:"+strings.Repeat("0", 64)); !errors.Is(err, ErrV2ViewArtifact) {
+		t.Fatalf("changed decision subject was accepted: %v", err)
+	}
+
+	contributor, err := f.desk.V2ViewFor(f.order.ID, "carol", V2RoleContributor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contributor.Role != V2RoleContributor || len(contributor.Current.Owners) < 2 {
+		t.Fatalf("contributor projection differs: %+v", contributor.Current)
+	}
+	for _, artifact := range contributor.Artifacts {
+		if artifact.Kind == "packet" {
+			t.Fatalf("contributor saw a reviewer-only packet %q", artifact.Name)
+		}
+	}
+	if _, err := f.desk.V2Attachment(contributor, packet.Name, packet.Subject); !errors.Is(err, ErrV2ViewArtifact) {
+		t.Fatalf("contributor fetched a reviewer-only packet: %v", err)
+	}
+	// The declared class can never exceed the live role. A reviewer-only role
+	// is not granted by asking for it.
+	if _, err := f.desk.V2ViewFor(f.order.ID, "quiet", V2RoleReviewer); !errors.Is(err, ErrV2ViewAccess) {
+		t.Fatalf("unassigned reviewer class was accepted: %v", err)
+	}
+	if reader, err := f.desk.V2ViewFor(f.order.ID, "quiet", V2RoleReader); err != nil || reader.Role != V2RoleReader {
+		t.Fatalf("reader projection failed: %+v, %v", reader.State, err)
+	}
+	if _, err := f.desk.V2ViewFor(f.order.ID, "ghost", V2RoleReader); !errors.Is(err, ErrV2ViewAccess) {
+		t.Fatalf("unregistered person was accepted: %v", err)
+	}
+	// A revocation in the live policy takes effect on the next read.
+	delete(f.desk.policy.Approvals.People, "rev1")
+	if _, err := f.desk.V2ViewFor(f.order.ID, "rev1", V2RoleReviewer); !errors.Is(err, ErrV2ViewAccess) {
+		t.Fatalf("revoked reader kept access: %v", err)
+	}
+}
+
+type v2ViewEvidence struct {
+	Proof, Trial, Fixture, Media, Package []byte
+	Ref                                   V2CandidateRef
+}
+
+// v2ViewPublishCandidate writes one signed candidate and its immutable blobs,
+// then publishes the compact reference the console reads.
+func v2ViewPublishCandidate(t *testing.T, f *v2DecisionFixture) v2ViewEvidence {
+	t.Helper()
+	f.reload(t)
+	order := f.order
+	pkg, err := f.desk.StoreBlob([]byte("package bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trial, err := f.desk.StoreBlob([]byte("# Trial\nUse a new permitted site and date range."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := f.desk.StoreBlob([]byte("raw programmatic proof"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := f.desk.StoreBlob([]byte("private fixture bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	media, err := f.desk.StoreBlob([]byte("\x89PNG sanitized derivative"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := "sha256:" + strings.Repeat("c", 64)
+	results := []evidence.OrderV2Result{
+		{ID: "restart", Check: "restart-identities", Status: evidence.OrderV2StatusPass, Actual: "0",
+			Unit: "duplicate event identity", PackageDigest: pkg, TargetCubeID: "cube-target",
+			Challenge: "challenge-1", FixtureDigest: fixture, ToolDigest: tool,
+			RawProofDigest: proof, Proof: "proof-restart.bin"},
+		{ID: "site", Check: "site-selection", Status: evidence.OrderV2StatusFail, Actual: "south",
+			Unit: "site", PackageDigest: pkg, TargetCubeID: "cube-target",
+			Challenge: "challenge-1", FixtureDigest: fixture, ToolDigest: tool,
+			RawProofDigest: proof, Proof: "proof-site.bin"},
+		{ID: "sample", Check: "sample-export", Status: evidence.OrderV2StatusPendingHuman,
+			PackageDigest: pkg, TargetCubeID: "cube-target", Challenge: "challenge-1"},
+	}
+	manifest := map[string]string{
+		"package.bin": pkg, "trial.md": trial, "proof-restart.bin": proof,
+		"proof-site.bin": proof, "fixture-restart.bin": fixture, "media-site.png": media,
+		// Hostile or non-segment names never enter the allowlist.
+		"../escape": proof, "<script>alert(1)</script>": proof, "proof-../../x": proof,
+	}
+	generation := order.Generation + 1
+	candidate := evidence.OrderV2Candidate{
+		OrderID: order.ID, Revision: order.Revision, ScopeDigest: f.frozen.Digest,
+		Generation: generation, Challenge: "challenge-1",
+		Repositories:  map[string]evidence.OrderV2CombinedTree{},
+		Phases:        map[string]evidence.OrderV2PhaseReceipt{},
+		PackageDigest: pkg, Manifest: manifest,
+		ProofManifest:     map[string]string{"restart": proof, "site": proof},
+		Results:           results,
+		TrialInstructions: trial,
+	}
+	seal, err := evidence.SealOrder(evidence.OrderKindCandidateV2, candidate, f.desk.journal.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := f.desk.StoreBlob(orderJSON(seal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := V2CandidateRef{Digest: blob, Generation: generation, At: *f.clock}
+	if _, err = f.desk.PublishCandidate(order.ID, f.event(t, "publish_candidate", "publish-candidate"), ref); err != nil {
+		t.Fatal(err)
+	}
+	f.reload(t)
+	return v2ViewEvidence{Proof: []byte("raw programmatic proof"), Trial: []byte("# Trial\nUse a new permitted site and date range."),
+		Fixture: []byte("private fixture bytes"), Media: []byte("\x89PNG sanitized derivative"), Package: []byte("package bytes"), Ref: ref}
+}
+
+func TestV2ViewBindsProjectionCandidateAndRoleFiles(t *testing.T) {
+	f := v2ViewFixture(t)
+	route := f.scopeRoute(t, "route-scope")
+	grant, _, lastEvent, answer := f.authorizeScope(t, route)
+	if grant.SubjectDigest == "" {
+		t.Fatal("scope was not authorized")
+	}
+	// A repeated confirmation returns the recorded winner instead of counting
+	// twice. The view displays that winner.
+	replayed, err := f.desk.V2Decide(t.Context(), f.access, f.order.ID, V2DecisionResponse{Event: lastEvent, Answer: answer})
+	if err != nil || !replayed.Complete {
+		t.Fatalf("duplicate confirmation did not recover the winner: %+v, %v", replayed, err)
+	}
+	settled, err := f.desk.V2ViewFor(f.order.ID, "rev1", V2RoleReviewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settled.Current == nil || settled.Current.Winner == nil ||
+		settled.Current.Winner.Resolution != replayed.Resolution || settled.Current.Status != "settled" {
+		t.Fatalf("settled decision does not show the winner: %+v", settled.Current)
+	}
+	before := settled
+	// A comment changes the head, so every previously issued projection stops
+	// matching. The independent vote stays recorded.
+	comment := f.event(t, "contribute", "comment-1")
+	if _, err = f.desk.Update(f.order.ID, comment, func(o *V2Order) (string, error) {
+		return "contribution", o.AddContribution(V2Contribution{
+			ID: "followup", Author: "carol", Text: "Please also include the device name.",
+			Digest: digestOf("Please also include the device name."), Revision: o.Revision, At: f.now(),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := f.desk.V2ViewFor(f.order.ID, "rev1", V2RoleReviewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Head == after.Head || before.Projection == after.Projection {
+		t.Fatal("a changed view kept the old head or projection")
+	}
+	status, err := f.desk.V2DecisionStatusFor(f.order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counted := 0
+	for _, count := range status.Counts {
+		counted += count
+	}
+	if counted == 0 {
+		t.Fatal("an unchanged independent vote disappeared after the comment")
+	}
+	f.reload(t)
+	evidenceFixture := v2ViewPublishCandidate(t, f)
+	view, err := f.desk.V2ViewFor(f.order.ID, "rev1", V2RoleReviewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.State.Class != "failed" || view.Candidate == nil || !view.Candidate.Sealed ||
+		view.Candidate.Package == "" {
+		t.Fatalf("candidate evidence is not projected: %+v %+v", view.State, view.Candidate)
+	}
+	if len(view.Candidate.Missing) != 0 {
+		t.Fatalf("sample criterion should be pending human, not missing: %+v", view.Candidate)
+	}
+	tasks := map[string]V2TaskView{}
+	for _, task := range view.Tasks {
+		tasks[task.ID] = task
+	}
+	if tasks["client-site"].State != "failed" || tasks["service-replay"].State != "verified" {
+		t.Fatalf("task states are wrong: %+v", tasks)
+	}
+	examples := map[string]V2ExampleView{}
+	for _, example := range view.Examples {
+		examples[example.ID] = example
+	}
+	if examples["restart"].Status != "pass" || examples["restart"].Proof != "proof-restart.bin" ||
+		examples["site"].Status != "fail" || examples["site"].Observed != "south" ||
+		examples["sample"].Status != "pending_human" {
+		t.Fatalf("observed behavior is not paired with expectations: %+v", examples)
+	}
+	if view.Trial == nil || !view.Trial.Available || view.Trial.Instructions == nil ||
+		view.Trial.Instructions.Name != "trial.md" {
+		t.Fatalf("trial instructions are not exposed: %+v", view.Trial)
+	}
+	data, err := f.desk.V2Attachment(view, "proof-restart.bin", "")
+	if err != nil || string(data) != string(evidenceFixture.Proof) {
+		t.Fatalf("reviewer proof download failed: %v", err)
+	}
+	if _, err := f.desk.V2Attachment(view, "fixture-restart.bin", ""); err != nil {
+		t.Fatalf("reviewer fixture download failed: %v", err)
+	}
+	for _, artifact := range view.Artifacts {
+		if strings.ContainsAny(artifact.Name, "<>/") || strings.Contains(artifact.Name, "..") {
+			t.Fatalf("unsafe evidence name entered the allowlist: %q", artifact.Name)
+		}
+	}
+	if _, err := f.desk.V2Attachment(view, "../escape", ""); !errors.Is(err, ErrV2ViewArtifact) {
+		t.Fatalf("unsafe name was served: %v", err)
+	}
+
+	contributor, err := f.desk.V2ViewFor(f.order.ID, "carol", V2RoleContributor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contributor.Examples[0].ProofRestricted != true || contributor.Examples[0].Proof != "" {
+		t.Fatalf("reviewer-only proof was exposed to a contributor: %+v", contributor.Examples[0])
+	}
+	if _, err := f.desk.V2Attachment(contributor, "proof-restart.bin", ""); !errors.Is(err, ErrV2ViewArtifact) {
+		t.Fatalf("contributor fetched reviewer-only proof: %v", err)
+	}
+	if data, err := f.desk.V2Attachment(contributor, "media-site.png", ""); err != nil || string(data) != string(evidenceFixture.Media) {
+		t.Fatalf("contributor could not fetch sanitized media: %v", err)
+	}
+	if data, err := f.desk.V2Attachment(contributor, "trial.md", ""); err != nil || string(data) != string(evidenceFixture.Trial) {
+		t.Fatalf("contributor could not fetch trial instructions: %v", err)
+	}
+}
+
+func TestV2ViewStateDistinguishesHolds(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	frozen := spec.V2Frozen{
+		Digest: "sha256:" + strings.Repeat("d", 64),
+		Examples: []spec.V2Example{{
+			ID: "criterion", Tasks: []string{"work"}, Check: spec.V2CheckRequest{Family: "family"},
+		}},
+		Tasks: []spec.V2Task{{ID: "work", Owner: "alice"}},
+	}
+	base := v2ViewFacts{
+		Order: V2Order{ID: "v2-test", Stage: V2StageDraft}, Proposal: V2ProposalState{Frozen: frozen},
+		HasProposal: true, Now: now, User: "reader", Role: V2RoleReader,
+	}
+	t.Run("waiting", func(t *testing.T) {
+		state, holds := v2ViewState(base, V2TeamView{})
+		if state.Class != "waiting" {
+			t.Fatalf("draft state = %+v", state)
+		}
+		if len(holds) != 0 {
+			t.Fatalf("draft holds = %+v", holds)
+		}
+	})
+	t.Run("running", func(t *testing.T) {
+		facts := base
+		facts.Order.Stage = V2StageRunning
+		if state, _ := v2ViewState(facts, V2TeamView{}); state.Class != "running" {
+			t.Fatalf("running state = %+v", state)
+		}
+	})
+	t.Run("pending human judgment", func(t *testing.T) {
+		facts := base
+		facts.Order.Stage = V2StageHeld
+		facts.Decisions.Opens = map[string]V2OpenDecision{"subject": {SubjectDigest: "subject", Purpose: "scope", Roles: []string{"reviewer"}}}
+		facts.Decisions.Assignments = map[string]V2Assignment{"seat": {
+			ID: "seat", SubjectDigest: "subject", Purpose: "scope", Role: "reviewer",
+			Owner: "rev1", Requires: 1,
+		}}
+		state, holds := v2ViewState(facts, V2TeamView{})
+		if state.Class != "pending_judgment" || len(holds) == 0 || holds[0].Owners[0].Person != "rev1" {
+			t.Fatalf("pending judgment = %+v %+v", state, holds)
+		}
+	})
+	t.Run("missing evidence", func(t *testing.T) {
+		facts := base
+		facts.Order.Stage = V2StageVerified
+		state, holds := v2ViewState(facts, V2TeamView{})
+		if state.Class != "missing_evidence" || holds[0].Kind != "missing_evidence" {
+			t.Fatalf("missing evidence = %+v %+v", state, holds)
+		}
+	})
+	t.Run("failed criterion", func(t *testing.T) {
+		facts := base
+		facts.Order.Stage = V2StageRunning
+		facts.HasCandidate = true
+		facts.Document = &evidence.OrderV2Candidate{Results: []evidence.OrderV2Result{{ID: "criterion", Status: evidence.OrderV2StatusFail}}}
+		state, holds := v2ViewState(facts, V2TeamView{})
+		if state.Class != "failed" || len(holds) == 0 ||
+			holds[0].Kind != "failed" || holds[0].Owners[0].Person != "alice" {
+			t.Fatalf("failed criterion = %+v %+v", state, holds)
+		}
+	})
+	t.Run("draft blocker", func(t *testing.T) {
+		facts := base
+		facts.Proposal.Draft = spec.V2Draft{Blockers: []string{"event key: resolution required"}}
+		state, holds := v2ViewState(facts, V2TeamView{})
+		if state.Class != "waiting" || len(holds) == 0 || holds[0].Kind != "blocked" {
+			t.Fatalf("draft blocker = %+v %+v", state, holds)
+		}
+	})
+	t.Run("closed", func(t *testing.T) {
+		facts := base
+		facts.Order.Stage = V2StageAccepted
+		if state, _ := v2ViewState(facts, V2TeamView{}); state.Class != "closed" {
+			t.Fatalf("closed state = %+v", state)
+		}
+	})
+}
+
+func TestV2ViewIndexListsOpaqueSignedHeads(t *testing.T) {
+	f := v2ViewFixture(t)
+	rows, total, err := f.desk.Index(0, 10)
+	if err != nil || total != 1 || len(rows) != 1 {
+		t.Fatalf("V2 index = %+v, total %d, %v", rows, total, err)
+	}
+	row := rows[0]
+	if row.ID != f.order.ID || row.Version != V2ViewVersion || !strings.HasPrefix(row.Head, "h2-") {
+		t.Fatalf("V2 index row = %+v", row)
+	}
+	_, digest, err := f.desk.journal.head(f.order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if digest == "" || row.Head == digest || strings.Contains(row.Head, strings.TrimPrefix(digest, "sha256:")) {
+		t.Fatalf("head token is not opaque: %q vs %q", row.Head, digest)
+	}
+	again, _, err := f.desk.Index(0, 10)
+	if err != nil || again[0].Head != row.Head {
+		t.Fatalf("head token is not stable: %v", err)
 	}
 }

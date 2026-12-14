@@ -1,13 +1,15 @@
 # Work order console access
 
-The console serves three read-only endpoints. Each requires the console bearer
-credential. Local `--no-auth` evaluation leaves work orders inaccessible.
+The console serves three read-only endpoints for both V1 and V2 work orders.
+Each requires the console bearer credential. A private detail, projection or
+download additionally requires a short-lived assertion signed by the operator
+gateway. Local `--no-auth` evaluation leaves work orders inaccessible.
 
 | GET path | Access | Response |
 | --- | --- | --- |
-| `/api/v1/console/orders` | Console bearer | First page as an array of `id`, `stage`, `revision`, `generation`, `updated` and `subject`. Disabled orders return `[]`. |
-| `/api/v1/console/orders/{id}` | Bearer and gateway assertion | Current reviewer view. An eligible reader may see a link to the separate decision channel. |
-| `/api/v1/console/orders/{id}/artifacts/{name}` | Bearer, separate gateway assertion and `X-ESF-Order-Subject` | Download as `application/octet-stream`. Encode each identifier as one path segment. Use the base filename from the authorized view. |
+| `/api/v1/console/orders` | Console bearer | First page as an array of `id`, `stage`, `revision`, `generation`, `updated` and `subject` (V1) or `version`, `head` (V2). Disabled orders return `[]`. |
+| `/api/v1/console/orders/{id}` | Bearer and gateway assertion | Current V1 reviewer view or the role-filtered V2 team projection. A V1 eligible reader may see a link to the separate decision channel; the V2 view exposes no link. |
+| `/api/v1/console/orders/{id}/artifacts/{name}` | Bearer, gateway assertion and the version's binding headers | Download as `application/octet-stream`. Encode each identifier as one path segment. Use the base filename from the authorized view. |
 
 ## Browse the order index
 
@@ -21,6 +23,103 @@ first page to pick up orders added before the current cursor.
 The detail view stays on the loaded subject until the reader refreshes.
 Each observation has its own unit and status. A draft decision link requires
 an eligible reviewer who owns a source of an unresolved question.
+
+A V2 row carries `version: "v2"` and the opaque signed `head` instead of the V1
+`subject`. The head is derived from the anchor-verified journal entry digest
+and reveals neither the journal sequence nor the digest itself. V1 rows keep
+their existing shape, so a mixed installation lists both forms in one page.
+
+## Read the V2 team projection
+
+The detail request binds the `head` read from the index. The console recomputes
+the current head and returns the role-filtered projection, or HTTP 403 when the
+head moved; the gateway then signs a fresh request from a reloaded index. The
+projection reports, in order: state and reason (`waiting`, `running`, `failed`,
+`missing_evidence`, `pending_judgment`, `blocked`, `expired` or `closed`); goal
+and attribution; the current decision and owner or alternate; holds with the
+people or roles that can clear them; attributed sources and exclusions; tasks
+with code dependencies, scheduling prerequisites and state; deadlines; spend
+and remaining authority; examples pairing the public expectation with the
+observed behavior, proof and trial instructions; pending judgments with their
+immutable decision subjects; corrections; candidate history with the recorded
+winner of a repeated decision; and the artifact allowlist.
+
+Private expectations, fixture and tool digests, raw proof and private reviewer
+inputs never enter the projection or its generated exports.
+
+### Read roles
+
+The gateway derives the class for the verified person and signs it. Never take
+a class from the browser. The console accepts only these four classes and
+recomputes the strongest class from the live policy and the recorded journal on
+every request.
+
+| Class | Who | May download |
+| --- | --- | --- |
+| `reader` | Any enrolled person with both linked identities | Shared exports, package, patches, sanitized media and published trial instructions |
+| `contributor` | The request author or an author of a recorded contribution | The reader set |
+| `reviewer` | A person holding the reviewer role, an assignment owner or alternate, or a counted voter | The reader set plus raw proof, fixtures and the sealed decision packet for a subject they may review |
+| `trial` | A person holding the trial role | The reader set and the published trial instructions |
+
+A lower class may be requested deliberately: a reviewer can read as `reader`.
+A higher class is refused. Removing the person or the role from the live policy
+denies the next read without restarting the console.
+
+### Sign a V2 request
+
+The V2 assertion uses the same `X-ESF-Order-Identity` header with its own
+audience. Encode these fields in this order as compact UTF-8 JSON, using Go
+`encoding/json.Marshal` string escaping and omitting `projection` and `subject`
+when they are empty. Mint the payload when the person is ready to act.
+
+| Field | Value |
+| --- | --- |
+| `aud` | `esf.order.read.v2` |
+| `exp` | Expiration, an integer Unix timestamp in seconds, at most 60 seconds after `iat` |
+| `iat` | Issue time, an integer Unix timestamp in seconds |
+| `method` | `GET` |
+| `path` | Exact escaped path sent to the console, including the artifact name for a download |
+| `project` | Operator project identifier |
+| `role` | One of `reader`, `contributor`, `reviewer` or `trial` |
+| `user` | Registered person identifier |
+| `head` | Opaque head from the index row |
+| `projection` | Exact projection digest displayed for a download; omit for the detail request |
+| `subject` | Immutable decision subject from the artifact entry; omit when the entry has none |
+
+Sign the ASCII bytes of `esf.order.read.v2`, one LF byte, then the payload,
+using Ed25519, and send the same compact `base64url(payload).base64url(signature)`
+form. Then:
+
+- Set `X-ESF-Order-Head` to the signed `head` on every V2 request.
+- A detail request omits `X-ESF-Order-Projection` and `X-ESF-Order-Subject`.
+- A download sets `X-ESF-Order-Projection` to the displayed projection and
+  includes exactly that value in the assertion. When the artifact entry has a
+  `subject`, send exactly one `X-ESF-Order-Subject` with that value and include
+  it in the assertion; otherwise send neither.
+
+The console refuses a request whose raw headers disagree with the signed
+values, whose head or projection has changed, or whose projection is missing
+for a download.
+
+### Projection and download rules
+
+- The projection digest binds the head, person, role and exact visible
+  artifacts. A contribution changes the head, so an old projection no longer
+  authorizes downloads. An unchanged independent vote remains counted.
+- The console recomputes the role-filtered allowlist and projection before
+  serving bytes. A guessed name that is not in that allowlist is refused, and
+  reviewer-only names are absent from contributor projections.
+- A decision packet entry carries its immutable decision subject. A packet from
+  an older subject is refused; the live head never substitutes for it.
+- Candidate artifacts resolve through the immutable blob store. The candidate
+  reference's `digest` must name the stored signed candidate seal, which the
+  console verifies with the pinned coordinator public key before showing a
+  result, proof or trial instruction. Missing bytes are missing evidence; they
+  are never displayed as an empty successful result.
+- The response has no bearer links. Eligible gateway actions are named as data
+  and the operator gateway issues every challenge and confirmation. All text
+  and filenames are rendered inertly, and the SPA bundle never embeds proof
+  bytes or private expectations.
 
 ## Configure the operator gateway
 
@@ -41,7 +140,15 @@ an eligible reviewer who owns a source of an unresolved question.
    transport and peer address. Forwarding headers cannot establish TLS or
    loopback.
 
-## Sign the request
+`ReadPublicKey` verifies both the V1 and V2 read assertions; the audience and
+signature domain keep them apart. For a V2 read the gateway also derives the
+person's class (`reader`, `contributor`, `reviewer` or `trial`) from the live
+role mapping and the order record, signs the class it derived, and forwards the
+exact `X-ESF-Order-Head`, `X-ESF-Order-Projection` and `X-ESF-Order-Subject`
+values the browser displayed. Never accept those values as authority or echo a
+class the browser asked for.
+
+## Sign a V1 request
 
 Read the current `subject` digest for the order from the index. Use that exact
 digest for the detail view. Each attachment request must carry one
@@ -90,8 +197,20 @@ An unavailable enabled index returns HTTP 503. All order responses carry
 `Cache-Control: no-store`. Other HTTP methods return HTTP 405 after bearer
 authentication. The console cannot record an approval.
 
+For V2, HTTP 403 also covers a changed or stale head, a projection that no
+longer matches (reload the index and the detail, then sign a fresh request), a
+header that disagrees with the signed values, a guessed name outside the
+role-filtered allowlist, and a decision subject that does not belong to the
+artifact. A reviewer-only proof or packet requested by a reader or contributor
+is denied without revealing its bytes or its name. Recheck the person's live
+`Roles`, the assignment, and the displayed `head`/`projection` before
+retrying.
+
 Private grants record the verified user, role, project, order, subject, route
 template and the hexadecimal SHA-256 of the assertion header value. Match
 this hash with a gateway record to identify the exact request. Index requests
 and denials log the route template and status. Protect these logs as identity
 records. The console uses its configured logger or the process default.
+
+V2 grants record the same fields plus the opaque head and projection digest.
+They never log the assertion, private text, proof bytes or a protected filename.

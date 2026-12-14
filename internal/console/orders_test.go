@@ -3,8 +3,12 @@ package console
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -14,8 +18,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mitkox/esf/internal/chat"
+	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/factory"
 	"github.com/mitkox/esf/internal/forge"
+	"github.com/mitkox/esf/internal/spec"
 )
 
 const (
@@ -306,6 +313,354 @@ func TestOrderIndexPages(t *testing.T) {
 	}
 }
 
+// ── V2 team view console (U14) ─────────────────────────────────────────────
+
+type v2ConsoleSetup struct {
+	cfg         factory.Config
+	policy      factory.OrderPolicy
+	desk        *factory.V2Desk
+	readKey     ed25519.PrivateKey
+	orderID     string
+	proof       []byte
+	trial       []byte
+	frozen      spec.V2Frozen
+	candidate   factory.V2CandidateRef
+	requestText string
+}
+
+func writeV2ConsoleKey(t *testing.T) (string, string, ed25519.PrivateKey) {
+	t.Helper()
+	dir := t.TempDir()
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privatePath := filepath.Join(dir, "order.pem")
+	if err = os.WriteFile(privatePath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	publicPEM, err := evidence.EncodePublicKeyPEM(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicPath := filepath.Join(dir, "order.pub")
+	if err = os.WriteFile(publicPath, publicPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return privatePath, publicPath, key
+}
+
+// v2ConsoleFixture creates one signed V2 order with a frozen proposal, a routed
+// reviewer assignment and a published candidate. The server configuration has
+// no signing key, so the read path must work from public material alone.
+func v2ConsoleFixture(t *testing.T, now time.Time) v2ConsoleSetup {
+	t.Helper()
+	cfg := factory.Default()
+	cfg.Storage.DataDir = t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Orders = factory.OrderConfig{
+		V2Mode: "protected", Repositories: []string{"https://github.com/acme/meter.git"},
+		Root: filepath.Join(root, "orders"), AuditRoot: filepath.Join(root, "audit"),
+		V2Queue: "orders-v2", PolicyFile: filepath.Join(t.TempDir(), "order-policy.json"),
+	}
+	for _, dir := range []string{cfg.Orders.Root, cfg.Orders.AuditRoot} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keyPath, publicPath, key := writeV2ConsoleKey(t)
+	cfg.Orders.KeyFile, cfg.Orders.PublicKey = keyPath, publicPath
+	readPub, readKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := factory.OrderPolicy{
+		Project: "power", ReadPublicKey: readPub,
+		Approvals: factory.OrderApprovals{People: map[string]factory.OrderPerson{
+			"dev":      {Teams: "dev-teams", GitHub: "dev-gh", Roles: []string{"contributor"}},
+			"reviewer": {Teams: "review-teams", GitHub: "review-gh", Roles: []string{"reviewer"}},
+			"trialist": {Teams: "trial-teams", GitHub: "trial-gh", Roles: []string{"trial"}},
+			"owner":    {Teams: "owner-teams", GitHub: "owner-gh", Roles: []string{"owner"}},
+		}},
+		Teams: map[string]forge.TeamPolicy{
+			"core": {Owner: "owner", Requester: "alice", Sponsor: "owner", MaxAgeSeconds: 3600},
+		},
+	}
+	writeOrderPolicy(t, cfg, policy)
+	desk, err := factory.OpenV2OrderDesk(cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestText := "Add a CSV export of readings. <script>alert('hostile')</script>"
+	create, err := factory.NewV2Event("create", "alice", "power", now, factory.V2Request{
+		Text: requestText, Author: "alice", Team: "core", Role: "requester", At: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = create.WithEventID("console-request"); err != nil {
+		t.Fatal(err)
+	}
+	order, _, err := desk.Create(create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contribution, err := factory.NewV2Event("contribute", "dev", "power", now, map[string]string{"step": "contribution"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = contribution.WithEventID("console-contribution"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.Update(order.ID, contribution, func(o *factory.V2Order) (string, error) {
+		return "contribution", o.AddContribution(factory.V2Contribution{
+			ID: "note", Author: "dev", Text: "Include the device identity.", Revision: 1, At: now,
+			Digest: "sha256:" + strings.Repeat("1", 64),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env := spec.V2Envelope{
+		Schema: spec.V2EnvelopeSchema, Project: "power",
+		People: map[string]spec.V2Person{
+			"dev":      {Roles: []string{"contributor"}},
+			"reviewer": {Roles: []string{"reviewer"}},
+			"trialist": {Roles: []string{"trial"}},
+			"owner":    {Roles: []string{"owner"}},
+		},
+		Roles: map[string]int{"reviewer": 1},
+		Limits: spec.V2Limits{
+			Parallel: 2, MaxTasks: 4, MaxAttempts: 8, Repairs: 1, LifetimeSeconds: 3600,
+			AttemptMicros: 1_000_000, VerificationMicros: 1_000_000, TrialMicros: 1_000_000, MaxCostMicros: 10_000_000,
+		},
+		Budget: spec.V2Budget{PlanningMicros: 100_000, AttemptMicros: 1_000_000, VerificationMicros: 1_000_000, RepairMicros: 0, TrialMicros: 1_000_000, TotalMicros: 3_100_000},
+		Risk:   spec.V2Risk{Tiers: []string{"low", "high"}, Max: "low"},
+	}
+	env.Seal()
+	frozen := spec.V2Frozen{
+		Schema: "esf/order/proposal/frozen/v2", Project: "power",
+		EnvelopeDigest: env.Digest, EvidenceDigest: "sha256:" + strings.Repeat("2", 64),
+		DraftDigest: "sha256:" + strings.Repeat("3", 64),
+		Examples: []spec.V2Example{{
+			ID: "restart", Sources: []string{"request"}, Requirement: "A restart replay keeps one row per event",
+			Given: "a backlog", When: "the service restarts", Then: "each identity appears once",
+			Expected: "0", Unit: "duplicate event identity",
+			Check: spec.V2CheckRequest{Family: "restart-identities"}, Tasks: []string{"service-replay"},
+		}},
+		Tasks:      []spec.V2Task{{ID: "service-replay", Owner: "dev", Repository: "service", Writes: []string{"internal/ingest"}}},
+		Exclusions: []string{"request: context only"},
+		Risks:      []string{"legacy readings need an agreed event key"},
+		Cost:       spec.V2Cost{Planning: 100_000, Attempt: 1_000_000, Verification: 1_000_000, Trial: 1_000_000},
+		MaxRisk:    "low",
+		Checks: map[string]spec.V2CheckBinding{
+			// A private expectation that must never appear in the projection.
+			"restart": {Family: "restart-identities", Expected: "console-private-expectation", Unit: "duplicate event identity"},
+		},
+	}
+	frozen.Seal()
+	proposal := factory.V2ProposalState{
+		Schema: "esf/order/proposal/state/v2", Envelope: env, Frozen: frozen,
+		InputDigest: "sha256:" + strings.Repeat("4", 64), DiscoveryDigest: "sha256:" + strings.Repeat("5", 64),
+	}
+	propose, _ := factory.NewV2Event("propose", "owner", "power", now, map[string]string{"step": "propose"})
+	if err = propose.WithEventID("console-propose"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.Update(order.ID, propose, func(o *factory.V2Order) (string, error) {
+		return "proposed", o.PutUnit("proposal", proposal)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subject := "sha256:" + strings.Repeat("6", 64)
+	decisions := factory.V2DecisionState{
+		Schema:        "esf/order/decision/state/v2",
+		Presentations: map[string]factory.V2DecisionPresentation{},
+		Assignments: map[string]factory.V2Assignment{"seat": {
+			ID: "seat", Purpose: "scope", Role: "reviewer", SubjectDigest: subject,
+			ScopeDigest: frozen.Digest, Generation: 1, Requires: 1, Owner: "reviewer", Created: now, Updated: now,
+		}},
+		Deliveries: map[string]factory.V2Delivery{"delivery": {
+			ID: "delivery", Assignment: "seat", Purpose: "scope", Role: "reviewer",
+			Recipient: "reviewer", SubjectDigest: subject, IssuedAt: now, Deadline: now.Add(time.Hour),
+		}},
+		Opens:          map[string]factory.V2OpenDecision{subject: {SubjectDigest: subject, Purpose: "scope", Roles: []string{"reviewer"}, Opened: now}},
+		Challenges:     map[string]chat.V2DecisionChallenge{},
+		Votes:          map[string][]factory.V2DecisionVote{},
+		Grants:         map[string]factory.V2Grant{},
+		Dispatch:       map[string]factory.V2Dispatch{},
+		Handled:        map[string]factory.V2HandledDecision{},
+		ScopeRevisions: map[string]uint64{},
+	}
+	decideState, _ := factory.NewV2Event("decide_state", "owner", "power", now, map[string]string{"step": "decisions"})
+	if err = decideState.WithEventID("console-decisions"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.Update(order.ID, decideState, func(o *factory.V2Order) (string, error) {
+		return "routed", o.PutUnit("decisions", decisions)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := desk.StoreBlob([]byte("raw programmatic proof bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trial, err := desk.StoreBlob([]byte("# Trial\nChoose a permitted site."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := desk.StoreBlob([]byte("package bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := desk.StoreBlob([]byte("private fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := evidence.OrderV2Candidate{
+		OrderID: order.ID, Revision: order.Revision, ScopeDigest: frozen.Digest, Generation: 1,
+		Challenge: "challenge-1", Repositories: map[string]evidence.OrderV2CombinedTree{},
+		Phases: map[string]evidence.OrderV2PhaseReceipt{}, PackageDigest: pkg,
+		Manifest:      map[string]string{"package.bin": pkg, "trial.md": trial, "proof-restart.bin": proof, "fixture-restart.bin": fixture},
+		ProofManifest: map[string]string{"restart": proof},
+		Results: []evidence.OrderV2Result{{
+			ID: "restart", Check: "restart-identities", Status: evidence.OrderV2StatusFail,
+			Actual: "2", Unit: "duplicate event identity", PackageDigest: pkg, TargetCubeID: "cube-target",
+			Challenge: "challenge-1", FixtureDigest: fixture, ToolDigest: "sha256:" + strings.Repeat("7", 64),
+			RawProofDigest: proof, Proof: "proof-restart.bin",
+		}},
+		TrialInstructions: trial,
+	}
+	seal, err := evidence.SealOrder(evidence.OrderKindCandidateV2, candidate, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidateBlob, err := desk.StoreBlob(mustJSON(t, seal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := factory.V2CandidateRef{Digest: candidateBlob, Generation: 1, At: now}
+	publish, _ := factory.NewV2Event("publish_candidate", "owner", "power", now, map[string]string{"step": "candidate"})
+	if err = publish.WithEventID("console-candidate"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.PublishCandidate(order.ID, publish, ref); err != nil {
+		t.Fatal(err)
+	}
+	start, _ := factory.NewV2Event("start", "owner", "power", now, map[string]string{"step": "start"})
+	if err = start.WithEventID("console-start"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.Update(order.ID, start, func(o *factory.V2Order) (string, error) {
+		return "running", o.Transition(factory.V2StageRunning, "execution started", start)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	readCfg := cfg
+	readCfg.Orders.KeyFile = ""
+	return v2ConsoleSetup{
+		cfg: readCfg, policy: policy, desk: desk, readKey: readKey, orderID: order.ID,
+		proof: []byte("raw programmatic proof bytes"), trial: []byte("# Trial\nChoose a permitted site."),
+		frozen: frozen, candidate: ref, requestText: requestText,
+	}
+}
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func v2Assertion(t *testing.T, key ed25519.PrivateKey, now time.Time, fields map[string]any) string {
+	t.Helper()
+	identity := v2OrderIdentity{
+		Audience: factory.V2ReadAudience, Expires: now.Unix() + 30, Issued: now.Unix(),
+		Method: http.MethodGet, Path: ordersPath, Project: "power", Role: factory.V2RoleReader,
+		User: "dev",
+	}
+	for name, value := range fields {
+		text, _ := value.(string)
+		switch name {
+		case "path":
+			identity.Path = text
+		case "role":
+			identity.Role = text
+		case "user":
+			identity.User = text
+		case "head":
+			identity.Head = text
+		case "projection":
+			identity.Projection = text
+		case "subject":
+			identity.Subject = text
+		}
+	}
+	raw, err := json.Marshal(identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := ed25519.Sign(key, append([]byte(factory.V2ReadAudience+"\n"), raw...))
+	return base64.RawURLEncoding.EncodeToString(raw) + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+type v2ReadHeaders struct {
+	assertion, head, projection, subject string
+}
+
+func v2Get(t *testing.T, server *httptest.Server, path string, headers v2ReadHeaders) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, server.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	if headers.assertion != "" {
+		req.Header.Set(orderIdentityHeader, headers.assertion)
+	}
+	if headers.head != "" {
+		req.Header.Set(orderHeadHeader, headers.head)
+	}
+	if headers.projection != "" {
+		req.Header.Set(orderProjectionHeader, headers.projection)
+	}
+	if headers.subject != "" {
+		req.Header.Set(orderSubjectHeader, headers.subject)
+	}
+	response, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response, body
+}
+
+func v2IndexHead(t *testing.T, server *httptest.Server) (string, string) {
+	t.Helper()
+	status, body, headers := request(t, server, http.MethodGet, ordersPath, testToken)
+	if status != http.StatusOK || headers.Get("Cache-Control") != "no-store" {
+		t.Fatalf("V2 index = %d %s", status, body)
+	}
+	var rows []factory.OrderView
+	decode(t, body, &rows)
+	if len(rows) != 1 || rows[0].Version != factory.V2ViewVersion || !strings.HasPrefix(rows[0].Head, "h2-") {
+		t.Fatalf("unexpected V2 index: %s", body)
+	}
+	return rows[0].ID, rows[0].Head
+}
+
 func checkOrderTransport(t *testing.T, server *Server, cfg factory.Config, detail string) {
 	t.Helper()
 	// A gateway assertion alone cannot authorize remote plaintext, even
@@ -336,5 +691,251 @@ func checkOrderTransport(t *testing.T, server *Server, cfg factory.Config, detai
 	local.Handler().ServeHTTP(result, req)
 	if result.Code != http.StatusForbidden {
 		t.Fatalf("local evaluation exposed order detail, status %d", result.Code)
+	}
+}
+
+func TestV2OrderConsoleRoleFilteredProjection(t *testing.T) {
+	now := time.Now().UTC()
+	f := v2ConsoleFixture(t, now)
+	var log bytes.Buffer
+	console, err := New(Config{
+		Factory: f.cfg, DataDir: f.cfg.Storage.DataDir, ReadToken: testToken,
+		Logger: slog.New(slog.NewJSONHandler(&log, nil)), Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(console.Close)
+	server := httptest.NewServer(console.Handler())
+	t.Cleanup(server.Close)
+
+	orderID, head := v2IndexHead(t, server)
+	readDesk, err := factory.OpenV2OrderReader(f.cfg)
+	if err != nil {
+		t.Fatalf("open V2 reader: %v", err)
+	}
+	if _, locateErr := readDesk.Locate(orderID); locateErr != nil {
+		t.Fatalf("locate V2 order: %v", locateErr)
+	}
+	if _, viewErr := readDesk.V2ViewFor(orderID, "dev", factory.V2RoleContributor); viewErr != nil {
+		t.Fatalf("direct V2 view: %v", viewErr)
+	}
+	detailPath := ordersPath + "/" + orderID
+	artifactPath := detailPath + "/artifacts/"
+	if status, body, _ := request(t, server, http.MethodGet, detailPath, testToken); status != http.StatusForbidden ||
+		strings.Contains(string(body), "console-private-expectation") {
+		t.Fatalf("detail without a gateway assertion = %d %s", status, body)
+	}
+
+	detail := func(role, user string) (string, factory.V2TeamView) {
+		t.Helper()
+		assertion := v2Assertion(t, f.readKey, now, map[string]any{
+			"path": detailPath, "role": role, "user": user, "head": head,
+		})
+		response, body := v2Get(t, server, detailPath, v2ReadHeaders{assertion: assertion, head: head})
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("%s detail = %d %s", role, response.StatusCode, body)
+		}
+		if response.Header.Get("Cache-Control") != "no-store" || strings.Contains(string(body), "console-private-expectation") {
+			t.Fatalf("%s detail leaked private material or skipped no-store: %s", role, body)
+		}
+		var view factory.V2TeamView
+		decode(t, body, &view)
+		return string(body), view
+	}
+
+	contributorBody, contributor := detail(factory.V2RoleContributor, "dev")
+	if contributor.ID != orderID || contributor.Head != head || contributor.Person != "dev" ||
+		contributor.Role != factory.V2RoleContributor || !strings.HasPrefix(contributor.Projection, "sha256:") {
+		t.Fatalf("unexpected contributor projection: %+v", contributor)
+	}
+	if contributor.Goal.Text != f.requestText || contributor.Goal.Author != "alice" {
+		t.Fatalf("goal is not the recorded request: %+v", contributor.Goal)
+	}
+	if strings.Contains(contributorBody, "<script>") {
+		t.Fatal("hostile request text was not JSON-escaped")
+	}
+	if contributor.State.Class != "failed" || contributor.Candidate == nil || !contributor.Candidate.Sealed {
+		t.Fatalf("failed candidate evidence is not projected: %+v %+v", contributor.State, contributor.Candidate)
+	}
+	if contributor.Current == nil || contributor.Current.Status != "pending" ||
+		len(contributor.Current.Owners) != 1 || contributor.Current.Owners[0].Person != "reviewer" {
+		t.Fatalf("current decision and owner are missing: %+v", contributor.Current)
+	}
+	var failedHold *factory.V2HoldView
+	for i := range contributor.Holds {
+		if contributor.Holds[i].Kind == "failed" {
+			failedHold = &contributor.Holds[i]
+		}
+	}
+	if failedHold == nil || len(failedHold.Owners) != 1 || failedHold.Owners[0].Person != "dev" {
+		t.Fatalf("failed hold does not name who can clear it: %+v", contributor.Holds)
+	}
+	contributorArtifacts := map[string]factory.V2ArtifactView{}
+	for _, artifact := range contributor.Artifacts {
+		contributorArtifacts[artifact.Name] = artifact
+	}
+	for _, name := range []string{"request.json", "proposal.json", "decisions.json", "trial.md", "package.bin"} {
+		if _, ok := contributorArtifacts[name]; !ok {
+			t.Errorf("contributor is missing the shared artifact %s", name)
+		}
+	}
+	if _, ok := contributorArtifacts["proof-restart.bin"]; ok {
+		t.Fatal("contributor sees a reviewer-only proof in the allowlist")
+	}
+	if len(contributor.Examples) != 1 || contributor.Examples[0].Status != "fail" ||
+		contributor.Examples[0].Observed != "2" || !contributor.Examples[0].ProofRestricted {
+		t.Fatalf("observed behavior or restriction is wrong: %+v", contributor.Examples)
+	}
+
+	_, reviewer := detail(factory.V2RoleReviewer, "reviewer")
+	reviewerArtifacts := map[string]factory.V2ArtifactView{}
+	for _, artifact := range reviewer.Artifacts {
+		reviewerArtifacts[artifact.Name] = artifact
+	}
+	if _, ok := reviewerArtifacts["proof-restart.bin"]; !ok {
+		t.Fatal("reviewer cannot see the proof allowlist entry")
+	}
+	if reviewer.Examples[0].Proof != "proof-restart.bin" || reviewer.Examples[0].ProofRestricted {
+		t.Fatalf("reviewer proof is not bound to the example: %+v", reviewer.Examples[0])
+	}
+
+	// An enrolled contributor cannot claim the reviewer class.
+	escalation := v2Assertion(t, f.readKey, now, map[string]any{
+		"path": detailPath, "role": factory.V2RoleReviewer, "user": "dev", "head": head,
+	})
+	if response, _ := v2Get(t, server, detailPath, v2ReadHeaders{assertion: escalation, head: head}); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("contributor claimed reviewer class, status %d", response.StatusCode)
+	}
+	// The trial class is the operator-enrolled trial role.
+	_, trialView := detail(factory.V2RoleTrial, "trialist")
+	if trialView.Role != factory.V2RoleTrial || trialView.Trial == nil || !trialView.Trial.Available {
+		t.Fatalf("trial projection is missing instructions: %+v %+v", trialView.Role, trialView.Trial)
+	}
+
+	download := func(role, user, name, projection, subject string) (*http.Response, []byte) {
+		t.Helper()
+		assertion := v2Assertion(t, f.readKey, now, map[string]any{
+			"path": artifactPath + name, "role": role, "user": user, "head": head,
+			"projection": projection, "subject": subject,
+		})
+		return v2Get(t, server, artifactPath+name, v2ReadHeaders{
+			assertion: assertion, head: head, projection: projection, subject: subject,
+		})
+	}
+	response, data := download(factory.V2RoleReviewer, "reviewer", "request.json", reviewer.Projection, "")
+	var exported factory.V2GoalView
+	if response.StatusCode == http.StatusOK {
+		decode(t, data, &exported)
+	}
+	if response.StatusCode != http.StatusOK || !strings.HasPrefix(response.Header.Get("Content-Type"), "application/octet-stream") ||
+		exported.Text != f.requestText || exported.Author != "alice" {
+		t.Fatalf("reviewer request.json download = %d %s", response.StatusCode, data)
+	}
+	response, data = download(factory.V2RoleReviewer, "reviewer", "proof-restart.bin", reviewer.Projection, "")
+	if response.StatusCode != http.StatusOK || !bytes.Equal(data, f.proof) {
+		t.Fatalf("reviewer proof download = %d %q", response.StatusCode, data)
+	}
+	if response, _ := download(factory.V2RoleContributor, "dev", "proof-restart.bin", contributor.Projection, ""); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("contributor fetched a reviewer-only proof, status %d", response.StatusCode)
+	}
+	if response, _ := download(factory.V2RoleReviewer, "reviewer", "trial.md", reviewer.Projection, ""); response.StatusCode != http.StatusOK {
+		t.Fatalf("trial instructions are not downloadable, status %d", response.StatusCode)
+	}
+	// A download must bind the projection, and an artifact without a decision
+	// subject must not accept one.
+	noProjection := v2Assertion(t, f.readKey, now, map[string]any{
+		"path": artifactPath + "request.json", "role": factory.V2RoleReviewer, "user": "reviewer", "head": head,
+	})
+	if response, _ := v2Get(t, server, artifactPath+"request.json", v2ReadHeaders{assertion: noProjection, head: head}); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("unbound download was accepted, status %d", response.StatusCode)
+	}
+	stale := "sha256:" + strings.Repeat("0", 64)
+	if response, _ := download(factory.V2RoleReviewer, "reviewer", "request.json", stale, ""); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("stale projection was accepted, status %d", response.StatusCode)
+	}
+	if response, _ := download(factory.V2RoleReviewer, "reviewer", "request.json", reviewer.Projection, stale); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("unexpected decision subject was accepted, status %d", response.StatusCode)
+	}
+
+	// A comment changes the head. The old detail and download assertions stop
+	// matching while the new projection remains usable.
+	comment, err := factory.NewV2Event("contribute", "dev", "power", now, map[string]string{"step": "comment"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = comment.WithEventID("console-comment"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.desk.Update(orderID, comment, func(o *factory.V2Order) (string, error) {
+		return "contribution", o.AddContribution(factory.V2Contribution{
+			ID: "later", Author: "dev", Text: "One more example.", Revision: o.Revision, At: now,
+			Digest: "sha256:" + strings.Repeat("8", 64),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	staleDetail := v2Assertion(t, f.readKey, now, map[string]any{
+		"path": detailPath, "role": factory.V2RoleContributor, "user": "dev", "head": head,
+	})
+	if response, _ := v2Get(t, server, detailPath, v2ReadHeaders{assertion: staleDetail, head: head}); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("stale head read was accepted, status %d", response.StatusCode)
+	}
+	reloadedID, newHead := v2IndexHead(t, server)
+	if reloadedID != orderID || newHead == head {
+		t.Fatalf("comment did not change the head: %s", newHead)
+	}
+	currentAssertion := v2Assertion(t, f.readKey, now, map[string]any{
+		"path": detailPath, "role": factory.V2RoleReviewer, "user": "reviewer", "head": newHead,
+	})
+	response, currentBody := v2Get(t, server, detailPath, v2ReadHeaders{assertion: currentAssertion, head: newHead})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("new projection after the comment = %d %s", response.StatusCode, currentBody)
+	}
+	var current factory.V2TeamView
+	decode(t, currentBody, &current)
+	if current.Projection == reviewer.Projection {
+		t.Fatal("projection did not change with the head")
+	}
+	if response, _ := download(factory.V2RoleReviewer, "reviewer", "request.json", reviewer.Projection, ""); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("old projection download was accepted, status %d", response.StatusCode)
+	}
+	currentAssertion = v2Assertion(t, f.readKey, now, map[string]any{
+		"path": artifactPath + "request.json", "role": factory.V2RoleReviewer, "user": "reviewer",
+		"head": newHead, "projection": current.Projection,
+	})
+	if response, _ := v2Get(t, server, artifactPath+"request.json", v2ReadHeaders{
+		assertion: currentAssertion, head: newHead, projection: current.Projection,
+	}); response.StatusCode != http.StatusOK {
+		t.Fatalf("new projection download was refused, status %d", response.StatusCode)
+	}
+
+	// The console is read-only for every V2 path.
+	for _, path := range []string{detailPath, artifactPath + "request.json"} {
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+			status, _, headers := request(t, server, method, path, testToken)
+			if status != http.StatusMethodNotAllowed || !strings.Contains(headers.Get("Allow"), "GET") {
+				t.Fatalf("%s %s = %d, want 405", method, path, status)
+			}
+		}
+	}
+	// Removing the reviewer role takes effect on the next read without restart.
+	policy := f.policy
+	delete(policy.Approvals.People, "reviewer")
+	writeOrderPolicy(t, f.cfg, policy)
+	revoked := v2Assertion(t, f.readKey, now, map[string]any{
+		"path": detailPath, "role": factory.V2RoleReviewer, "user": "reviewer", "head": newHead,
+	})
+	if response, _ := v2Get(t, server, detailPath, v2ReadHeaders{assertion: revoked, head: newHead}); response.StatusCode != http.StatusForbidden {
+		t.Fatalf("revoked reviewer kept access, status %d", response.StatusCode)
+	}
+	if !strings.Contains(log.String(), "V2 order access granted") || !strings.Contains(log.String(), newHead) ||
+		!strings.Contains(log.String(), "reviewer") {
+		t.Error("missing V2 access record")
+	}
+	for _, secret := range []string{f.requestText, "console-private-expectation", testToken} {
+		if strings.Contains(log.String(), secret) {
+			t.Error("V2 access log leaked a credential or private content")
+		}
 	}
 }
