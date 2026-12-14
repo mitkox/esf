@@ -1,0 +1,85 @@
+{
+  "project": "telemetry",
+  "request": "Add a CSV export of readings for the selected site and date range. Replaying a device backlog after a restart must neither lose nor duplicate readings. Some older senders have no event ID; use site, device and sequence instead. Keep quoting and row order.",
+  "repositories": {
+    "client": {
+      "revision": "3c7f0e5a9b28d4c6e1f07a9b3d5c8e2f4a6b1d90"
+    },
+    "service": {
+      "revision": "8d41c2ef6b0a7d93e5c84b1f2a6d9e07c3b5a824"
+    }
+  },
+  "sources": {
+    "request": {
+      "text": "Add a CSV export of readings for the selected site and date range. Replaying a device backlog after a restart must neither lose nor duplicate readings. Some older senders have no event ID; use site, device and sequence instead. Keep quoting and row order.",
+      "author": "alice",
+      "revision": 1,
+      "mandatory": true
+    },
+    "contribution-site": {
+      "text": "The export must use the site chosen in the client's site selector.",
+      "author": "bob",
+      "revision": 2
+    },
+    "contribution-date": {
+      "text": "The date range is interpreted in the site's local time (UTC+02:00 in this example).",
+      "author": "carol",
+      "revision": 2
+    },
+    "contribution-restart": {
+      "text": "A backlog replay after a service restart must keep one row per stored event.",
+      "author": "dave",
+      "revision": 2
+    },
+    "contribution-quoting": {
+      "text": "Quote fields that contain commas, quotes or newlines; never evaluate formula-like text.",
+      "author": "erin",
+      "revision": 2
+    },
+    "contribution-order": {
+      "text": "Rows must be in chronological order after export.",
+      "author": "frank",
+      "revision": 2
+    },
+    "contribution-legacy": {
+      "text": "Old senders have a device sequence but no event identifier.",
+      "author": "gina",
+      "revision": 2,
+      "mandatory": true
+    }
+  },
+  "citations": [
+    {
+      "repository": "client",
+      "revision": "3c7f0e5a9b28d4c6e1f07a9b3d5c8e2f4a6b1d90",
+      "path": "web/src/site-selector.jsx",
+      "digest": "sha256:db9d76fcbaaca18bae07b1ac811cb32baf9f28e2296f4854bb5a26334f523b19",
+      "start_line": 1,
+      "end_line": 4
+    },
+    {
+      "repository": "client",
+      "revision": "3c7f0e5a9b28d4c6e1f07a9b3d5c8e2f4a6b1d90",
+      "path": "web/src/export.js",
+      "digest": "sha256:863df631453f9df9a242fb7c9f582e8e1bd4211a7ad113ad31bf53a58344a4be",
+      "start_line": 1,
+      "end_line": 1
+    },
+    {
+      "repository": "service",
+      "revision": "8d41c2ef6b0a7d93e5c84b1f2a6d9e07c3b5a824",
+      "path": "internal/ingest/replay.go",
+      "digest": "sha256:29e516b95d2716016b90205c4eb21dccbcc18f66783f32ec2151130ff02cee03",
+      "start_line": 1,
+      "end_line": 9
+    },
+    {
+      "repository": "service",
+      "revision": "8d41c2ef6b0a7d93e5c84b1f2a6d9e07c3b5a824",
+      "path": "docs/event-contract.md",
+      "digest": "sha256:4b6fb01bea3e510e9fd95c7085f30989611bbdfd0f8553d2b37e443d1e0eaf03",
+      "start_line": 1,
+      "end_line": 5
+    }
+  ]
+}
