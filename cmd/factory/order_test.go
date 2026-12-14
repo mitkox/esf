@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -802,4 +803,246 @@ func firstJSONLine(out string) []byte {
 		return []byte(out[:index])
 	}
 	return []byte(out)
+}
+
+// ── V2 opening balance (cutover) ────────────────────────────────────────────
+
+// v2CLICutoverConfig writes one protected V2 installation whose order policy
+// carries the observer key and the approved budget the cutover path checks.
+func v2CLICutoverConfig(t *testing.T) (string, ed25519.PrivateKey) {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	journalKey, journalPub, _ := cliEvidenceKeys(t, 0x54)
+	_, _, observer := cliEvidenceKeys(t, 0x55)
+	root, audit := filepath.Join(dir, "root"), filepath.Join(dir, "audit")
+	for _, path := range []string{root, audit} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	budget := factory.V2BudgetPolicy{
+		CeilingMicros: 1000, OrderCeilingMicros: 500,
+		Phases: map[string]int64{
+			factory.V2PhasePlanning: 100, factory.V2PhaseAttempt: 500,
+			factory.V2PhaseVerification: 300, factory.V2PhaseRepair: 100, factory.V2PhaseTrial: 100,
+		},
+		Account: "acct-team", MaxPlans: 2, MaxAttempts: 4, MaxRepairs: 1,
+	}
+	policy := factory.OrderPolicy{
+		Project: "power",
+		Teams: map[string]forge.TeamPolicy{
+			"product": {Owner: "ana", Requester: "tom", Sponsor: "bob", MaxAgeSeconds: 3600},
+		},
+		Limits: factory.OrderLimits{
+			LifetimeSeconds: 3600, Parallel: 1, Repairs: 1, MaxAttempts: 4,
+			MaxCostMicros: 500, AttemptMicros: 100, VerificationMicros: 100,
+		},
+		Options: map[string]string{"v2_budget": string(mustJSON(t, budget))},
+		Runtime: factory.OrderRuntime{ObserverKey: observer.Public().(ed25519.PublicKey)},
+	}
+	policyFile := writeIngressFile(t, dir, "cutover-policy.json", string(mustJSON(t, policy)))
+	config := writeIngressFile(t, dir, "cutover-factory.toml", fmt.Sprintf(`[orders]
+mode = "protected"
+repositories = ["https://github.com/acme/api"]
+queue = "orders"
+root = %q
+audit_root = %q
+key_file = %q
+public_key = %q
+policy_file = %q
+v2_mode = "protected"
+v2_queue = "orders-v2"
+v2_execution_queue = "orders-v2-execution"
+`, root, audit, journalKey, journalPub, policyFile))
+	return config, observer
+}
+
+// v2CLICutoverDocument returns the compact signed cutover document the
+// observer service hands to the operator. Tests never put a private key in the
+// file.
+func v2CLICutoverDocument(t *testing.T, observer ed25519.PrivateKey, mutate func(*factory.V2Cutover)) []byte {
+	t.Helper()
+	cutover := factory.V2Cutover{
+		Project: "power", Account: "acct-team",
+		At: time.Now().UTC().Add(-time.Hour), OpeningMicros: 25,
+	}
+	if mutate != nil {
+		mutate(&cutover)
+	}
+	if err := cutover.Sign(observer); err != nil {
+		t.Fatal(err)
+	}
+	return mustJSON(t, cutover)
+}
+
+func TestOrderV2CutoverCommandSurface(t *testing.T) {
+	bind, _, err := rootCommand().Find([]string{"order", "v2", "cutover", "bind"})
+	if err != nil || bind.Name() != "bind" {
+		t.Fatalf("missing order v2 cutover bind: %v", err)
+	}
+	if bind.Args == nil || bind.Args(bind, nil) == nil || bind.Args(bind, []string{"file.json"}) != nil ||
+		bind.Args(bind, []string{"one", "two"}) == nil {
+		t.Fatal("cutover bind must require exactly one file")
+	}
+	status, _, err := rootCommand().Find([]string{"order", "v2", "cutover", "status"})
+	if err != nil || status.Name() != "status" {
+		t.Fatalf("missing order v2 cutover status: %v", err)
+	}
+	if status.Args == nil || status.Args(status, nil) != nil || status.Args(status, []string{"extra"}) == nil {
+		t.Fatal("cutover status must take no arguments")
+	}
+	// U10 and U13 surfaces stay in place.
+	for _, path := range [][]string{
+		{"order", "v2", "dispatch"}, {"order", "v2", "scan"}, {"order", "v2", "wake"}, {"order", "v2", "stop"},
+		{"order", "v2", "package", "route"}, {"order", "v2", "package", "issue"},
+		{"order", "v2", "package", "decide"}, {"order", "v2", "package", "status"},
+		{"order", "v2", "export"}, {"order", "v2", "verify"},
+	} {
+		if _, _, err := rootCommand().Find(path); err != nil {
+			t.Fatalf("command %v disappeared: %v", path, err)
+		}
+	}
+}
+
+func TestOrderV2CutoverBindStatusIdempotent(t *testing.T) {
+	config, observer := v2CLICutoverConfig(t)
+	dir := t.TempDir()
+	run := func(args ...string) (string, error) {
+		return executeFactoryCommand(t, append([]string{"--config", config}, args...)...)
+	}
+	valid := writeIngressFile(t, dir, "valid.json", string(v2CLICutoverDocument(t, observer, func(cutover *factory.V2Cutover) {
+		cutover.OpeningMicros = 25
+	})))
+
+	out, err := run("order", "v2", "cutover", "status")
+	var status factory.V2CutoverStatus
+	if json.Unmarshal(firstJSONLine(out), &status) != nil || err == nil ||
+		orderExitCode(err) != orderExitRefused || status.State != factory.V2CutoverStateMissing || status.Bound {
+		t.Fatalf("unbound status: %v %v\n%s", err, orderExitCode(err), out)
+	}
+
+	out, err = run("order", "v2", "cutover", "bind", valid)
+	var bound struct {
+		Bound         bool                    `json:"bound"`
+		OpeningMicros int64                   `json:"opening_micros"`
+		Status        factory.V2CutoverStatus `json:"status"`
+	}
+	if err != nil || json.Unmarshal(firstJSONLine(out), &bound) != nil {
+		t.Fatalf("bind: %v\n%s", err, out)
+	}
+	if !bound.Bound || bound.OpeningMicros != 25 || bound.Status.State != factory.V2CutoverStateBound || !bound.Status.Valid {
+		t.Fatalf("bind result: %+v", bound)
+	}
+
+	out, err = run("order", "v2", "cutover", "status")
+	if err != nil || json.Unmarshal(firstJSONLine(out), &status) != nil ||
+		status.State != factory.V2CutoverStateBound || !status.Bound || !status.Valid || status.OpeningMicros != 25 {
+		t.Fatalf("bound status: %v\n%s", err, out)
+	}
+
+	// The same signed bytes replay without a second opening balance.
+	out, err = run("order", "v2", "cutover", "bind", valid)
+	if err != nil || json.Unmarshal(firstJSONLine(out), &bound) != nil || bound.OpeningMicros != 25 {
+		t.Fatalf("replay: %v\n%s", err, out)
+	}
+
+	// Different bytes under the same project and account are refused and the
+	// original amount remains committed.
+	changed := writeIngressFile(t, dir, "changed.json", string(v2CLICutoverDocument(t, observer, func(cutover *factory.V2Cutover) {
+		cutover.OpeningMicros = 26
+	})))
+	out, err = run("order", "v2", "cutover", "bind", changed)
+	if err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatalf("changed opening bytes were accepted: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "26") {
+		t.Fatalf("changed opening leaked into the refusal: %s", out)
+	}
+	out, err = run("order", "v2", "cutover", "status")
+	if err != nil || json.Unmarshal(firstJSONLine(out), &status) != nil || status.OpeningMicros != 25 {
+		t.Fatalf("refused bytes changed the bound evidence: %v\n%s", err, out)
+	}
+
+	_, _, foreign := cliEvidenceKeys(t, 0x56)
+	wrongSigner := writeIngressFile(t, dir, "wrong-signer.json", string(v2CLICutoverDocument(t, foreign, nil)))
+	if _, err = run("order", "v2", "cutover", "bind", wrongSigner); err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatalf("foreign signer was accepted: %v", err)
+	}
+
+	mismatched := writeIngressFile(t, dir, "mismatched.json", string(v2CLICutoverDocument(t, observer, func(cutover *factory.V2Cutover) {
+		cutover.Account = "acct-other"
+	})))
+	if _, err = run("order", "v2", "cutover", "bind", mismatched); err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatalf("mismatched account was accepted: %v", err)
+	}
+
+	stale := writeIngressFile(t, dir, "stale.json", string(v2CLICutoverDocument(t, observer, func(cutover *factory.V2Cutover) {
+		cutover.OpeningMicros = 0
+		cutover.Prior = []factory.V2CutoverPriorCharge{{EffectID: "failed-plan", Phase: factory.V2PhasePlanning, Micros: 5}}
+	})))
+	if _, err = run("order", "v2", "cutover", "bind", stale); err == nil || orderExitCode(err) != orderExitStale {
+		t.Fatalf("older evidence was not stale: %v", err)
+	}
+	out, err = run("order", "v2", "cutover", "status")
+	if err != nil || json.Unmarshal(firstJSONLine(out), &status) != nil || status.OpeningMicros != 25 || !status.Valid {
+		t.Fatalf("stale refusal changed the bound evidence: %v\n%s", err, out)
+	}
+}
+
+func TestOrderV2CutoverFileStrict(t *testing.T) {
+	dir := t.TempDir()
+	config, observer := v2CLICutoverConfig(t)
+	valid := v2CLICutoverDocument(t, observer, nil)
+	write := func(name string, body []byte, mode os.FileMode) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, body, mode); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	pretty := bytes.Buffer{}
+	if err := json.Indent(&pretty, valid, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	unknownField := append([]byte(`{"private":"marker",`), valid[1:]...)
+	for name, body := range map[string][]byte{
+		"duplicate keys": []byte(`{"schema":"esf/order/budget/cutover/v2","schema":"esf/order/budget/cutover/v2"}`),
+		"unknown field":  unknownField,
+		"trailing value": append(append([]byte(nil), valid...), []byte(`{}`)...),
+		"noncanonical":   pretty.Bytes(),
+		"empty":          nil,
+		"oversized":      bytes.Repeat([]byte("x"), v2CLICutoverBytes+1),
+	} {
+		path := write(strings.ReplaceAll(name, " ", "-")+".json", body, 0600)
+		if _, err := readV2CutoverFile(path); err == nil || orderExitCode(err) != orderExitRefused {
+			t.Fatalf("%s was not refused: %v", name, err)
+		}
+	}
+	public := write("public.json", valid, 0644)
+	if _, err := readV2CutoverFile(public); err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatal("a public cutover file was accepted")
+	}
+	// A valid document that an operator cannot have signed (no signature) is
+	// readable locally but refused by the committed budget path.
+	var unsigned factory.V2Cutover
+	if err := json.Unmarshal(valid, &unsigned); err != nil {
+		t.Fatal(err)
+	}
+	unsigned.Signature = nil
+	unsignedPath := write("unsigned.json", mustJSON(t, unsigned), 0600)
+	if _, err := executeFactoryCommand(t, "--config", config, "order", "v2", "cutover", "bind", unsignedPath); err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatalf("unsigned evidence was accepted: %v", err)
+	}
+	// Decoding is refused before configuration is opened.
+	absent := filepath.Join(dir, "absent.toml")
+	malformed := write("malformed.json", unknownField, 0600)
+	if _, err := executeFactoryCommand(t, "--config", absent, "order", "v2", "cutover", "bind", malformed); err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatalf("malformed evidence was not refused locally: %v", err)
+	}
+	if _, err := executeFactoryCommand(t, "--config", absent, "order", "v2", "cutover", "bind", write("good.json", valid, 0600)); err == nil || orderExitCode(err) != orderExitUnavailable {
+		t.Fatalf("missing configuration was not unavailable: %v", err)
+	}
 }

@@ -66,6 +66,18 @@ var (
 	errV2Account = errors.New("V2 billable account does not match the project policy")
 )
 
+// Exported aliases let operator tooling classify a refusal without exposing
+// the internal error names.
+var (
+	// ErrV2CutoverStale reports evidence that is missing, older than the V1
+	// ledger or incomplete for the current project journals.
+	ErrV2CutoverStale = errV2Cutover
+	// ErrV2CutoverAccount reports evidence bound to a different account.
+	ErrV2CutoverAccount = errV2Account
+	// ErrV2CutoverConflict reports different bytes under an existing binding.
+	ErrV2CutoverConflict = errV2Conflict
+)
+
 // V2BudgetPolicy is the operator-approved spending envelope for one project,
 // read from OrderPolicy.Options["v2_budget"]. Absent fields inherit the V1
 // policy values so an enrolled project cannot start from an unbounded default.
@@ -639,6 +651,122 @@ func (d *V2Desk) verifyCutover(cutover V2Cutover) error {
 	return nil
 }
 
+// V2CutoverState values classify the read-only opening-balance view.
+const (
+	V2CutoverStateBound      = "bound"
+	V2CutoverStateValid      = "valid"
+	V2CutoverStateMissing    = "missing"
+	V2CutoverStateInvalid    = "invalid"
+	V2CutoverStateStale      = "stale"
+	V2CutoverStateMismatched = "mismatched"
+)
+
+// V2CutoverStatus is the read-only operator view of one opening balance. Bound
+// reports that the evidence is persisted; Valid reports that admission would
+// currently accept it. State uses the V2CutoverState values.
+type V2CutoverStatus struct {
+	Bound               bool                   `json:"bound"`
+	Valid               bool                   `json:"valid"`
+	State               string                 `json:"state"`
+	Reason              string                 `json:"reason,omitempty"`
+	Project             string                 `json:"project"`
+	PolicyAccount       string                 `json:"policy_account,omitempty"`
+	Account             string                 `json:"account,omitempty"`
+	At                  time.Time              `json:"at,omitempty"`
+	OpeningMicros       int64                  `json:"opening_micros"`
+	V1Orders            map[string]int64       `json:"v1_orders,omitempty"`
+	Prior               []V2CutoverPriorCharge `json:"prior,omitempty"`
+	V1AllowanceMicros   int64                  `json:"v1_allowance_micros"`
+	V1ReservedMicros    int64                  `json:"v1_reserved_micros"`
+	V1SettledMicros     int64                  `json:"v1_settled_micros"`
+	V1FutureSpentMicros int64                  `json:"v1_future_spent_micros"`
+}
+
+// CutoverStatus reports the bound opening balance without writing anything.
+// A missing balance is reported as state "missing"; an unreadable balance or
+// policy invalidates this installation and is returned as an error.
+func (d *V2Desk) CutoverStatus() (V2CutoverStatus, error) {
+	policy, err := d.BudgetPolicy()
+	status := V2CutoverStatus{Project: d.policy.Project}
+	if err != nil {
+		status.State, status.Reason = V2CutoverStateInvalid, "invalid V2 budget policy"
+		return status, err
+	}
+	status.PolicyAccount = policy.Account
+	status.V1AllowanceMicros = policy.V1AllowanceMicros
+	cutover, err := d.readCutover()
+	if err != nil {
+		status.State, status.Reason = V2CutoverStateInvalid, "unreadable bound cutover evidence"
+		return status, err
+	}
+	if cutover == nil {
+		status.State, status.Reason = V2CutoverStateMissing, "no opening balance is bound"
+		return status, nil
+	}
+	status.Bound = true
+	return d.cutoverStatusFor(policy, *cutover, status)
+}
+
+// VerifyCutover checks one candidate opening balance against the committed
+// budget path without writing it. Admission applies the same checks under its
+// project lock.
+func (d *V2Desk) VerifyCutover(candidate V2Cutover) (V2CutoverStatus, error) {
+	policy, err := d.BudgetPolicy()
+	status := V2CutoverStatus{Project: d.policy.Project}
+	if err != nil {
+		status.State, status.Reason = V2CutoverStateInvalid, "invalid V2 budget policy"
+		return status, err
+	}
+	status.PolicyAccount = policy.Account
+	status.V1AllowanceMicros = policy.V1AllowanceMicros
+	return d.cutoverStatusFor(policy, candidate, status)
+}
+
+func (d *V2Desk) cutoverStatusFor(policy V2BudgetPolicy, cutover V2Cutover, status V2CutoverStatus) (V2CutoverStatus, error) {
+	status.Account = cutover.Account
+	status.At = cutover.At
+	status.OpeningMicros = cutover.OpeningMicros
+	status.V1Orders = cutover.V1Orders
+	status.Prior = cutover.Prior
+	if err := d.verifyCutover(cutover); err != nil {
+		status.State, status.Reason = V2CutoverStateInvalid, "cutover evidence is not valid observer-signed evidence"
+		return status, err
+	}
+	if cutover.Account != policy.Account {
+		status.State, status.Reason = V2CutoverStateMismatched, "cutover evidence names a different billable account"
+		return status, errV2Account
+	}
+	v1, err := d.v1Snapshots()
+	if err != nil {
+		status.State, status.Reason = V2CutoverStateInvalid, "V1 balances are unreadable"
+		return status, err
+	}
+	opening, settled, reserved, future, err := d.cutoverLedgerFrom(policy, &cutover, v1)
+	if err != nil {
+		switch {
+		case errors.Is(err, errV2Cutover):
+			status.State, status.Reason = V2CutoverStateStale, "cutover evidence is missing, older than the V1 ledger or incomplete"
+		case errors.Is(err, errV2Account):
+			status.State, status.Reason = V2CutoverStateMismatched, "cutover evidence names a different billable account"
+		default:
+			status.State, status.Reason = V2CutoverStateInvalid, "cutover evidence could not be reconciled"
+		}
+		return status, err
+	}
+	status.OpeningMicros = opening
+	status.V1SettledMicros = settled
+	status.V1ReservedMicros = reserved
+	status.V1FutureSpentMicros = future
+	status.Valid = true
+	status.Reason = ""
+	if status.Bound {
+		status.State = V2CutoverStateBound
+	} else {
+		status.State = V2CutoverStateValid
+	}
+	return status, nil
+}
+
 func (c V2Cutover) payload() ([]byte, error) {
 	copy := c
 	copy.Signature = nil
@@ -870,6 +998,12 @@ func (d *V2Desk) cutoverLedger(policy V2BudgetPolicy, v1 []v2V1OrderSnapshot) (o
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
+	return d.cutoverLedgerFrom(policy, cutover, v1)
+}
+
+// cutoverLedgerFrom reconciles one candidate without reading or writing the
+// bound file. A nil candidate applies the no-cutover rules.
+func (d *V2Desk) cutoverLedgerFrom(policy V2BudgetPolicy, cutover *V2Cutover, v1 []v2V1OrderSnapshot) (opening, v1Settled, v1Reserved, futureSpent int64, err error) {
 	if cutover == nil {
 		if len(v1) > 0 || policy.Account != "" {
 			return 0, 0, 0, 0, errV2Cutover

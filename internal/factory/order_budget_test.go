@@ -606,3 +606,65 @@ func TestV2BudgetLostMeterReplyHoldsCeilingAcrossRestart(t *testing.T) {
 		t.Fatalf("final bill was booked more than once: %+v", status)
 	}
 }
+
+func TestV2CutoverStatusAndVerify(t *testing.T) {
+	policy := v2Policy(func(p *V2BudgetPolicy) {
+		p.Account = "acct-1"
+		p.CeilingMicros, p.OrderCeilingMicros = 300, 100
+	})
+	desk, fixture := v2BudgetDesk(t, policy)
+	desk.policy.Limits.MaxCostMicros = 100
+
+	status, err := desk.CutoverStatus()
+	if err != nil || status.State != V2CutoverStateMissing || status.Bound || status.Valid || status.PolicyAccount != "acct-1" {
+		t.Fatalf("missing opening balance: %v %+v", err, status)
+	}
+
+	valid := v2CutoverEvidence(t, fixture, "acct-1", v2TestClock.Add(time.Hour), 25, nil, nil)
+	status, err = desk.VerifyCutover(valid)
+	if err != nil || status.State != V2CutoverStateValid || !status.Valid || status.Bound || status.OpeningMicros != 25 {
+		t.Fatalf("candidate verification: %v %+v", err, status)
+	}
+	if _, err = desk.BindCutover(valid); err != nil {
+		t.Fatal(err)
+	}
+	status, err = desk.CutoverStatus()
+	if err != nil || status.State != V2CutoverStateBound || !status.Bound || !status.Valid || status.OpeningMicros != 25 {
+		t.Fatalf("bound status: %v %+v", err, status)
+	}
+
+	changed := valid
+	changed.OpeningMicros = 26
+	if err = changed.Sign(fixture.key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.BindCutover(changed); !errors.Is(err, ErrV2CutoverConflict) {
+		t.Fatalf("changed opening bytes were accepted: %v", err)
+	}
+
+	mismatched := v2CutoverEvidence(t, fixture, "acct-2", v2TestClock.Add(time.Hour), 1, nil, nil)
+	status, err = desk.VerifyCutover(mismatched)
+	if !errors.Is(err, ErrV2CutoverAccount) || status.State != V2CutoverStateMismatched || status.Valid {
+		t.Fatalf("mismatched account: %v %+v", err, status)
+	}
+
+	stale := v2CutoverEvidence(t, fixture, "acct-1", v2TestClock.Add(time.Hour), 0, nil,
+		[]V2CutoverPriorCharge{{EffectID: "failed-plan", Phase: V2PhasePlanning, Micros: 5}})
+	status, err = desk.VerifyCutover(stale)
+	if !errors.Is(err, ErrV2CutoverStale) || status.State != V2CutoverStateStale {
+		t.Fatalf("understated opening balance: %v %+v", err, status)
+	}
+
+	orphan := v2CutoverEvidence(t, fixture, "acct-1", v2TestClock.Add(time.Hour), 1, map[string]int64{"v1-missing": 1}, nil)
+	status, err = desk.VerifyCutover(orphan)
+	if !errors.Is(err, ErrV2CutoverStale) || status.State != V2CutoverStateStale {
+		t.Fatalf("cutover naming a missing V1 order: %v %+v", err, status)
+	}
+
+	unsigned := valid
+	unsigned.OpeningMicros = 27
+	status, err = desk.VerifyCutover(unsigned)
+	if err == nil || status.State != V2CutoverStateInvalid || status.Valid {
+		t.Fatalf("unsigned candidate was accepted: %v %+v", err, status)
+	}
+}

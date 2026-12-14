@@ -225,6 +225,7 @@ func newOrderV2Command(path *string) *cobra.Command {
 			return factory.StopV2Flow(cmd.Context(), cfg, args[0])
 		},
 	})
+	v2.AddCommand(newV2CutoverCommand(path))
 	v2.AddCommand(newV2PackageCommand(path))
 	v2.AddCommand(newV2ExportCommand(path))
 	v2.AddCommand(newV2VerifyCommand())
@@ -254,6 +255,116 @@ func newOrderV2Command(path *string) *cobra.Command {
 		},
 	})
 	return v2
+}
+
+// ── V2 opening balance (cutover) ────────────────────────────────────────────
+//
+// The operator forwards one bounded file the trusted observer service already
+// signed. This CLI never signs and never holds an observer key.
+
+const v2CLICutoverBytes = 1 << 20
+
+func newV2CutoverCommand(path *string) *cobra.Command {
+	cutover := &cobra.Command{Use: "cutover", Short: "Bind and inspect the V2 project opening balance"}
+	cutover.AddCommand(&cobra.Command{
+		Use: "bind FILE", Short: "Bind one observer-signed opening balance; identical bytes replay",
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+			candidate, err := readV2CutoverFile(args[0])
+			if err != nil {
+				return err
+			}
+			desk, _, err := openV2OrderDeskCLI(*path, true)
+			if err != nil {
+				return err
+			}
+			status, err := desk.VerifyCutover(candidate)
+			if failure := classifyV2CutoverFailure(status, err); failure != nil {
+				return failure
+			}
+			bound, err := desk.BindCutover(candidate)
+			if err != nil {
+				if errors.Is(err, factory.ErrV2CutoverConflict) {
+					return orderRefused(errors.New("cutover evidence differs from the already bound opening balance"))
+				}
+				return classifyV2CutoverFailure(status, err)
+			}
+			committed, statusErr := desk.CutoverStatus()
+			result := struct {
+				Bound         bool                    `json:"bound"`
+				Account       string                  `json:"account"`
+				At            time.Time               `json:"at"`
+				OpeningMicros int64                   `json:"opening_micros"`
+				Status        factory.V2CutoverStatus `json:"status"`
+			}{Bound: true, Account: bound.Account, At: bound.At, OpeningMicros: bound.OpeningMicros, Status: committed}
+			if err = json.NewEncoder(cmd.OutOrStdout()).Encode(result); err != nil {
+				return err
+			}
+			if failure := classifyV2CutoverFailure(committed, statusErr); failure != nil {
+				return failure
+			}
+			return nil
+		},
+	})
+	cutover.AddCommand(&cobra.Command{
+		Use: "status", Short: "Report the bound opening balance and whether admission accepts it",
+		Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+			desk, _, err := openV2OrderDeskCLI(*path, false)
+			if err != nil {
+				return err
+			}
+			status, err := desk.CutoverStatus()
+			if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(status); encodeErr != nil {
+				return encodeErr
+			}
+			return classifyV2CutoverFailure(status, err)
+		},
+	})
+	return cutover
+}
+
+// classifyV2CutoverFailure maps the read-only opening-balance state to the
+// documented exit classes. Missing, invalid and mismatched evidence is a
+// refusal; evidence older than the journals is reported as stale.
+func classifyV2CutoverFailure(status factory.V2CutoverStatus, err error) error {
+	switch status.State {
+	case factory.V2CutoverStateMissing:
+		return orderRefused(errors.New("no opening balance is bound for this project"))
+	case factory.V2CutoverStateStale:
+		return orderStale(errors.New("cutover evidence is older than the project journals or incomplete"))
+	case factory.V2CutoverStateMismatched:
+		return orderRefused(errors.New("cutover evidence names a different billable account"))
+	case factory.V2CutoverStateInvalid:
+		return orderRefused(errors.New("cutover evidence is not valid observer-signed evidence"))
+	case factory.V2CutoverStateBound, factory.V2CutoverStateValid:
+		if err != nil {
+			return orderRefused(errors.New("cutover evidence was refused"))
+		}
+		return nil
+	}
+	if err != nil {
+		return orderRefused(errors.New("cutover evidence was refused"))
+	}
+	return nil
+}
+
+// readV2CutoverFile strictly decodes one bounded owner-only cutover document.
+// The observer signature is verified through the budget path; this CLI never
+// signs, so an operator cannot turn a bad opening balance into evidence.
+func readV2CutoverFile(path string) (factory.V2Cutover, error) {
+	var cutover factory.V2Cutover
+	raw, err := secretfile.Read(path, v2CLICutoverBytes)
+	if err != nil {
+		return cutover, orderRefused(errors.New("unreadable owner-only cutover evidence file"))
+	}
+	// Reject duplicate keys, trailing values and malformed JSON before the
+	// typed decode. The signed bytes must remain the exact compact encoding.
+	if _, err = evidence.Canonicalize(raw); err != nil {
+		return cutover, orderRefused(errors.New("invalid cutover evidence file"))
+	}
+	if err = json.Unmarshal(raw, &cutover); err != nil {
+		return cutover, orderRefused(errors.New("invalid cutover evidence fields"))
+	}
+	return cutover, nil
 }
 
 // ── V2 package review, export and verify ───────────────────────────────────

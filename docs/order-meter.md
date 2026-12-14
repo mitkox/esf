@@ -174,6 +174,69 @@ settled spend at the same accounted total, so a settlement is never credited
 twice. V1 orders created after the cutover draw on the disjoint future
 allowance; crossing it blocks admission until the operator reconciles the share.
 
+#### Operator commands
+
+The observer service produces the signed file; the coordinator binds and reads
+it. ESF never signs cutover evidence and the CLI has no signing-key option.
+
+```sh
+# Bind one observer-signed opening balance. Repeating the exact same bytes is
+# a successful replay; different bytes for the same project and account fail.
+factory --config factory.toml order v2 cutover bind cutover.json
+
+# Read-only view of the bound evidence and whether admission would accept it.
+factory --config factory.toml order v2 cutover status
+```
+
+`bind` reads one regular, non-symlinked, owner-only file of at most 1 MiB. The
+file must be the exact compact JSON encoding of the `V2Cutover` struct: no
+pretty printing, no unknown fields, no duplicate keys and no trailing data. The
+command verifies the observer signature, the policy account and the V1
+reconciliation through the same budget path admission uses before it writes.
+It then calls `BindCutover` once. Nothing is written when verification or
+reconciliation fails.
+
+`status` reports `state: "missing"`, `"invalid"`, `"mismatched"`, `"stale"` or
+`"bound"`, plus `valid` (admission accepts the bound evidence now) and the
+opening amount, prior charges and reserved V1 share. A project that names an
+account but has no bound evidence reports `missing`.
+
+Exit classes match the other V2 commands: `0` success, `2` refused (missing,
+invalid, mismatched, changed bytes or a bad file), `3` stale (evidence older
+than the V1 ledger, incomplete or understated) and `5` unavailable (configuration
+or coordinator storage cannot be opened). A refusal never prints private key
+material or the rejected opening amount.
+
+#### Evidence file
+
+The observer service signs the compact JSON bytes of every field except
+`signature`, prefixed with `esf/order/budget/cutover/v2\x00`, using Ed25519. The
+public key must be the `runtime.observer_key` in the order policy. The signature
+is standard padded base64. Field order in the file is the struct order below.
+The signature value in the example is a placeholder.
+
+```json
+{"schema":"esf/order/budget/cutover/v2","project":"power","account":"acct-team","at":"2026-12-14T08:00:00Z","opening_micros":1250000,"v1_orders":{"v1-abc":400000},"prior":[{"effect_id":"failed-plan","phase":"planning","micros":5000}],"signature":"BASE64_ED25519_SIGNATURE"}
+```
+
+- `schema` is `esf/order/budget/cutover/v2`.
+- `project` is the enrolled project name.
+- `account` is the exact billable account in the policy's `v2_budget` option.
+- `at` is the RFC 3339 UTC cutover point, after the last V1 write it reconciled.
+- `opening_micros` is the reconciled amount already charged on the account. It
+  must cover every `v1_orders` snapshot plus every `prior` charge.
+- `v1_orders` maps each V1 order that existed at the cutover point to its spent
+  micro-USD. An order last written before `at` and missing here blocks binding.
+- `prior` lists V1 charges the ledger never booked, such as a failed planning
+  call or an older grant. `phase` is `planning`, `attempt`, `verification`,
+  `repair` or `trial`.
+- `signature` covers the compact encoding with the signature field omitted.
+
+Signing is a separate observer/site gate: a qualified operator must run the
+real observer service with its protected key and reconcile the opening amount
+against provider records. Fixture tests prove the file format and refusal
+behavior, not a live signature.
+
 ### First-use rights
 
 A funded effect has two separate single-use rights. The trusted creation adapter
