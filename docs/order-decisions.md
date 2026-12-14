@@ -261,6 +261,9 @@ factory order v2 contribute ORDER envelope.json      [--socket PATH]
 factory order v2 inspect    ORDER assertion.json     [--socket PATH]
 factory order v2 team-import ORDER export.json       [--socket PATH]
 factory order v2 serve      SOCKET
+factory order v2 package    route|issue|decide|status ORDER ...
+factory order v2 export     ORDER [DIGEST]
+factory order v2 verify     BUNDLE PUBLIC_KEYS [--head DIGEST --generation N --as-of RFC3339]
 ```
 
 Without `--socket` the command drives the local coordinator desk; `serve`
@@ -269,7 +272,7 @@ envelope and never handles a gateway private key. The [gateway tests](../interna
 cover the refusals, retries and socket exchange with synthetic keys; a real
 gateway, tenant and enrolled person remain a site qualification step.
 
-## V2 decisions: scope, checkpoints and disputes
+## V2 decisions: scope, checkpoints, disputes and package review
 
 V2 separates decision routing from V1's person-and-role pending slot. A
 subject is mapped to the policy's owners and eligible alternates, invitations
@@ -285,11 +288,12 @@ eligible person advances work.
 | `scope` | `authorize`, `revise`, `decline` | Authorize the frozen scope revision, return it to planning or close the request as rejected. |
 | `checkpoint` | `approve`, `correct` | Approve the exact sample or request a specific correction. Only a change beyond the existing grant asks for a revised scope. |
 | `dispute` | `uphold`, `change` | Keep the approved promise and resume work, or return to planning for a new scope authorization. |
+| `package` | `accept`, `return`, `reject` | Decide the sealed candidate. Acceptance needs every assigned judgment, the required trial receipts and accessible proof; a return carries one concrete retained correction; a rejection closes without success. |
 
-`authorize`, `approve` and `uphold` need quorum. `revise`, `decline`,
-`correct` and `change` apply immediately from one eligible person. Only
-`protected` V2 mode can authorize a scope; a shadow or declined proposal never
-starts work.
+`authorize`, `approve`, `uphold` and `accept` need quorum. `revise`, `decline`,
+`correct`, `change`, `return` and `reject` apply immediately from one eligible
+person. Only `protected` V2 mode can authorize a scope; a shadow or declined
+proposal never starts work.
 
 ### Signed bytes, version 2 decisions
 
@@ -309,8 +313,8 @@ The nested binding fixes every authority-bearing fact:
 `scope_revision`, `scope_digest`, `generation`, `subject_digest`,
 `answer_digest`, `detail_digest`
 
-`answer_digest` covers the frozen answer, including its verdict, choice,
-reason, manual judgments and any correction. `detail_digest` covers the exact
+`answer_digest` covers the frozen answer, including its verdict, choice or
+criterion, reason, manual judgments and any correction. `detail_digest` covers the exact
 owner-visible packet. The nonce is 128 random bits per invitation; a renewal
 issues a new nonce and cannot extend a grant.
 
@@ -387,6 +391,40 @@ that remains a site qualification requirement.
   original signed event after a lost reply returns the recorded grant and start
   request; it never issues a second grant.
 
+### Package review and disposition
+
+A package review binds the candidate, the authorized scope revision and the
+retained corrections, not the order's journal counter.
+
+1. **Route.** The coordinator records one assignment and delivery per required
+   seat of the frozen envelope. Trial assignments stay separate: a trial
+   receipt is reviewer evidence, never a vote.
+2. **Pick up.** An eligible owner or alternate requests a fresh invitation for
+   the exact assignment and frozen answer. Accepting requires the manual
+   judgments assigned to that role, each positive; returning names the failed
+   obligation and the concrete correction; rejecting needs no conditions.
+3. **Accept.** The coordinator commits acceptance only with the complete
+   current quorum, every assigned positive judgment, one cleanup-confirmed
+   trial receipt per trial assignment, accessible proof, complete machine
+   evidence and no unresolved impact or hold. Each retained correction must be
+   carried by the candidate and must pass again.
+4. **Return or reject.** A return immediately closes the candidate and signs
+   its correction into the durable correction chain, which applies to every
+   later replacement until an authorized owner supersedes it through an
+   explicit event naming the original correction or return receipt, authority
+   and reason. A rejection closes without success and carries no conditions.
+5. **One winner.** The first complete disposition for a candidate wins under
+   the conditional journal write. Duplicate or late actions see the recorded
+   status and change nothing; a closed candidate offers no work. Corrections,
+   trial receipts and dispositions stay addressable by digest, so an export of
+   a returned package remains verifiable after the active candidate has cleared.
+
+The operator CLI forwards these coordinator operations as pre-signed gateway
+files: `order v2 package route|issue|decide|status`, `order v2 export` and
+`order v2 verify` (see [operator commands](order-cli.md)). It never signs a
+gateway action, and a decision without a trusted current or newer checkpoint is
+refused rather than guessed.
+
 ### Packets and outcomes
 
 The scope packet is the owner-readable comparison required by R6: the original
@@ -407,6 +445,6 @@ change beyond the existing grant needs fresh scope authorization. A dispute
 `uphold` resumes the recorded stage once every open subject is settled; a
 `change` returns to planning.
 
-The gateway and workflow units drive these coordinator operations; this unit
-adds no CLI that signs or handles a gateway private key. Live Teams, GitHub,
-proof and risk services remain site checks.
+The operator CLI forwards these coordinator operations; it never signs a
+gateway private key. Live Teams, GitHub, proof and risk services remain site
+checks.

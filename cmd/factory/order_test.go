@@ -2,7 +2,10 @@ package main
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -349,4 +352,454 @@ timeout="15m"
 	if err != nil || !strings.HasPrefix(digest, "sha256:") || len(strings.TrimSpace(digest)) != 71 {
 		t.Fatalf("example harness %s %v", digest, err)
 	}
+}
+
+// ── V2 package review, export and verify ────────────────────────────────────
+
+func v2CLIDigest(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// v2CLIConfig writes one protected V2 order installation and returns its
+// configuration, trusted public keys and signing key.
+func v2CLIConfig(t *testing.T) (string, string, ed25519.PrivateKey) {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile, pubFile, key := cliEvidenceKeys(t, 0x51)
+	root, audit := filepath.Join(dir, "root"), filepath.Join(dir, "audit")
+	for _, path := range []string{root, audit} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy, err := json.Marshal(factory.OrderPolicy{Project: "power", Teams: map[string]forge.TeamPolicy{
+		"product": {Owner: "ana", Requester: "tom", Sponsor: "bob", MaxAgeSeconds: 3600},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policyFile := writeIngressFile(t, dir, "policy.json", string(policy))
+	config := writeIngressFile(t, dir, "factory.toml", fmt.Sprintf(`[orders]
+mode = "protected"
+repositories = ["https://github.com/acme/api"]
+queue = "orders"
+root = %q
+audit_root = %q
+key_file = %q
+public_key = %q
+policy_file = %q
+v2_mode = "protected"
+v2_queue = "orders-v2"
+v2_execution_queue = "orders-v2-execution"
+`, root, audit, keyFile, pubFile, policyFile))
+	return config, pubFile, key
+}
+
+// v2CLIEvidence builds one complete candidate that the committed V2 contract
+// verifies offline: three distinct phases, one captured attempt and one
+// programmatic observation with its fixture and raw proof.
+func v2CLIEvidence(t *testing.T, key ed25519.PrivateKey, orderID string) (evidence.OrderSeal, evidence.OrderSeal, map[string][]byte) {
+	t.Helper()
+	digest := v2CLIDigest
+	base, tree := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	patch := []byte("diff --git a/src/store/replay.go b/src/store/replay.go\n--- a/src/store/replay.go\n+++ b/src/store/replay.go\n@@ -1 +1 @@\n-old\n+new\n")
+	pkg := []byte("v2 candidate package bytes")
+	instructions := []byte("Open the export and read the quoted rows.\n")
+	fixture := []byte("approved fixture bytes")
+	rawProof := []byte("private raw proof bytes")
+	const challenge = "challenge-1"
+	builder, installer, verifier := digest("builder"), digest("installer"), digest("verifier")
+	scope := evidence.OrderV2Scope{
+		OrderID: orderID, Revision: 2, Generation: 1,
+		PolicyDigest: digest("policy"), ContextDigest: digest("context"),
+		Repositories: map[string]evidence.OrderV2Repository{"api": {Base: base}},
+		Tasks: []evidence.OrderV2Task{{
+			ID: "storage", Repository: "api", Owner: "ana",
+			ReadPaths: []string{"src/store"}, WritePaths: []string{"src/store"},
+		}},
+		Checks: map[string]evidence.OrderV2Check{"replay": {
+			Family: evidence.OrderV2FamilyProgrammatic, Expected: "A,B", Unit: "keys",
+			FixtureDigest: digest(string(fixture)), ToolDigest: verifier, Mandatory: true,
+		}},
+		Obligations: []evidence.OrderV2Obligation{{ID: "replay", Check: "replay", Task: "storage"}},
+		Programs:    evidence.OrderV2Programs{Builder: builder, Installer: installer, Verifier: verifier},
+		Limits: evidence.OrderV2Limits{
+			AttachmentBytes: 1 << 20, AttachmentFiles: 16, SpendMicros: 1000, RepairAttempts: 1, TrialMinutes: 5,
+		},
+		Phases: []string{evidence.OrderV2PhaseBuilder, evidence.OrderV2PhaseTarget, evidence.OrderV2PhaseVerifier},
+		Files:  []string{"package.bin", evidence.OrderV2TrialInstructionsFile},
+		Trials: []evidence.OrderV2TrialAssignment{{ID: "trial-ana", Reviewer: "ana", Role: "reviewer"}},
+	}
+	scopeSeal, err := evidence.SealOrder(evidence.OrderKindScopeV2, scope, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	phase := func(name, cube, program, input string, started, ended time.Time) evidence.OrderV2PhaseReceipt {
+		return evidence.OrderV2PhaseReceipt{
+			Phase: name, CubeID: cube, Challenge: challenge, ProgramDigest: program, InputDigest: input,
+			Outcome: evidence.OrderV2PhasePass, Cleanup: true, Fresh: true, StartedAt: started, EndedAt: ended,
+		}
+	}
+	phases := map[string]evidence.OrderV2PhaseReceipt{
+		evidence.OrderV2PhaseBuilder:  phase(evidence.OrderV2PhaseBuilder, "cube-builder", builder, "", now.Add(-3*time.Hour), now.Add(-2*time.Hour)),
+		evidence.OrderV2PhaseTarget:   phase(evidence.OrderV2PhaseTarget, "cube-target", installer, digest(string(pkg)), now.Add(-2*time.Hour), now.Add(-time.Hour)),
+		evidence.OrderV2PhaseVerifier: phase(evidence.OrderV2PhaseVerifier, "cube-verifier", verifier, digest(string(pkg)), now.Add(-time.Hour), now.Add(-30*time.Minute)),
+	}
+	manifest := map[string]string{
+		"package.bin":                               digest(string(pkg)),
+		evidence.OrderV2TrialInstructionsFile:       digest(string(instructions)),
+		evidence.OrderV2SourcePatchName("api"):      digest(string(patch)),
+		evidence.OrderV2AttemptPatchName("storage"): digest(string(patch)),
+		evidence.OrderV2FixtureName("replay"):       digest(string(fixture)),
+		evidence.OrderV2ProofName("replay"):         digest(string(rawProof)),
+	}
+	candidate := evidence.OrderV2Candidate{
+		OrderID: orderID, Revision: 2, ScopeDigest: scopeSeal.Digest, Generation: 1, Challenge: challenge,
+		Attempts: []evidence.OrderV2Attempt{{
+			ID: "storage", Task: "storage", InputTree: base, OutputTree: tree,
+			PatchDigest: digest(string(patch)), Paths: []string{"src/store/replay.go"},
+		}},
+		Repositories:  map[string]evidence.OrderV2CombinedTree{"api": {Base: base, Tree: tree, PatchDigest: digest(string(patch))}},
+		Phases:        phases,
+		PackageDigest: digest(string(pkg)),
+		Manifest:      manifest,
+		ProofManifest: map[string]string{"replay": digest(string(rawProof))},
+		Results: []evidence.OrderV2Result{{
+			ID: "replay", Check: "replay", Status: evidence.OrderV2StatusPass, Actual: "A,B", Unit: "keys",
+			PackageDigest: digest(string(pkg)), TargetCubeID: "cube-target", Challenge: challenge,
+			FixtureDigest: digest(string(fixture)), ToolDigest: verifier, RawProofDigest: digest(string(rawProof)),
+			Proof: evidence.OrderV2ProofName("replay"),
+		}},
+		TrialInstructions: digest(string(instructions)),
+	}
+	candidateSeal, err := evidence.SealOrder(evidence.OrderKindCandidateV2, candidate, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attachments := map[string][]byte{
+		"package.bin":                               pkg,
+		evidence.OrderV2TrialInstructionsFile:       instructions,
+		evidence.OrderV2SourcePatchName("api"):      patch,
+		evidence.OrderV2AttemptPatchName("storage"): patch,
+		evidence.OrderV2FixtureName("replay"):       fixture,
+		evidence.OrderV2ProofName("replay"):         rawProof,
+	}
+	return scopeSeal, candidateSeal, attachments
+}
+
+func v2CLIRecordedOrder(t *testing.T, config string, key ed25519.PrivateKey) (string, evidence.OrderSeal, evidence.OrderSeal, map[string][]byte) {
+	t.Helper()
+	cfg, err := factory.LoadConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desk, err := factory.OpenV2OrderDesk(cfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create, err := factory.NewV2Event("create", "requester", desk.Project(), time.Now().UTC(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = create.WithEventID("cli-create-1"); err != nil {
+		t.Fatal(err)
+	}
+	order, _, err := desk.Create(create)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopeSeal, candidateSeal, attachments := v2CLIEvidence(t, key, order.ID)
+	for _, data := range attachments {
+		if _, err = desk.StoreBlob(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish, err := factory.NewV2Event("candidate_publish", "coordinator", desk.Project(), time.Now().UTC(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = publish.WithEventID("cli-publish-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.PublishCandidate(order.ID, publish, factory.V2CandidateRef{
+		Digest: candidateSeal.Digest, Generation: 1, At: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.V2RecordCandidate(order.ID, scopeSeal, candidateSeal); err != nil {
+		t.Fatal(err)
+	}
+	return order.ID, scopeSeal, candidateSeal, attachments
+}
+
+func v2CLIRejectedBundle(t *testing.T, key ed25519.PrivateKey, scopeSeal, candidateSeal evidence.OrderSeal, attachments map[string][]byte) evidence.OrderV2Bundle {
+	t.Helper()
+	var candidate evidence.OrderV2Candidate
+	if err := evidence.VerifyOrderSeal(candidateSeal, evidence.OrderKindCandidateV2, []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}, &candidate); err != nil {
+		t.Fatal(err)
+	}
+	disposition := evidence.OrderV2Disposition{
+		OrderID: candidate.OrderID, Revision: candidate.Revision, Generation: candidate.Generation,
+		CandidateDigest: candidateSeal.Digest, Outcome: evidence.OrderV2OutcomeRejected,
+		HumanEvents: []evidence.OrderV2HumanEvent{{
+			ID: "reject-1", Actor: "ana", Role: "reviewer", Purpose: "package_review",
+			Subject: evidence.OrderV2OutcomeSubject, Answer: evidence.OrderV2AnswerReject, Digest: v2CLIDigest("reject-event"),
+		}},
+	}
+	dispositionSeal, err := evidence.SealOrder(evidence.OrderKindDispositionV2, disposition, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := evidence.OrderV2Checkpoint{
+		OrderID: candidate.OrderID, Revision: candidate.Revision, Generation: candidate.Generation,
+		Sequence: 1, Candidate: candidateSeal.Digest, Disposition: dispositionSeal.Digest, ObservedAt: time.Now().UTC(),
+	}
+	checkpointSeal, err := evidence.SealOrder(evidence.OrderKindCheckpointV2, checkpoint, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return evidence.OrderV2Bundle{
+		Scope: scopeSeal, Candidate: candidateSeal, Disposition: dispositionSeal,
+		Checkpoint: checkpointSeal, Attachments: attachments,
+	}
+}
+
+func TestOrderV2PackageCommands(t *testing.T) {
+	for name, count := range map[string]int{"route": 1, "issue": 4, "decide": 2, "status": 1} {
+		cmd, _, err := rootCommand().Find([]string{"order", "v2", "package", name})
+		if err != nil || cmd.Name() != name {
+			t.Fatalf("missing order v2 package %s: %v", name, err)
+		}
+		if cmd.Args == nil || cmd.Args(cmd, make([]string, count-1)) == nil || cmd.Args(cmd, make([]string, count+1)) == nil {
+			t.Fatalf("order v2 package %s must require exactly %d arguments", name, count)
+		}
+	}
+	for name, bounds := range map[string][2]int{"export": {1, 2}, "verify": {2, 2}} {
+		cmd, _, err := rootCommand().Find([]string{"order", "v2", name})
+		if err != nil || cmd.Name() != name {
+			t.Fatalf("missing order v2 %s: %v", name, err)
+		}
+		if cmd.Args == nil || cmd.Args(cmd, make([]string, bounds[0]-1)) == nil ||
+			cmd.Args(cmd, make([]string, bounds[0])) != nil || cmd.Args(cmd, make([]string, bounds[1])) != nil ||
+			cmd.Args(cmd, make([]string, bounds[1]+1)) == nil {
+			t.Fatalf("order v2 %s must accept %d to %d arguments", name, bounds[0], bounds[1])
+		}
+	}
+	verify, _, err := rootCommand().Find([]string{"order", "v2", "verify"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"head", "generation", "as-of", "require-current"} {
+		if verify.Flags().Lookup(flag) == nil {
+			t.Fatalf("order v2 verify has no --%s flag", flag)
+		}
+	}
+	// U10's durable workflow surface stays in place.
+	for _, name := range []string{"dispatch", "scan", "wake", "stop"} {
+		if _, _, err := rootCommand().Find([]string{"order", "v2", name}); err != nil {
+			t.Fatalf("U10 command %s disappeared: %v", name, err)
+		}
+	}
+}
+
+func TestOrderV2PackageAnswerStrict(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		return writeIngressFile(t, dir, name, body)
+	}
+	for name, body := range map[string]string{
+		"accept": `{"verdict":"accept","answers":{"review":true}}`,
+		"return": `{"verdict":"return","criterion":"replay","correction":"quote embedded commas"}`,
+		"reject": `{"verdict":"reject","reason":"the export misses the selected site"}`,
+	} {
+		if _, err := readV2PackageAnswerFile(write(name+".json", body)); err != nil {
+			t.Fatalf("valid %s answer refused: %v", name, err)
+		}
+	}
+	for name, body := range map[string]string{
+		"accept without judgments":  `{"verdict":"accept"}`,
+		"accept negative":           `{"verdict":"accept","answers":{"review":false}}`,
+		"accept with correction":    `{"verdict":"accept","answers":{"review":true},"correction":"x"}`,
+		"return without criterion":  `{"verdict":"return","correction":"x"}`,
+		"return without correction": `{"verdict":"return","criterion":"replay"}`,
+		"return with judgments":     `{"verdict":"return","criterion":"replay","correction":"x","answers":{"review":true}}`,
+		"reject with criterion":     `{"verdict":"reject","criterion":"replay"}`,
+		"unknown verdict":           `{"verdict":"maybe"}`,
+		"unknown field":             `{"verdict":"reject","private":"text"}`,
+		"duplicate keys":            `{"verdict":"accept","verdict":"reject"}`,
+	} {
+		path := write("bad-"+strings.ReplaceAll(name, " ", "-")+".json", body)
+		if _, err := readV2PackageAnswerFile(path); err == nil {
+			t.Fatalf("accepted invalid answer: %s", name)
+		} else if orderExitCode(err) != orderExitRefused {
+			t.Fatalf("%s must be refused, got exit %d", name, orderExitCode(err))
+		}
+	}
+	public := write("public.json", `{"verdict":"reject"}`)
+	if err := os.Chmod(public, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readV2PackageAnswerFile(public); err == nil {
+		t.Fatal("accepted a public answer file")
+	}
+	// The gateway response wraps the signed event and the frozen answer.
+	event := chat.V2DecisionEvent{
+		Challenge: chat.V2DecisionChallenge{Binding: chat.V2DecisionBinding{
+			OrderID: "meter", Purpose: chat.V2DecisionPackage, Generation: 1,
+		}},
+		Verdict: "reject",
+	}
+	valid, err := json.Marshal(v2PackageResponseFile{Version: v2CLIPackageResponseVersion, Event: event, Answer: factory.V2PackageAnswer{Verdict: "reject"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readV2PackageResponseFile(write("response.json", string(valid))); err != nil {
+		t.Fatalf("valid response refused: %v", err)
+	}
+	for name, body := range map[string]string{
+		"wrong version":   `{"version":"esf/order/package-response/v1","event":{"verdict":"reject"},"answer":{"verdict":"reject"}}`,
+		"answer mismatch": `{"version":"esf/order/package-response/v2","event":{"verdict":"reject"},"answer":{"verdict":"return","criterion":"replay","correction":"x"}}`,
+		"invalid answer":  `{"version":"esf/order/package-response/v2","event":{"verdict":"accept"},"answer":{"verdict":"accept"}}`,
+	} {
+		if _, err := readV2PackageResponseFile(write("bad-response-"+strings.ReplaceAll(name, " ", "-")+".json", body)); err == nil {
+			t.Fatalf("accepted invalid response: %s", name)
+		}
+	}
+}
+
+func TestOrderV2ExitCodes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		want int
+	}{
+		"ok":                  {nil, orderExitOK},
+		"generic":             {errors.New("unexpected"), orderExitFailure},
+		"wrapped generic":     {fmt.Errorf("context: %w", errors.New("unexpected")), orderExitFailure},
+		"refused":             {orderRefused(errors.New("bad bytes")), orderExitRefused},
+		"stale":               {orderStale(errors.New("old subject")), orderExitStale},
+		"closed":              {orderClosed(errors.New("recorded outcome")), orderExitClosed},
+		"unavailable":         {orderUnavailable(errors.New("no desk")), orderExitUnavailable},
+		"wrapped refused":     {fmt.Errorf("package: %w", orderRefused(errors.New("bad"))), orderExitRefused},
+		"wrapped unavailable": {fmt.Errorf("package: %w", orderUnavailable(errors.New("bad"))), orderExitUnavailable},
+	} {
+		if got := orderExitCode(tc.err); got != tc.want {
+			t.Errorf("%s: got exit %d want %d", name, got, tc.want)
+		}
+	}
+}
+
+func TestOrderV2PackageRefusesBeforeConfig(t *testing.T) {
+	dir := t.TempDir()
+	answer := writeIngressFile(t, dir, "answer.json", `{"verdict":"accept"}`)
+	absent := filepath.Join(dir, "absent.toml")
+	run := func(args ...string) (string, error) {
+		return executeFactoryCommand(t, append([]string{"--config", absent}, args...)...)
+	}
+	if _, err := run("order", "v2", "package", "issue", "meter", "assignment", "ana", answer); err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatalf("invalid answer was not refused locally: %v", err)
+	}
+	response := writeIngressFile(t, dir, "response.json", `{}`)
+	if _, err := run("order", "v2", "package", "decide", "meter", response); err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatalf("invalid response was not refused locally: %v", err)
+	}
+	valid := writeIngressFile(t, dir, "valid-answer.json", `{"verdict":"reject","reason":"wrong site"}`)
+	if _, err := run("order", "v2", "package", "issue", "meter", "assignment", "ana", valid); err == nil || orderExitCode(err) != orderExitUnavailable {
+		t.Fatalf("missing configuration was not reported as unavailable: %v", err)
+	}
+	if _, err := run("order", "v2", "package", "status", "meter"); err == nil || orderExitCode(err) != orderExitUnavailable {
+		t.Fatalf("status without configuration was not unavailable: %v", err)
+	}
+}
+
+func TestOrderV2ExportStatusVerify(t *testing.T) {
+	config, publicKeys, key := v2CLIConfig(t)
+	orderID, scopeSeal, candidateSeal, attachments := v2CLIRecordedOrder(t, config, key)
+	statusOut, err := executeFactoryCommand(t, "--config", config, "order", "v2", "package", "status", orderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status factory.V2PackageStatus
+	if json.Unmarshal([]byte(statusOut), &status) != nil || status.Candidate != candidateSeal.Digest || status.Generation != 1 || status.Outcome != "" {
+		t.Fatalf("package status: %s", statusOut)
+	}
+	exportOut, err := executeFactoryCommand(t, "--config", config, "order", "v2", "export", orderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bundle evidence.OrderV2Bundle
+	if json.Unmarshal([]byte(exportOut), &bundle) != nil || bundle.Candidate.Digest != candidateSeal.Digest || len(bundle.Attachments) != len(attachments) {
+		t.Fatalf("package export did not bind the recorded candidate")
+	}
+	dir := t.TempDir()
+	bundlePath := writeIngressFile(t, dir, "bundle.json", exportOut)
+	verify := func(args ...string) (evidence.OrderV2Verdict, error) {
+		out, err := executeFactoryCommand(t, append([]string{"order", "v2", "verify", bundlePath, publicKeys}, args...)...)
+		var verdict evidence.OrderV2Verdict
+		if out != "" {
+			_ = json.Unmarshal([]byte(out), &verdict)
+		}
+		return verdict, err
+	}
+	if verdict, err := verify(); err != nil || verdict.Freshness != "unknown" || verdict.Current || verdict.Historical || !verdict.MachineReady {
+		t.Fatalf("unanchored export: %+v %v", verdict, err)
+	}
+	asOf := time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)
+	if verdict, err := verify("--head", candidateSeal.Digest, "--generation", "1", "--as-of", asOf); err != nil ||
+		!verdict.Trusted || !verdict.Integrity || !verdict.Current || verdict.Freshness != "current" {
+		t.Fatalf("current export: %+v %v", verdict, err)
+	}
+	other := v2CLIDigest("replacement-candidate")
+	if verdict, err := verify("--head", other, "--generation", "2", "--as-of", asOf); err != nil || !verdict.Historical || verdict.Current {
+		t.Fatalf("historical export: %+v %v", verdict, err)
+	}
+	if _, err := verify("--head", other, "--generation", "2", "--as-of", asOf, "--require-current"); err == nil || orderExitCode(err) != orderExitStale {
+		t.Fatalf("historical export was not stale for --require-current: %v", err)
+	}
+	_, wrongKeys, _ := cliEvidenceKeys(t, 0x71)
+	if out, err := executeFactoryCommand(t, "order", "v2", "verify", bundlePath, wrongKeys); err == nil || orderExitCode(err) != orderExitRefused || strings.Contains(out, "private") {
+		t.Fatalf("foreign key was not refused: %v", err)
+	}
+	tampered := strings.Replace(exportOut, `"scope":`, `"extra":true,"scope":`, 1)
+	tamperedPath := writeIngressFile(t, dir, "tampered.json", tampered)
+	if _, err := executeFactoryCommand(t, "order", "v2", "verify", tamperedPath, publicKeys); err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatalf("tampered export was not refused: %v", err)
+	}
+	if _, err := executeFactoryCommand(t, "--config", config, "order", "v2", "export", orderID, v2CLIDigest("missing")); err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatalf("unknown digest was not refused: %v", err)
+	}
+	if out, err := executeFactoryCommand(t, "--config", config, "order", "v2", "export", orderID, candidateSeal.Digest); err != nil || !strings.Contains(out, candidateSeal.Digest) {
+		t.Fatalf("digest export: %v", err)
+	}
+	rejected := v2CLIRejectedBundle(t, key, scopeSeal, candidateSeal, attachments)
+	rejectedPath := writeIngressFile(t, dir, "rejected.json", string(mustJSON(t, rejected)))
+	out, err := executeFactoryCommand(t, "order", "v2", "verify", rejectedPath, publicKeys,
+		"--head", candidateSeal.Digest, "--generation", "1", "--as-of", asOf)
+	var verdict evidence.OrderV2Verdict
+	if json.Unmarshal(firstJSONLine(out), &verdict) != nil || err == nil || orderExitCode(err) != orderExitClosed ||
+		verdict.Outcome != evidence.OrderV2OutcomeRejected || !verdict.Current {
+		t.Fatalf("closed record: %+v %v", verdict, err)
+	}
+}
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// firstJSONLine returns the first JSON document in combined command output.
+// A classified command prints its verdict before the error line.
+func firstJSONLine(out string) []byte {
+	if index := strings.IndexByte(out, '\n'); index >= 0 {
+		return []byte(out[:index])
+	}
+	return []byte(out)
 }

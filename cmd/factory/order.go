@@ -2,11 +2,15 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/mitkox/esf/internal/chat"
@@ -221,6 +225,9 @@ func newOrderV2Command(path *string) *cobra.Command {
 			return factory.StopV2Flow(cmd.Context(), cfg, args[0])
 		},
 	})
+	v2.AddCommand(newV2PackageCommand(path))
+	v2.AddCommand(newV2ExportCommand(path))
+	v2.AddCommand(newV2VerifyCommand())
 	v2.AddCommand(&cobra.Command{
 		Use: "team-import ORDER FILE", Short: "Import one signed team statement into an order",
 		Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
@@ -247,6 +254,443 @@ func newOrderV2Command(path *string) *cobra.Command {
 		},
 	})
 	return v2
+}
+
+// ── V2 package review, export and verify ───────────────────────────────────
+//
+// These commands forward pre-signed gateway files to the coordinator. They
+// never sign a gateway action and never hold a gateway private key. Exit
+// classes (see orderExitCode) let an operator or supervisor distinguish a
+// refusal, a stale subject, an already recorded outcome and an unavailable
+// dependency.
+
+var v2CLIDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+const (
+	orderExitOK          = 0
+	orderExitFailure     = 1
+	orderExitRefused     = 2
+	orderExitStale       = 3
+	orderExitClosed      = 4
+	orderExitUnavailable = 5
+
+	v2CLIPackageResponseVersion = "esf/order/package-response/v2"
+
+	// These are the durable V2 journal actions the coordinator records for a
+	// package route and invitation. The CLI names the action; the coordinator
+	// validates it.
+	v2CLIClosureRoute = "closure_route"
+	v2CLIClosureIssue = "closure_issue"
+)
+
+// orderCommandError carries the exit class of one work order failure. main
+// maps it to the process status; every other command error keeps status 1.
+type orderCommandError struct {
+	code int
+	err  error
+}
+
+func (e orderCommandError) Error() string { return e.err.Error() }
+func (e orderCommandError) Unwrap() error { return e.err }
+
+// orderExitCode reports the process status for one command error: 0 success,
+// 2 refused (decode, signature, integrity), 3 stale or no usable anchor,
+// 4 recorded closed outcome, 5 unavailable dependency, 1 otherwise.
+func orderExitCode(err error) int {
+	if err == nil {
+		return orderExitOK
+	}
+	var classified orderCommandError
+	if errors.As(err, &classified) {
+		return classified.code
+	}
+	return orderExitFailure
+}
+
+func orderRefused(err error) error { return orderCommandError{code: orderExitRefused, err: err} }
+func orderStale(err error) error   { return orderCommandError{code: orderExitStale, err: err} }
+func orderClosed(err error) error  { return orderCommandError{code: orderExitClosed, err: err} }
+func orderUnavailable(err error) error {
+	return orderCommandError{code: orderExitUnavailable, err: err}
+}
+
+// v2PackageResponseFile is the gateway reply for one package invitation: the
+// signed decision event plus the frozen human answer the challenge bound.
+type v2PackageResponseFile struct {
+	Version string                  `json:"version"`
+	Event   chat.V2DecisionEvent    `json:"event"`
+	Answer  factory.V2PackageAnswer `json:"answer"`
+}
+
+func newV2PackageCommand(path *string) *cobra.Command {
+	pkg := &cobra.Command{Use: "package", Short: "Route and record V2 package review decisions"}
+	pkg.AddCommand(&cobra.Command{
+		Use: "route ORDER", Short: "Route the current candidate to its required review seats",
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+			desk, cfg, err := openV2OrderDeskCLI(*path, true)
+			if err != nil {
+				return err
+			}
+			authority, err := v2CLIAuthority(cfg)
+			if err != nil {
+				return err
+			}
+			event, err := newV2CLIEvent(v2CLIClosureRoute, "operator", desk.Project())
+			if err != nil {
+				return orderUnavailable(err)
+			}
+			route, err := desk.V2RoutePackage(cmd.Context(), authority, args[0], event)
+			if err != nil {
+				return classifyV2PackageError(desk, args[0], err)
+			}
+			if err = json.NewEncoder(cmd.OutOrStdout()).Encode(route); err != nil {
+				return err
+			}
+			if len(route.Blocked) != 0 {
+				return orderRefused(errors.New("package review has routing blocks"))
+			}
+			return nil
+		},
+	})
+	pkg.AddCommand(&cobra.Command{
+		Use:   "issue ORDER ASSIGNMENT PERSON ANSWER",
+		Short: "Issue a signed review invitation for an exact assignment and frozen answer",
+		Args:  cobra.ExactArgs(4),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			answer, err := readV2PackageAnswerFile(args[3])
+			if err != nil {
+				return err
+			}
+			desk, cfg, err := openV2OrderDeskCLI(*path, true)
+			if err != nil {
+				return err
+			}
+			authority, err := v2CLIAuthority(cfg)
+			if err != nil {
+				return err
+			}
+			event, err := newV2CLIEvent(v2CLIClosureIssue, args[2], desk.Project())
+			if err != nil {
+				return orderUnavailable(err)
+			}
+			challenge, receipt, err := desk.V2IssuePackage(cmd.Context(), authority, args[0], event, args[1], args[2], answer)
+			if err != nil {
+				return classifyV2PackageError(desk, args[0], err)
+			}
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
+				Challenge chat.V2DecisionChallenge `json:"challenge"`
+				Receipt   factory.V2Receipt        `json:"receipt"`
+			}{Challenge: challenge, Receipt: receipt})
+		},
+	})
+	pkg.AddCommand(&cobra.Command{
+		Use: "decide ORDER RESPONSE", Short: "Record one gateway-signed package decision",
+		Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
+			response, err := readV2PackageResponseFile(args[1])
+			if err != nil {
+				return err
+			}
+			binding := response.Event.Challenge.Binding
+			if binding.OrderID != args[0] || binding.Purpose != chat.V2DecisionPackage {
+				return orderRefused(errors.New("package decision does not bind this order and purpose"))
+			}
+			desk, cfg, err := openV2OrderDeskCLI(*path, true)
+			if err != nil {
+				return err
+			}
+			authority, err := v2CLIAuthority(cfg)
+			if err != nil {
+				return err
+			}
+			outcome, err := desk.V2Dispose(cmd.Context(), authority, args[0], factory.V2PackageResponse{
+				Event: response.Event, Answer: response.Answer,
+			})
+			if err != nil {
+				return classifyV2DisposeError(desk, binding, err)
+			}
+			if err = json.NewEncoder(cmd.OutOrStdout()).Encode(outcome); err != nil {
+				return err
+			}
+			if outcome.Historical || (outcome.Outcome != "" && outcome.Receipt.EventID == "") {
+				return orderClosed(errors.New("package decision was already recorded"))
+			}
+			return nil
+		},
+	})
+	pkg.AddCommand(&cobra.Command{
+		Use: "status ORDER", Short: "Report the current package outcome, pending roles and corrections",
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+			desk, _, err := openV2OrderDeskCLI(*path, false)
+			if err != nil {
+				return err
+			}
+			status, err := desk.V2PackageStatusFor(args[0])
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return orderRefused(errors.New("unknown V2 order"))
+				}
+				return orderUnavailable(err)
+			}
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(status)
+		},
+	})
+	return pkg
+}
+
+func newV2ExportCommand(path *string) *cobra.Command {
+	return &cobra.Command{
+		Use: "export ORDER [DIGEST]", Short: "Write the current or historical V2 package export to stdout",
+		Args: cobra.RangeArgs(1, 2), RunE: func(cmd *cobra.Command, args []string) error {
+			digest := ""
+			if len(args) == 2 {
+				if !v2CLIDigestPattern.MatchString(args[1]) {
+					return orderRefused(errors.New("invalid candidate digest"))
+				}
+				digest = args[1]
+			}
+			desk, _, err := openV2OrderDeskCLI(*path, false)
+			if err != nil {
+				return err
+			}
+			bundle, err := desk.V2ExportEvidence(args[0], digest)
+			if err != nil {
+				return orderRefused(err)
+			}
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(bundle)
+		},
+	}
+}
+
+func newV2VerifyCommand() *cobra.Command {
+	var head, asOf string
+	var generation uint64
+	var requireCurrent bool
+	verify := &cobra.Command{
+		Use: "verify BUNDLE PUBLIC_KEYS", Short: "Verify a V2 export offline against trusted keys and an external head",
+		Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
+			if (head == "") != (generation == 0) {
+				return orderRefused(errors.New("--head and --generation belong together"))
+			}
+			if requireCurrent && head == "" {
+				return orderRefused(errors.New("--require-current needs an external head"))
+			}
+			var trusted time.Time
+			if asOf != "" {
+				parsed, err := time.Parse(time.RFC3339Nano, asOf)
+				if err != nil {
+					return orderRefused(errors.New("invalid --as-of timestamp"))
+				}
+				trusted = parsed.UTC()
+			}
+			if head != "" && trusted.IsZero() {
+				return orderRefused(errors.New("an external head needs --as-of from a trusted clock"))
+			}
+			if head != "" && !v2CLIDigestPattern.MatchString(head) {
+				return orderRefused(errors.New("invalid --head digest"))
+			}
+			keys, err := evidence.LoadPublicKeys(args[1])
+			if err != nil {
+				return orderRefused(errors.New("unreadable order public keys"))
+			}
+			raw, err := readOrderFile(args[0], 384<<20)
+			if err != nil {
+				return orderRefused(errors.New("unreadable V2 export"))
+			}
+			var bundle evidence.OrderV2Bundle
+			if json.Unmarshal(raw, &bundle) != nil {
+				return orderRefused(errors.New("invalid V2 order export"))
+			}
+			canonical, err := json.Marshal(bundle)
+			if err != nil || !bytes.Equal(bytes.TrimSuffix(raw, []byte("\n")), canonical) {
+				return orderRefused(errors.New("expected a canonical V2 order export"))
+			}
+			verdict, err := factory.VerifyV2OrderEvidence(bundle, factory.V2EvidenceTrust{
+				PublicKeys: keys, AsOf: trusted, ActiveCandidate: head, ActiveGeneration: generation,
+			})
+			if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(verdict); encodeErr != nil {
+				return encodeErr
+			}
+			if err != nil {
+				message := strings.ToLower(err.Error())
+				if strings.Contains(message, "checkpoint") || strings.Contains(message, "anchor") || strings.Contains(message, "freshness") {
+					return orderStale(err)
+				}
+				return orderRefused(err)
+			}
+			if !verdict.Trusted || !verdict.Integrity {
+				return orderRefused(errors.New("V2 order evidence verification failed"))
+			}
+			if requireCurrent && !verdict.Current {
+				return orderStale(errors.New("V2 export is not the current candidate"))
+			}
+			switch verdict.Outcome {
+			case evidence.OrderV2OutcomeReturned, evidence.OrderV2OutcomeRejected:
+				return orderClosed(errors.New("V2 export records a closed non-acceptance"))
+			case evidence.OrderV2OutcomeAccepted:
+				if !verdict.Complete || !verdict.MachineReady {
+					return orderRefused(errors.New("V2 acceptance evidence is incomplete or not ready"))
+				}
+			}
+			return nil
+		},
+	}
+	verify.Flags().StringVar(&head, "head", "", "independently trusted active candidate digest")
+	verify.Flags().Uint64Var(&generation, "generation", 0, "generation of the trusted active candidate")
+	verify.Flags().StringVar(&asOf, "as-of", "", "trusted checkpoint time as RFC 3339")
+	verify.Flags().BoolVar(&requireCurrent, "require-current", false, "fail unless the trusted head is this candidate")
+	return verify
+}
+
+func readV2PackageAnswerFile(path string) (factory.V2PackageAnswer, error) {
+	var answer factory.V2PackageAnswer
+	if err := readV2SignedFile(path, &answer); err != nil {
+		return answer, orderRefused(errors.New("invalid V2 package answer file"))
+	}
+	if err := validateV2PackageAnswer(answer); err != nil {
+		return answer, orderRefused(err)
+	}
+	return answer, nil
+}
+
+func readV2PackageResponseFile(path string) (v2PackageResponseFile, error) {
+	var response v2PackageResponseFile
+	if err := readV2SignedFile(path, &response); err != nil {
+		return response, orderRefused(errors.New("invalid V2 package decision response"))
+	}
+	if response.Version != v2CLIPackageResponseVersion {
+		return response, orderRefused(errors.New("unknown V2 package decision response version"))
+	}
+	if err := validateV2PackageAnswer(response.Answer); err != nil {
+		return response, orderRefused(err)
+	}
+	if response.Event.Verdict != response.Answer.Verdict {
+		return response, orderRefused(errors.New("package decision event and answer disagree"))
+	}
+	return response, nil
+}
+
+// validateV2PackageAnswer bounds and maps one gateway answer file. The
+// coordinator still rechecks the exact manual IDs assigned to the reviewer.
+func validateV2PackageAnswer(answer factory.V2PackageAnswer) error {
+	if len(answer.Correction) > 4096 || len(answer.Reason) > 1024 || len(answer.Answers) > 64 {
+		return errors.New("package answer exceeds its bounds")
+	}
+	switch answer.Verdict {
+	case "accept":
+		if answer.Criterion != "" || answer.Correction != "" || answer.Reason != "" {
+			return errors.New("an acceptance carries no correction, criterion or rejection reason")
+		}
+		if len(answer.Answers) == 0 {
+			return errors.New("an acceptance must answer the reviewer's assigned judgments")
+		}
+		for id, passed := range answer.Answers {
+			if strings.TrimSpace(id) != id || id == "" || len(id) > 64 || !passed {
+				return errors.New("acceptance judgments must all be positive bounded IDs")
+			}
+		}
+	case "return":
+		if !v2CLIAnswerToken(answer.Criterion) || strings.TrimSpace(answer.Correction) == "" {
+			return errors.New("a return needs a failed obligation and a concrete correction")
+		}
+		if len(answer.Answers) != 0 || answer.Reason != "" {
+			return errors.New("a return carries only its correction")
+		}
+	case "reject":
+		if answer.Criterion != "" || answer.Correction != "" || len(answer.Answers) != 0 {
+			return errors.New("a rejection carries no replacement conditions")
+		}
+	default:
+		return errors.New("unknown package verdict")
+	}
+	return nil
+}
+
+func v2CLIAnswerToken(value string) bool {
+	if value == "" || len(value) > 64 || strings.TrimSpace(value) != value {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-' || r == ':' || r == '@' || r == '#') {
+			return false
+		}
+	}
+	return true
+}
+
+func openV2OrderDeskCLI(path string, write bool) (*factory.V2Desk, factory.Config, error) {
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return nil, factory.Config{}, orderUnavailable(err)
+	}
+	desk, err := factory.OpenV2OrderDesk(cfg, write)
+	if err != nil {
+		return nil, cfg, orderUnavailable(err)
+	}
+	return desk, cfg, nil
+}
+
+func v2CLIAuthority(cfg factory.Config) (factory.OrderAuthority, error) {
+	authority, err := orderPermissionReader(cfg)
+	if err != nil {
+		return nil, orderUnavailable(err)
+	}
+	return authority, nil
+}
+
+func newV2CLIEvent(action, principal, project string) (factory.V2Event, error) {
+	var nonce [12]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return factory.V2Event{}, err
+	}
+	event, err := factory.NewV2Event(action, principal, project, time.Now().UTC(), nil)
+	if err != nil {
+		return factory.V2Event{}, err
+	}
+	if err = event.WithEventID("cli-" + hex.EncodeToString(nonce[:])); err != nil {
+		return factory.V2Event{}, err
+	}
+	return event, nil
+}
+
+// classifyV2PackageError maps a route or invitation failure to an exit class.
+// The durable state is preferred over message text.
+func classifyV2PackageError(desk *factory.V2Desk, order string, err error) error {
+	if status, statusErr := desk.V2PackageStatusFor(order); statusErr == nil && status.Outcome != "" {
+		return orderClosed(err)
+	}
+	message := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(message, "not awaiting"), strings.Contains(message, "no published candidate"),
+		strings.Contains(message, "evidence is not recorded"), strings.Contains(message, "stale"),
+		strings.Contains(message, "changed"), strings.Contains(message, "expired"):
+		return orderStale(err)
+	case strings.Contains(message, "unavailable"), strings.Contains(message, "disabled"):
+		return orderUnavailable(err)
+	default:
+		return orderRefused(err)
+	}
+}
+
+// classifyV2DisposeError maps a package decision failure to an exit class.
+func classifyV2DisposeError(desk *factory.V2Desk, binding chat.V2DecisionBinding, err error) error {
+	if order, _, loadErr := desk.Load(binding.OrderID); loadErr == nil {
+		if order.Generation != binding.Generation {
+			return orderStale(err)
+		}
+		switch order.Stage {
+		case factory.V2StageAccepted, factory.V2StageReturned, factory.V2StageRejected:
+			return orderClosed(err)
+		}
+	}
+	message := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(message, "stale"), strings.Contains(message, "changed"), strings.Contains(message, "expired"):
+		return orderStale(err)
+	case strings.Contains(message, "unavailable"):
+		return orderUnavailable(err)
+	default:
+		return orderRefused(err)
+	}
 }
 
 func openV2Gateway(path string) (*factory.V2Gateway, error) {
