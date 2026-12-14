@@ -21,7 +21,11 @@ type OrderLimits struct {
 	MaxCostMicros, AttemptMicros, VerificationMicros int64
 }
 type OrderApprovals struct {
-	GatewayKey                       []byte
+	GatewayKey []byte
+	// DecisionKey is the optional gateway public key pinned for the V2 decision
+	// purpose. When unset, V2 falls back to GatewayKey. The gateway's private
+	// keys never enter ESF.
+	DecisionKey                      []byte
 	ProofSocket                      string
 	Tenant, Conversation, ReviewPath string
 	People                           map[string]OrderPerson

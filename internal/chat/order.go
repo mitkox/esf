@@ -546,3 +546,212 @@ func VerifyOrderReadAssertion(a OrderReadAssertion, keys OrderPurposeKeys, proje
 	}
 	return nil
 }
+
+// ── V2 decision exchange ────────────────────────────────────────────────────
+//
+// A V2 decision binds the purpose, assigned person and role, exact subject,
+// frozen answer, policy, scope revision, generation, nonce and deadline. The
+// factory signs the invitation; the operator gateway signs the human event it
+// observed. Both signatures are checked against keys pinned for this purpose,
+// and the coordinator still rechecks eligibility at issue and at every counted
+// vote. A read assertion never authorizes a decision.
+const (
+	// OrderDecisionV2Version pins the V2 decision challenge version.
+	OrderDecisionV2Version = 2
+
+	orderDecisionV2ChallengeDomain = "esf.order.decision.challenge.v2\n"
+	orderDecisionV2EventDomain     = "esf.order.decision.event.v2\n"
+)
+
+// V2DecisionPurpose is the exact kind of action an invitation authorizes. It is
+// covered by both signatures, so an invitation for one purpose can never decide
+// another.
+type V2DecisionPurpose string
+
+const (
+	// V2DecisionScope authorizes or declines a frozen scope revision.
+	V2DecisionScope V2DecisionPurpose = "scope"
+	// V2DecisionCheckpoint approves a sample or requests a specific correction.
+	V2DecisionCheckpoint V2DecisionPurpose = "checkpoint"
+	// V2DecisionDispute settles one competing interpretation.
+	V2DecisionDispute V2DecisionPurpose = "dispute"
+)
+
+var v2DecisionVerdicts = map[V2DecisionPurpose][]string{
+	V2DecisionScope:      {"authorize", "revise", "decline"},
+	V2DecisionCheckpoint: {"approve", "correct"},
+	V2DecisionDispute:    {"uphold", "change"},
+}
+
+// VerdictAllowed reports whether one verdict belongs to this decision purpose.
+func (p V2DecisionPurpose) VerdictAllowed(verdict string) bool {
+	return slices.Contains(v2DecisionVerdicts[p], verdict)
+}
+
+// V2DecisionBinding fixes one assigned person, the exact subject and the exact
+// frozen answer of a V2 decision. Revision is the order revision at which the
+// subject was frozen; it is not the current order revision.
+type V2DecisionBinding struct {
+	Version        int               `json:"version"`
+	Project        string            `json:"project"`
+	OrderID        string            `json:"order_id"`
+	Purpose        V2DecisionPurpose `json:"purpose"`
+	Assignment     string            `json:"assignment"`
+	Reviewer       string            `json:"reviewer"`
+	Role           string            `json:"role"`
+	TenantID       string            `json:"tenant_id"`
+	ConversationID string            `json:"conversation_id"`
+	UserID         string            `json:"user_id"`
+	PolicyDigest   string            `json:"policy_digest"`
+	ScopeRevision  uint64            `json:"scope_revision"`
+	ScopeDigest    string            `json:"scope_digest"`
+	Generation     uint64            `json:"generation"`
+	SubjectDigest  string            `json:"subject_digest"`
+	AnswerDigest   string            `json:"answer_digest"`
+	DetailDigest   string            `json:"detail_digest"`
+}
+
+// V2DecisionChallenge is a factory-signed invitation to decide one exact V2
+// subject with one frozen answer. A lost challenge is reissued; it is never
+// extended.
+type V2DecisionChallenge struct {
+	Version   int               `json:"version"`
+	Binding   V2DecisionBinding `json:"binding"`
+	Nonce     string            `json:"nonce"`
+	IssuedAt  time.Time         `json:"issued_at"`
+	Deadline  time.Time         `json:"deadline"`
+	Signature string            `json:"signature,omitempty"`
+}
+
+func (c V2DecisionChallenge) validate() error {
+	b := c.Binding
+	lifetime := c.Deadline.Sub(c.IssuedAt)
+	switch {
+	case c.Version != OrderDecisionV2Version || !validNonce(c.Nonce):
+		return fmt.Errorf("%w: invalid V2 challenge version or nonce", ErrMalformedAction)
+	case c.IssuedAt.IsZero() || lifetime < MinCardExpiry || lifetime > MaxCardExpiry:
+		return fmt.Errorf("%w: invalid V2 challenge deadline", ErrMalformedAction)
+	case b.Version != OrderDecisionV2Version || v2DecisionVerdicts[b.Purpose] == nil || b.ScopeRevision == 0:
+		return fmt.Errorf("%w: invalid V2 decision purpose or scope revision", ErrMalformedAction)
+	case !orderDigest.MatchString(b.PolicyDigest) || !orderDigest.MatchString(b.ScopeDigest) || !orderDigest.MatchString(b.SubjectDigest) || !orderDigest.MatchString(b.AnswerDigest) || !orderDigest.MatchString(b.DetailDigest):
+		return fmt.Errorf("%w: invalid V2 decision digest", ErrMalformedAction)
+	case !tenantIDPattern.MatchString(b.TenantID):
+		return fmt.Errorf("%w: invalid Teams tenant", ErrMalformedAction)
+	}
+	for _, field := range []struct{ name, value string }{
+		{"project", b.Project}, {"order_id", b.OrderID}, {"assignment", b.Assignment},
+		{"reviewer", b.Reviewer}, {"role", b.Role}, {"conversation_id", b.ConversationID},
+		{"user_id", b.UserID},
+	} {
+		if !utf8.ValidString(field.value) || validateRequiredBindingValue(field.name, field.value) != nil {
+			return fmt.Errorf("%w: invalid %s", ErrMalformedAction, field.name)
+		}
+	}
+	return nil
+}
+
+// NewV2DecisionChallenge signs one invitation with a fresh nonce. The caller
+// supplies the exact deadline; a renewal must issue a new nonce and cannot
+// extend an underlying grant.
+func NewV2DecisionChallenge(binding V2DecisionBinding, now, deadline time.Time, signer ed25519.PrivateKey) (V2DecisionChallenge, error) {
+	if len(signer) != ed25519.PrivateKeySize {
+		return V2DecisionChallenge{}, ErrInvalidSignature
+	}
+	nonce, err := randomNonce()
+	if err != nil {
+		return V2DecisionChallenge{}, err
+	}
+	c := V2DecisionChallenge{
+		Version: OrderDecisionV2Version, Binding: binding, Nonce: nonce,
+		IssuedAt: now.UTC(), Deadline: deadline.UTC(),
+	}
+	if err = c.validate(); err != nil {
+		return V2DecisionChallenge{}, err
+	}
+	payload, err := c.payload()
+	if err != nil {
+		return V2DecisionChallenge{}, err
+	}
+	c.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(signer, payload))
+	return c, nil
+}
+
+func (c V2DecisionChallenge) payload() ([]byte, error) {
+	c.Signature = ""
+	body, err := json.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(orderDecisionV2ChallengeDomain), body...), nil
+}
+
+// V2DecisionEvent carries the gateway-observed human verdict for one exact
+// V2 challenge. The signed bytes include the complete factory challenge and its
+// signature.
+type V2DecisionEvent struct {
+	Challenge      V2DecisionChallenge `json:"challenge"`
+	TenantID       string              `json:"tenant_id"`
+	ConversationID string              `json:"conversation_id"`
+	UserID         string              `json:"user_id"`
+	AccountType    string              `json:"account_type"`
+	Verdict        string              `json:"verdict"`
+	MessageID      string              `json:"message_id"`
+	ConfirmedAt    time.Time           `json:"confirmed_at"`
+	Signature      string              `json:"signature,omitempty"`
+}
+
+// V2DecisionEventPayload returns the gateway signing bytes for a V2 decision.
+func V2DecisionEventPayload(event V2DecisionEvent) ([]byte, error) {
+	event.Signature = ""
+	event.ConfirmedAt = event.ConfirmedAt.UTC()
+	body, err := json.Marshal(event)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(orderDecisionV2EventDomain), body...), nil
+}
+
+// VerifyV2DecisionEvent authenticates one gateway event against the challenge
+// the coordinator stored independently. It proves the gateway observed that
+// verdict for that exact subject. The coordinator must still recheck the
+// account link, role, current permissions, proof access and subject, then claim
+// the nonce atomically with the decision.
+func VerifyV2DecisionEvent(event V2DecisionEvent, expected V2DecisionChallenge, issuer, gateway ed25519.PublicKey, now time.Time, replayWindow time.Duration) error {
+	c := event.Challenge
+	if c != expected {
+		return ErrBindingMismatch
+	}
+	if err := c.validate(); err != nil {
+		return err
+	}
+	if len(issuer) != ed25519.PublicKeySize || len(gateway) != ed25519.PublicKeySize {
+		return ErrInvalidSignature
+	}
+	payload, err := c.payload()
+	if err != nil || !validOrderSignature(issuer, payload, c.Signature) {
+		return ErrInvalidSignature
+	}
+	payload, err = V2DecisionEventPayload(event)
+	if err != nil || issuer.Equal(gateway) || !validOrderSignature(gateway, payload, event.Signature) {
+		return ErrUnverifiedTransport
+	}
+	switch {
+	case event.TenantID != c.Binding.TenantID:
+		return ErrWrongTenant
+	case event.AccountType != AccountTypeUser:
+		return ErrNonHumanActor
+	case event.UserID != c.Binding.UserID || event.ConversationID != c.Binding.ConversationID:
+		return ErrBindingMismatch
+	case !utf8.ValidString(event.MessageID) || validateRequiredBindingValue("message_id", event.MessageID) != nil:
+		return fmt.Errorf("%w: invalid Teams message ID", ErrMalformedAction)
+	case !c.Binding.Purpose.VerdictAllowed(event.Verdict):
+		return fmt.Errorf("%w: verdict not available for this decision purpose", ErrMalformedAction)
+	case !now.Before(c.Deadline):
+		return ErrExpiredCard
+	case replayWindow < MinReplayWindow || replayWindow > MaxReplayWindow:
+		return fmt.Errorf("%w: invalid replay window", ErrMalformedAction)
+	case event.ConfirmedAt.Before(c.IssuedAt) || event.ConfirmedAt.After(now) || now.Sub(c.IssuedAt) > replayWindow:
+		return ErrStaleAction
+	}
+	return nil
+}

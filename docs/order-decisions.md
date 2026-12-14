@@ -268,3 +268,145 @@ exposes the private socket. The CLI only reads signed files: it never signs an
 envelope and never handles a gateway private key. The [gateway tests](../internal/factory/order_gateway_test.go)
 cover the refusals, retries and socket exchange with synthetic keys; a real
 gateway, tenant and enrolled person remain a site qualification step.
+
+## V2 decisions: scope, checkpoints and disputes
+
+V2 separates decision routing from V1's person-and-role pending slot. A
+subject is mapped to the policy's owners and eligible alternates, invitations
+are delivered through a durable delivery list, a short-lived challenge is
+issued only when the person is ready to act, and every counted vote is
+rechecked against the current policy. Only an explicit, current decision by an
+eligible person advances work.
+
+### Purposes and verdicts
+
+| Purpose | Verdicts | Meaning |
+|---|---|---|
+| `scope` | `authorize`, `revise`, `decline` | Authorize the frozen scope revision, return it to planning or close the request as rejected. |
+| `checkpoint` | `approve`, `correct` | Approve the exact sample or request a specific correction. Only a change beyond the existing grant asks for a revised scope. |
+| `dispute` | `uphold`, `change` | Keep the approved promise and resume work, or return to planning for a new scope authorization. |
+
+`authorize`, `approve` and `uphold` need quorum. `revise`, `decline`,
+`correct` and `change` apply immediately from one eligible person. Only
+`protected` V2 mode can authorize a scope; a shadow or declined proposal never
+starts work.
+
+### Signed bytes, version 2 decisions
+
+Use the version 1 encoding rules. Each object is signed directly with Ed25519
+over an ASCII prefix, one LF byte and the JSON object with only its own
+`signature` field omitted.
+
+| Object | Prefix | JSON fields in signing order |
+|---|---|---|
+| Factory decision challenge | `esf.order.decision.challenge.v2` | `version` (2), `binding`, `nonce`, `issued_at`, `deadline` |
+| Decision event | `esf.order.decision.event.v2` | `challenge` (including its factory signature), `tenant_id`, `conversation_id`, `user_id`, `account_type` (`User`), `verdict`, `message_id`, `confirmed_at` |
+
+The nested binding fixes every authority-bearing fact:
+
+`version`, `project`, `order_id`, `purpose`, `assignment`, `reviewer`, `role`,
+`tenant_id`, `conversation_id`, `user_id`, `policy_digest`,
+`scope_revision`, `scope_digest`, `generation`, `subject_digest`,
+`answer_digest`, `detail_digest`
+
+`answer_digest` covers the frozen answer, including its verdict, choice,
+reason, manual judgments and any correction. `detail_digest` covers the exact
+owner-visible packet. The nonce is 128 random bits per invitation; a renewal
+issues a new nonce and cannot extend a grant.
+
+The factory signs challenges with its order signing key. The operator gateway
+signs the event with the key pinned for the decision purpose at
+`Approvals.DecisionKey`; when that field is unset, the existing
+`Approvals.GatewayKey` is used. The gateway's private key never enters ESF.
+The challenge deadline must be between one minute and seven days from issue.
+An event must confirm between issue and the deadline, inside the configured
+replay window, for the same tenant, conversation, Teams user and human account.
+
+A read assertion or an intake envelope cannot satisfy a decision, and a
+decision challenge cannot authorize an intake command.
+
+### Assignments, deliveries and pickup
+
+1. **Route.** The coordinator derives the exact subject from the frozen
+   proposal, maps each required role seat to a policy owner and up to four
+   currently eligible alternates, and records one assignment per seat. A
+   missing registry mapping, requester/sponsor alias exclusion or unavailable
+   owner produces a visible routing block and never pauses integration by
+   itself.
+2. **Deliver.** Each assignment gets one durable delivery with a stable ID. The
+   inbox returns pending deliveries in stable order; repeated collection
+   returns the original delivery ID. Acknowledging a delivery records it once
+   and grants no authority. Redelivery never duplicates an action.
+3. **Pick up.** A person who is ready to act asks for a fresh challenge bound to
+   the exact assignment and frozen answer. Picking up as an eligible alternate
+   reassigns the unchanged subject and retires the previous delivery and
+   challenge; an explicit reassignment does the same. Automatic replacement
+   requires the incumbent to have lost eligibility or an eligible person to be
+   named.
+4. **Confirm.** The gateway returns the signed event for the observed action.
+   The coordinator matches it against the stored challenge, recomputes the
+   frozen answer and advances only the current subject.
+
+### Eligibility rechecks
+
+Before issue and again for every counted vote, the coordinator rechecks:
+
+- the linked GitHub and Teams identities, including the recorded requester and
+  sponsor aliases (a missing mapping makes the whole set unusable);
+- the role on both the operator person registry and the frozen envelope;
+- current human permission at or above `write` and the risk policy's required
+  permission on every enrolled repository;
+- live proof access to the request, scope and any candidate attachment;
+- the current risk policy, work type, environment and frozen scope risk
+  against the operator ceiling and provisional approval minimum.
+
+An unavailable authority service, a revoked permission or identity, missing
+proof access, an unavailable policy or a changed policy digest denies the
+action. A point-in-time GitHub read alone cannot establish revocation ordering;
+that remains a site qualification requirement.
+
+### Quorum, retirement and grants
+
+- Count distinct linked principals only. Each scope seat counts one principal;
+  a later vote by the same reviewer or principal replaces the earlier one and
+  counts once.
+- A positive checkpoint vote must cover exactly the manual judgment IDs
+  assigned to its role, with every judgment positive. A negative or missing
+  judgment requires a correction.
+- A vote is retired with a durable reason when its subject, assignment,
+  policy digest, challenge deadline or approval lifetime no longer holds, or
+  when the voter has lost eligibility. Retired votes do not count.
+- Every seat of the subject is rechecked when any vote is confirmed, so a
+  voter revoked while the last vote is checked cannot remain in quorum.
+- The journal write rechecks the sequence, the exact challenge and its
+  deadline, the policy digest and the frozen scope digest. An authorization
+  that expires between the checks and the write does not commit.
+- Scope authorization commits one grant and one recoverable start request in
+  the same signed transition. The grant expires at the earlier of the order's
+  lifetime cap and the earliest counted approval deadline. Retrying the
+  original signed event after a lost reply returns the recorded grant and start
+  request; it never issues a second grant.
+
+### Packets and outcomes
+
+The scope packet is the owner-readable comparison required by R6: the original
+request text, proposed example behavior, exclusions, affected interfaces,
+risks and maximum risk, limits, budget, estimated cost, planned checkpoints,
+tasks, coverage gaps and digests linking the order, request, discovery, draft,
+scope, envelope and evidence. The checkpoint packet binds the sample, producer
+tree and fixture digests plus its assigned manual judgments. The dispute packet
+binds the question, alternatives, affected requirements, consequence and
+recommendation.
+
+`revise` returns the order to planning; `decline` closes it as rejected.
+A checkpoint `approve` releases integration only when no other subject or
+correction remains open. A within-scope `correct` keeps integration paused,
+retains the correction durably and requires a fresh sample with a different
+sample digest. A `correct` marked as a scope change returns to planning; only a
+change beyond the existing grant needs fresh scope authorization. A dispute
+`uphold` resumes the recorded stage once every open subject is settled; a
+`change` returns to planning.
+
+The gateway and workflow units drive these coordinator operations; this unit
+adds no CLI that signs or handles a gateway private key. Live Teams, GitHub,
+proof and risk services remain site checks.
