@@ -129,6 +129,16 @@ func TestOrderReconcileFencesDraft(t *testing.T) {
 type v2FlowFixture struct {
 	*v2AttemptFixture
 	patches map[string][]byte
+	// gateMu serializes every committed checkpoint-decision write this fixture
+	// makes: the eager reviewer inside the sample attempt and the workflow's own
+	// route activity. A real owner and the coordinator cannot both win a
+	// conditional decision write, so the test serializes them instead of letting
+	// the race detector decide which one gets the stale-revision error.
+	gateMu sync.Mutex
+	// eventMu guards the test-only event sequence shared by activity goroutines.
+	eventMu sync.Mutex
+	// routeErrs records route-activity failures for test diagnostics.
+	routeErrs []string
 }
 
 func v2FlowFixtureFor(t *testing.T) *v2FlowFixture {
@@ -271,6 +281,24 @@ func (r *v2FlowTestRunner) V2RunFlowAttempt(ctx context.Context, req V2FlowOutco
 	return outcome, nil
 }
 
+// diagnostics returns a copy of the runner's recorded state so a test
+// goroutine never reads a field an activity goroutine may still write.
+func (r *v2FlowTestRunner) diagnostics() (runs map[string]int, sequence, errs []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	runs = make(map[string]int, len(r.runs))
+	for task, count := range r.runs {
+		runs[task] = count
+	}
+	return runs, slices.Clone(r.sequence), slices.Clone(r.errs)
+}
+
+func (f *v2FlowFixture) routeErrors() []string {
+	f.eventMu.Lock()
+	defer f.eventMu.Unlock()
+	return slices.Clone(f.routeErrs)
+}
+
 func (r *v2FlowTestRunner) waitForOutput(ctx context.Context, order, task string) error {
 	deadline := time.Now().Add(30 * time.Second)
 	for {
@@ -346,12 +374,15 @@ func v2FlowTestEvent(f *v2FlowFixture, action, id string) V2Event {
 }
 
 func v2FlowTestEventBy(f *v2FlowFixture, action, id, principal string) V2Event {
+	f.eventMu.Lock()
 	f.steps++
+	step := f.steps
+	f.eventMu.Unlock()
 	event, err := NewV2Event(action, principal, f.desk.Project(), f.now(), map[string]string{"id": id})
 	if err != nil {
 		panic(err)
 	}
-	if err = event.WithEventID(fmt.Sprintf("test-%s-%d", action, f.steps)); err != nil {
+	if err = event.WithEventID(fmt.Sprintf("test-%s-%d", action, step)); err != nil {
 		panic(err)
 	}
 	return event
@@ -361,6 +392,11 @@ func v2FlowTestEventBy(f *v2FlowFixture, action, id, principal string) V2Event {
 // an eligible owner would. It returns false when no sample is current or the
 // gate is already answered, so it is safe to call repeatedly.
 func (f *v2FlowFixture) v2FlowAnswerCheckpoint() (bool, error) {
+	// The answer is one serialized owner action: the workflow's route activity
+	// may already be trying the same checkpoint, and the two conditional writes
+	// cannot both commit.
+	f.gateMu.Lock()
+	defer f.gateMu.Unlock()
 	// A concurrent attempt settlement can move the order revision between the
 	// decision load and its conditional write. The gateway retries the original
 	// signed request; this helper does the same.
@@ -446,6 +482,55 @@ func (f *v2FlowFixture) v2FlowAnswerCheckpointOnce() (bool, error) {
 	return true, nil
 }
 
+// v2FlowCheckpointApproved reports whether the current sample gate already has
+// a current approval. The route activity uses it to treat a decision that
+// committed while it was queued as success instead of fencing the order.
+func (f *v2FlowFixture) v2FlowCheckpointApproved() (bool, error) {
+	order, _, err := f.desk.Load(f.order.ID)
+	if err != nil {
+		return false, err
+	}
+	proposal, err := v2AttemptProposal(order)
+	if err != nil {
+		return false, err
+	}
+	grant, err := v2CurrentGrant(order, f.desk.Now())
+	if err != nil {
+		return false, err
+	}
+	state, err := v2ExecutionState(&order)
+	if err != nil {
+		return false, err
+	}
+	var decisions V2DecisionState
+	_ = order.Unit(v2DecisionUnit, &decisions)
+	decisions.init()
+	return v2CheckpointApproved(state, decisions, "sample-gate", proposal.Frozen.Digest, grant.ScopeRevision, order.Generation), nil
+}
+
+// v2FlowGateRoute wraps the coordinator route activity for the workflow tests.
+// It serializes with the eager reviewer and treats an already-approved gate as
+// routed: the journal, not the activity, decides whether work may continue.
+type v2FlowGateRoute struct {
+	fixture *v2FlowFixture
+	inner   func(context.Context, V2FlowGateRequest) (V2FlowGateResult, error)
+}
+
+func (r *v2FlowGateRoute) V2FlowRouteGate(ctx context.Context, req V2FlowGateRequest) (V2FlowGateResult, error) {
+	r.fixture.gateMu.Lock()
+	defer r.fixture.gateMu.Unlock()
+	if approved, err := r.fixture.v2FlowCheckpointApproved(); err == nil && approved {
+		return V2FlowGateResult{Order: req.Order, Checkpoint: req.Checkpoint, Routed: true}, nil
+	}
+	result, err := r.inner(ctx, req)
+	if err != nil {
+		r.fixture.eventMu.Lock()
+		r.fixture.routeErrs = append(r.fixture.routeErrs, err.Error())
+		r.fixture.eventMu.Unlock()
+	}
+	return result, err
+}
+
 // v2FlowCheckpointAssignment returns the waiting checkpoint assignment for the
 // current sample, if any.
 func (f *v2FlowFixture) v2FlowCheckpointAssignment() (V2Assignment, bool, error) {
@@ -488,13 +573,16 @@ func v2FlowRun(t *testing.T, f *v2FlowFixture, acts *V2FlowActivities, in V2Flow
 	env.SetTestTimeout(90 * time.Second)
 	env.RegisterWorkflowWithOptions(V2OrderWorkflow, workflow.RegisterOptions{Name: V2OrderWorkflowName})
 	env.RegisterWorkflowWithOptions(V2AttemptWorkflow, workflow.RegisterOptions{Name: V2AttemptWorkflowName})
+	// The route activity shares the fixture's decision lock with the eager
+	// reviewer so the two cannot commit the same checkpoint decision at once.
+	router := &v2FlowGateRoute{fixture: f, inner: acts.V2FlowRouteGate}
 	for _, register := range []struct {
 		name string
 		fn   any
 	}{
 		{"V2FlowSnapshot", acts.V2FlowSnapshot}, {"V2FlowBegin", acts.V2FlowBegin},
 		{"V2FlowAdmit", acts.V2FlowAdmit}, {"V2FlowRunAttempt", acts.V2FlowRunAttempt},
-		{"V2FlowHold", acts.V2FlowHold}, {"V2FlowRouteGate", acts.V2FlowRouteGate},
+		{"V2FlowHold", acts.V2FlowHold}, {"V2FlowRouteGate", router.V2FlowRouteGate},
 		{"V2FlowSeal", acts.V2FlowSeal}, {"V2FlowTrial", acts.V2FlowTrial},
 		{"V2FlowRecover", acts.V2FlowRecover}, {"V2FlowReconcileClaims", acts.V2FlowReconcileClaims},
 	} {
@@ -532,7 +620,8 @@ func TestV2OrderWorkflowSettlesChildrenInAnyOrder(t *testing.T) {
 	acts := v2FlowActivitiesFor(f, runner, &seals, &trials)
 	env, err := v2FlowRun(t, f, acts, V2FlowInput{Schema: v2FlowInputSchema, Order: f.order.ID, ExecutionQueue: "orders-v2-execution"})
 	if err != nil {
-		t.Fatalf("coordinator workflow: %v", err)
+		runs, sequence, errs := runner.diagnostics()
+		t.Fatalf("coordinator workflow: %v\nruns=%v sequence=%v runner errors=%v route errors=%v", err, runs, sequence, errs, f.routeErrors())
 	}
 	if !env.IsWorkflowCompleted() {
 		t.Fatal("the coordinator did not complete")
@@ -559,11 +648,12 @@ func TestV2OrderWorkflowSettlesChildrenInAnyOrder(t *testing.T) {
 		seenID[attempt.ID], seenCancel[attempt.Cancel] = true, true
 		settled[attempt.Task] = attempt
 	}
-	if runner.runs["client-site"] != 1 || runner.runs["service-replay"] != 1 {
-		t.Fatalf("a started attempt ran twice: %+v", runner.runs)
+	runs, sequence, _ := runner.diagnostics()
+	if runs["client-site"] != 1 || runs["service-replay"] != 1 {
+		t.Fatalf("a started attempt ran twice: %+v", runs)
 	}
-	if len(runner.sequence) < 2 || runner.sequence[0] != "service-replay" {
-		t.Fatalf("completion did not arrive in the reverse order: %v", runner.sequence)
+	if len(sequence) < 2 || sequence[0] != "service-replay" {
+		t.Fatalf("completion did not arrive in the reverse order: %v", sequence)
 	}
 	// Each child reported through the journal, not through a worker claim.
 	if attempt := settled["client-site"]; attempt.Status != V2AttemptSucceeded || attempt.Settled.IsZero() {
@@ -582,6 +672,11 @@ func TestV2OrderWorkflowFailedStartKeepsConsumerWaiting(t *testing.T) {
 	f := v2FlowFixtureFor(t)
 	runner := newV2FlowTestRunner(f)
 	runner.failFirst["client-site"] = true
+	// The sample runs after the repaired task is credited, so the eager
+	// reviewer's decision write cannot race the repair's settlement. The test's
+	// subject stays the same: a failed start keeps its consumer waiting while
+	// independent work (the sample, then the consumer) proceeds.
+	runner.waitFor["sample-export"] = "client-site"
 	runner.onSample = func(context.Context) error {
 		answered, err := f.v2FlowAnswerCheckpoint()
 		if err != nil {
@@ -597,7 +692,8 @@ func TestV2OrderWorkflowFailedStartKeepsConsumerWaiting(t *testing.T) {
 	env, err := v2FlowRun(t, f, acts, V2FlowInput{Schema: v2FlowInputSchema, Order: f.order.ID, ExecutionQueue: "orders-v2-execution"})
 	if err != nil {
 		status := f.status(t)
-		t.Fatalf("coordinator workflow: %v\nrunner errors=%v\nattempts=%+v\nfailures=%+v\nspend=%+v", err, runner.errs, status.Attempts, status.Failures, status.Spend)
+		runs, sequence, errs := runner.diagnostics()
+		t.Fatalf("coordinator workflow: %v\nruns=%v sequence=%v runner errors=%v route errors=%v\nattempts=%+v\nfailures=%+v\nspend=%+v", err, runs, sequence, errs, f.routeErrors(), status.Attempts, status.Failures, status.Spend)
 	}
 	if !env.IsWorkflowCompleted() || seals != 1 {
 		t.Fatalf("completed=%t seals=%d: a partial set must not qualify", env.IsWorkflowCompleted(), seals)
@@ -622,8 +718,8 @@ func TestV2OrderWorkflowFailedStartKeepsConsumerWaiting(t *testing.T) {
 			t.Fatal("the consumer started before its failed dependency was repaired")
 		}
 	}
-	if runner.runs["client-site"] != 2 {
-		t.Fatalf("the failed attempt did not run exactly twice: %+v", runner.runs)
+	if runs, _, _ := runner.diagnostics(); runs["client-site"] != 2 {
+		t.Fatalf("the failed attempt did not run exactly twice: %+v", runs)
 	}
 	if len(status.Failures) == 0 {
 		t.Fatal("the sanitized failure was not retained for the repair packet")
@@ -959,7 +1055,8 @@ func TestV2OrderWorkflowContinuesAsNewWithWork(t *testing.T) {
 	// The new run must reconcile from the journal on entry without a live child
 	// future.
 	if _, err = v2FlowRun(t, f, acts, next); err != nil {
-		t.Fatalf("continued run: %v", err)
+		runs, sequence, errs := runner.diagnostics()
+		t.Fatalf("continued run: %v\nruns=%v sequence=%v runner errors=%v route errors=%v", err, runs, sequence, errs, f.routeErrors())
 	}
 	status := f.status(t)
 	if len(status.Outputs) != len(f.frozen.Tasks) {

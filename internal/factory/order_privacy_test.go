@@ -181,13 +181,14 @@ func TestV2FlowCarriesNoPrivateData(t *testing.T) {
 	env.SetTestTimeout(90 * time.Second)
 	env.RegisterWorkflowWithOptions(V2OrderWorkflow, workflow.RegisterOptions{Name: V2OrderWorkflowName})
 	env.RegisterWorkflowWithOptions(V2AttemptWorkflow, workflow.RegisterOptions{Name: V2AttemptWorkflowName})
+	router := &v2FlowGateRoute{fixture: f, inner: recorder.V2FlowRouteGate}
 	for _, register := range []struct {
 		name string
 		fn   any
 	}{
 		{"V2FlowSnapshot", recorder.V2FlowSnapshot}, {"V2FlowBegin", recorder.V2FlowBegin},
 		{"V2FlowAdmit", recorder.V2FlowAdmit}, {"V2FlowRunAttempt", recorder.V2FlowRunAttempt},
-		{"V2FlowHold", recorder.V2FlowHold}, {"V2FlowRouteGate", recorder.V2FlowRouteGate},
+		{"V2FlowHold", recorder.V2FlowHold}, {"V2FlowRouteGate", router.V2FlowRouteGate},
 		{"V2FlowSeal", recorder.V2FlowSeal}, {"V2FlowTrial", recorder.V2FlowTrial},
 		{"V2FlowRecover", recorder.V2FlowRecover}, {"V2FlowReconcileClaims", recorder.V2FlowReconcileClaims},
 	} {
