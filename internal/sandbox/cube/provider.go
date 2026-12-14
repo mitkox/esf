@@ -21,16 +21,32 @@ type Provider struct {
 	cfg    Config
 	client *cubesandbox.Client
 	log    *slog.Logger
+	guard  CreateGuard
 }
 
 // Option customizes a Provider.
 type Option func(*Provider)
+
+// CreateGuard authorizes one guest creation before the provider call. The V2
+// creation adapter installs it so a direct Create cannot bypass first-use
+// admission. It must complete before the provider call: a journal lock is never
+// held while the API request is in flight.
+type CreateGuard func(context.Context, sandbox.Spec) error
 
 // WithLogger sets the structured logger.
 func WithLogger(log *slog.Logger) Option {
 	return func(p *Provider) {
 		if log != nil {
 			p.log = log
+		}
+	}
+}
+
+// WithCreateGuard installs an admission check for every Create call.
+func WithCreateGuard(guard CreateGuard) Option {
+	return func(p *Provider) {
+		if guard != nil {
+			p.guard = guard
 		}
 	}
 }
@@ -262,6 +278,11 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Sandb
 	opts.Network.Rules = cubeNetworkRules(spec.Network.Rules)
 	opts = ApplyCreateCompatibility(opts)
 
+	if p.guard != nil {
+		if err := p.guard(ctx, spec); err != nil {
+			return nil, fmt.Errorf("guest creation refused: %w", err)
+		}
+	}
 	started := time.Now()
 	created, err := p.client.Create(ctx, opts)
 	if err != nil {

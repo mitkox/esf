@@ -93,3 +93,139 @@ Before enrollment, exercise a capped invocation, a denied overrun and a
 cancelled invocation against the real service. Reconcile each charge with
 provider records. Withhold each required observation in turn and verify
 that ESF refuses the result.
+
+## V2 project budget and first-use admission
+
+V2 work orders do not use the V1 three-way reservation. The operator approves a
+project ceiling and named phase shares. [order_budget.go](../internal/factory/order_budget.go)
+keeps one visible balance for the whole project and
+[order_admission.go](../internal/factory/order_admission.go) gates each billable
+first use.
+
+### Approved envelope
+
+Put a JSON object under `options.v2_budget` in the order policy file. Unspecified
+fields inherit the policy's existing `limits`, `planning_micros` and `max_plans`
+values, so an activated project never falls back to an unbounded budget.
+
+```json
+{
+  "schema": "esf/order/budget/policy/v2",
+  "ceiling_micros": 5000000,
+  "order_ceiling_micros": 1000000,
+  "phases": {
+    "planning": 500000,
+    "attempt": 3000000,
+    "verification": 1000000,
+    "repair": 300000,
+    "trial": 200000
+  },
+  "account": "team-feature-delivery",
+  "max_plans": 4,
+  "max_attempts": 12,
+  "max_repairs": 3,
+  "max_trials": 2,
+  "v1_allowance_micros": 500000
+}
+```
+
+All amounts are positive integer micro-USD. Phase ceilings apply to the project
+as a whole and are enforced together with the project, order and grant ceilings.
+Planning, attempt and repair counts live on the order and are not reset by a new
+revision or grant. `max_trials: 0` means no trial count limit.
+
+### Balance
+
+Reservations are appended to the owning order under a project lock, after every
+signed order balance has been read and the inventory anchor has been checked.
+Available funds are:
+
+```
+ceiling
+  - reconciled opening balance
+  - settled V2 charges
+  - open V2 reservations (including unresolved and failed effects)
+  - V1 charges settled after the cutover
+  - uncertain V1 ceilings for open pre-cutover orders
+  - the disjoint future V1 allowance
+```
+
+An unreadable V2 balance, an unreadable V1 balance, a broken inventory anchor or
+an unreconciled account blocks admission. It never reads as zero.
+
+### Opening balance
+
+Before V2 spends on an existing billable account, bind one reconciled opening
+balance. The evidence is signed by the observer key over the
+`esf/order/budget/cutover/v2` schema and includes the project, account, cutover
+time, opening amount, the V1 order balances at that time and any prior charges
+V1 did not book, such as a failed planning call or an older grant.
+
+The coordinator stores the evidence once under
+`<audit_root>/v2/<project>/cutover.json`. Identical evidence is recovered;
+different bytes for the same project and account are refused. Do not edit the
+file to reapply a cutover. Missing evidence blocks admission whenever the policy
+names an account or a V1 order exists. Evidence is stale when it omits a V1
+order last written before the cutover point or when a snapshot is ahead of the
+V1 ledger.
+
+As a V1 grant settles after the cutover, its uncertain ceiling converts into
+settled spend at the same accounted total, so a settlement is never credited
+twice. V1 orders created after the cutover draw on the disjoint future
+allowance; crossing it blocks admission until the operator reconciles the share.
+
+### First-use rights
+
+A funded effect has two separate single-use rights. The trusted creation adapter
+claims and begins the `creation` right immediately before asking Cube for a
+guest. The observer claims and begins the `metering` right immediately before
+metering. Both rights bind the effect ID, phase, lease, Cube (once known) and
+billable account.
+
+- A claim retry returns the recorded status. It never mints a second right.
+- `BeginFirstUse` is the boundary. A hold that committed first denies the right
+  here, before cancellation reaches the worker. A right that began first counts
+  as in flight: keep its ceiling until reconciliation.
+- A creation reply lost after the guest exists is reconciled from a scoped
+  inventory filtered by the order and effect metadata. Exactly one owned guest
+  binds the reservation. No guest or several guests keep the ceiling until a
+  signed no-start or an operator resolves it.
+- A signed no-start irrevocably closes the named right and releases the unused
+  ceiling. It cannot contradict a recorded guest start. A closed right refuses a
+  delayed start.
+- A signed final measurement releases only the difference between the reserved
+  and spent amounts. Duplicate deliveries return the recorded settlement.
+
+The creation adapter installs a create guard on the Cube provider. A direct
+`Create` call without an unused claim token is refused before the API request.
+The adapter completes the journal transition first and then calls Cube, so no
+journal lock is held over a provider call.
+
+### Reconciling a lost V2 reply
+
+`OrderRuntime.LookupUsage` asks the observer for the signed final pair of an
+original lease under a fresh 128-bit challenge. Use it after a dropped reply
+instead of repeating the effect. The observer answers with
+`esf.order-meter.v2` and mode `lookup`:
+
+| Field | Value |
+| --- | --- |
+| `version` | `esf.order-meter.v2` |
+| `mode` | `lookup` |
+| `cube_id` | Identity of the isolated Cube |
+| `policy_digest` | Digest of the expected effective policy |
+| `token_digest`, `model_digest` | Separate SHA-256 digests of the raw lease token and model identifier |
+| `limit_micros` | The original positive ceiling |
+| `deadline` | Earlier of the caller's deadline and the runtime timeout |
+| `nonce` | Fresh random 128-bit challenge in lowercase hex |
+
+Sign a report containing `request`, `at`, `found` and `usage` in that order with
+Ed25519 over the compact JSON of the report prefixed with
+`esf/order-meter/lookup/v2\x00`, and return `report` followed by `signature`.
+Set `found: false` when no final pair exists. When found, `usage` must be the
+stored reservation and completion envelopes. ESF verifies the signature, the
+fresh nonce, the deadline and both envelopes before booking the charge.
+
+Withhold a final measurement and verify that admission keeps the ceiling.
+Reconcile it by the original effect ID, deliver the same bill twice and check
+that exactly one charge is booked.

@@ -1,0 +1,647 @@
+package factory
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mitkox/esf/internal/sandbox"
+)
+
+// KTD4 first use. A funded effect has two separate single-use rights: one for
+// the trusted creation adapter and one for the observer before metering. Each
+// right is claimed against the current lease, generation and order state and
+// is recoverable by its original effect ID. The coordinator never holds a
+// journal lock while a provider call is in flight.
+const (
+	V2ClaimCreation = "creation"
+	V2ClaimMetering = "metering"
+
+	V2FirstUseClaimed  = "claimed"
+	V2FirstUseInFlight = "in_flight"
+	V2FirstUseStarted  = "started"
+	V2FirstUseClosed   = "closed"
+
+	v2MetadataOrigin  = "origin"
+	v2MetadataOrder   = "order_id"
+	v2MetadataEffect  = "effect_id"
+	v2MetadataPurpose = "purpose"
+	v2MetadataClaim   = "esf_claim"
+	v2OriginV2        = "v2"
+)
+
+// V2FirstUseClaim is the durable single-use authorization.
+type V2FirstUseClaim struct {
+	EffectID   string    `json:"effect_id"`
+	Kind       string    `json:"kind"`
+	Phase      string    `json:"phase"`
+	Lease      string    `json:"lease"`
+	CubeID     string    `json:"cube_id,omitempty"`
+	Account    string    `json:"account,omitempty"`
+	Generation uint64    `json:"generation"`
+	Status     string    `json:"status"`
+	GuestID    string    `json:"guest_id,omitempty"`
+	ClaimedAt  time.Time `json:"claimed_at"`
+	BegunAt    time.Time `json:"begun_at,omitempty"`
+	StartedAt  time.Time `json:"started_at,omitempty"`
+	ClosedAt   time.Time `json:"closed_at,omitempty"`
+}
+
+func (c V2FirstUseClaim) key() string { return c.Kind + "/" + c.EffectID }
+
+func (r V2FirstUseRequest) key() string { return r.Kind + "/" + r.EffectID }
+
+// V2FirstUseRequest names one right. The account and guest are optional only
+// where the creation adapter cannot know them yet.
+type V2FirstUseRequest struct {
+	EffectID   string
+	Kind       string
+	Phase      string
+	Lease      string
+	CubeID     string
+	Account    string
+	GuestID    string
+	Generation uint64
+	At         time.Time
+}
+
+func (r V2FirstUseRequest) validate() error {
+	if !v2EffectIDShape.MatchString(r.EffectID) || r.Kind != V2ClaimCreation && r.Kind != V2ClaimMetering ||
+		!slices.Contains(v2Phases, r.Phase) || strings.TrimSpace(r.Lease) == "" || strings.TrimSpace(r.Lease) != r.Lease ||
+		len(r.Lease) > 256 || strings.TrimSpace(r.CubeID) != r.CubeID || len(r.CubeID) > 256 ||
+		strings.TrimSpace(r.GuestID) != r.GuestID || len(r.GuestID) > 256 || r.At.IsZero() ||
+		r.Account != "" && !v2ValidAccount(r.Account) {
+		return errors.New("invalid V2 first-use request")
+	}
+	return nil
+}
+
+// V2FirstUseAuthority is the coordinator surface used by the trusted adapters.
+type V2FirstUseAuthority interface {
+	ClaimFirstUse(orderID string, request V2FirstUseRequest) (V2FirstUseClaim, error)
+	BeginFirstUse(orderID string, request V2FirstUseRequest) (V2FirstUseClaim, error)
+	RecordFirstUse(orderID string, request V2FirstUseRequest) (V2FirstUseClaim, error)
+}
+
+// ClaimFirstUse grants a right if the order still permits spend. A repeated
+// request returns the recorded status, never a second right.
+func (d *V2Desk) ClaimFirstUse(orderID string, request V2FirstUseRequest) (V2FirstUseClaim, error) {
+	var claim V2FirstUseClaim
+	if len(d.journal.key) == 0 {
+		return claim, errors.New("V2 first use requires the coordinator key")
+	}
+	if err := request.validate(); err != nil {
+		return claim, err
+	}
+	for range 8 {
+		order, _, err := d.Load(orderID)
+		if err != nil {
+			return claim, err
+		}
+		if err = v2ResolveGeneration(&order, &request); err != nil {
+			return claim, err
+		}
+		budget, err := v2OrderBudget(&order)
+		if err != nil {
+			return claim, err
+		}
+		if prior, ok := budget.Claims[request.key()]; ok {
+			if err = v2ClaimBinding(prior, request); err != nil {
+				return claim, err
+			}
+			if prior.Status == V2FirstUseClosed {
+				return claim, errors.New("V2 first-use right is closed")
+			}
+			return prior, nil
+		}
+		if err = v2ClaimReservation(budget, request); err != nil {
+			return claim, err
+		}
+		event, err := NewV2Event("claim_"+request.Kind, "coordinator", d.policy.Project, request.At, nil)
+		if err != nil {
+			return claim, err
+		}
+		if err = event.WithEventID("claim-" + request.Kind + "-" + request.EffectID); err != nil {
+			return claim, err
+		}
+		_, err = d.Update(orderID, event, func(order *V2Order) (string, error) {
+			if order.Hold != "" || !v2BudgetSpendableStage(order.Stage) {
+				return "", errors.New("V2 order hold denies first use")
+			}
+			if err = v2ResolveGeneration(order, &request); err != nil {
+				return "", err
+			}
+			budget, err := v2OrderBudget(order)
+			if err != nil {
+				return "", err
+			}
+			if prior, ok := budget.Claims[request.key()]; ok {
+				if err = v2ClaimBinding(prior, request); err != nil {
+					return "", err
+				}
+				claim = prior
+				return prior.Status, nil
+			}
+			if err = v2ClaimReservation(budget, request); err != nil {
+				return "", err
+			}
+			claim = V2FirstUseClaim{
+				EffectID: request.EffectID, Kind: request.Kind, Phase: request.Phase,
+				Lease: request.Lease, CubeID: request.CubeID, Account: request.Account,
+				Generation: request.Generation, Status: V2FirstUseClaimed, ClaimedAt: request.At.UTC(),
+			}
+			if request.GuestID != "" {
+				claim.GuestID = request.GuestID
+			}
+			budget.Claims[request.key()] = claim
+			if err = budget.store(order); err != nil {
+				return "", err
+			}
+			return V2FirstUseClaimed, nil
+		})
+		if err != nil {
+			if errors.Is(err, errV2Stale) {
+				continue
+			}
+			return claim, err
+		}
+		if stored, readErr := d.FirstUseStatus(orderID, request.Kind, request.EffectID); readErr == nil {
+			claim = stored
+		}
+		return claim, nil
+	}
+	return claim, errV2Stale
+}
+
+// BeginFirstUse is the boundary immediately before the provider call. A hold
+// that won the race denies the right here, even when cancellation has not yet
+// reached the worker.
+func (d *V2Desk) BeginFirstUse(orderID string, request V2FirstUseRequest) (V2FirstUseClaim, error) {
+	var claim V2FirstUseClaim
+	if len(d.journal.key) == 0 {
+		return claim, errors.New("V2 first use requires the coordinator key")
+	}
+	if err := request.validate(); err != nil {
+		return claim, err
+	}
+	for range 8 {
+		order, _, err := d.Load(orderID)
+		if err != nil {
+			return claim, err
+		}
+		if err = v2ResolveGeneration(&order, &request); err != nil {
+			return claim, err
+		}
+		budget, err := v2OrderBudget(&order)
+		if err != nil {
+			return claim, err
+		}
+		prior, ok := budget.Claims[request.key()]
+		if !ok {
+			return claim, errors.New("V2 first use requires a prior claim")
+		}
+		if err = v2ClaimBinding(prior, request); err != nil {
+			return claim, err
+		}
+		switch prior.Status {
+		case V2FirstUseInFlight, V2FirstUseStarted:
+			return prior, nil
+		case V2FirstUseClosed:
+			return claim, errors.New("V2 first-use right is closed")
+		}
+		event, err := NewV2Event("begin_"+request.Kind, "coordinator", d.policy.Project, request.At, nil)
+		if err != nil {
+			return claim, err
+		}
+		if err = event.WithEventID("begin-" + request.Kind + "-" + request.EffectID); err != nil {
+			return claim, err
+		}
+		_, err = d.Update(orderID, event, func(order *V2Order) (string, error) {
+			if order.Hold != "" || !v2BudgetSpendableStage(order.Stage) {
+				return "", errors.New("V2 order hold denies first use")
+			}
+			if err = v2ResolveGeneration(order, &request); err != nil {
+				return "", err
+			}
+			budget, err := v2OrderBudget(order)
+			if err != nil {
+				return "", err
+			}
+			current, ok := budget.Claims[request.key()]
+			if !ok {
+				return "", errors.New("V2 first use requires a prior claim")
+			}
+			if err = v2ClaimBinding(current, request); err != nil {
+				return "", err
+			}
+			switch current.Status {
+			case V2FirstUseInFlight, V2FirstUseStarted:
+				claim = current
+				return current.Status, nil
+			case V2FirstUseClosed:
+				return "", errors.New("V2 first-use right is closed")
+			}
+			if err = v2ClaimReservation(budget, request); err != nil {
+				return "", err
+			}
+			current.Status = V2FirstUseInFlight
+			current.BegunAt = request.At.UTC()
+			budget.Claims[request.key()] = current
+			if err = budget.store(order); err != nil {
+				return "", err
+			}
+			claim = current
+			return V2FirstUseInFlight, nil
+		})
+		if err != nil {
+			if errors.Is(err, errV2Stale) {
+				continue
+			}
+			return claim, err
+		}
+		if stored, readErr := d.FirstUseStatus(orderID, request.Kind, request.EffectID); readErr == nil {
+			claim = stored
+		}
+		return claim, nil
+	}
+	return claim, errV2Stale
+}
+
+// RecordFirstUse binds the guest the creation adapter actually observed. It is
+// the first point at which an unknown Cube identity becomes authoritative.
+func (d *V2Desk) RecordFirstUse(orderID string, request V2FirstUseRequest) (V2FirstUseClaim, error) {
+	var claim V2FirstUseClaim
+	if len(d.journal.key) == 0 {
+		return claim, errors.New("V2 first use requires the coordinator key")
+	}
+	if err := request.validate(); err != nil {
+		return claim, err
+	}
+	if request.Kind != V2ClaimCreation {
+		return claim, errors.New("only a created guest needs an identity to be recorded")
+	}
+	for range 8 {
+		order, _, err := d.Load(orderID)
+		if err != nil {
+			return claim, err
+		}
+		if err = v2ResolveGeneration(&order, &request); err != nil {
+			return claim, err
+		}
+		budget, err := v2OrderBudget(&order)
+		if err != nil {
+			return claim, err
+		}
+		prior, ok := budget.Claims[request.key()]
+		if !ok {
+			return claim, errors.New("V2 first use requires a prior claim")
+		}
+		if err = v2ClaimBinding(prior, request); err != nil {
+			return claim, err
+		}
+		switch prior.Status {
+		case V2FirstUseStarted:
+			if prior.GuestID != request.GuestID {
+				return claim, errV2Conflict
+			}
+			return prior, nil
+		case V2FirstUseClosed:
+			return claim, errors.New("V2 first-use right is closed")
+		}
+		event, err := NewV2Event("start_"+request.Kind, "coordinator", d.policy.Project, request.At, nil)
+		if err != nil {
+			return claim, err
+		}
+		if err = event.WithEventID("start-" + request.Kind + "-" + request.EffectID); err != nil {
+			return claim, err
+		}
+		_, err = d.Update(orderID, event, func(order *V2Order) (string, error) {
+			if err = v2ResolveGeneration(order, &request); err != nil {
+				return "", err
+			}
+			budget, err := v2OrderBudget(order)
+			if err != nil {
+				return "", err
+			}
+			current, ok := budget.Claims[request.key()]
+			if !ok {
+				return "", errors.New("V2 first use requires a prior claim")
+			}
+			if err = v2ClaimBinding(current, request); err != nil {
+				return "", err
+			}
+			switch current.Status {
+			case V2FirstUseStarted:
+				if current.GuestID != request.GuestID {
+					return "", errV2Conflict
+				}
+				claim = current
+				return current.Status, nil
+			case V2FirstUseClosed:
+				return "", errors.New("V2 first-use right is closed")
+			}
+			reservation, ok := budget.Reservations[request.EffectID]
+			if !ok || reservation.Status != V2ReservationOpen {
+				return "", errors.New("V2 creation has no open reservation")
+			}
+			if reservation.CubeID != "" && reservation.CubeID != request.GuestID {
+				return "", errors.New("V2 created guest does not match the reservation binding")
+			}
+			if request.GuestID == "" {
+				return "", errors.New("V2 recorded guest identity is empty")
+			}
+			if reservation.CubeID == "" {
+				reservation.CubeID = request.GuestID
+				budget.Reservations[request.EffectID] = reservation
+			}
+			current.Status = V2FirstUseStarted
+			current.GuestID = request.GuestID
+			current.StartedAt = request.At.UTC()
+			budget.Claims[request.key()] = current
+			if err = budget.store(order); err != nil {
+				return "", err
+			}
+			claim = current
+			return V2FirstUseStarted, nil
+		})
+		if err != nil {
+			if errors.Is(err, errV2Stale) {
+				continue
+			}
+			return claim, err
+		}
+		if stored, readErr := d.FirstUseStatus(orderID, request.Kind, request.EffectID); readErr == nil {
+			claim = stored
+		}
+		return claim, nil
+	}
+	return claim, errV2Stale
+}
+
+// FirstUseStatus reads one right without changing it.
+func (d *V2Desk) FirstUseStatus(orderID, kind, effectID string) (V2FirstUseClaim, error) {
+	if kind != V2ClaimCreation && kind != V2ClaimMetering {
+		return V2FirstUseClaim{}, errors.New("invalid V2 first-use kind")
+	}
+	budget, err := d.loadBudget(orderID)
+	if err != nil {
+		return V2FirstUseClaim{}, err
+	}
+	claim, ok := budget.Claims[kind+"/"+effectID]
+	if !ok {
+		return V2FirstUseClaim{}, errors.New("unknown V2 first-use right")
+	}
+	return claim, nil
+}
+
+func (d *V2Desk) loadBudget(orderID string) (V2OrderBudget, error) {
+	order, _, err := d.Load(orderID)
+	if err != nil {
+		return V2OrderBudget{}, err
+	}
+	return v2OrderBudget(&order)
+}
+
+// v2ResolveGeneration rejects a lease that names an older order generation.
+// An unset generation means the caller is acting on the current grant.
+func v2ResolveGeneration(order *V2Order, request *V2FirstUseRequest) error {
+	if request.Generation != 0 && request.Generation != order.Generation {
+		return errors.New("V2 first use belongs to a stale order generation")
+	}
+	request.Generation = order.Generation
+	return nil
+}
+
+// v2ClaimReservation requires a funded effect and checks every binding.
+func v2ClaimReservation(budget V2OrderBudget, request V2FirstUseRequest) error {
+	reservation, ok := budget.Reservations[request.EffectID]
+	if !ok {
+		return errors.New("V2 first use requires a funded effect")
+	}
+	if reservation.Status != V2ReservationOpen {
+		return errors.New("V2 effect is already settled or released")
+	}
+	if request.Phase != reservation.Phase || request.Lease != reservation.Lease || request.Account != reservation.Account {
+		return errors.New("V2 first use does not bind the reservation")
+	}
+	switch request.Kind {
+	case V2ClaimMetering:
+		if reservation.CubeID == "" || request.CubeID != reservation.CubeID {
+			return errors.New("V2 metering requires the created guest")
+		}
+	case V2ClaimCreation:
+		if request.CubeID != "" && reservation.CubeID != "" && request.CubeID != reservation.CubeID {
+			return errors.New("V2 creation does not bind the reservation")
+		}
+	}
+	return nil
+}
+
+func v2ClaimBinding(claim V2FirstUseClaim, request V2FirstUseRequest) error {
+	if claim.Generation != request.Generation {
+		return errors.New("V2 first-use right belongs to a stale order generation")
+	}
+	if claim.Kind != request.Kind || claim.EffectID != request.EffectID || claim.Phase != request.Phase ||
+		claim.Lease != request.Lease || claim.Account != request.Account {
+		return errV2Conflict
+	}
+	if request.Kind == V2ClaimMetering && claim.CubeID != request.CubeID {
+		return errV2Conflict
+	}
+	return nil
+}
+
+// ReconcileCreation resolves a creation whose reply was lost. It uses only a
+// scoped inventory: exactly one owned guest binds; ambiguity keeps the hold; no
+// guest releases only with a signed no-start.
+func (d *V2Desk) ReconcileCreation(orderID, effectID string, inventory []sandbox.Info, evidence *V2AdmissionEvidence) (V2FirstUseClaim, error) {
+	claim, err := d.FirstUseStatus(orderID, V2ClaimCreation, effectID)
+	if err != nil {
+		return claim, err
+	}
+	switch claim.Status {
+	case V2FirstUseClosed, V2FirstUseStarted:
+		return claim, nil
+	case V2FirstUseClaimed:
+		return claim, errors.New("V2 first use was claimed but never begun")
+	}
+	var matches []sandbox.Info
+	for _, info := range inventory {
+		if info.Metadata == nil || info.Metadata[v2MetadataOrigin] != v2OriginV2 ||
+			info.Metadata[v2MetadataOrder] != orderID || info.Metadata[v2MetadataEffect] != effectID {
+			continue
+		}
+		if info.ID == "" {
+			return claim, errors.New("V2 inventory contains an anonymous guest")
+		}
+		matches = append(matches, info)
+	}
+	switch len(matches) {
+	case 1:
+		return d.RecordFirstUse(orderID, V2FirstUseRequest{
+			EffectID: effectID, Kind: V2ClaimCreation, Phase: claim.Phase, Lease: claim.Lease,
+			CubeID: claim.CubeID, Account: claim.Account, GuestID: matches[0].ID, At: d.Now(),
+		})
+	case 0:
+		if evidence != nil && evidence.Kind == V2EvidenceNoStart && evidence.ClaimKind == V2ClaimCreation {
+			if _, err = d.Settle(V2Settlement{Order: orderID, EffectID: effectID, NoStart: true, Evidence: evidence}); err != nil {
+				return claim, err
+			}
+			return d.FirstUseStatus(orderID, V2ClaimCreation, effectID)
+		}
+	default:
+		return claim, errors.New("V2 creation ownership is ambiguous; retain the hold")
+	}
+	return claim, errors.New("V2 creation outcome is unresolved; keep the ceiling until it is reconciled")
+}
+
+// V2CreateGuard is the process-local admission check installed on the Cube
+// provider. Only a token minted by the creation adapter after BeginFirstUse is
+// accepted, so a direct Create call cannot start a V2 guest.
+type V2CreateGuard struct {
+	mu     sync.Mutex
+	tokens map[string]V2FirstUseClaim
+}
+
+// NewV2CreateGuard returns an empty guard.
+func NewV2CreateGuard() *V2CreateGuard {
+	return &V2CreateGuard{tokens: map[string]V2FirstUseClaim{}}
+}
+
+func (g *V2CreateGuard) admit(claim V2FirstUseClaim) string {
+	token := digestOf(claim)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.tokens[token] = claim
+	return token
+}
+
+func (g *V2CreateGuard) consume(token string) (V2FirstUseClaim, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	claim, ok := g.tokens[token]
+	delete(g.tokens, token)
+	return claim, ok
+}
+
+// Check is the provider-facing guard. It consumes the token once.
+func (g *V2CreateGuard) Check(_ context.Context, spec sandbox.Spec) error {
+	if g == nil {
+		return errors.New("V2 guest creation requires an admission guard")
+	}
+	if spec.Metadata[v2MetadataOrigin] != v2OriginV2 || !orderName.MatchString(spec.Metadata[v2MetadataOrder]) ||
+		!v2EffectIDShape.MatchString(spec.Metadata[v2MetadataEffect]) {
+		return errors.New("V2 guest creation is missing its admitted order and effect")
+	}
+	claim, ok := g.consume(spec.Metadata[v2MetadataClaim])
+	if !ok {
+		return errors.New("V2 guest creation has no unused first-use claim")
+	}
+	if claim.Kind != V2ClaimCreation || claim.EffectID != spec.Metadata[v2MetadataEffect] {
+		return errors.New("V2 first-use claim is bound to another effect")
+	}
+	return nil
+}
+
+// V2CreationAdapter is the only component allowed to ask Cube for a V2 guest.
+// It claims, commits the boundary, releases the journal, calls the provider and
+// then binds the returned identity.
+type V2CreationAdapter struct {
+	Provider  sandbox.Provider
+	Authority V2FirstUseAuthority
+	Guard     *V2CreateGuard
+	Account   string
+	Now       func() time.Time
+}
+
+func (a V2CreationAdapter) now() time.Time {
+	if a.Now != nil {
+		return a.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// Create runs the KTD4 creation boundary. A provider error leaves the right in
+// flight: only a signed no-start may close it.
+func (a V2CreationAdapter) Create(ctx context.Context, orderID, effectID, phase, lease string, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	if a.Provider == nil || a.Authority == nil {
+		return nil, errors.New("V2 creation adapter requires a provider and coordinator authority")
+	}
+	request := V2FirstUseRequest{
+		EffectID: effectID, Kind: V2ClaimCreation, Phase: phase, Lease: lease,
+		Account: a.Account, At: a.now(),
+	}
+	if _, err := a.Authority.ClaimFirstUse(orderID, request); err != nil {
+		return nil, err
+	}
+	claim, err := a.Authority.BeginFirstUse(orderID, request)
+	if err != nil {
+		return nil, err
+	}
+	if spec.Metadata == nil {
+		spec.Metadata = map[string]string{}
+	}
+	spec.Metadata[v2MetadataOrigin] = v2OriginV2
+	spec.Metadata[v2MetadataOrder] = orderID
+	spec.Metadata[v2MetadataEffect] = effectID
+	spec.Metadata[v2MetadataPurpose] = V2ClaimCreation
+	if a.Guard != nil {
+		spec.Metadata[v2MetadataClaim] = a.Guard.admit(claim)
+	}
+	guest, err := a.Provider.Create(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	request.CubeID = guest.ID()
+	request.GuestID = guest.ID()
+	request.At = a.now()
+	if _, err = a.Authority.RecordFirstUse(orderID, request); err != nil {
+		return nil, fmt.Errorf("V2 guest %s was created but its identity could not be bound: %w", guest.ID(), err)
+	}
+	return guest, nil
+}
+
+// MeterAdmitted is the observer-side boundary. It claims and commits the
+// metering right, then calls the observer without holding a journal lock, and
+// books the signed final measurement once.
+func (r OrderRuntime) MeterAdmitted(ctx context.Context, desk *V2Desk, orderID, effectID, leaseToken string, run func(context.Context) error) (OrderUsage, error) {
+	var usage OrderUsage
+	if desk == nil || strings.TrimSpace(leaseToken) == "" {
+		return usage, errors.New("V2 metered work requires a coordinator and lease token")
+	}
+	reservation, err := desk.Reservation(orderID, effectID)
+	if err != nil {
+		return usage, err
+	}
+	if reservation.Status != V2ReservationOpen {
+		return usage, errors.New("V2 effect is already settled or released")
+	}
+	if digestOfBytes([]byte(leaseToken)) != reservation.Lease {
+		return usage, errors.New("V2 metered work lease does not match the reservation")
+	}
+	request := V2FirstUseRequest{
+		EffectID: effectID, Kind: V2ClaimMetering, Phase: reservation.Phase, Lease: reservation.Lease,
+		CubeID: reservation.CubeID, Account: reservation.Account, At: desk.Now(),
+	}
+	if _, err = desk.ClaimFirstUse(orderID, request); err != nil {
+		return usage, err
+	}
+	if _, err = desk.BeginFirstUse(orderID, request); err != nil {
+		return usage, err
+	}
+	usage, err = r.Meter(ctx, reservation.CubeID, leaseToken, r.Model, reservation.Micros, run)
+	if len(usage.Completion.Signature) != 0 {
+		// A signed final bill is booked even when the workload failed: the
+		// charge is real. Without one the ceiling stays outstanding.
+		if _, settleErr := desk.Settle(V2Settlement{
+			Order: orderID, EffectID: effectID, Final: true, Usage: &usage, LeaseToken: leaseToken, Model: r.Model,
+		}); settleErr != nil {
+			return usage, errors.Join(err, settleErr)
+		}
+	}
+	return usage, err
+}
