@@ -22,11 +22,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,6 +48,12 @@ const (
 
 // ErrRepositoryRejected reports a repository the operator policy disallows.
 var ErrRepositoryRejected = errors.New("repository: rejected by policy")
+
+// ErrProjectionRejected reports a V2 source projection the operator policy
+// disallows or a source that cannot be projected safely. A projection reads
+// only regular files from one pinned commit and never checks out a worktree,
+// follows a submodule, fetches a remote or exposes Git history.
+var ErrProjectionRejected = errors.New("repository: projection rejected")
 
 // Request identifies the repository and revision to prepare.
 type Request struct {
@@ -80,6 +89,10 @@ type Provider struct {
 	log        *slog.Logger
 	// runHostCommand allows tests to replace host-side git invocation.
 	runHostCommand func(ctx context.Context, dir string, argv ...string) (string, error)
+	// runProjectCommand runs the hardened Git plumbing used to project a
+	// pinned tree. It is separate from runHostCommand so V1 host operations keep
+	// their existing signal.
+	runProjectCommand func(ctx context.Context, dir string, argv ...string) (string, error)
 }
 
 // Option customizes a Provider.
@@ -115,6 +128,7 @@ func New(allowed []string, opts ...Option) *Provider {
 		opt(p)
 	}
 	p.runHostCommand = runGitHost
+	p.runProjectCommand = runGitProjection
 	return p
 }
 
@@ -470,4 +484,483 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "..."
+}
+
+// The V2 work order path prepares sources by projection rather than by
+// checkout. A projection is the only materialized copy a discovery, task or
+// assembly consumer receives: regular files under operator-permitted roots at
+// one pinned commit, a bounded digest manifest, and nothing else. There is no
+// .git directory, no history, no submodule content and no remote access.
+
+var pinnedProjectionCommit = regexp.MustCompile(`^[a-f0-9]{40}$`)
+
+const (
+	projectionDefaultFiles      = 256
+	projectionDefaultFileBytes  = 1 << 20
+	projectionDefaultTotalBytes = 8 << 20
+	projectionMaxOmissions      = 64
+)
+
+// ProjectionRequest names one enrolled source and the operator's readable
+// envelope. Revision must be the full 40-character lowercase commit: a branch,
+// tag, short SHA or "-" option can never select the projected tree.
+//
+// A remote source is projected through a registered local staging mirror
+// (Kind SourceLocal with ExpectOrigin set), so projection itself never
+// fetches. The trusted staging service owns populating that mirror.
+type ProjectionRequest struct {
+	Kind      Kind
+	URL       string
+	LocalPath string
+	Revision  string
+	// Roots limits the projection to these relative path prefixes. Empty
+	// means every permitted regular file in the tree.
+	Roots []string
+	// Exclude removes relative path prefixes from the readable set.
+	Exclude []string
+	// ExpectOrigin requires the registered local source's origin remote to
+	// match this URL. It binds a staging mirror to the enrolled remote.
+	ExpectOrigin string
+	// MaxFiles, MaxFileBytes and MaxTotalBytes bound the manifest. Zero
+	// applies a conservative default.
+	MaxFiles      int
+	MaxFileBytes  int64
+	MaxTotalBytes int64
+}
+
+// ProjectionFile is one verified entry in the projection manifest.
+type ProjectionFile struct {
+	Path   string `json:"path"`
+	Digest string `json:"digest"`
+	Size   int64  `json:"size"`
+}
+
+// Projection is a read-only, manifest-bound copy of the permitted source text.
+// Consumers read through Read; no API widens the set after construction.
+type Projection struct {
+	Kind       Kind             `json:"kind"`
+	Source     string           `json:"source"`
+	Revision   string           `json:"revision"`
+	TreeDigest string           `json:"tree_digest"`
+	Files      []ProjectionFile `json:"files"`
+	Omissions  []string         `json:"omissions,omitempty"`
+	Truncated  bool             `json:"truncated,omitempty"`
+
+	dir      string
+	manifest map[string]ProjectionFile
+}
+
+// ValidateProjection checks enrollment, the pinned revision and the readable
+// envelope without reading repository content or running Git.
+func (p *Provider) ValidateProjection(req ProjectionRequest) error {
+	if !pinnedProjectionCommit.MatchString(req.Revision) {
+		return fmt.Errorf("%w: a projection needs the full 40-character lowercase commit", ErrProjectionRejected)
+	}
+	for _, group := range [][]string{req.Roots, req.Exclude} {
+		for _, name := range group {
+			if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\\x00\r\n\t") {
+				return fmt.Errorf("%w: unsafe readable or excluded path", ErrProjectionRejected)
+			}
+		}
+	}
+	if req.MaxFiles < 0 || req.MaxFileBytes < 0 || req.MaxTotalBytes < 0 {
+		return fmt.Errorf("%w: negative projection bound", ErrProjectionRejected)
+	}
+	switch req.Kind {
+	case SourceLocal:
+		return validateLocalPath(req.LocalPath, p.localPaths)
+	case SourceRemote:
+		err := (Request{Kind: SourceRemote, URL: req.URL, Revision: req.Revision}).validateRemote(p.allowed)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrProjectionRejected, err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown source kind %q", ErrProjectionRejected, req.Kind)
+	}
+}
+
+// Project materializes a read-only projection of one pinned tree. The caller
+// owns the returned directory and must Close it.
+func (p *Provider) Project(ctx context.Context, req ProjectionRequest) (Projection, error) {
+	if err := p.ValidateProjection(req); err != nil {
+		return Projection{}, err
+	}
+	if req.Kind != SourceLocal {
+		// Fetching or cloning here would reintroduce the raw checkout this path
+		// exists to avoid. A remote source is staged into a registered local
+		// mirror by the trusted staging service first.
+		return Projection{}, fmt.Errorf("%w: remote source must be fetched into a registered staging mirror before projection", ErrProjectionRejected)
+	}
+	return p.projectLocal(ctx, req)
+}
+
+func (p *Provider) projectLocal(ctx context.Context, req ProjectionRequest) (Projection, error) {
+	if err := validateLocalPath(req.LocalPath, p.localPaths); err != nil {
+		return Projection{}, err
+	}
+	// Reject a parent-repository export and any alternate checkout route
+	// before reading objects. Both checks use Git plumbing only; neither runs
+	// project code.
+	if err := p.validateLocalGitRoot(ctx, req.LocalPath); err != nil {
+		return Projection{}, err
+	}
+	if err := p.validateProjectionCheckout(ctx, req.LocalPath); err != nil {
+		return Projection{}, err
+	}
+	if req.ExpectOrigin != "" {
+		origin, err := p.runProjectCommand(ctx, req.LocalPath, "config", "--get", "remote.origin.url")
+		if err != nil || strings.TrimSpace(origin) != req.ExpectOrigin {
+			return Projection{}, fmt.Errorf("%w: registered staging mirror does not belong to the enrolled remote", ErrProjectionRejected)
+		}
+	}
+	resolved, err := p.runProjectCommand(ctx, req.LocalPath, "rev-parse", "--verify", req.Revision+"^{commit}")
+	if err != nil || strings.TrimSpace(resolved) != req.Revision {
+		return Projection{}, fmt.Errorf("%w: pinned commit is not present at the registered source", ErrProjectionRejected)
+	}
+
+	raw, err := p.runProjectCommand(ctx, req.LocalPath, "ls-tree", "-l", "-r", "-z", "--full-tree", req.Revision)
+	if err != nil {
+		return Projection{}, fmt.Errorf("%w: cannot list the pinned tree", ErrProjectionRejected)
+	}
+	return p.materializeProjection(ctx, req, raw)
+}
+
+// validateProjectionCheckout rejects a linked worktree, an object-store
+// redirect or a Git config that would let a "registered" path resolve to
+// another repository.
+func (p *Provider) validateProjectionCheckout(ctx context.Context, dir string) error {
+	bareOut, err := p.runProjectCommand(ctx, dir, "rev-parse", "--is-bare-repository")
+	if err != nil {
+		return fmt.Errorf("%w: registered source is not a Git repository", ErrProjectionRejected)
+	}
+	bare := strings.TrimSpace(bareOut) == "true"
+	gitDir, err := p.runProjectCommand(ctx, dir, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return fmt.Errorf("%w: cannot resolve the registered Git directory", ErrProjectionRejected)
+	}
+	want := dir
+	if !bare {
+		want = filepath.Join(dir, ".git")
+	}
+	if strings.TrimSpace(gitDir) != want {
+		return fmt.Errorf("%w: alternate checkout route", ErrProjectionRejected)
+	}
+	common, err := p.runProjectCommand(ctx, dir, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return fmt.Errorf("%w: cannot resolve the Git common directory", ErrProjectionRejected)
+	}
+	common = strings.TrimSpace(common)
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(dir, common)
+	}
+	if clean := filepath.Clean(common); clean != filepath.Clean(want) {
+		return fmt.Errorf("%w: alternate checkout route", ErrProjectionRejected)
+	}
+	if resolved, err := filepath.EvalSymlinks(common); err != nil || resolved != filepath.Clean(common) {
+		return fmt.Errorf("%w: Git metadata via symlink", ErrProjectionRejected)
+	}
+	for _, name := range []string{"commondir", "config.worktree", "objects/info/alternates"} {
+		if _, err := os.Lstat(filepath.Join(want, filepath.FromSlash(name))); err == nil {
+			return fmt.Errorf("%w: alternate checkout route", ErrProjectionRejected)
+		}
+	}
+	if !bare {
+		info, err := os.Lstat(filepath.Join(dir, ".git"))
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: .git must be a real directory", ErrProjectionRejected)
+		}
+	}
+	return nil
+}
+
+// materializeProjection filters the pinned tree, fetches only selected blobs
+// and writes them read-only into a private temporary directory.
+func (p *Provider) materializeProjection(ctx context.Context, req ProjectionRequest, listing string) (projection Projection, err error) {
+	maxFiles := req.MaxFiles
+	if maxFiles == 0 {
+		maxFiles = projectionDefaultFiles
+	}
+	maxFileBytes := req.MaxFileBytes
+	if maxFileBytes == 0 {
+		maxFileBytes = projectionDefaultFileBytes
+	}
+	maxTotalBytes := req.MaxTotalBytes
+	if maxTotalBytes == 0 {
+		maxTotalBytes = projectionDefaultTotalBytes
+	}
+
+	projection = Projection{
+		Kind:      req.Kind,
+		Source:    "local:" + req.LocalPath,
+		Revision:  req.Revision,
+		Files:     []ProjectionFile{},
+		Omissions: []string{},
+		manifest:  map[string]ProjectionFile{},
+	}
+	omitted := map[string]bool{}
+	omit := func(key, text string) {
+		if omitted[key] || len(projection.Omissions) >= projectionMaxOmissions {
+			return
+		}
+		omitted[key] = true
+		projection.Omissions = append(projection.Omissions, text)
+	}
+
+	type selected struct {
+		path string
+		oid  string
+		size int64
+	}
+	var chosen []selected
+	var total int64
+	rootSummary, excludeSummary := false, false
+	for _, record := range strings.Split(listing, "\x00") {
+		if record == "" {
+			continue
+		}
+		meta, name, ok := strings.Cut(record, "\t")
+		fields := strings.Fields(meta)
+		if !ok || len(fields) != 4 {
+			return Projection{}, fmt.Errorf("%w: malformed tree listing", ErrProjectionRejected)
+		}
+		mode, kind, oid := fields[0], fields[1], fields[2]
+		if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\\x00\r\n\t") {
+			return Projection{}, fmt.Errorf("%w: unsafe path in the pinned tree", ErrProjectionRejected)
+		}
+		if separated, reason := projectionPathSeparated(name); !separated {
+			omit(reason+":"+name, name+" ("+reason+")")
+			continue
+		}
+		if kind != "blob" || (mode != "100644" && mode != "100755") {
+			reason := "unsupported tree entry"
+			switch mode {
+			case "120000":
+				reason = "symlink"
+			case "160000":
+				reason = "submodule"
+			}
+			omit(reason+":"+name, name+" ("+reason+")")
+			continue
+		}
+		if len(req.Roots) > 0 && !projectionUnder(name, req.Roots) {
+			if !rootSummary {
+				rootSummary = true
+				projection.Omissions = append(projection.Omissions, "outside readable roots: "+strings.Join(req.Roots, ","))
+			}
+			continue
+		}
+		if projectionUnder(name, req.Exclude) {
+			if !excludeSummary {
+				excludeSummary = true
+				projection.Omissions = append(projection.Omissions, "excluded by operator policy: "+strings.Join(req.Exclude, ","))
+			}
+			continue
+		}
+		size, sizeErr := parseInt64(fields[3])
+		if sizeErr != nil {
+			omit("unsized:"+name, name+" (unsized tree entry)")
+			projection.Truncated = true
+			continue
+		}
+		if size > maxFileBytes {
+			omit("large:"+name, name+" (exceeds per-file projection bound)")
+			projection.Truncated = true
+			continue
+		}
+		if len(chosen) >= maxFiles {
+			projection.Truncated = true
+			omit("files", "projection truncated after the file bound")
+			break
+		}
+		if total+size > maxTotalBytes {
+			projection.Truncated = true
+			omit("total", "projection truncated after the size bound")
+			break
+		}
+		total += size
+		chosen = append(chosen, selected{path: name, oid: oid, size: size})
+	}
+
+	dir, err := os.MkdirTemp("", "esf-source-projection-")
+	if err != nil {
+		return Projection{}, err
+	}
+	defer func() {
+		if err != nil {
+			_ = restoreProjectionModes(dir)
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	projection.dir = dir
+
+	for _, file := range chosen {
+		data, readErr := p.runProjectCommand(ctx, req.LocalPath, "cat-file", "blob", file.oid)
+		if readErr != nil || int64(len(data)) != file.size {
+			return Projection{}, fmt.Errorf("%w: projected blob does not match its tree entry", ErrProjectionRejected)
+		}
+		sum := sha256.Sum256([]byte(data))
+		digest := "sha256:" + hex.EncodeToString(sum[:])
+		if err = writeProjectionFile(dir, file.path, []byte(data)); err != nil {
+			return Projection{}, err
+		}
+		entry := ProjectionFile{Path: file.path, Digest: digest, Size: file.size}
+		projection.Files = append(projection.Files, entry)
+		projection.manifest[file.path] = entry
+	}
+	projection.TreeDigest = projectionTreeDigest(projection.Files)
+	if err = sealProjectionModes(dir); err != nil {
+		return Projection{}, err
+	}
+	return projection, nil
+}
+
+// projectionPathSeparated rejects Git metadata and files whose name would be
+// ambiguous in a manifest. A projection never carries .git state, submodule
+// declarations or attribute overrides.
+func projectionPathSeparated(name string) (bool, string) {
+	for _, part := range strings.Split(name, "/") {
+		switch strings.ToLower(part) {
+		case ".git":
+			return false, "Git metadata"
+		case ".gitmodules":
+			return false, "submodule metadata"
+		case ".gitconfig":
+			return false, "Git configuration"
+		case ".gitattributes":
+			return false, "Git attributes"
+		}
+	}
+	return true, ""
+}
+
+func projectionUnder(name string, roots []string) bool {
+	for _, root := range roots {
+		if name == root || strings.HasPrefix(name, root+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func parseInt64(raw string) (int64, error) {
+	if raw == "-" {
+		return 0, errors.New("repository: unsized tree entry")
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("repository: invalid tree entry size: %w", err)
+	}
+	return value, nil
+}
+
+func writeProjectionFile(root, name string, data []byte) error {
+	full := filepath.Join(root, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0400)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// sealProjectionModes makes the materialized tree read-only for its consumers.
+func sealProjectionModes(root string) error {
+	return filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return os.Chmod(name, 0555)
+		}
+		return os.Chmod(name, 0444)
+	})
+}
+
+// restoreProjectionModes undoes sealProjectionModes so cleanup can remove the
+// tree.
+func restoreProjectionModes(root string) error {
+	return filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return os.Chmod(name, 0700)
+		}
+		return nil
+	})
+}
+
+func projectionTreeDigest(files []ProjectionFile) string {
+	h := sha256.New()
+	for _, file := range files {
+		fmt.Fprintf(h, "%s\x00%s\n", file.Path, file.Digest)
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// Dir returns the materialized read-only tree. Deployment adapters transfer
+// this tree into the consumer's sandbox; tests and local consumers read it
+// directly.
+func (p Projection) Dir() string { return p.dir }
+
+// Read returns one permitted file after verifying it against the manifest.
+// Any path outside the manifest, including traversal, is refused; there is no
+// API that widens the set.
+func (p Projection) Read(name string) ([]byte, error) {
+	entry, ok := p.manifest[name]
+	if !ok || !fs.ValidPath(name) || strings.ContainsAny(name, "\\\x00\r\n\t") {
+		return nil, fmt.Errorf("%w: %q is outside the source projection manifest", ErrProjectionRejected, name)
+	}
+	full := filepath.Join(p.dir, filepath.FromSlash(name))
+	info, err := os.Lstat(full)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: projection entry is not a regular file", ErrProjectionRejected)
+	}
+	data, err := os.ReadFile(full)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	if int64(len(data)) != entry.Size || "sha256:"+hex.EncodeToString(sum[:]) != entry.Digest {
+		return nil, fmt.Errorf("%w: projection content changed after materialization", ErrProjectionRejected)
+	}
+	return data, nil
+}
+
+// Close removes the materialized tree.
+func (p Projection) Close() error {
+	if p.dir == "" {
+		return nil
+	}
+	_ = restoreProjectionModes(p.dir)
+	return os.RemoveAll(p.dir)
+}
+
+// runGitProjection invokes Git plumbing with no ambient repository, config or
+// replace-object influence. It reads objects only; it never checks out a
+// worktree or runs project code.
+func runGitProjection(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-replace-objects", "-C", dir}, args...)...)
+	cmd.Env = []string{
+		"PATH=/usr/bin:/bin",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_ATTR_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+		"TMPDIR=/tmp",
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return stdout.String(), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
 }
