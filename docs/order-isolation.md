@@ -88,10 +88,11 @@ guest and a temporary observer. Live enforcement requires separate evidence.
 
 ## Trial relay boundary
 
-Trial interaction follows KTD9. A reviewer never receives a guest address or a
-Cube preview URL. The disposable browser inside the guest starts one outbound
-channel to the allowlisted relay; the relay receives the coordinator-signed,
-short-lived grant over a separate private coordinator connection. The guest
+Trial interaction follows the isolated relay design. A reviewer never receives
+a guest address or a Cube preview URL. The disposable browser inside the guest
+starts one outbound channel to the allowlisted relay; the relay receives the
+coordinator-signed, short-lived grant over a separate private coordinator
+connection. The guest
 receives only its own one-time channel ticket, never the grant, observer key or
 gateway credential.
 
@@ -100,9 +101,10 @@ explicitly denied and the relay host and port is the only allowed destination.
 `OrderRuntime.V2TrialGuestSpec` applies that policy with no environment
 variables. The transport refuses a non-loopback plaintext relay because the
 guest channel ticket is a bearer credential; production wiring must supply a
-TLS configuration. Production trial launch remains unreachable until U12 wires
-the coordinator, package and cleanup authority; `V2TrialTransport.Launch`
-returns "V2 trial launch is not wired until U12" before any Cube or dial call.
+TLS configuration. Production trial launch is not wired in this build: the
+trial launch path is a library seam with no production caller, and
+`V2TrialTransport.Launch` refuses before any Cube or dial call. No shipped
+worker or CLI command launches a reviewer trial.
 
 The relay enforces the rest of the boundary:
 

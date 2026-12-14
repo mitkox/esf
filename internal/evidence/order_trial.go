@@ -1,6 +1,6 @@
 package evidence
 
-// V2 reviewer trial receipts (KTD9/U12).
+// V2 reviewer trial receipts.
 //
 // A trial receipt is the signed record of what one assigned reviewer actually
 // did inside the isolated trial. It is deliberately separate from the

@@ -752,3 +752,32 @@ func TestV2GatewayConcurrentContributions(t *testing.T) {
 		t.Fatalf("concurrent contributions = %d, want %d", len(loaded.Inputs), len(inputs))
 	}
 }
+
+func TestV2GatewayDrainServesRecordedRequestRetry(t *testing.T) {
+	f := newGatewayFixture(t)
+	in := f.requestEnvelope(t, "req-drain", "Add a CSV export of readings for the selected site and date range.")
+	created, err := f.gateway.Submit(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.desk.cfg.Orders.V2Mode = V2Drain
+	retried, err := f.gateway.Submit(in)
+	if err != nil {
+		t.Fatalf("drain refused a recorded request retry: %v", err)
+	}
+	if retried.Order != created.Order || retried.Receipt != created.Receipt || retried.Outcome != created.Outcome || retried.Stage != created.Stage || retried.Revision != created.Revision {
+		t.Fatalf("drain retry diverged: %+v vs %+v", retried, created)
+	}
+	changed := in
+	changed.Text = "Add a different CSV export."
+	f.signIntake(t, &changed, f.requestKey)
+	if _, err = f.gateway.Submit(changed); !errors.Is(err, errV2Conflict) {
+		t.Fatalf("differing bytes under a recorded request ID during drain: %v", err)
+	}
+	if _, err = f.gateway.Submit(f.requestEnvelope(t, "req-new-drain", "Add an audit log export of readings.")); !errors.Is(err, errV2GatewayDrain) {
+		t.Fatalf("genuinely new request during drain: %v", err)
+	}
+	if _, total, err := f.desk.List(0, 10); err != nil || total != 1 {
+		t.Fatalf("drain changed the order set: %d, %v", total, err)
+	}
+}

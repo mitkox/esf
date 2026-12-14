@@ -514,14 +514,20 @@ func v2DeliveryID(assignment, recipient string, attempt int) string {
 
 // v2DecisionGatewayKey returns the gateway key pinned for the decision
 // purpose. It falls back to the V1 event key only when the operator has not
-// configured a distinct decision key.
+// configured a distinct decision key; a configured key of the wrong length is
+// refused rather than silently replaced.
 func (d *V2Desk) v2DecisionGatewayKey() (ed25519.PublicKey, error) {
-	for _, raw := range [][]byte{d.policy.Approvals.DecisionKey, d.policy.Approvals.GatewayKey} {
-		if len(raw) == ed25519.PublicKeySize {
-			return ed25519.PublicKey(slices.Clone(raw)), nil
+	raw := d.policy.Approvals.DecisionKey
+	if len(raw) > 0 {
+		if len(raw) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("V2 decision gateway key has length %d, want %d", len(raw), ed25519.PublicKeySize)
 		}
+		return ed25519.PublicKey(slices.Clone(raw)), nil
 	}
-	return nil, errors.New("V2 decision gateway key is unavailable")
+	if len(d.policy.Approvals.GatewayKey) != ed25519.PublicKeySize {
+		return nil, errors.New("V2 decision gateway key is unavailable")
+	}
+	return ed25519.PublicKey(slices.Clone(d.policy.Approvals.GatewayKey)), nil
 }
 
 // v2Reviewers collapses linked GitHub/Teams identities and excludes every

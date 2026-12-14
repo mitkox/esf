@@ -524,6 +524,30 @@ type V2CreateGuard struct {
 	tokens map[string]V2FirstUseClaim
 }
 
+// V2GuardedProvider is a sandbox provider that is wired with the shared
+// process-local creation guard and can report it to the V2 creation boundary.
+// A provider that does not expose its guard (and a caller that supplies no
+// explicit guard) is refused: the boundary never creates a V2 guest without a
+// provider-side single-use claim check.
+type V2GuardedProvider interface {
+	sandbox.Provider
+	CreateGuard() *V2CreateGuard
+}
+
+// v2CreateGuardFor resolves the guard that authorizes one V2 guest creation.
+// It fails closed when neither the caller nor the provider supplies one.
+func v2CreateGuardFor(provider sandbox.Provider, guard *V2CreateGuard) (*V2CreateGuard, error) {
+	if guard == nil {
+		if carrier, ok := provider.(V2GuardedProvider); ok {
+			guard = carrier.CreateGuard()
+		}
+	}
+	if guard == nil {
+		return nil, errors.New("V2 guest creation requires a guarded provider")
+	}
+	return guard, nil
+}
+
 // NewV2CreateGuard returns an empty guard.
 func NewV2CreateGuard() *V2CreateGuard {
 	return &V2CreateGuard{tokens: map[string]V2FirstUseClaim{}}
@@ -585,8 +609,8 @@ func (a V2CreationAdapter) now() time.Time {
 // Create runs the KTD4 creation boundary. A provider error leaves the right in
 // flight: only a signed no-start may close it.
 func (a V2CreationAdapter) Create(ctx context.Context, orderID, effectID, phase, lease string, spec sandbox.Spec) (sandbox.Sandbox, error) {
-	if a.Provider == nil || a.Authority == nil {
-		return nil, errors.New("V2 creation adapter requires a provider and coordinator authority")
+	if a.Provider == nil || a.Authority == nil || a.Guard == nil {
+		return nil, errors.New("V2 creation adapter requires a provider, coordinator authority and admission guard")
 	}
 	request := V2FirstUseRequest{
 		EffectID: effectID, Kind: V2ClaimCreation, Phase: phase, Lease: lease,
@@ -605,10 +629,10 @@ func (a V2CreationAdapter) Create(ctx context.Context, orderID, effectID, phase,
 	spec.Metadata[v2MetadataOrigin] = v2OriginV2
 	spec.Metadata[v2MetadataOrder] = orderID
 	spec.Metadata[v2MetadataEffect] = effectID
-	spec.Metadata[v2MetadataPurpose] = V2ClaimCreation
-	if a.Guard != nil {
-		spec.Metadata[v2MetadataClaim] = a.Guard.admit(claim)
+	if spec.Metadata[v2MetadataPurpose] == "" {
+		spec.Metadata[v2MetadataPurpose] = V2ClaimCreation
 	}
+	spec.Metadata[v2MetadataClaim] = a.Guard.admit(claim)
 	guest, err := a.Provider.Create(ctx, spec)
 	if err != nil {
 		return nil, err

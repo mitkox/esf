@@ -133,6 +133,13 @@ using the profile for a product decision.
 
 ## V2 qualification (work order evidence v2)
 
+V2 qualification is a library preview in this release. The exported
+qualification seam below is exercised by the committed library tests; no
+shipped worker, workflow or CLI command calls it, and the chart deploys no V2
+verification worker. V2 discovery, planning, qualification, trial, package
+review and feedback are library-only, and the internal exported APIs are
+library seams without production callers.
+
 V2 keeps the V1 split between build, install and observe, then adds an
 independent capture step for visible criteria. The profile pins five
 executables: `builder`, `installer`, `verifier`, `observer` and `sanitizer`.
@@ -160,8 +167,8 @@ receipts' input digest must equal the exact package digest.
 ### Builder projection
 
 ESF replays each approved task delta in trusted staging and gives the builder
-only the materialized KTD3 projection. The projection contains regular files
-under the approved paths, with a digest per file. There is no `.git`
+only the materialized approved projection. The projection contains regular
+files under the approved paths, with a digest per file. There is no `.git`
 directory, no history, no submodule content and no remote to refetch. An
 excluded file is not materialized, and a projection that retains a removed
 path or omits a captured path invalidates the attempt.
@@ -264,8 +271,8 @@ program pins and the current grant. It returns the sealed candidate, the
 bundle, the factory `OrderV2CandidateRef` and a coordinator-facing decision.
 The seam performs no journal transition and starts no repair: the caller
 commits the result. It runs only in protected V2 mode and the provider must be
-the admitted V2 guest provider, so KTD4 budget and first-use admission stay
-outside this function.
+the admitted V2 guest provider, so the admitted budget and first-use admission
+stay outside this function.
 
 ### What remains a site gate
 

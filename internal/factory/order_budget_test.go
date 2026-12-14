@@ -668,3 +668,30 @@ func TestV2CutoverStatusAndVerify(t *testing.T) {
 		t.Fatalf("unsigned candidate was accepted: %v %+v", err, status)
 	}
 }
+
+func TestV2BudgetConfirmedTeardownSettlement(t *testing.T) {
+	desk, _ := v2BudgetDesk(t, v2Policy(nil))
+	order := v2ApprovedOrder(t, desk, "teardown")
+	admitted := v2MustReserve(t, desk, order.ID, "qualify-1", V2PhaseVerification, 40)
+
+	wrong := V2ConfirmedTeardown{GuestID: "other-guest", Confirmed: true, At: v2TestClock.Add(time.Minute)}
+	if _, err := desk.Settle(V2Settlement{Order: order.ID, EffectID: "qualify-1", Teardown: &wrong}); err == nil {
+		t.Fatal("teardown for another guest was accepted")
+	}
+	if status := v2MustBudget(t, desk); status.OpenMicros != 40 || status.SettledMicros != 0 {
+		t.Fatalf("refused teardown changed the ledger: %+v", status)
+	}
+	confirmed := V2ConfirmedTeardown{GuestID: admitted.Reservation.CubeID, Confirmed: true, At: v2TestClock.Add(time.Minute)}
+	result, err := desk.Settle(V2Settlement{Order: order.ID, EffectID: "qualify-1", Teardown: &confirmed})
+	if err != nil || result.Status != "settled" || result.Reservation.SettledMicros != 40 {
+		t.Fatalf("confirmed teardown did not settle the reservation: %v %+v", err, result)
+	}
+	replayed, err := desk.Settle(V2Settlement{Order: order.ID, EffectID: "qualify-1", Teardown: &confirmed})
+	if err != nil || !replayed.Replayed {
+		t.Fatalf("repeated teardown settlement was not idempotent: %v %+v", err, replayed)
+	}
+	status := v2MustBudget(t, desk)
+	if status.OpenMicros != 0 || status.SettledMicros != 40 || status.Phases[V2PhaseVerification].SettledMicros != 40 {
+		t.Fatalf("teardown settlement did not book the bounded ceiling once: %+v", status)
+	}
+}

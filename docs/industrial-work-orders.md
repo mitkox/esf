@@ -270,9 +270,10 @@ allowed paths and its own cancellation handle. A retried admission recovers the
 same attempt IDs instead of starting duplicate work.
 
 `StageOrder` and `CaptureOrder` stay inside trusted staging. The worker receives
-only the KTD3 projection and a bounded packet: objective, approved reads and
-writes, public examples and their public expectations, resolved choices, prior
-corrections and sanitized failures. Private expected results, fixtures, tool
+only the approved read-only projection and a bounded packet: objective,
+approved reads and writes, public examples and their public expectations,
+resolved choices, prior corrections and sanitized failures. Private expected
+results, fixtures, tool
 digests, trial inputs and proof credentials never enter the packet, an error or
 a progress record. The worker proposes a change; the factory replays it against
 the staged base, recaptures the delta and credits only a nonempty change inside
@@ -303,55 +304,38 @@ Changing a producer retires the sample and the decision that approved it, so the
 integration task waits for a fresh sample and a fresh owner response. V1 work
 orders keep their existing execution and join behavior.
 
-### Production execution wiring
+### V2 library preview wiring
 
-A protected coordinator wires the attempt activity at startup and is the
-attempt host. It builds the admitted Cube provider with the creation guard, the
-pinned installed-harness registry, the projection provider over registered
-local Git mirrors (`[repositories].local_paths`) and the observer meter from
-the order policy. The chart therefore mounts the observer socket and a reserved
-projection volume on the coordinator and gives it Cube data-plane and private
-trial-relay egress; guest creation still requires the single-use
-`V2CreateGuard` claim. The reserved `/var/lib/esf/projections` mount is not
-read by current code: approved material comes from the registered local Git
-mirrors. Missing or inconsistent execution pins fail the worker at startup, so
-it never advertises attempts it cannot run. Shadow and drain modes keep the
-attempt seam unset and fence with a visible code instead of inventing a result.
-The execution-role worker registers only the attempt workflow, mounts no
-observer or projection volume and holds no journal key, so every journal write
-and the settlement stay on the coordinator queue.
+V2 attempt execution wiring exists as a library preview seam, not a shipped
+worker. The coordinator-oriented library wiring in `order_workflow_v2.go`
+builds an attempt runner with an injected provider, harness registry, local Git
+mirror projection source and observer meter; the library tests exercise it with
+fake providers and meters. In that design the attempt host runs in the
+coordinator role: one `V2FlowRunAttempt` activity claims the journal attempt,
+binds the packet, stages, executes and settles it, so claim, bind and settlement
+remain journal transitions under the coordinator's signing key. The execution
+role is a journal-free attempt-workflow host; its compromise cannot sign a
+transition, create a guest or read approved sources.
 
-The host deliberately runs on the coordinator: one `V2FlowRunAttempt` activity
-claims the journal attempt, binds the packet, stages, executes and settles it,
-so claim, bind and settlement are journal transitions under the coordinator's
-signing key. Moving the host to the execution role would either hand execution
-journal authority or add a second cross-queue trusted boundary. The security
-consequence is that the coordinator is the high-trust V2 data-plane role: it
-can create guests only through the guard, read the observer meter socket and
-approved material, and sign the journal. The execution role stays a
-journal-free attempt-workflow host; its compromise cannot sign a transition,
-create a guest or read approved sources.
+The shipped chart does not render V2 workers. `RunV2OrderWorker`,
+`RunOrderWorkerGroup` with a non-disabled V2 mode, `StartV2Flow`,
+`ScanV2FlowStarts` and `WakeV2Flow` fail fast with `V2 lifecycle wiring is not
+available in this build; V2 is a library preview`. Nothing in the shipped
+binary registers the V2 coordinator or execution workflows, and there is no
+production verification role, qualification caller or trial launcher. V2
+discovery, planning, qualification, trial, package review and feedback are
+library-only; the internal exported APIs are library seams without production
+callers.
 
-For one admitted attempt the coordinator creates the KTD4 guest, materializes
-the approved KTD3 projection from the pinned revision as a single local Git
-commit (no history, remote or submodule content), stages the credited
-dependency deltas, verifies the pinned agent and harness, and runs the installed
-harness with the bound packet on an stdin file. Only the strict JSON stdout
-report is read back; the factory replays the proposed patch against the staged
-input tree, so the worker's own workspace is never evidence. The observer meter
-books the signed measurement in the project ledger, then the attempt settles
-with bound usage and confirmed teardown.
-
-Projection currently requires a registered local staging mirror for each
-enrolled repository: an enrollment whose source is a remote URL fails closed
-until the operator registers a mirror path in `[repositories].local_paths`. The
-chart's reserved projection mount does not satisfy that requirement by itself. Read-only and capture task kinds
-also have no production executor yet; U11/U12 own those programs. Dependency
-deltas replay against the full repository tree recorded at capture time, so a
-projection that intentionally omits unrelated files fences the dependent
-attempt instead of crediting an unproven patch; widening capture to
-projection-relative proofs is a follow-up. The empty attempt seam therefore
-means "not configured", never "best effort".
+Projection in the library wiring requires a registered local staging mirror
+for each enrolled repository: an enrollment whose source is a remote URL fails
+closed until the operator registers a mirror path in
+`[repositories].local_paths`. Read-only and capture task kinds also have no
+production executor yet. Dependency deltas replay against the full repository
+tree recorded at capture time, so a projection that intentionally omits
+unrelated files fences the dependent attempt instead of crediting an unproven
+patch; widening capture to projection-relative proofs is a follow-up. An empty
+attempt seam in the library wiring means "not configured", never "best effort".
 
 ## Monitor and roll back
 
@@ -370,30 +354,26 @@ while preserving the registry everywhere. Restore only compatible binaries
 and verify checkpoints before reopening. Never start an older delivery
 worker that ignores enrollment.
 
-## Operate V2 workers, health and restore
+## Operate V2 preview records, health and restore
 
-V2 is opt-in per project. `[orders].v2_mode` selects one row: `disabled` keeps
-the installation on V1, `shadow` accepts bounded planning and drafts without
-protected dispatch, `protected` allows new orders, and `drain` refuses new
-orders while serving decisions, cleanup, reconciliation and exports. An empty
-value means `disabled`. The three V2 queues (`v2_queue`, `v2_execution_queue`,
-`v2_verification_queue`) must be distinct from each other and from the V1,
-direct and lifecycle queues; configuration validation and worker startup
-enforce that.
+V2 is a library preview in this release. `[orders].v2_mode` defaults to
+`disabled`. The activation rows (`shadow`, `protected`, `drain`) and three V2
+queue names remain in configuration validation as library seams for the V2
+library tests, but the chart refuses any non-disabled `orders.v2Mode` with the
+explicit lifecycle message and no shipped worker consumes them. The independent
+verification role is not part of this build: configuration validation, the
+chart, values and operator commands no longer advertise or accept it.
 
-Each role carries only its own authority. The coordinator signs journal
-transitions and mounts the private gateway command socket, proof service socket
-and read-only permission snapshot. In protected mode it is also the guarded
-attempt host: it mounts the observer socket and the reserved projection volume
-and may create guests only through the single-use guard. Execution hosts only
-the attempt workflow; it mounts no observer or projection volume, holds no
-journal key and has no guest-creation or Cube data-plane access. The
-independent verifier runs `order v2 worker verification` on the verification
-queue with a read-only candidate, audit, reserved projection and verifier-input
-set; it carries no signing key, permission token, command socket or source
-fetch. `order v2 worker coordinator|execution` serves a V2 role without the V1
-worker. Every role checks `ESF_EXPECT_V2_MODE` and the `ESF_EXPECT_V2_*_QUEUE`
-values before registering a poller.
+With a non-disabled `[orders].v2_mode`, `order worker`
+(`RunOrderWorkerGroup`) and the hidden `order v2 worker` entrypoint
+(`RunV2OrderWorker`) fail fast with `V2 lifecycle wiring is not available in
+this build; V2 is a library preview`. The hidden `order v2 dispatch`, `scan`
+and `wake` commands call the fail-fast flow entrypoints and return the same
+error. The retained and advertised V2 operator commands are intake and
+inspection (`order v2 serve`, `submit`, `contribute`, `inspect`,
+`team-import`), `cutover`, `health`, `restore` and offline `verify`. The
+lifecycle-only V2 package review, export, stop and worker commands stay hidden
+and are not part of the shipped operator flow.
 
 Run the health probe from a trusted scheduler with a read-only configuration:
 
@@ -404,18 +384,22 @@ factory --config /etc/esf/reader.toml order v2 health ORDER 45m --guests guests.
 
 The JSON contains the stage, mode, timestamps, counts and alert codes only; it
 never carries prompts, people, account names, leases, guest identities or raw
-evidence. It exits nonzero whenever an alert remains. Route `stale_dispatch`,
-`notification_dropped` and `observer_stalled` separately: a stale start request
-needs workflow recovery, an unacknowledged invitation needs redelivery, and a
-stalled observer needs the signed final bill. Block admission on
+evidence. It exits nonzero whenever an alert remains. These alerts describe V2
+journal records produced by the library seams; the chart deploys no V2 worker
+to act on them. Route `stale_dispatch`, `notification_dropped` and
+`observer_stalled` separately: a stale start request needs workflow recovery,
+an unacknowledged invitation needs redelivery, and a stalled observer needs the
+signed final bill. Block admission on
 `inventory_mismatch`, `budget_unavailable`, `budget_unbalanced`,
 `charges_unknown`, `orphan_lease` or any guest alert, and keep the order held
 until the private record is reconciled. A healthy probe grants no authority.
 
-Before restoring, set `drain`, stop new admissions, drain attempts and reconcile
-the Cube inventory. Stop the workers and snapshot both order volumes together
-with Temporal state and the keys. Capture the baseline from the fenced state and
-keep it outside the snapshots:
+Before restoring V2 library records, quiesce any library process that writes
+the journal, reconcile the Cube inventory and snapshot both order volumes
+together with Temporal state and the keys. V2 is not deployed by the chart in
+this release, so restore operations apply to V2 journal data produced by the
+library and tests. Capture the baseline from the fenced state and keep it
+outside the snapshots:
 
 ```sh
 factory --config /etc/esf/coordinator.toml order v2 restore baseline > order-baseline.json

@@ -398,6 +398,7 @@ type qualifyV2Provider struct {
 	guests     map[string]*qualifyV2Guest
 	serving    map[string]string
 	target     string
+	guard      *V2CreateGuard
 
 	builderSaw      []string
 	verifierSaw     []string
@@ -428,8 +429,11 @@ func newQualifyV2Provider(t *testing.T, pins OrderV2QualifyPins, scope evidence.
 	return &qualifyV2Provider{
 		Fake: sandbox.NewFake(), t: t, pins: pins, checks: scope.Checks, fixtures: fixtures,
 		base: base, tree: tree, guests: map[string]*qualifyV2Guest{}, serving: map[string]string{},
+		guard: NewV2CreateGuard(),
 	}
 }
+
+func (p *qualifyV2Provider) CreateGuard() *V2CreateGuard { return p.guard }
 
 func qualifyV2Out(value any) (sandbox.Execution, error) {
 	if text, ok := value.(string); ok {
@@ -460,6 +464,11 @@ func qualifyV2Walk(t *testing.T, root string) []string {
 }
 
 func (p *qualifyV2Provider) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	if p.guard != nil {
+		if err := p.guard.Check(ctx, spec); err != nil {
+			return nil, err
+		}
+	}
 	sb, err := p.Fake.Create(ctx, spec)
 	if err != nil {
 		return nil, err
@@ -773,6 +782,14 @@ func newQualifyV2Fixture(t *testing.T) *qualifyV2Fixture {
 	desk.policy.RiskPolicy = "v2-test"
 	desk.policy.WorkType = "feature"
 	desk.policy.Environment = "staging"
+	desk.policy.Options = map[string]string{v2BudgetPolicyOption: string(orderJSON(v2Policy(func(p *V2BudgetPolicy) {
+		p.CeilingMicros, p.OrderCeilingMicros = 1_000_000_000, 1_000_000_000
+		p.Phases = map[string]int64{
+			V2PhasePlanning: 1_000_000_000, V2PhaseAttempt: 1_000_000_000, V2PhaseVerification: 1_000_000_000,
+			V2PhaseRepair: 1_000_000_000, V2PhaseTrial: 1_000_000_000,
+		}
+		p.MaxTrials = 0
+	})))}
 
 	pins := OrderV2QualifyPins{
 		Template:       "v2-qualify-template",
@@ -797,9 +814,25 @@ func newQualifyV2Fixture(t *testing.T) *qualifyV2Fixture {
 	for index := range projection {
 		projection[index].Digest = digestOfBytes(projection[index].Data)
 	}
+	created, _, err := desk.Create(v2CreateEvent(t, "create", "requester", "proj", fmt.Sprintf("req-qualify-%d", time.Now().UnixNano())))
+	if err != nil {
+		t.Fatalf("create qualification order: %v", err)
+	}
+	approved, err := NewV2Event("approve", "owner", "proj", desk.Now(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = approved.WithEventID(fmt.Sprintf("approve-qualify-%d", time.Now().UnixNano())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.Update(created.ID, approved, func(order *V2Order) (string, error) {
+		return "approved", order.Transition(V2StageApproved, "qualification authorized", approved)
+	}); err != nil {
+		t.Fatalf("approve qualification order: %v", err)
+	}
 	trialDocument := []byte("Open the export and read the quoted rows\n")
 	scope := evidence.OrderV2Scope{
-		OrderID: "v2-qualify-order", Revision: 2, Generation: 1,
+		OrderID: created.ID, Revision: 2, Generation: 1,
 		PolicyDigest: digestOfBytes([]byte("v2-policy")), ContextDigest: digestOfBytes([]byte("v2-context")),
 		Repositories: map[string]evidence.OrderV2Repository{"api": {Base: v2QualifyBase}},
 		Tasks: []evidence.OrderV2Task{
@@ -839,7 +872,7 @@ func newQualifyV2Fixture(t *testing.T) *qualifyV2Fixture {
 		"api": {Base: v2QualifyBase, Tree: v2QualifyCombined, Patch: combined, Files: projection},
 	}
 	input := OrderV2QualifyInput{
-		OrderID: scope.OrderID, Revision: scope.Revision, Generation: 1,
+		OrderID: created.ID, Revision: scope.Revision, Generation: 1,
 		Scope: scope, Repositories: repositories, Attempts: attempts,
 		TrialInstructions: trialDocument, Pins: pins,
 		Authorization: OrderV2QualifyAuthorization{MaxRisk: RiskTierLow, Votes: 0, RepairAttempts: 0},
@@ -1416,6 +1449,53 @@ func TestV2QualificationBuilderProjectionAndExclusions(t *testing.T) {
 		if name == evidence.OrderV2TrialInstructionsFile || strings.HasPrefix(name, "repo-") {
 			t.Fatalf("capture guest received protected data: %v", f.fake.captureSaw)
 		}
+	}
+}
+
+func TestV2QualificationGuardedCreation(t *testing.T) {
+	unguarded := newQualifyV2Fixture(t)
+	unguarded.fake.guard = nil
+	if _, err := unguarded.run(t); !errors.Is(err, ErrOrderV2Qualification) {
+		t.Fatalf("unguarded qualification provider was accepted: %v", err)
+	}
+	if len(unguarded.fake.specs) != 0 || len(unguarded.fake.Created()) != 0 {
+		t.Fatalf("unguarded qualification created a guest: %v", unguarded.fake.Created())
+	}
+
+	f := newQualifyV2Fixture(t)
+	spec := sandbox.Spec{
+		Template: f.input.Pins.Template,
+		Metadata: map[string]string{
+			v2MetadataOrigin:  v2OriginV2,
+			v2MetadataOrder:   f.input.OrderID,
+			v2MetadataEffect:  "qualification-unclaimed",
+			v2MetadataPurpose: "qualification-builder",
+		},
+	}
+	if _, err := f.fake.Create(t.Context(), spec); err == nil {
+		t.Fatal("direct unclaimed qualification guest creation was admitted")
+	}
+	if len(f.fake.specs) != 0 || len(f.fake.Created()) != 0 {
+		t.Fatalf("unclaimed qualification guest reached the provider: %v", f.fake.Created())
+	}
+	if _, err := f.run(t); err != nil {
+		t.Fatalf("guarded qualification failed: %v", err)
+	}
+	if len(f.fake.specs) != 4 || len(f.fake.Created()) != 4 || len(f.fake.Live()) != 0 {
+		t.Fatalf("qualification did not create and destroy one guest per phase: specs=%d created=%v live=%v",
+			len(f.fake.specs), f.fake.Created(), f.fake.Live())
+	}
+	for _, created := range f.fake.specs {
+		if created.Metadata[v2MetadataClaim] == "" || created.Metadata[v2MetadataClaim] == "qualification-unclaimed" ||
+			!strings.HasPrefix(created.Metadata[v2MetadataEffect], "qualification-"+strings.TrimPrefix(created.Metadata[v2MetadataPurpose], "qualification-")+"-") {
+			t.Fatalf("qualification guest is missing its creation claim: %+v", created.Metadata)
+		}
+	}
+	if _, err := f.fake.Create(t.Context(), f.fake.specs[0]); err == nil {
+		t.Fatal("a consumed qualification first-use token created a second guest")
+	}
+	if status := v2MustBudget(t, f.desk); status.Balanced() == false || status.OpenMicros != 0 {
+		t.Fatalf("qualification left its reservation open or unbalanced: %+v", status)
 	}
 }
 

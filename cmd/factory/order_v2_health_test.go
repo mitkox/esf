@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,8 +35,11 @@ func TestOrderV2OperationsWired(t *testing.T) {
 		}
 	}
 	worker, _, _ := v2.Find([]string{"worker"})
-	if !slices.Contains(worker.ValidArgs, "verification") {
-		t.Fatalf("V2 worker does not accept the verification role: %v", worker.ValidArgs)
+	if !worker.Hidden {
+		t.Fatal("V2 worker command must stay hidden in the library preview")
+	}
+	if len(worker.ValidArgs) != 2 || worker.ValidArgs[0] != factory.V2RoleCoordinator || worker.ValidArgs[1] != factory.V2RoleExecution {
+		t.Fatalf("V2 worker roles = %v, want coordinator and execution only", worker.ValidArgs)
 	}
 	health, _, _ := v2.Find([]string{"health"})
 	if health.Flags().Lookup("guests") == nil || health.Flags().Lookup("authority-window") == nil {

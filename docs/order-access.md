@@ -5,6 +5,11 @@ Each requires the console bearer credential. A private detail, projection or
 download additionally requires a short-lived assertion signed by the operator
 gateway. Local `--no-auth` evaluation leaves work orders inaccessible.
 
+V2 is a library preview in this release: the console reads V2 journal records
+produced by the library and its tests, while V2 discovery, planning,
+qualification, trial, package review and feedback have no production lifecycle
+caller and the shipped binary starts no V2 workers or workflows.
+
 | GET path | Access | Response |
 | --- | --- | --- |
 | `/api/v1/console/orders` | Console bearer | First page as an array of `id`, `stage`, `revision`, `generation`, `updated` and `subject` (V1) or `version`, `head` (V2). Disabled orders return `[]`. |
@@ -47,7 +52,7 @@ winner of a repeated decision; and the artifact allowlist.
 Private expectations, fixture and tool digests, raw proof and private reviewer
 inputs never enter the projection or its generated exports.
 
-The final U14 projection also reports the committed trial and closure state:
+The V2 team projection also reports the committed trial and closure state:
 
 - The package obligation set: the recorded candidate and generation, the
   winning outcome when one exists, counted principals, roles still pending,
@@ -252,17 +257,18 @@ They never log the assertion, private text, proof bytes or a protected filename.
 
 ## Reviewer trials
 
-A reviewer trial is a separate typed effect, not a work job. The coordinator
-launches one with `V2Desk.LaunchOrderV2Trial` only after checking the sealed
-scope, the sealed candidate, the exact trial instructions and a live reviewer
-assignment. The checked path then records an `artifact_ready` trial lease,
-creates a fresh disposable guest, installs the exact candidate bytes and trial
-instructions, authorizes a short-lived signed session grant and only then makes
-the committed KTD9 transport reachable. A substituted package, changed
-instructions, missing assignment, withdrawn reviewer or expired reviewer role
-launches no guest. `ESF_ORDER_V2_TRIAL_LAUNCH=off` is the guarded operator off
-switch for a qualification run; it disables the external effect, never the
-checks.
+A reviewer trial is a separate typed effect, not a work job. In this release
+the trial launch path is library-only: `V2Desk.LaunchOrderV2Trial` is an
+exported library seam with no production caller, and no shipped worker or
+workflow invokes it. The library path checks the sealed scope, the sealed
+candidate, the exact trial instructions and a live reviewer assignment before
+it records an `artifact_ready` trial lease, creates a fresh disposable guest,
+installs the exact candidate bytes and trial instructions, authorizes a
+short-lived signed session grant and only then makes the committed transport
+reachable. A substituted package, changed instructions, missing assignment,
+withdrawn reviewer or expired reviewer role launches no guest. In library
+qualification runs, `ESF_ORDER_V2_TRIAL_LAUNCH=off` is the guarded off switch;
+it disables the external effect, never the checks.
 
 Each session is bound to the assignment, the reviewer's registered identity,
 the approved input set, the candidate digest and generation, the instructions
@@ -283,9 +289,10 @@ confirmed, the trial keeps that uncertainty visible and acceptance stays
 blocked until `ReconcileOrderV2Trial` recovers the owned guest by its V2
 ownership marker and records confirmed cleanup.
 
-`V2Desk.CheckOrderV2Trial` is the trial part of the acceptance gate. It requires
-one verifiable signed receipt for every assignment in the sealed scope with
-confirmed cleanup, the same current candidate and a currently linked reviewer.
-A clean receipt remains usable for an asynchronous decision after teardown
-while those conditions hold; a lost required access, an unfinished attempt or a
-retired receipt withholds acceptance.
+`V2Desk.CheckOrderV2Trial` is the library trial gate used by the sealed
+qualification path. It requires one verifiable signed receipt for every
+assignment in the sealed scope with confirmed cleanup, the same current
+candidate and a currently linked reviewer. A clean receipt remains usable for
+an asynchronous decision after teardown while those conditions hold; a lost
+required access, an unfinished attempt or a retired receipt withholds
+acceptance.

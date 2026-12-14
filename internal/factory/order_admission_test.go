@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mitkox/esf/internal/sandbox"
+	"github.com/mitkox/esf/internal/sandbox/cube"
 )
 
 type v2FakeProvider struct {
@@ -198,6 +202,59 @@ func TestV2FirstUseDirectCreationDenied(t *testing.T) {
 	claim, err := desk.FirstUseStatus(order.ID, V2ClaimCreation, "effect-create")
 	if err != nil || claim.Status != V2FirstUseStarted || claim.GuestID != "cube-1" {
 		t.Fatalf("adapter did not record the created guest: %v %+v", err, claim)
+	}
+}
+
+func TestV2CreateGuardWithCubeProvider(t *testing.T) {
+	desk, _ := v2BudgetDesk(t, v2Policy(nil))
+	order := v2ApprovedOrder(t, desk, "cube-guard")
+	v2CreationReservation(t, desk, order.ID, "effect-cube", 40)
+
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"sandboxID":"test-sandbox","templateID":"test-template"}`))
+	}))
+	defer server.Close()
+	guard := NewV2CreateGuard()
+	provider, err := cube.New(cube.Config{
+		APIURL: server.URL, TemplateID: "test-template", ProxyNodeIP: "127.0.0.1", ProxyPortHTTP: 80,
+	}, cube.WithCreateGuard(guard.Check))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close()
+
+	direct := sandbox.Spec{
+		Template: "test-template",
+		Metadata: map[string]string{
+			v2MetadataOrigin: v2OriginV2, v2MetadataOrder: order.ID, v2MetadataEffect: "effect-cube",
+		},
+	}
+	if _, err := provider.Create(t.Context(), direct); err == nil {
+		t.Fatal("cube provider admitted an unclaimed V2 create")
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("unclaimed create reached the Cube API %d times", requests.Load())
+	}
+
+	adapter := V2CreationAdapter{
+		Provider: provider, Authority: desk, Guard: guard, Now: func() time.Time { return v2TestClock },
+	}
+	guest, err := adapter.Create(t.Context(), order.ID, "effect-cube", V2PhaseAttempt, "lease-effect-cube",
+		sandbox.Spec{Template: "test-template"})
+	if err != nil {
+		t.Fatalf("claimed creation through the cube guard failed: %v", err)
+	}
+	if guest.ID() != "test-sandbox" || requests.Load() != 1 {
+		t.Fatalf("claimed creation did not reach the Cube API exactly once: guest=%s requests=%d", guest.ID(), requests.Load())
+	}
+	if _, err := provider.Create(t.Context(), direct); err == nil {
+		t.Fatal("used first-use claim accepted a second direct create")
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("refused second create reached the Cube API: %d", requests.Load())
 	}
 }
 

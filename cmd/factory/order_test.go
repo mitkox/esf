@@ -85,6 +85,81 @@ func TestOrderV2Commands(t *testing.T) {
 	}
 }
 
+func orderV2Help(t *testing.T) string {
+	t.Helper()
+	var out bytes.Buffer
+	root := rootCommand()
+	root.SetOut(&out)
+	root.SetErr(io.Discard)
+	root.SetArgs([]string{"order", "v2", "--help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("order v2 help: %v", err)
+	}
+	return out.String()
+}
+
+// TestOrderV2UnwiredCommandsAreHidden keeps unreachable lifecycle and package
+// review entry points out of the shipped CLI help. The commands remain
+// callable only for explicit fail-fast/backward compatibility; V2 discovery,
+// planning, qualification, trial, package review and feedback are library-only
+// in this release.
+func TestOrderV2UnwiredCommandsAreHidden(t *testing.T) {
+	help := orderV2Help(t)
+	for _, name := range []string{"package", "export", "dispatch", "scan", "wake", "stop", "worker"} {
+		if strings.Contains(help, "  "+name+" ") || strings.Contains(help, "\n  "+name+"\n") {
+			t.Fatalf("order v2 help still advertises %s:\n%s", name, help)
+		}
+		for _, path := range [][]string{{"order", "v2", name}} {
+			cmd, _, err := rootCommand().Find(path)
+			if err != nil || !cmd.Hidden {
+				t.Fatalf("order v2 %s must stay hidden: %v", name, err)
+			}
+		}
+	}
+	for _, path := range [][]string{
+		{"order", "v2", "package", "route"},
+		{"order", "v2", "package", "issue"},
+		{"order", "v2", "package", "decide"},
+		{"order", "v2", "package", "status"},
+	} {
+		cmd, _, err := rootCommand().Find(path)
+		if err != nil || !cmd.Hidden {
+			t.Fatalf("command %v must stay hidden: %v", path, err)
+		}
+	}
+	// Retained V2 operator surfaces stay visible.
+	for _, name := range []string{"serve", "submit", "contribute", "inspect", "team-import", "health", "restore", "cutover", "verify"} {
+		cmd, _, err := rootCommand().Find([]string{"order", "v2", name})
+		if err != nil || cmd.Name() != name || cmd.Hidden {
+			t.Fatalf("retained order v2 %s must stay advertised: %v", name, err)
+		}
+	}
+}
+
+// TestOrderV2LifecycleCLIFailsFast proves the shipped CLI surfaces the explicit
+// lifecycle preview error instead of starting a worker or workflow.
+func TestOrderV2LifecycleCLIFailsFast(t *testing.T) {
+	config, _, _ := v2CLIConfig(t)
+	for name, args := range map[string][]string{
+		"v2 dispatch":     {"--config", config, "order", "v2", "dispatch", "meter"},
+		"v2 scan":         {"--config", config, "order", "v2", "scan"},
+		"v2 wake":         {"--config", config, "order", "v2", "wake", "meter"},
+		"v2 worker":       {"--config", config, "order", "v2", "worker", "coordinator"},
+		"v1 worker group": {"--config", config, "order", "worker", "coordinator"},
+	} {
+		out, err := executeFactoryCommand(t, args...)
+		if err == nil || !errors.Is(err, factory.ErrV2LifecycleUnavailable) {
+			t.Fatalf("%s: got %v, want V2 lifecycle preview error\n%s", name, err, out)
+		}
+		if !strings.Contains(err.Error(), "V2 lifecycle wiring is not available in this build; V2 is a library preview") {
+			t.Fatalf("%s: unclear error: %v", name, err)
+		}
+	}
+	if out, err := executeFactoryCommand(t, "--config", config, "order", "v2", "worker", "verification"); err == nil {
+		t.Fatalf("verification role was accepted: %s", out)
+	}
+}
+
 func TestOrderV2SignedFilesAreStrict(t *testing.T) {
 	dir := t.TempDir()
 	for name, body := range map[string]string{
@@ -573,11 +648,11 @@ func v2CLIRejectedBundle(t *testing.T, key ed25519.PrivateKey, scopeSeal, candid
 func TestOrderV2PackageCommands(t *testing.T) {
 	for name, count := range map[string]int{"route": 1, "issue": 4, "decide": 2, "status": 1} {
 		cmd, _, err := rootCommand().Find([]string{"order", "v2", "package", name})
-		if err != nil || cmd.Name() != name {
-			t.Fatalf("missing order v2 package %s: %v", name, err)
+		if err != nil || cmd.Name() != name || !cmd.Hidden {
+			t.Fatalf("order v2 package %s must exist hidden for compatibility: %v", name, err)
 		}
 		if cmd.Args == nil || cmd.Args(cmd, make([]string, count-1)) == nil || cmd.Args(cmd, make([]string, count+1)) == nil {
-			t.Fatalf("order v2 package %s must require exactly %d arguments", name, count)
+			t.Fatalf("hidden order v2 package %s must require exactly %d arguments", name, count)
 		}
 	}
 	for name, bounds := range map[string][2]int{"export": {1, 2}, "verify": {2, 2}} {
@@ -590,6 +665,9 @@ func TestOrderV2PackageCommands(t *testing.T) {
 			cmd.Args(cmd, make([]string, bounds[1]+1)) == nil {
 			t.Fatalf("order v2 %s must accept %d to %d arguments", name, bounds[0], bounds[1])
 		}
+		if name == "export" && !cmd.Hidden {
+			t.Fatal("order v2 export must stay hidden")
+		}
 	}
 	verify, _, err := rootCommand().Find([]string{"order", "v2", "verify"})
 	if err != nil {
@@ -600,10 +678,11 @@ func TestOrderV2PackageCommands(t *testing.T) {
 			t.Fatalf("order v2 verify has no --%s flag", flag)
 		}
 	}
-	// U10's durable workflow surface stays in place.
+	// Unwired lifecycle commands stay hidden rather than advertised.
 	for _, name := range []string{"dispatch", "scan", "wake", "stop"} {
-		if _, _, err := rootCommand().Find([]string{"order", "v2", name}); err != nil {
-			t.Fatalf("U10 command %s disappeared: %v", name, err)
+		cmd, _, err := rootCommand().Find([]string{"order", "v2", name})
+		if err != nil || !cmd.Hidden {
+			t.Fatalf("unwired command %s must stay hidden: %v", name, err)
 		}
 	}
 }
@@ -962,16 +1041,8 @@ func TestOrderV2CutoverCommandSurface(t *testing.T) {
 	if status.Args == nil || status.Args(status, nil) != nil || status.Args(status, []string{"extra"}) == nil {
 		t.Fatal("cutover status must take no arguments")
 	}
-	// U10 and U13 surfaces stay in place.
-	for _, path := range [][]string{
-		{"order", "v2", "dispatch"}, {"order", "v2", "scan"}, {"order", "v2", "wake"}, {"order", "v2", "stop"},
-		{"order", "v2", "package", "route"}, {"order", "v2", "package", "issue"},
-		{"order", "v2", "package", "decide"}, {"order", "v2", "package", "status"},
-		{"order", "v2", "export"}, {"order", "v2", "verify"},
-	} {
-		if _, _, err := rootCommand().Find(path); err != nil {
-			t.Fatalf("command %v disappeared: %v", path, err)
-		}
+	if _, _, err := rootCommand().Find([]string{"order", "v2", "verify"}); err != nil {
+		t.Fatalf("offline verify command disappeared: %v", err)
 	}
 }
 

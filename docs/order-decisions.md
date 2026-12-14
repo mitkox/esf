@@ -261,10 +261,12 @@ factory order v2 contribute ORDER envelope.json      [--socket PATH]
 factory order v2 inspect    ORDER assertion.json     [--socket PATH]
 factory order v2 team-import ORDER export.json       [--socket PATH]
 factory order v2 serve      SOCKET
-factory order v2 package    route|issue|decide|status ORDER ...
-factory order v2 export     ORDER [DIGEST]
 factory order v2 verify     BUNDLE PUBLIC_KEYS [--head DIGEST --generation N --as-of RFC3339]
 ```
+
+V2 package review, export, dispatch, scan and wake are library-only in this
+release; the package and export CLI commands are hidden and not part of the
+shipped operator flow. The exported library seams remain the tested boundary.
 
 Without `--socket` the command drives the local coordinator desk; `serve`
 exposes the private socket. The CLI only reads signed files: it never signs an
@@ -421,11 +423,12 @@ retained corrections, not the order's journal counter.
    trial receipts and dispositions stay addressable by digest, so an export of
    a returned package remains verifiable after the active candidate has cleared.
 
-The operator CLI forwards these coordinator operations as pre-signed gateway
-files: `order v2 package route|issue|decide|status`, `order v2 export` and
-`order v2 verify` (see [operator commands](order-cli.md)). It never signs a
-gateway action, and a decision without a trusted current or newer checkpoint is
-refused rather than guessed.
+The operator CLI's shipped V2 offline command is `order v2 verify` (see
+[operator commands](order-cli.md)). Package routing, package decisions and
+export are library-only in this release; their CLI commands are hidden for
+compatibility and are not part of the shipped operator flow. The CLI never
+signs a gateway action, and a decision without a trusted current or newer
+checkpoint is refused rather than guessed.
 
 ### Packets and outcomes
 

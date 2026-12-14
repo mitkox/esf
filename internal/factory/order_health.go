@@ -202,18 +202,20 @@ func (c Config) ValidateV2Activation() error {
 	return err
 }
 
-// V2 worker roles. Staging and guest creation are separate site services and
-// never receive a journal worker role; the chart documents that boundary.
+// V2 worker roles. The independent verification role is not part of this
+// build; qualification remains a library preview with no production worker.
+// Staging and guest creation are separate site services and never receive a
+// journal worker role; the chart documents that boundary.
 const (
-	V2RoleCoordinator  = "coordinator"
-	V2RoleExecution    = "execution"
-	V2RoleVerification = "verification"
+	V2RoleCoordinator = "coordinator"
+	V2RoleExecution   = "execution"
 )
 
 // ValidateV2Worker checks one role's credential split. The coordinator signs
-// journal transitions; execution and verification must not carry the signing
-// key or the permission token, so a stolen worker configuration cannot act as
-// the coordinator or read human permissions.
+// journal transitions; execution must not carry the signing key or the
+// permission token, so a stolen worker configuration cannot act as the
+// coordinator or read human permissions. This is a library validation seam;
+// the shipped worker entrypoints fail fast without V2 lifecycle wiring.
 func (c Config) ValidateV2Worker(role string) error {
 	row, err := V2ActivationRowFor(c.Orders.V2Mode)
 	if err != nil {
@@ -234,9 +236,9 @@ func (c Config) ValidateV2Worker(role string) error {
 			(c.Orders.PermissionTokenFile != "" && c.Orders.PermissionTokenFile == c.Orders.PublicKey) {
 			return errors.New("V2 worker credential files must stay separate")
 		}
-	case V2RoleExecution, V2RoleVerification:
+	case V2RoleExecution:
 		if c.Orders.KeyFile != "" || c.Orders.PermissionTokenFile != "" {
-			return errors.New("V2 execution and verification must not carry signing or permission credentials")
+			return errors.New("V2 execution must not carry signing or permission credentials")
 		}
 	default:
 		return errors.New("unknown V2 worker role")

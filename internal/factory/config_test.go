@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -2723,14 +2724,13 @@ func TestV2ActivationWorkerCredentials(t *testing.T) {
 		"coordinator key is public": func(c *Config) {
 			c.Orders.KeyFile = c.Orders.PublicKey
 		},
-		"execution with key":      func(c *Config) { c.Orders.KeyFile = cfg.Orders.KeyFile },
-		"execution with token":    func(c *Config) { c.Orders.KeyFile = ""; c.Orders.PermissionTokenFile = "permission.token" },
-		"verification with token": func(c *Config) { c.Orders.KeyFile = ""; c.Orders.PermissionTokenFile = "permission.token" },
+		"execution with key":   func(c *Config) { c.Orders.KeyFile = cfg.Orders.KeyFile },
+		"execution with token": func(c *Config) { c.Orders.KeyFile = ""; c.Orders.PermissionTokenFile = "permission.token" },
 	} {
 		bad := cfg
 		mutate(&bad)
 		role := V2RoleCoordinator
-		if strings.HasPrefix(name, "execution") || strings.HasPrefix(name, "verification") {
+		if strings.HasPrefix(name, "execution") {
 			role = strings.Fields(name)[0]
 		}
 		if err := bad.ValidateV2Worker(role); err == nil {
@@ -2743,8 +2743,8 @@ func TestV2ActivationWorkerCredentials(t *testing.T) {
 	if err := execution.ValidateV2Worker(V2RoleExecution); err != nil {
 		t.Fatalf("valid execution worker rejected: %v", err)
 	}
-	if err := execution.ValidateV2Worker(V2RoleVerification); err != nil {
-		t.Fatalf("valid verification worker rejected: %v", err)
+	if err := execution.ValidateV2Worker("verification"); err == nil {
+		t.Fatal("verification role was accepted as a V2 worker role")
 	}
 	if err := execution.ValidateV2Worker("staging"); err == nil {
 		t.Fatal("journal worker accepted a non-worker role")
@@ -2825,55 +2825,43 @@ func TestV2ConfigValidateWiresActivation(t *testing.T) {
 	}
 }
 
-func TestV2WorkerStartupRejectsUnsafeRoles(t *testing.T) {
+func TestV2WorkerEntrypointsFailFast(t *testing.T) {
 	ctx := context.Background()
 	_, cfg := v2TestDesk(t)
-	disabled := cfg
-	disabled.Orders.V2Mode = V2Disabled
-	if err := RunOrderWorkerGroup(ctx, disabled, V2RoleVerification); err == nil {
-		t.Fatal("verification role started with V2 disabled")
+	for name, entrypoint := range map[string]error{
+		"coordinator":       RunV2OrderWorker(ctx, cfg, V2RoleCoordinator),
+		"execution":         RunV2OrderWorker(ctx, cfg, V2RoleExecution),
+		"verification":      RunV2OrderWorker(ctx, cfg, "verification"),
+		"group-coordinator": RunOrderWorkerGroup(ctx, cfg, V2RoleCoordinator),
+		"group-execution":   RunOrderWorkerGroup(ctx, cfg, V2RoleExecution),
+	} {
+		if !errors.Is(entrypoint, ErrV2LifecycleUnavailable) {
+			t.Fatalf("%s: got %v, want ErrV2LifecycleUnavailable", name, entrypoint)
+		}
+		if !strings.Contains(entrypoint.Error(), "V2 lifecycle wiring is not available in this build; V2 is a library preview") {
+			t.Fatalf("%s: unclear lifecycle error: %v", name, entrypoint)
+		}
 	}
-	mixed := cfg
-	mixed.Orders.PermissionTokenFile = "permission.token"
-	if err := RunOrderWorkerGroup(ctx, mixed, V2RoleVerification); err == nil || !strings.Contains(err.Error(), "must not carry") {
-		t.Fatalf("verification role accepted mixed credentials: %v", err)
-	}
-	execution := cfg
-	execution.Orders.KeyFile = ""
-	execution.Orders.PermissionTokenFile = "permission.token"
-	if err := RunOrderWorkerGroup(ctx, execution, V2RoleExecution); err == nil || !strings.Contains(err.Error(), "must not carry") {
-		t.Fatalf("execution role accepted permission credentials: %v", err)
-	}
-	if err := RunOrderWorkerGroup(ctx, cfg, "staging"); err == nil || !strings.Contains(err.Error(), "unknown V2 worker role") {
-		t.Fatalf("unknown worker role was accepted: %v", err)
-	}
+	// The fail-fast path runs before environment, credential or delivery
+	// validation, so a stale Deployment or mixed configuration still reports
+	// the lifecycle preview error instead of opening a desk or starting a
+	// worker.
 	delivery := cfg
 	delivery.Lifecycle.Enabled = true
-	if err := RunV2OrderWorker(ctx, delivery, V2RoleCoordinator); err == nil || !strings.Contains(err.Error(), "delivery capabilities") {
-		t.Fatalf("V2 worker accepted delivery capabilities: %v", err)
+	delivery.Orders.PermissionTokenFile = "permission.token"
+	t.Setenv("ESF_EXPECT_V2_MODE", V2Drain)
+	if err := RunV2OrderWorker(ctx, delivery, V2RoleCoordinator); !errors.Is(err, ErrV2LifecycleUnavailable) {
+		t.Fatalf("delivery/mixed V2 worker got %v, want ErrV2LifecycleUnavailable", err)
 	}
-	for name, env := range map[string]struct{ key, value, want string }{
-		"mode":         {"ESF_EXPECT_V2_MODE", V2Drain, "unexpected V2 orders mode"},
-		"coordinator":  {"ESF_EXPECT_V2_QUEUE", "other-v2", "unexpected V2 coordinator queue"},
-		"execution":    {"ESF_EXPECT_V2_EXECUTION_QUEUE", "other-v2-execution", "unexpected V2 execution queue"},
-		"verification": {"ESF_EXPECT_V2_VERIFICATION_QUEUE", "other-v2-verification", "unexpected V2 verification queue"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Setenv(env.key, env.value)
-			if err := RunV2OrderWorker(ctx, cfg, V2RoleCoordinator); err == nil || !strings.Contains(err.Error(), env.want) {
-				t.Fatalf("V2 worker ignored %s: %v", env.key, err)
-			}
-		})
+	t.Setenv("ESF_EXPECT_ORDER_PROJECT", "other")
+	if err := RunOrderWorkerGroup(ctx, delivery, V2RoleExecution); !errors.Is(err, ErrV2LifecycleUnavailable) {
+		t.Fatalf("mixed V2 worker group got %v, want ErrV2LifecycleUnavailable", err)
 	}
-	// Startup resolves the derived coordinator queue instead of the raw empty
-	// v2_queue field when checking ESF_EXPECT_V2_QUEUE.
-	derived := cfg
-	derived.Orders.Queue = "orders"
-	derived.Orders.V2Queue = ""
-	derived.Orders.V2ExecutionQueue = ""
-	derived.Orders.V2VerificationQueue = ""
-	t.Setenv("ESF_EXPECT_V2_QUEUE", "orders")
-	if err := RunV2OrderWorker(ctx, derived, V2RoleCoordinator); err == nil || !strings.Contains(err.Error(), "unexpected V2 coordinator queue") {
-		t.Fatalf("V2 worker did not use the derived coordinator queue: %v", err)
+	// V1 behavior is unchanged: disabled V2 routes to the V1 role checks and
+	// never reports the V2 lifecycle preview error.
+	disabled := cfg
+	disabled.Orders.V2Mode = V2Disabled
+	if err := RunOrderWorkerGroup(ctx, disabled, "verification"); err == nil || errors.Is(err, ErrV2LifecycleUnavailable) {
+		t.Fatalf("disabled V2 did not take the V1 path: %v", err)
 	}
 }

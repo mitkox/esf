@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -1028,5 +1029,61 @@ func TestV2DecisionConcurrentConfirmationRetriesLockedHead(t *testing.T) {
 	// least one of them had to reload and revalidate before its vote counted.
 	if atomic.LoadInt32(&arrivals) <= 2 {
 		t.Fatalf("the concurrent confirmations did not exercise the reload path: %d authority checks", arrivals)
+	}
+}
+
+func TestOrderPolicyRefusesMalformedDecisionKey(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  []byte
+	}{
+		{"unset", nil},
+		{"pinned", bytes.Repeat([]byte{7}, ed25519.PublicKeySize)},
+		{"short", []byte("malformed")},
+		{"long", bytes.Repeat([]byte{7}, ed25519.PublicKeySize+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _, _ := grantFixture(t)
+			s, _ := orderReviewState(t, d)
+			d.policy.Approvals.DecisionKey = tc.key
+			s.Policy = digestOf(d.policy)
+			err := d.freeze(&s)
+			wantValid := len(tc.key) == 0 || len(tc.key) == ed25519.PublicKeySize
+			if (err == nil) != wantValid {
+				t.Fatalf("freeze with DecisionKey of length %d: %v", len(tc.key), err)
+			}
+		})
+	}
+}
+
+func TestV2DecisionGatewayKeyRefusesMalformedDecisionKey(t *testing.T) {
+	desk, _ := v2TestDesk(t)
+	gatewayPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decisionPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desk.policy.Approvals = OrderApprovals{GatewayKey: gatewayPub}
+	got, err := desk.v2DecisionGatewayKey()
+	if err != nil || !bytes.Equal(got, gatewayPub) {
+		t.Fatalf("unset DecisionKey did not use GatewayKey: match=%v err=%v", bytes.Equal(got, gatewayPub), err)
+	}
+	desk.policy.Approvals.DecisionKey = decisionPub
+	got, err = desk.v2DecisionGatewayKey()
+	if err != nil || !bytes.Equal(got, decisionPub) {
+		t.Fatalf("pinned DecisionKey was not selected: match=%v err=%v", bytes.Equal(got, decisionPub), err)
+	}
+	for _, key := range [][]byte{[]byte("short"), make([]byte, ed25519.PublicKeySize-1), make([]byte, ed25519.PublicKeySize+1)} {
+		desk.policy.Approvals.DecisionKey = key
+		got, err = desk.v2DecisionGatewayKey()
+		if err == nil {
+			t.Fatalf("malformed DecisionKey of length %d fell back to GatewayKey: %x", len(key), got)
+		}
+		if got != nil {
+			t.Fatalf("malformed DecisionKey of length %d returned a key", len(key))
+		}
 	}
 }

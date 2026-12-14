@@ -34,19 +34,26 @@ provide repeatable examples; the latter supplies a plain prompt, two pinned
 synthetic repositories, a deterministic planner and fake Cube providers. That
 exercise calls the committed V2 library packages and their test seams directly;
 it does not run the shipped binary or the deployed worker, so it establishes
-integration and failure behavior at the library boundary only. Production
-worker wiring is covered separately by the worker-level tests in
-[order_workflow_test.go](../internal/factory/order_workflow_test.go):
-`TestV2WorkerActivityRunsInstalledAttempt` runs a measured attempt through the
-installed harness, credits its usage and destroys its guest;
+integration and failure behavior at the library boundary only. V2 worker and
+flow entrypoints fail fast in this build with `V2 lifecycle wiring is not
+available in this build; V2 is a library preview`; no shipped worker starts
+until that lifecycle wiring lands. The worker-level tests in
+[order_workflow_test.go](../internal/factory/order_workflow_test.go) drive the
+library `v2FlowWorkerWiring` seam with injected providers, harnesses and
+meters: `TestV2WorkerActivityRunsInstalledAttempt` runs a measured attempt
+through the installed harness, credits its usage and destroys its guest;
 `TestV2WorkerActivityFailsClosedOnRefusedStart` fails closed with no output or
 surviving guest when the provider refuses to start a guest; and
 `TestV2WorkerActivityFailsClosedOnLostClaim` fails without starting a guest or
-earning credit when another invocation holds the claim. The
-[Temporal integration test](../internal/factory/integration_test.go) also
-exercises the two worker registrations with the real service. These tests
-cannot establish model judgment, identity delivery, site enforcement, live
-gateway behavior or human acceptance.
+earning credit when another invocation holds the claim. These tests exercise
+the library wiring, not a deployed V2 worker. The
+[Temporal integration test](../internal/factory/integration_test.go)
+`TestOrderTemporal` exercises only the V1 worker registrations with the real
+service. `TestOrderV2TemporalLiveGate` is an always-skipped operator gate, not
+evidence: real-service V2 coordinator, execution and verification registration
+and queue behavior remain an unperformed operator gate. These tests cannot
+establish model judgment, identity delivery, site enforcement, live gateway
+behavior or human acceptance.
 
 ## Record the team delivery exercise
 
@@ -58,9 +65,10 @@ not proof that the shipped binary or the deployed worker qualified. It replaces
 only the external boundary: local commits stand in for the enrolled
 repositories, a deterministic planner for the pinned model, a fixture clock for
 wall time, deterministic providers for Cube, and generated keys for the gateway
-and decision signatures. The production worker wiring is now covered by the
-worker-level tests named above; real model, site and human acceptance remain a
-separate gate.
+and decision signatures. V2 discovery, planning, qualification, trial, package
+review and feedback are library-only in this release, and the exported internal
+APIs are library seams without production callers; real model, site and human
+acceptance remain a separate gate.
 
 | Stage | Deterministic observation | Live evidence still missing |
 | --- | --- | --- |

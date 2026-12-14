@@ -38,15 +38,12 @@ import (
 
 	"github.com/mitkox/esf/internal/chat"
 	"github.com/mitkox/esf/internal/forge"
-	"github.com/mitkox/esf/internal/repository"
-	"github.com/mitkox/esf/internal/sandbox/cube"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
-	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 )
 
@@ -76,8 +73,6 @@ const (
 	// hints and append the continue-as-new command.
 	v2FlowFinishReserve = 24
 
-	// v2FlowWake is the periodic journal reread that recovers a lost signal.
-	v2FlowWake = 30 * time.Second
 	// v2FlowLongWake bounds a human wait that the journal gives no deadline.
 	v2FlowLongWake = 15 * time.Minute
 	// v2FlowRecoveryStale bounds the recovery probe's staleness horizon.
@@ -136,6 +131,12 @@ var (
 	// errV2FlowUnavailable marks an unwired seam. It never carries the private
 	// reason.
 	errV2FlowUnavailable = errors.New("V2 flow seam is unavailable")
+	// ErrV2LifecycleUnavailable reports that this build ships no V2 lifecycle
+	// worker or workflow wiring. V2 remains a library preview with no
+	// production caller for discovery, planning, qualification, trial, package
+	// review or feedback; the shipped entrypoints fail fast instead of
+	// starting workers or workflows that would fence every order.
+	ErrV2LifecycleUnavailable = errors.New("V2 lifecycle wiring is not available in this build; V2 is a library preview")
 )
 
 // ── identity ────────────────────────────────────────────────────────────────
@@ -371,18 +372,20 @@ type V2FlowAttemptRunner interface {
 	V2RunFlowAttempt(ctx context.Context, req V2FlowOutcomeRequest) (V2FlowOutcome, error)
 }
 
-// V2FlowQualifier is the verification seam (U11).
+// V2FlowQualifier is the verification seam. No production implementation is
+// wired in this build; library tests inject their own seam.
 type V2FlowQualifier interface {
 	V2SealFlow(ctx context.Context, req V2FlowSealRequest) (V2FlowSealResult, error)
 }
 
-// V2FlowTrialLauncher is the trial seam (U12).
+// V2FlowTrialLauncher is the trial seam. No production implementation is
+// wired in this build; library tests inject their own seam.
 type V2FlowTrialLauncher interface {
 	V2OpenFlowTrial(ctx context.Context, req V2FlowTrialRequest) (V2FlowTrialResult, error)
 }
 
-// V2FlowRecoveryProbe is the reconciliation seam (U9/lead). It reads claims,
-// guests and usage and returns only compact counts and alert codes.
+// V2FlowRecoveryProbe is the reconciliation seam. It reads claims, guests and
+// usage and returns only compact counts and alert codes.
 type V2FlowRecoveryProbe interface {
 	V2ProbeFlow(ctx context.Context, order string) (V2FlowRecovery, error)
 }
@@ -394,9 +397,9 @@ type V2FlowBudget interface {
 	V2FundFlow(ctx context.Context, ref V2FlowAttemptRef, order string) error
 }
 
-// V2FlowActivities is the coordinator activity set. Seams are optional: a nil
-// seam refuses its activity with a bounded unavailable error instead of
-// inventing a result.
+// V2FlowActivities is the coordinator activity set. Seams are optional in the
+// library preview: a nil seam returns an explicit lifecycle-unavailable error
+// instead of inventing a result.
 type V2FlowActivities struct {
 	Desk     *V2Desk
 	Attempts V2FlowAttemptRunner
@@ -931,7 +934,7 @@ func (a *V2FlowActivities) V2FlowRouteGate(ctx context.Context, req V2FlowGateRe
 func (a *V2FlowActivities) V2FlowSeal(ctx context.Context, req V2FlowSealRequest) (V2FlowSealResult, error) {
 	result := V2FlowSealResult{Order: req.Order}
 	if a.Qualify == nil {
-		return result, nil
+		return result, fmt.Errorf("%w: qualification seam is not configured", ErrV2LifecycleUnavailable)
 	}
 	sealed, err := a.Qualify.V2SealFlow(ctx, req)
 	if err != nil {
@@ -945,7 +948,7 @@ func (a *V2FlowActivities) V2FlowSeal(ctx context.Context, req V2FlowSealRequest
 func (a *V2FlowActivities) V2FlowTrial(ctx context.Context, req V2FlowTrialRequest) (V2FlowTrialResult, error) {
 	result := V2FlowTrialResult{Order: req.Order}
 	if a.Trial == nil {
-		return result, nil
+		return result, fmt.Errorf("%w: trial seam is not configured", ErrV2LifecycleUnavailable)
 	}
 	opened, err := a.Trial.V2OpenFlowTrial(ctx, req)
 	if err != nil {
@@ -1576,7 +1579,7 @@ type V2FlowAttemptJob struct {
 	Cancel  string `json:"cancel"`
 	// ControlQueue runs the journal-writing attempt activity. The attempt
 	// workflow keeps the execution queue; protected work and settlement stay on
-	// the coordinator until the staging callout is split (U11).
+	// the coordinator until the staging callout is split.
 	ControlQueue string `json:"control_queue"`
 }
 
@@ -1709,7 +1712,7 @@ func (r V2FlowRunner) V2RunFlowAttempt(ctx context.Context, req V2FlowOutcomeReq
 // packet the coordinator itself recomputed and maps it to the digest the
 // journal bound, so the settlement compares the recorded identity.
 //
-// FIXME(U8): compute the packet once in v2BindPacket and hand that record to
+// FIXME: compute the packet once in v2BindPacket and hand that record to
 // the executor; this wrapper then disappears.
 type v2FlowBoundPacket struct {
 	inner V2AttemptExecutor
@@ -1809,39 +1812,17 @@ func (b v2FlowDeskBudget) V2FundFlow(_ context.Context, ref V2FlowAttemptRef, or
 	return err
 }
 
-// ── production worker wiring ────────────────────────────────────────────────
+// ── library preview wiring ──────────────────────────────────────────────────
 
 // v2FlowAttemptRunner builds the attempt seam from explicit host dependencies.
-// Tests inject a fake provider and harness through the same constructor the
-// shipped worker uses.
+// The preview tests inject a fake provider and harness through this constructor;
+// no shipped worker entrypoint calls it in this build.
 func v2FlowAttemptRunner(deps V2AttemptHostDeps) (V2FlowRunner, error) {
 	factory, err := NewV2AttemptEnvironmentFactory(deps)
 	if err != nil {
 		return V2FlowRunner{}, err
 	}
 	return V2FlowRunner{Desk: deps.Desk, Environment: factory}, nil
-}
-
-// v2FlowDefaultAttemptHost builds the shipped execution dependencies: the
-// admitted KTD4 Cube provider with its creation guard, the pinned harness
-// registry, the projection provider over registered local mirrors, and the
-// observer meter carried by the order policy.
-func v2FlowDefaultAttemptHost(cfg Config, desk *V2Desk) (V2AttemptHostDeps, error) {
-	var deps V2AttemptHostDeps
-	guard := NewV2CreateGuard()
-	provider, err := cube.New(cfg.Cube, cube.WithCreateGuard(guard.Check))
-	if err != nil {
-		return deps, errors.New("V2 execution requires a reachable admitted Cube provider")
-	}
-	harnesses, err := cfg.BuildHarnesses()
-	if err != nil {
-		return deps, err
-	}
-	repos := repository.New(cfg.Repositories.Allowed, repository.WithLocalPaths(cfg.Repositories.LocalPaths))
-	return V2AttemptHostDeps{
-		Desk: desk, Config: cfg, Provider: provider, Repos: repos, Harnesses: harnesses, Guard: guard,
-		RequireFundingSettlement: true, SettleFunds: v2FlowFundSettlement(desk),
-	}, nil
 }
 
 // v2FlowFundSettlement books the observer's signed measurement in the project
@@ -1857,10 +1838,12 @@ func v2FlowFundSettlement(desk *V2Desk) func(context.Context, string, V2Attempt,
 	}
 }
 
-// v2FlowWorkerWiring assembles the coordinator activity set exactly as the
-// shipped worker does. Execution is wired only for protected mode, where the
-// journal admits guests; shadow/drain keep a nil attempt seam and therefore
-// fail closed with a visible fence instead of inventing a result.
+// v2FlowWorkerWiring assembles the coordinator activity set for the library
+// preview. Execution is wired only for protected mode, where the journal
+// admits guests; shadow/drain keep a nil attempt seam and therefore fail
+// closed with a visible fence instead of inventing a result. No shipped worker
+// entrypoint calls this in the current build; worker-level tests exercise it
+// with injected providers, harnesses and meters.
 func v2FlowWorkerWiring(cfg Config, desk *V2Desk, host V2AttemptHostDeps) (*V2FlowActivities, error) {
 	acts := &V2FlowActivities{Desk: desk, Budget: v2FlowDeskBudget{desk: desk}}
 	gate, err := v2FlowAuthority(cfg)
@@ -1880,135 +1863,14 @@ func v2FlowWorkerWiring(cfg Config, desk *V2Desk, host V2AttemptHostDeps) (*V2Fl
 	return acts, nil
 }
 
-// ── worker registration ─────────────────────────────────────────────────────
+// ── worker entrypoints ──────────────────────────────────────────────────────
 
-// registerWorker installs the activities and workflows for one V2 role. It is
-// deliberately unexported: an activity struct must expose only activity methods
-// so a wholesale registration cannot pick up a non-activity method.
-func (a *V2FlowActivities) registerWorker(w worker.Worker, role string) {
-	switch role {
-	case V2RoleCoordinator:
-		v2FlowRegisterCoordinator(a, w)
-	case V2RoleExecution:
-		v2FlowRegisterExecution(w)
-	case V2RoleVerification:
-		// Verification activities arrive with U11/U12. The queue stays
-		// reserved and refuses nothing silently.
-	}
-}
-
-// v2FlowRegisterCoordinator registers the coordinator workflow and its journal
-// activities. Attempt workflows are registered here as well so one coordinator
-// deployment can serve the whole loop even when the execution role is absent;
-// the execution queue still owns a distinct workflow identity.
-func v2FlowRegisterCoordinator(a *V2FlowActivities, w worker.Worker) {
-	w.RegisterWorkflowWithOptions(V2OrderWorkflow, workflow.RegisterOptions{Name: V2OrderWorkflowName})
-	w.RegisterWorkflowWithOptions(V2AttemptWorkflow, workflow.RegisterOptions{Name: V2AttemptWorkflowName})
-	w.RegisterActivityWithOptions(a.V2FlowSnapshot, activity.RegisterOptions{Name: "V2FlowSnapshot"})
-	w.RegisterActivityWithOptions(a.V2FlowBegin, activity.RegisterOptions{Name: "V2FlowBegin"})
-	w.RegisterActivityWithOptions(a.V2FlowAdmit, activity.RegisterOptions{Name: "V2FlowAdmit"})
-	w.RegisterActivityWithOptions(a.V2FlowRunAttempt, activity.RegisterOptions{Name: "V2FlowRunAttempt"})
-	w.RegisterActivityWithOptions(a.V2FlowHold, activity.RegisterOptions{Name: "V2FlowHold"})
-	w.RegisterActivityWithOptions(a.V2FlowRouteGate, activity.RegisterOptions{Name: "V2FlowRouteGate"})
-	w.RegisterActivityWithOptions(a.V2FlowSeal, activity.RegisterOptions{Name: "V2FlowSeal"})
-	w.RegisterActivityWithOptions(a.V2FlowTrial, activity.RegisterOptions{Name: "V2FlowTrial"})
-	w.RegisterActivityWithOptions(a.V2FlowRecover, activity.RegisterOptions{Name: "V2FlowRecover"})
-	w.RegisterActivityWithOptions(a.V2FlowReconcileClaims, activity.RegisterOptions{Name: "V2FlowReconcileClaims"})
-}
-
-// v2FlowRegisterExecution registers only the attempt workflow. The execution
-// role holds no journal key and therefore no activity that writes it.
-func v2FlowRegisterExecution(w worker.Worker) {
-	w.RegisterWorkflowWithOptions(V2AttemptWorkflow, workflow.RegisterOptions{Name: V2AttemptWorkflowName})
-}
-
-// RunV2OrderWorker serves one V2 role on its isolated queue.
+// RunV2OrderWorker is a V2 lifecycle entrypoint. This build ships V2 as a
+// library preview with no production worker wiring, so it fails fast before
+// opening a desk or starting any Temporal worker instead of registering roles
+// that would fence every order. V1 workers use RunOrderWorker.
 func RunV2OrderWorker(ctx context.Context, cfg Config, role string) error {
-	return runV2OrderWorker(ctx, cfg, role, nil)
-}
-
-func runV2OrderWorker(ctx context.Context, cfg Config, role string, activities *V2FlowActivities) error {
-	if err := cfg.ValidateV2Worker(role); err != nil {
-		return err
-	}
-	if cfg.Lifecycle.Enabled || cfg.ForgeConnector.Enabled || cfg.ForgeConnector.GitHub.Enabled || cfg.Evidence.Enabled {
-		return errors.New("V2 order workers must not carry delivery capabilities")
-	}
-	queues, err := cfg.V2Queues()
-	if err != nil {
-		return err
-	}
-	if mode := os.Getenv("ESF_EXPECT_V2_MODE"); mode != "" && mode != cfg.Orders.V2Mode {
-		return errors.New("unexpected V2 orders mode")
-	}
-	if queue := os.Getenv("ESF_EXPECT_V2_QUEUE"); queue != "" && queue != queues.Coordinator {
-		return errors.New("unexpected V2 coordinator queue")
-	}
-	if queue := os.Getenv("ESF_EXPECT_V2_EXECUTION_QUEUE"); queue != "" && queue != queues.Execution {
-		return errors.New("unexpected V2 execution queue")
-	}
-	if queue := os.Getenv("ESF_EXPECT_V2_VERIFICATION_QUEUE"); queue != "" && queue != queues.Verification {
-		return errors.New("unexpected V2 verification queue")
-	}
-	writer := role == V2RoleCoordinator
-	desk, err := OpenV2OrderDesk(cfg, writer)
-	if err != nil {
-		return err
-	}
-	if project := os.Getenv("ESF_EXPECT_ORDER_PROJECT"); project != "" && project != desk.Project() {
-		return errors.New("unexpected order project")
-	}
-	acts := activities
-	if acts == nil {
-		if !writer {
-			// The execution role holds no journal key and registers only the
-			// attempt workflow; journal-write settlement stays on the
-			// coordinator queue defined by V2FlowAttemptJob.ControlQueue.
-			acts = &V2FlowActivities{Desk: desk}
-		} else if cfg.Orders.V2Mode == V2Protected {
-			host, hostErr := v2FlowDefaultAttemptHost(cfg, desk)
-			if hostErr != nil {
-				return hostErr
-			}
-			acts, err = v2FlowWorkerWiring(cfg, desk, host)
-			if err != nil {
-				return err
-			}
-		} else {
-			acts, err = v2FlowWorkerWiring(cfg, desk, V2AttemptHostDeps{})
-			if err != nil {
-				return err
-			}
-		}
-	}
-	if acts.Desk == nil {
-		acts.Desk = desk
-	}
-	c, err := NewTemporalClient(cfg, nil)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	queue := queues.Coordinator
-	switch role {
-	case V2RoleExecution:
-		queue = queues.Execution
-	case V2RoleVerification:
-		queue = queues.Verification
-	}
-	w := worker.New(c, queue, worker.Options{WorkerStopTimeout: 2 * time.Minute})
-	acts.registerWorker(w, role)
-	if err = w.Start(); err != nil {
-		return err
-	}
-	defer w.Stop()
-	if role == V2RoleCoordinator {
-		// The committed-action wake-up: scan pending starts after a restart and
-		// periodically, including orders with no workflow yet.
-		go v2FlowScanLoop(ctx, desk, c, queues.Coordinator)
-	}
-	<-ctx.Done()
-	return nil
+	return ErrV2LifecycleUnavailable
 }
 
 // v2FlowAuthority builds the read-only permission surface checkpoint routing
@@ -2155,48 +2017,18 @@ func (d *V2Desk) v2FlowStartOrder(ctx context.Context, flow V2FlowClient, queue,
 }
 
 // StartV2Flow starts or reconciles the coordinator for one order from the
-// journal's committed start request.
+// journal's committed start request. This build ships V2 as a library preview
+// without production lifecycle wiring, so the entrypoint fails fast.
 func StartV2Flow(ctx context.Context, cfg Config, order string) (V2FlowStartResult, error) {
-	var result V2FlowStartResult
-	if err := validateV2Orders(cfg); err != nil {
-		return result, err
-	}
-	queues, err := cfg.V2Queues()
-	if err != nil {
-		return result, err
-	}
-	desk, err := OpenV2OrderDesk(cfg, true)
-	if err != nil {
-		return result, err
-	}
-	c, err := NewTemporalClient(cfg, nil)
-	if err != nil {
-		return result, err
-	}
-	defer c.Close()
-	return desk.v2FlowStartOrder(ctx, c, queues.Coordinator, order)
+	return V2FlowStartResult{}, ErrV2LifecycleUnavailable
 }
 
 // ScanV2FlowStarts starts every order whose journal permits a run. It returns
-// the per-order results so an operator command can show what happened.
+// the per-order results so an operator command can show what happened. This
+// build ships V2 as a library preview without production lifecycle wiring, so
+// the entrypoint fails fast.
 func ScanV2FlowStarts(ctx context.Context, cfg Config) ([]V2FlowStartResult, error) {
-	if err := validateV2Orders(cfg); err != nil {
-		return nil, err
-	}
-	queues, err := cfg.V2Queues()
-	if err != nil {
-		return nil, err
-	}
-	desk, err := OpenV2OrderDesk(cfg, true)
-	if err != nil {
-		return nil, err
-	}
-	c, err := NewTemporalClient(cfg, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer c.Close()
-	return v2FlowScan(ctx, desk, c, queues.Coordinator)
+	return nil, ErrV2LifecycleUnavailable
 }
 
 // v2FlowScan starts the pending runs in stable order. A failure on one order is
@@ -2222,49 +2054,12 @@ func v2FlowScan(ctx context.Context, desk *V2Desk, flow V2FlowClient, queue stri
 	return results, nil
 }
 
-// v2FlowScanLoop is the periodic durable wake-up in the coordinator worker.
-func v2FlowScanLoop(ctx context.Context, desk *V2Desk, flow V2FlowClient, queue string) {
-	ticker := time.NewTicker(v2FlowWake)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if _, err := v2FlowScan(ctx, desk, flow, queue); err != nil {
-				// The scanner is an optimization; the journal keeps the start
-				// request. Operators see the failure through health and can run
-				// the explicit scan command.
-				continue
-			}
-		}
-	}
-}
-
 // WakeV2Flow signals one coordinator to reread the journal. The signal grants
-// no authority: it only prompts the journal reread the timer would reach.
+// no authority: it only prompts the journal reread the timer would reach. This
+// build ships V2 as a library preview without production lifecycle wiring, so
+// the entrypoint fails fast.
 func WakeV2Flow(ctx context.Context, cfg Config, order string) error {
-	if err := validateV2Orders(cfg); err != nil {
-		return err
-	}
-	queues, err := cfg.V2Queues()
-	if err != nil {
-		return err
-	}
-	c, err := NewTemporalClient(cfg, nil)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	run, err := c.SignalWithStartWorkflow(ctx, V2OrderFlowID(order), V2FlowSignalName, nil, client.StartWorkflowOptions{
-		ID: V2OrderFlowID(order), TaskQueue: queues.Coordinator,
-		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
-	}, V2OrderWorkflowName, V2FlowInput{Schema: v2FlowInputSchema, Order: order, ExecutionQueue: queues.Execution})
-	if err != nil {
-		return errors.New("V2 wake-up is unavailable")
-	}
-	_ = run
-	return nil
+	return ErrV2LifecycleUnavailable
 }
 
 // StopV2Flow fences the order before requesting cancellation, then waits for

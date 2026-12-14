@@ -16,9 +16,9 @@ import (
 
 // V2 operational commands. The private health probe and the restore checks are
 // operator-only surfaces: they emit counts, codes and anchors, never prompts,
-// people, account names, leases or raw evidence. The worker command is the only
-// place that can start the independent verifier role, which has no V1
-// counterpart.
+// people, account names, leases or raw evidence. The worker command is hidden
+// and always fails fast: this build ships V2 as a library preview with no
+// production V2 worker wiring and no independent verification role.
 const (
 	v2OpsFileMax     = 8 << 20
 	v2OpsGuestMax    = 10_000
@@ -51,9 +51,10 @@ func addOrderV2Operations(order *cobra.Command, path *string) {
 
 func newOrderV2WorkerCommand(path *string) *cobra.Command {
 	return &cobra.Command{
-		Use:       "worker coordinator|execution|verification",
-		Short:     "Serve one V2 role on its isolated queue",
-		ValidArgs: []string{factory.V2RoleCoordinator, factory.V2RoleExecution, factory.V2RoleVerification},
+		Use:       "worker coordinator|execution",
+		Short:     "V2 worker entrypoint (unavailable: V2 is a library preview)",
+		Hidden:    true,
+		ValidArgs: []string{factory.V2RoleCoordinator, factory.V2RoleExecution},
 		Args:      cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig(*path)

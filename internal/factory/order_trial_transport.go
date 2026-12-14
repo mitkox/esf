@@ -9,7 +9,7 @@ package factory
 // The relay holds no candidate evidence. Successful access and the separately
 // confirmed Cube teardown are recorded as trial receipts, while trial input
 // never becomes machine proof. The production launch entry point stays closed
-// until U12 installs the coordinator, package and provider wiring.
+// until the coordinator, package and provider wiring is installed.
 
 import (
 	"bytes"
@@ -95,8 +95,8 @@ const (
 
 var (
 	// errV2TrialNotWired keeps the production launch path visibly closed until
-	// U12 supplies the coordinator, package and Cube wiring.
-	errV2TrialNotWired      = errors.New("V2 trial launch is not wired until U12")
+	// the coordinator, package and Cube wiring is supplied.
+	errV2TrialNotWired      = errors.New("V2 trial launch is not wired in this build")
 	errV2TrialRefused       = errors.New("V2 trial request refused")
 	errV2TrialFrameTooLarge = errors.New("V2 trial frame exceeds its size limit")
 )
@@ -1211,7 +1211,7 @@ type V2TrialTransport struct {
 	launch      func(context.Context, V2TrialLaunchRequest) (V2TrialReceipt, error)
 }
 
-// V2TrialLaunchRequest is reserved for U12's production wiring.
+// V2TrialLaunchRequest is reserved for the production trial launch wiring.
 type V2TrialLaunchRequest struct {
 	Session string `json:"session"`
 	Order   string `json:"order"`
@@ -1221,8 +1221,9 @@ type V2TrialLaunchRequest struct {
 	Fixture string `json:"fixture"`
 }
 
-// Launch is intentionally unreachable in U4. U12 sets launchWired and launch
-// only after the coordinator, package transfer and cleanup authority exist.
+// Launch is intentionally unreachable in this build. A future production wiring
+// sets launchWired and launch only after the coordinator, package transfer and
+// cleanup authority exist.
 func (t *V2TrialTransport) Launch(ctx context.Context, request V2TrialLaunchRequest) (V2TrialReceipt, error) {
 	if t == nil || !t.launchWired || t.launch == nil {
 		return V2TrialReceipt{}, errV2TrialNotWired

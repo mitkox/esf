@@ -1,6 +1,6 @@
 package factory
 
-// V2 reviewer trials (KTD9/U12).
+// V2 reviewer trials.
 //
 // A reviewer trial is a separate typed effect from a running job. Launching one
 // requires the current sealed candidate, its trial instructions and a live
@@ -88,6 +88,13 @@ var (
 	// ErrOrderV2TrialCleanup reports that trial teardown is unconfirmed.
 	// Acceptance stays blocked until an owned guest is reconciled.
 	ErrOrderV2TrialCleanup = errors.New("V2 trial cleanup is uncertain")
+)
+
+// Trial ticket and grant helpers are seam variables so failure injection can
+// prove every post-creation branch preserves the durable teardown record.
+var (
+	v2TrialNewTicket = NewV2TrialTicket
+	v2TrialSignGrant = SignV2TrialGrant
 )
 
 // V2TrialUse is what one reviewer session actually did. Inputs are the approved
@@ -230,6 +237,10 @@ type OrderV2TrialLaunchInput struct {
 	Origin        string
 	IdleSeconds   int
 	Run           V2TrialRunner
+	// Guard is the V2CreateGuard installed on provider. When nil, the provider
+	// must implement V2GuardedProvider; an unguarded provider is refused before
+	// any lease or guest is recorded.
+	Guard *V2CreateGuard
 }
 
 // OrderV2TrialLaunchResult is the durable outcome of one launch attempt. A
@@ -304,6 +315,9 @@ type orderV2TrialPlan struct {
 	event          V2Event
 	guestSpec      sandbox.Spec
 	run            V2TrialRunner
+	guard          *V2CreateGuard
+	policy         V2BudgetPolicy
+	reserveMicros  int64
 }
 
 // orderV2TrialRun is the external phase's result.
@@ -320,6 +334,14 @@ type orderV2TrialRun struct {
 	Trial              *evidence.OrderV2Trial
 	Seal               *evidence.OrderSeal
 	Err                error
+}
+
+// recordTeardown keeps the teardown record and the durable cleanup fields
+// derived from it in lockstep on every launch branch.
+func (r *orderV2TrialRun) recordTeardown(teardown V2TrialTeardownRecord) {
+	r.Teardown = &teardown
+	r.CleanupConfirmed = teardown.Confirmed
+	r.CleanupUncertainty = teardown.Uncertainty
 }
 
 type v2TrialResultPayload struct {
@@ -483,7 +505,39 @@ func (d *V2Desk) LaunchOrderV2Trial(ctx context.Context, provider sandbox.Provid
 	if recordErr != nil {
 		return result, errors.Join(run.Err, recordErr)
 	}
+	if settleErr := d.settleOrderV2TrialTeardown(plan.order.ID, plan.effect, plan.session, run.Guest, run.Teardown); settleErr != nil {
+		return result, errors.Join(run.Err, settleErr)
+	}
 	return result, run.Err
+}
+
+// settleOrderV2TrialTeardown closes the trial phase reservation only after a
+// guest was actually created and its teardown was confirmed. An unconfirmed
+// teardown leaves the ceiling held for reconciliation; a missing reservation
+// (for example a synthetic lease) has nothing to settle.
+func (d *V2Desk) settleOrderV2TrialTeardown(orderID, effect, session, guest string, teardown *V2TrialTeardownRecord) error {
+	if teardown == nil || !teardown.Confirmed || guest == "" {
+		return nil
+	}
+	reservation, err := d.Reservation(orderID, effect)
+	if err != nil {
+		if errors.Is(err, errV2UnknownEffect) {
+			return nil
+		}
+		return err
+	}
+	if reservation.Status == V2ReservationSettled {
+		return nil
+	}
+	at := teardown.AttemptedAt.UTC()
+	if at.IsZero() {
+		at = d.Now()
+	}
+	_, err = d.Settle(V2Settlement{
+		Order: orderID, EffectID: effect,
+		Teardown: &V2ConfirmedTeardown{Session: session, GuestID: guest, Confirmed: true, At: at},
+	})
+	return err
 }
 
 // orderV2TrialPrepare validates every authority, package and instruction fact
@@ -608,6 +662,18 @@ func (d *V2Desk) orderV2TrialPrepare(ctx context.Context, provider sandbox.Provi
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
 	}
+	guard, err := v2CreateGuardFor(provider, in.Guard)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
+	}
+	policy, err := d.BudgetPolicy()
+	if err != nil {
+		return nil, fmt.Errorf("%w: V2 trial budget is unavailable: %v", ErrOrderV2Trial, err)
+	}
+	reserveMicros, err := d.v2TrialReservationMicros(order, scope, policy)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
+	}
 	// The launch event time is bound to the sealed candidate, never the wall
 	// clock, so a retried request resends identical bytes and KTD2 can recover
 	// the recorded outcome. Lease deadlines still use the current clock.
@@ -631,8 +697,36 @@ func (d *V2Desk) orderV2TrialPrepare(ctx context.Context, provider sandbox.Provi
 		allowed: allowed, fixtures: fixtures, origin: in.Origin, relay: relay,
 		evidenceDigest: v2TrialEvidenceDigest(candidate), idleSeconds: idle, window: window, lifetime: lifetime,
 		issuedAt: issued, session: session, effect: effect, principal: in.Principal, event: event,
-		guestSpec: guestSpec, run: in.Run,
+		guestSpec: guestSpec, run: in.Run, guard: guard, policy: policy, reserveMicros: reserveMicros,
 	}, nil
+}
+
+// v2TrialReservationMicros returns the bounded ceiling one trial reserves in
+// the trial phase. It is the smallest approved bound: the project trial phase,
+// the order/grant ceiling, the sealed scope spend limit when present and the
+// frozen proposal's per-trial limit when a proposal is recorded.
+func (d *V2Desk) v2TrialReservationMicros(order V2Order, scope evidence.OrderV2Scope, policy V2BudgetPolicy) (int64, error) {
+	ceiling := int64(0)
+	for _, candidate := range []int64{
+		policy.Phases[V2PhaseTrial],
+		policy.orderCeiling(),
+		scope.Limits.SpendMicros,
+	} {
+		if candidate > 0 && (ceiling == 0 || candidate < ceiling) {
+			ceiling = candidate
+		}
+	}
+	if proposal, err := v2AttemptProposal(order); err == nil {
+		for _, candidate := range []int64{proposal.Envelope.Limits.TrialMicros, proposal.Envelope.Budget.TrialMicros} {
+			if candidate > 0 && (ceiling == 0 || candidate < ceiling) {
+				ceiling = candidate
+			}
+		}
+	}
+	if ceiling <= 0 {
+		return 0, errors.New("trial budget has no bounded ceiling")
+	}
+	return ceiling, nil
 }
 
 func orderV2TrialAssignment(scope evidence.OrderV2Scope, id string) (evidence.OrderV2TrialAssignment, bool) {
@@ -761,7 +855,18 @@ func (d *V2Desk) recordOrderV2TrialLease(plan *orderV2TrialPlan) (V2TrialLease, 
 // and wires V2TrialTransport.Launch for this checked session only.
 func (d *V2Desk) executeOrderV2Trial(ctx context.Context, provider sandbox.Provider, transport *V2TrialTransport, plan *orderV2TrialPlan) orderV2TrialRun {
 	run := orderV2TrialRun{State: V2TrialLaunchFailed}
-	sb, err := provider.Create(ctx, plan.guestSpec)
+	if _, err := d.Reserve(V2ReserveRequest{
+		Order: plan.order.ID, EffectID: plan.effect, Phase: V2PhaseTrial, Lease: plan.session,
+		Account: plan.policy.Account, Principal: "coordinator", Micros: plan.reserveMicros, At: d.Now(),
+	}); err != nil {
+		run.LaunchFailure = "trial budget reservation refused"
+		run.Err = fmt.Errorf("%w: trial budget reservation refused: %v", ErrOrderV2Trial, err)
+		return run
+	}
+	adapter := V2CreationAdapter{
+		Provider: provider, Authority: d, Guard: plan.guard, Account: plan.policy.Account, Now: d.Now,
+	}
+	sb, err := adapter.Create(ctx, plan.order.ID, plan.effect, V2PhaseTrial, plan.session, plan.guestSpec)
 	if err != nil {
 		run.LaunchFailure = "trial guest creation failed"
 		run.Err = fmt.Errorf("%w: trial guest creation failed: %v", ErrOrderV2TrialLaunch, err)
@@ -773,18 +878,16 @@ func (d *V2Desk) executeOrderV2Trial(ctx context.Context, provider sandbox.Provi
 
 	if err := d.installOrderV2Trial(ctx, sb, plan); err != nil {
 		teardown, teardownErr := d.teardownOrderV2Trial(ctx, cleanup, plan, sb.ID())
-		run.Teardown = &teardown
-		run.CleanupConfirmed = teardown.Confirmed
-		run.CleanupUncertainty = teardown.Uncertainty
+		run.recordTeardown(teardown)
 		run.LaunchFailure = "candidate transfer failed"
 		run.Err = v2TrialRunError("candidate transfer failed", err, teardown, teardownErr)
 		return run
 	}
 
-	ticket, ticketDigest, err := NewV2TrialTicket()
+	ticket, ticketDigest, err := v2TrialNewTicket()
 	if err != nil {
 		teardown, teardownErr := d.teardownOrderV2Trial(ctx, cleanup, plan, sb.ID())
-		run.Teardown = &teardown
+		run.recordTeardown(teardown)
 		run.LaunchFailure = "trial session ticket failed"
 		run.Err = v2TrialRunError("trial session ticket failed", err, teardown, teardownErr)
 		return run
@@ -798,9 +901,9 @@ func (d *V2Desk) executeOrderV2Trial(ctx context.Context, provider sandbox.Provi
 		ExpiresAt: plan.issuedAt.Add(plan.lifetime), AbsoluteDeadline: plan.issuedAt.Add(plan.window),
 		IdleSeconds: plan.idleSeconds, TicketDigest: ticketDigest,
 	}
-	if err := SignV2TrialGrant(&grant, d.journal.key); err != nil {
+	if err := v2TrialSignGrant(&grant, d.journal.key); err != nil {
 		teardown, teardownErr := d.teardownOrderV2Trial(ctx, cleanup, plan, sb.ID())
-		run.Teardown = &teardown
+		run.recordTeardown(teardown)
 		run.LaunchFailure = "trial session grant failed"
 		run.Err = v2TrialRunError("trial session grant failed", err, teardown, teardownErr)
 		return run
@@ -840,10 +943,8 @@ func (d *V2Desk) executeOrderV2Trial(ctx context.Context, provider sandbox.Provi
 	}
 	receipt, launchErr := armed.Launch(ctx, request)
 	run.Access = &receipt.Access
-	run.Teardown = &receipt.Teardown
+	run.recordTeardown(receipt.Teardown)
 	run.Inputs = usedInputs
-	run.CleanupConfirmed = receipt.Teardown.Confirmed
-	run.CleanupUncertainty = receipt.Teardown.Uncertainty
 	if launchErr != nil {
 		run.LaunchFailure = "trial session did not complete"
 		run.Err = v2TrialRunError("trial session did not complete", launchErr, receipt.Teardown, nil)
@@ -1185,6 +1286,11 @@ func (d *V2Desk) RevokeOrderV2Trial(ctx context.Context, provider sandbox.Provid
 		row.CleanupConfirmed = teardown.Confirmed
 		row.CleanupUncertainty = teardown.Uncertainty
 		_ = teardownErr
+		if teardown.Confirmed {
+			if settleErr := d.settleOrderV2TrialTeardown(in.OrderID, lease.Effect, session, lease.Guest, &teardown); settleErr != nil {
+				return nil, fmt.Errorf("%w: cannot settle retired trial budget: %v", ErrOrderV2Trial, settleErr)
+			}
+		}
 		rows = append(rows, row)
 	}
 	if len(rows) > 0 {
@@ -1366,6 +1472,25 @@ func (d *V2Desk) ReconcileOrderV2Trial(ctx context.Context, provider sandbox.Pro
 			return "trial-reconciled", nil
 		}); err != nil {
 			return out, fmt.Errorf("%w: cannot record trial reconciliation: %v", ErrOrderV2Trial, err)
+		}
+		for _, row := range rows {
+			if !row.CleanupConfirmed {
+				continue
+			}
+			lease := state.Sessions[row.Session]
+			guest := lease.Guest
+			if guest == "" {
+				guest = owned[lease.Effect]
+			}
+			if guest == "" {
+				continue
+			}
+			teardown := V2TrialTeardownRecord{
+				Session: row.Session, Guests: []string{guest}, Confirmed: true, AttemptedAt: d.Now(),
+			}
+			if settleErr := d.settleOrderV2TrialTeardown(orderID, lease.Effect, row.Session, guest, &teardown); settleErr != nil {
+				return out, fmt.Errorf("%w: cannot settle recovered trial budget: %v", ErrOrderV2Trial, settleErr)
+			}
 		}
 	}
 	// Recover orphan claims: a session claimed before its lease write cannot

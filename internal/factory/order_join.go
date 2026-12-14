@@ -165,9 +165,9 @@ func (d *OrderDesk) sealResult(s *WorkOrder, a orderAttempt) error {
 	return nil
 }
 
-// ── V2 combined-change risk seam (U8 → U11) ─────────────────────────────────
+// ── V2 combined-change risk seam ────────────────────────────────────────────
 //
-// U11 owns installation and product checks. It calls V2JoinEvidence to obtain
+// Qualification owns installation and product checks. It calls V2JoinEvidence to obtain
 // the combined captured change and V2JoinRisk to repeat the captured-path risk
 // decision on the whole assembly. The risk decision never reads ChecksPassed:
 // a failed product check cannot relax the path ceiling, and a passing one
@@ -184,7 +184,7 @@ type V2JoinEvidence struct {
 	ScopeRevision uint64         `json:"scope_revision"`
 	Tasks         []V2TaskOutput `json:"tasks,omitempty"`
 	Paths         []string       `json:"paths,omitempty"`
-	// ChecksPassed is recorded for U11's contractual evidence. V2JoinRisk
+	// ChecksPassed is recorded for qualification's contractual evidence. V2JoinRisk
 	// deliberately never reads it.
 	ChecksPassed bool `json:"checks_passed"`
 }

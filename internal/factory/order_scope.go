@@ -144,7 +144,9 @@ func (d *OrderDesk) freeze(s *WorkOrder) error {
 	if l.LifetimeSeconds <= 0 || l.LifetimeSeconds > 604800 || l.Parallel < 1 || l.Parallel > 32 || l.MaxAttempts < len(s.Draft.Graph) || l.MaxAttempts > 1000 || l.Repairs < 0 || l.Repairs > 10 || l.AttemptMicros < 1 || d.limitFor("verifier") < 1 || l.MaxCostMicros <= l.VerificationMicros || int64(len(s.Draft.Graph)) > (l.MaxCostMicros-l.VerificationMicros)/l.AttemptMicros {
 		return errors.New("unfunded or unbounded order")
 	}
-	if len(p.Approvals.Start) == 0 || len(p.Approvals.Final) == 0 || !p.MaxRisk.Valid() || len(p.Approvals.GatewayKey) != ed25519.PublicKeySize || len(p.ReadPublicKey) != ed25519.PublicKeySize {
+	if len(p.Approvals.Start) == 0 || len(p.Approvals.Final) == 0 || !p.MaxRisk.Valid() ||
+		len(p.Approvals.GatewayKey) != ed25519.PublicKeySize || len(p.ReadPublicKey) != ed25519.PublicKeySize ||
+		(len(p.Approvals.DecisionKey) != 0 && len(p.Approvals.DecisionKey) != ed25519.PublicKeySize) {
 		return errors.New("missing trust settings or review roles")
 	}
 	if !p.Approvals.canFill(*s, p.Approvals.Start) || !p.Approvals.canFill(*s, p.Approvals.Final) {

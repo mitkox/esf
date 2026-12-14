@@ -332,7 +332,7 @@ func orderReadArtifact(ctx context.Context, sb sandbox.Sandbox, name string) ([]
 	return data, nil
 }
 
-// ── V2 qualification pipeline (U11) ─────────────────────────────────────────
+// ── V2 qualification pipeline ───────────────────────────────────────────────
 //
 // The V2 verifier protocol under KTD8 turns one generation of authorized task
 // captures into a sealed candidate. Four distinct, disposable guests run in
@@ -470,6 +470,10 @@ type OrderV2QualifyInput struct {
 	Documents         map[string][]byte
 	Pins              OrderV2QualifyPins
 	Authorization     OrderV2QualifyAuthorization
+	// Guard is the V2CreateGuard installed on provider. When nil, the provider
+	// must implement V2GuardedProvider; an unguarded provider is refused before
+	// any guest is created.
+	Guard *V2CreateGuard
 }
 
 // OrderV2CandidateRef is the factory's addressable reference to one sealed
@@ -550,6 +554,10 @@ type orderV2QualifPlan struct {
 	documents      map[string][]byte
 	verifierFiles  []string
 	authorization  OrderV2QualifyAuthorization
+	guard          *V2CreateGuard
+	policy         V2BudgetPolicy
+	runID          string
+	reserveMicros  int64
 }
 
 type orderV2QualifBuildSource struct{ Dir, Base, Tree string }
@@ -638,7 +646,19 @@ func (d *V2Desk) QualifyOrderV2(ctx context.Context, provider sandbox.Provider, 
 	if err != nil {
 		return out, err
 	}
+	guard, err := v2CreateGuardFor(provider, in.Guard)
+	if err != nil {
+		return out, fmt.Errorf("%w: %v", ErrOrderV2Qualification, err)
+	}
+	policy, err := d.BudgetPolicy()
+	if err != nil {
+		return out, fmt.Errorf("%w: V2 qualification budget is unavailable: %v", ErrOrderV2Qualification, err)
+	}
 	challenge := rand.Text()
+	plan.guard, plan.policy, plan.runID = guard, policy, challenge
+	if plan.reserveMicros, err = d.v2QualifReservationMicros(plan, policy); err != nil {
+		return out, fmt.Errorf("%w: %v", ErrOrderV2Qualification, err)
+	}
 	runs := map[string]orderV2QualifPhaseRun{}
 
 	var built orderV2QualifBuilt
@@ -664,7 +684,7 @@ func (d *V2Desk) QualifyOrderV2(ctx context.Context, provider sandbox.Provider, 
 		if targetClosed {
 			return
 		}
-		if _, closeErr := d.orderV2QualifCloseGuest(ctx, provider, target); closeErr != nil {
+		if _, closeErr := d.orderV2QualifCloseGuest(ctx, provider, plan, evidence.OrderV2PhaseTarget, target); closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
 	}()
@@ -717,7 +737,7 @@ func (d *V2Desk) QualifyOrderV2(ctx context.Context, provider sandbox.Provider, 
 		runs[evidence.OrderV2PhaseCapture] = captureRun
 	}
 
-	if _, err = d.orderV2QualifCloseGuest(ctx, provider, target); err != nil {
+	if _, err = d.orderV2QualifCloseGuest(ctx, provider, plan, evidence.OrderV2PhaseTarget, target); err != nil {
 		return out, err
 	}
 	targetClosed = true
@@ -805,6 +825,41 @@ func (d *V2Desk) QualifyOrderV2(ctx context.Context, provider sandbox.Provider, 
 	}
 	ref.Record = recordDigest
 	return OrderV2Qualification{Ref: ref, Candidate: candidate, Bundle: bundle, Verdict: verdict, Decision: decision}, nil
+}
+
+// v2QualifReservationMicros bounds one qualification guest's admission. The
+// four qualification phases each reserve a quarter of the smallest approved
+// verification/order/scope ceiling, so two concurrent guests (target and
+// verifier) stay inside the phase while an empty or unreadable budget blocks
+// qualification instead of silently creating unfunded guests.
+func (d *V2Desk) v2QualifReservationMicros(plan *orderV2QualifPlan, policy V2BudgetPolicy) (int64, error) {
+	ceiling := int64(0)
+	for _, candidate := range []int64{
+		policy.Phases[V2PhaseVerification],
+		policy.orderCeiling(),
+		plan.scope.Limits.SpendMicros,
+	} {
+		if candidate > 0 && (ceiling == 0 || candidate < ceiling) {
+			ceiling = candidate
+		}
+	}
+	if ceiling <= 0 {
+		return 0, errors.New("qualification budget has no bounded verification ceiling")
+	}
+	if micros := ceiling / 4; micros > 0 {
+		return micros, nil
+	}
+	return 1, nil
+}
+
+func (p *orderV2QualifPlan) phaseLease(phase string) string {
+	digest := strings.TrimPrefix(digestOfBytes([]byte("qualification-lease\x00"+p.runID+"\x00"+phase)), "sha256:")
+	return "qualification-" + digest[:24]
+}
+
+func (p *orderV2QualifPlan) phaseEffect(phase string) string {
+	digest := strings.TrimPrefix(digestOfBytes([]byte("qualification-effect\x00"+p.runID+"\x00"+phase)), "sha256:")
+	return "qualification-" + phase + "-" + digest[:16]
 }
 
 // orderV2QualifPrepare validates every authorized input before any guest is
@@ -1401,10 +1456,10 @@ func (d *V2Desk) orderV2QualifRunPhase(ctx context.Context, provider sandbox.Pro
 		return result, err
 	}
 	if err := run(phaseCtx, sb); err != nil {
-		_, _ = d.orderV2QualifCloseGuest(phaseCtx, provider, sb)
+		_, _ = d.orderV2QualifCloseGuest(phaseCtx, provider, plan, phase, sb)
 		return result, fmt.Errorf("%w: %s phase failed: %v", ErrOrderV2Qualification, phase, err)
 	}
-	ended, err := d.orderV2QualifCloseGuest(phaseCtx, provider, sb)
+	ended, err := d.orderV2QualifCloseGuest(phaseCtx, provider, plan, phase, sb)
 	if err != nil {
 		return result, err
 	}
@@ -1415,13 +1470,23 @@ func (d *V2Desk) orderV2QualifOpenGuest(ctx context.Context, provider sandbox.Pr
 	started := time.Now().UTC()
 	timeout := time.Duration(plan.pins.TimeoutSeconds) * time.Second
 	internet := false
-	sb, err := provider.Create(ctx, sandbox.Spec{
+	effect, lease := plan.phaseEffect(phase), plan.phaseLease(phase)
+	if _, err := d.Reserve(V2ReserveRequest{
+		Order: plan.orderID, EffectID: effect, Phase: V2PhaseVerification, Lease: lease,
+		Account: plan.policy.Account, Principal: "coordinator", Micros: plan.reserveMicros, At: d.Now(),
+	}); err != nil {
+		return nil, started, fmt.Errorf("%w: cannot reserve the %s guest: %v", ErrOrderV2Qualification, phase, err)
+	}
+	adapter := V2CreationAdapter{
+		Provider: provider, Authority: d, Guard: plan.guard, Account: plan.policy.Account, Now: d.Now,
+	}
+	sb, err := adapter.Create(ctx, plan.orderID, effect, V2PhaseVerification, lease, sandbox.Spec{
 		Template:    plan.pins.Template,
 		IdleTimeout: timeout,
 		Metadata: map[string]string{
 			v2MetadataOrigin:  v2OriginV2,
 			v2MetadataOrder:   plan.orderID,
-			v2MetadataEffect:  "qualification-" + phase,
+			v2MetadataEffect:  effect,
 			v2MetadataPurpose: "qualification-" + phase,
 		},
 		Network: sandbox.Network{AllowInternet: &internet, AllowOut: slices.Clone(plan.pins.AllowOut)},
@@ -1430,7 +1495,7 @@ func (d *V2Desk) orderV2QualifOpenGuest(ctx context.Context, provider sandbox.Pr
 		return nil, started, fmt.Errorf("%w: cannot create the %s guest: %v", ErrOrderV2Qualification, phase, err)
 	}
 	if sb.Template() != plan.pins.Template {
-		_, _ = d.orderV2QualifCloseGuest(ctx, provider, sb)
+		_, _ = d.orderV2QualifCloseGuest(ctx, provider, plan, phase, sb)
 		return nil, started, fmt.Errorf("%w: %s guest came from the wrong template", ErrOrderV2Qualification, phase)
 	}
 	return sb, started, nil
@@ -1438,7 +1503,7 @@ func (d *V2Desk) orderV2QualifOpenGuest(ctx context.Context, provider sandbox.Pr
 
 // orderV2QualifCloseGuest destroys one guest and confirms it is gone. An
 // unconfirmed teardown invalidates the whole qualification.
-func (d *V2Desk) orderV2QualifCloseGuest(ctx context.Context, provider sandbox.Provider, sb sandbox.Sandbox) (time.Time, error) {
+func (d *V2Desk) orderV2QualifCloseGuest(ctx context.Context, provider sandbox.Provider, plan *orderV2QualifPlan, phase string, sb sandbox.Sandbox) (time.Time, error) {
 	if sb == nil {
 		return time.Time{}, fmt.Errorf("%w: missing qualification guest", ErrOrderV2Qualification)
 	}
@@ -1457,7 +1522,21 @@ func (d *V2Desk) orderV2QualifCloseGuest(ctx context.Context, provider sandbox.P
 			return time.Time{}, fmt.Errorf("%w: qualification guest %s cleanup is unconfirmed", ErrOrderV2Qualification, id)
 		}
 	}
-	return time.Now().UTC(), nil
+	ended := time.Now().UTC()
+	effect := plan.phaseEffect(phase)
+	reservation, err := d.Reservation(plan.orderID, effect)
+	if err != nil && !errors.Is(err, errV2UnknownEffect) {
+		return time.Time{}, fmt.Errorf("%w: cannot read qualification reservation: %v", ErrOrderV2Qualification, err)
+	}
+	if err == nil && reservation.Status == V2ReservationOpen {
+		if _, err = d.Settle(V2Settlement{
+			Order: plan.orderID, EffectID: effect,
+			Teardown: &V2ConfirmedTeardown{GuestID: id, Confirmed: true, At: ended},
+		}); err != nil {
+			return time.Time{}, fmt.Errorf("%w: cannot settle qualification guest %s: %v", ErrOrderV2Qualification, id, err)
+		}
+	}
+	return ended, nil
 }
 
 func orderV2QualifWrite(ctx context.Context, sb sandbox.Sandbox, name string, data []byte, digest string) error {

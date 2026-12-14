@@ -1554,8 +1554,8 @@ func (d *V2Desk) v2DeltaBlob(hash string) (repository.OrderDelta, error) {
 	return delta, nil
 }
 
-// V2TaskDelta returns one credited task's captured delta for assembly. U11 uses
-// this seam instead of V1 work order types.
+// V2TaskDelta returns one credited task's captured delta for assembly.
+// Qualification uses this seam instead of V1 work order types.
 func (d *V2Desk) V2TaskDelta(id, taskID string) (repository.OrderDelta, error) {
 	order, _, err := d.Load(id)
 	if err != nil {

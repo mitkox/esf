@@ -18,7 +18,7 @@ import (
 	"github.com/mitkox/esf/internal/sandbox"
 )
 
-// These tests exercise the U12 trial lifecycle with the fake provider and an
+// These tests exercise the V2 trial lifecycle with the fake provider and an
 // in-memory session runner. No Cube guest, relay socket or network is created.
 
 const (
@@ -38,16 +38,18 @@ func trialV2TwoAssignments() []evidence.OrderV2TrialAssignment {
 }
 
 type trialV2Fixture struct {
-	t         *testing.T
-	desk      *V2Desk
-	orderID   string
-	qual      OrderV2Qualification
-	scope     evidence.OrderV2Scope
-	transport *V2TrialTransport
-	provider  *trialTestProvider
-	base      time.Time
-	allowed   []string
-	fixtures  []string
+	t           *testing.T
+	desk        *V2Desk
+	orderID     string
+	qual        OrderV2Qualification
+	scope       evidence.OrderV2Scope
+	transport   *V2TrialTransport
+	provider    *trialTestProvider
+	base        time.Time
+	allowed     []string
+	fixtures    []string
+	observerPub ed25519.PublicKey
+	observerKey ed25519.PrivateKey
 }
 
 // trialTestProvider is the fake Cube provider with an injectable destroy fault.
@@ -57,10 +59,23 @@ type trialTestProvider struct {
 	*sandbox.Fake
 	mu     sync.Mutex
 	failed map[string]error
+	allErr error
+	guard  *V2CreateGuard
 }
 
 func newTrialTestProvider() *trialTestProvider {
-	return &trialTestProvider{Fake: sandbox.NewFake(), failed: map[string]error{}}
+	return &trialTestProvider{Fake: sandbox.NewFake(), failed: map[string]error{}, guard: NewV2CreateGuard()}
+}
+
+func (p *trialTestProvider) CreateGuard() *V2CreateGuard { return p.guard }
+
+func (p *trialTestProvider) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	if p.guard != nil {
+		if err := p.guard.Check(ctx, spec); err != nil {
+			return nil, err
+		}
+	}
+	return p.Fake.Create(ctx, spec)
 }
 
 func (p *trialTestProvider) failDestroy(id string, err error) {
@@ -75,12 +90,29 @@ func (p *trialTestProvider) clearDestroyFailure(id string) {
 	delete(p.failed, id)
 }
 
+func (p *trialTestProvider) failAllDestroys(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.allErr = err
+}
+
+func (p *trialTestProvider) clearDestroyFailures() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.failed = map[string]error{}
+	p.allErr = nil
+}
+
 func (p *trialTestProvider) Destroy(ctx context.Context, id string) error {
 	p.mu.Lock()
 	err, failed := p.failed[id]
+	allErr := p.allErr
 	p.mu.Unlock()
 	if failed {
 		return err
+	}
+	if allErr != nil {
+		return allErr
 	}
 	return p.Fake.Destroy(ctx, id)
 }
@@ -96,6 +128,12 @@ func newTrialV2Fixture(t *testing.T, assignments []evidence.OrderV2TrialAssignme
 	order, _, err := desk.Create(v2CreateEvent(t, "create", "requester", "proj", "req-"+rand.Text()))
 	if err != nil {
 		t.Fatalf("create V2 order: %v", err)
+	}
+	approved := mustV2Event(t, "approve", "owner", "proj", "approve-"+rand.Text())
+	if _, err = desk.Update(order.ID, approved, func(o *V2Order) (string, error) {
+		return "approved", o.Transition(V2StageApproved, "trial fixture authorization", approved)
+	}); err != nil {
+		t.Fatalf("approve V2 order: %v", err)
 	}
 	qf.input.OrderID = order.ID
 	qf.input.Revision = 2
@@ -143,7 +181,14 @@ func newTrialV2Fixture(t *testing.T, assignments []evidence.OrderV2TrialAssignme
 		t.Fatalf("advance to verified: %v", err)
 	}
 
-	desk.policy.Runtime = OrderRuntime{Template: "trial-template", TimeoutSeconds: 600, AllowOut: []string{trialV2Relay}}
+	observerPub, observerKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desk.policy.Runtime = OrderRuntime{
+		Template: "trial-template", TimeoutSeconds: 600, AllowOut: []string{trialV2Relay},
+		ObserverKey: observerPub,
+	}
 	people := map[string]OrderPerson{}
 	for _, assignment := range qf.input.Scope.Trials {
 		people[assignment.Reviewer] = OrderPerson{
@@ -169,8 +214,14 @@ func newTrialV2Fixture(t *testing.T, assignments []evidence.OrderV2TrialAssignme
 	return &trialV2Fixture{
 		t: t, desk: desk, orderID: order.ID, qual: qual, scope: scope, transport: transport, provider: provider,
 		base: base, allowed: []string{digestOfBytes([]byte("approved trial input"))},
-		fixtures: []string{"synthetic-north"},
+		fixtures:    []string{"synthetic-north"},
+		observerPub: observerPub, observerKey: observerKey,
 	}
+}
+
+func (f *trialV2Fixture) setBudget(t *testing.T, policy V2BudgetPolicy) {
+	t.Helper()
+	f.desk.policy.Options = map[string]string{v2BudgetPolicyOption: string(orderJSON(policy))}
 }
 
 func (f *trialV2Fixture) instructions() []byte {
@@ -547,7 +598,7 @@ func TestV2TrialCleanupUncertaintyAndReconciliation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	guest, err := f.provider.Create(t.Context(), spec)
+	guest, err := f.provider.Fake.Create(t.Context(), spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -775,5 +826,279 @@ func TestOrderTrialPublishesDurableRecord(t *testing.T) {
 	// The V2 trial unit must not create or reinterpret a V1 journal directory.
 	if _, err := os.Stat(filepath.Join(f.desk.cfg.Orders.Root, f.desk.policy.Project, "journal")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("trial record touched V1 order storage: %v", err)
+	}
+}
+
+func TestV2TrialCreationRequiresGuardedProvider(t *testing.T) {
+	f := newTrialV2Fixture(t, trialV2Assignments())
+	unguarded := &trialTestProvider{Fake: sandbox.NewFake(), failed: map[string]error{}}
+	if _, err := f.desk.LaunchOrderV2Trial(t.Context(), unguarded, f.transport,
+		f.input("trial-ana", "launch-unguarded", f.runner())); !errors.Is(err, ErrOrderV2Trial) {
+		t.Fatalf("unguarded provider was accepted: %v", err)
+	}
+	if len(unguarded.Created()) != 0 || len(unguarded.Live()) != 0 {
+		t.Fatalf("unguarded provider created a guest: %v", unguarded.Created())
+	}
+	raw := sandbox.NewFake()
+	if _, err := f.desk.LaunchOrderV2Trial(t.Context(), raw, f.transport,
+		f.input("trial-ana", "launch-raw", f.runner())); !errors.Is(err, ErrOrderV2Trial) {
+		t.Fatalf("raw provider without a guard was accepted: %v", err)
+	}
+	if len(raw.Created()) != 0 {
+		t.Fatalf("raw provider created a guest: %v", raw.Created())
+	}
+	if state := f.trialState(); len(state.Sessions) != 0 || len(state.Receipts) != 0 {
+		t.Fatalf("refused unguarded launches recorded trial state: %+v", state)
+	}
+
+	spec, err := f.desk.policy.Runtime.V2TrialGuestSpec(trialV2Relay, f.orderID, "trial-unclaimed-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.provider.Create(t.Context(), spec); err == nil {
+		t.Fatal("direct unclaimed trial guest creation was admitted")
+	}
+	if len(f.provider.Created()) != 0 {
+		t.Fatalf("unclaimed trial guest reached the provider: %v", f.provider.Created())
+	}
+
+	result := f.mustLaunch("trial-ana", "launch-guarded-1")
+	recorded, ok := f.provider.Spec(result.Lease.Guest)
+	if !ok || recorded.Metadata[v2MetadataClaim] == "" ||
+		recorded.Metadata[v2MetadataEffect] != result.Lease.Effect ||
+		recorded.Metadata[v2MetadataPurpose] != V2PhaseTrial {
+		t.Fatalf("claimed trial guest is missing its admission binding: %+v", recorded)
+	}
+	if _, err := f.provider.Create(t.Context(), recorded); err == nil {
+		t.Fatal("a consumed first-use claim token created a second guest")
+	}
+	if len(f.provider.Created()) != 1 {
+		t.Fatalf("guarded trial launch created %d guests", len(f.provider.Created()))
+	}
+}
+
+func TestV2TrialBudgetReservationAndSettlement(t *testing.T) {
+	f := newTrialV2Fixture(t, trialV2Assignments())
+	policy, err := f.desk.BudgetPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := min(f.scope.Limits.SpendMicros, policy.Phases[V2PhaseTrial], policy.orderCeiling())
+	before := v2MustBudget(t, f.desk)
+	result := f.mustLaunch("trial-ana", "launch-budget-1")
+	after := v2MustBudget(t, f.desk)
+	if after.SettledMicros-before.SettledMicros != want {
+		t.Fatalf("trial settlement booked %d micros, want %d (before=%+v after=%+v)",
+			after.SettledMicros-before.SettledMicros, want, before, after)
+	}
+	if after.Phases[V2PhaseTrial].SettledMicros != want || after.Phases[V2PhaseTrial].OpenMicros != 0 {
+		t.Fatalf("trial phase ledger did not settle its reservation: %+v", after.Phases[V2PhaseTrial])
+	}
+	reservation, err := f.desk.Reservation(f.orderID, result.Lease.Effect)
+	if err != nil || reservation.Status != V2ReservationSettled || reservation.SettledMicros != want {
+		t.Fatalf("trial reservation was not settled: %v %+v", err, reservation)
+	}
+	order, _, err := f.desk.Load(f.orderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget, err := v2OrderBudget(&order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if budget.Counts[V2PhaseTrial] != 1 {
+		t.Fatalf("trial count was not recorded: %+v", budget.Counts)
+	}
+}
+
+func TestV2TrialBudgetRefusalBlocksLaunch(t *testing.T) {
+	t.Run("max trials", func(t *testing.T) {
+		f := newTrialV2Fixture(t, trialV2Assignments())
+		f.setBudget(t, v2Policy(func(p *V2BudgetPolicy) {
+			p.MaxTrials = 1
+			p.CeilingMicros, p.OrderCeilingMicros = 1_000_000_000, 1_000_000_000
+			p.Phases[V2PhaseTrial] = 1_000_000_000
+		}))
+		f.mustLaunch("trial-ana", "launch-max-1")
+		created := len(f.provider.Created())
+		result, err := f.launch("trial-ana", "launch-max-2", f.runner())
+		if err == nil || !errors.Is(err, ErrOrderV2Trial) || !strings.Contains(err.Error(), "trial limit") {
+			t.Fatalf("max_trials did not refuse the second launch: %v", err)
+		}
+		if len(f.provider.Created()) != created || result.Lease.Guest != "" ||
+			result.Lease.State != V2TrialLaunchFailed || result.Lease.LaunchFailure == "" {
+			t.Fatalf("refused trial launch created a guest or wrong record: %+v created=%v", result.Lease, f.provider.Created())
+		}
+		if status := v2MustBudget(t, f.desk); status.Balanced() == false {
+			t.Fatalf("refused launch unbalanced the ledger: %+v", status)
+		}
+	})
+
+	t.Run("trial phase ceiling", func(t *testing.T) {
+		f := newTrialV2Fixture(t, trialV2Assignments())
+		f.setBudget(t, v2Policy(func(p *V2BudgetPolicy) {
+			p.CeilingMicros, p.OrderCeilingMicros = 1_000_000_000, 1_000_000_000
+			p.Phases[V2PhaseTrial] = 100
+		}))
+		f.mustLaunch("trial-ana", "launch-ceiling-1")
+		created := len(f.provider.Created())
+		_, err := f.launch("trial-ana", "launch-ceiling-2", f.runner())
+		if err == nil || !errors.Is(err, ErrOrderV2Trial) || !strings.Contains(err.Error(), "phase ceiling") {
+			t.Fatalf("trial phase ceiling did not refuse the launch: %v", err)
+		}
+		if len(f.provider.Created()) != created {
+			t.Fatalf("refused phase launch created a guest: %v", f.provider.Created())
+		}
+	})
+
+	t.Run("project available funds", func(t *testing.T) {
+		f := newTrialV2Fixture(t, trialV2Assignments())
+		before := v2MustBudget(t, f.desk)
+		f.setBudget(t, v2Policy(func(p *V2BudgetPolicy) {
+			p.CeilingMicros = before.SettledMicros
+			p.OrderCeilingMicros = 1_000_000_000
+			p.Phases[V2PhaseTrial] = 1_000_000_000
+		}))
+		created := len(f.provider.Created())
+		_, err := f.launch("trial-ana", "launch-funds", f.runner())
+		if err == nil || !errors.Is(err, ErrOrderV2Trial) || !strings.Contains(err.Error(), "available funds") {
+			t.Fatalf("exhausted project funds did not refuse the launch: %v", err)
+		}
+		if len(f.provider.Created()) != created {
+			t.Fatalf("refused funded launch created a guest: %v", f.provider.Created())
+		}
+	})
+
+	t.Run("order ceiling", func(t *testing.T) {
+		f := newTrialV2Fixture(t, trialV2Assignments())
+		order, _, err := f.desk.Load(f.orderID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		budget, err := v2OrderBudget(&order)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.setBudget(t, v2Policy(func(p *V2BudgetPolicy) {
+			p.CeilingMicros = 10_000_000
+			p.OrderCeilingMicros = budget.SettledMicros
+			p.Phases[V2PhaseTrial] = 1_000_000_000
+		}))
+		_, err = f.launch("trial-ana", "launch-order-ceiling", f.runner())
+		if err == nil || !errors.Is(err, ErrOrderV2Trial) ||
+			!strings.Contains(err.Error(), "ceiling is exhausted") {
+			t.Fatalf("exhausted order ceiling did not refuse the launch: %v", err)
+		}
+	})
+}
+
+func TestV2TrialCreationFailureReconcilesWithSignedNoStart(t *testing.T) {
+	f := newTrialV2Fixture(t, trialV2Assignments())
+	f.provider.Fake.CreateErr = errors.New("provider refused trial guest")
+	result, err := f.launch("trial-ana", "launch-create-refused", f.runner())
+	if !errors.Is(err, ErrOrderV2TrialLaunch) {
+		t.Fatalf("provider refusal was not a launch failure: %v", err)
+	}
+	if result.Lease.State != V2TrialLaunchFailed || result.Lease.Guest != "" {
+		t.Fatalf("provider refusal recorded a guest or wrong state: %+v", result.Lease)
+	}
+	reservation, rerr := f.desk.Reservation(f.orderID, result.Lease.Effect)
+	if rerr != nil || reservation.Status != V2ReservationOpen {
+		t.Fatalf("failed creation did not hold its reservation: %v %+v", rerr, reservation)
+	}
+	evidence := V2AdmissionEvidence{
+		Kind: V2EvidenceNoStart, ClaimKind: V2ClaimCreation, Project: "proj", Order: f.orderID,
+		EffectID: reservation.EffectID, Phase: reservation.Phase, Lease: reservation.Lease,
+		CubeID: reservation.CubeID, Account: reservation.Account, At: f.desk.Now(),
+	}
+	if err := evidence.Sign(f.observerKey); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := f.desk.ReconcileCreation(f.orderID, reservation.EffectID, nil, &evidence)
+	if err != nil || claim.Status != V2FirstUseClosed {
+		t.Fatalf("signed no-start did not close the trial creation right: %v %+v", err, claim)
+	}
+	reservation, err = f.desk.Reservation(f.orderID, reservation.EffectID)
+	if err != nil || reservation.Status != V2ReservationSettled || reservation.SettledMicros != 0 {
+		t.Fatalf("signed no-start did not release the trial reservation: %v %+v", err, reservation)
+	}
+	if status := v2MustBudget(t, f.desk); status.OpenMicros != 0 {
+		t.Fatalf("released trial reservation still holds a ceiling: %+v", status)
+	}
+}
+
+func TestV2TrialPostCreationFailureKeepsTeardown(t *testing.T) {
+	cases := []struct {
+		name         string
+		forceTicket  bool
+		forceGrant   bool
+		destroyFails bool
+	}{
+		{name: "ticket-confirmed", forceTicket: true},
+		{name: "ticket-uncertain", forceTicket: true, destroyFails: true},
+		{name: "grant-confirmed", forceGrant: true},
+		{name: "grant-uncertain", forceGrant: true, destroyFails: true},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			f := newTrialV2Fixture(t, trialV2Assignments())
+			if testCase.destroyFails {
+				f.provider.failAllDestroys(errors.New("cube destroy failed"))
+			} else {
+				f.provider.clearDestroyFailures()
+			}
+			oldTicket, oldGrant := v2TrialNewTicket, v2TrialSignGrant
+			if testCase.forceTicket {
+				v2TrialNewTicket = func() (string, string, error) {
+					return "", "", errors.New("ticket entropy unavailable")
+				}
+			}
+			if testCase.forceGrant {
+				v2TrialSignGrant = func(*V2TrialGrant, ed25519.PrivateKey) error {
+					return errors.New("grant signing failed")
+				}
+			}
+			defer func() { v2TrialNewTicket, v2TrialSignGrant = oldTicket, oldGrant }()
+
+			result, err := f.launch("trial-ana", "launch-"+testCase.name, f.runner())
+			if !errors.Is(err, ErrOrderV2TrialLaunch) {
+				t.Fatalf("post-creation failure was not a launch failure: %v", err)
+			}
+			wantFailure := "trial session ticket failed"
+			if testCase.forceGrant {
+				wantFailure = "trial session grant failed"
+			}
+			if result.Lease.State != V2TrialLaunchFailed || result.Lease.LaunchFailure != wantFailure {
+				t.Fatalf("wrong launch failure record: %+v", result.Lease)
+			}
+			if result.Teardown == nil || result.Teardown.Confirmed != !testCase.destroyFails {
+				t.Fatalf("teardown record lost its confirmation: %+v", result.Teardown)
+			}
+			if result.Lease.CleanupConfirmed != !testCase.destroyFails {
+				t.Fatalf("lease cleanup confirmation is wrong: %+v", result.Lease)
+			}
+			if testCase.destroyFails {
+				if !errors.Is(err, ErrOrderV2TrialCleanup) || result.Lease.CleanupUncertainty == "" ||
+					result.Teardown.Uncertainty == "" {
+					t.Fatalf("uncertain teardown was not preserved: %v %+v %+v", err, result.Lease, result.Teardown)
+				}
+			} else if result.Lease.CleanupUncertainty != "" {
+				t.Fatalf("confirmed cleanup kept uncertainty: %+v", result.Lease)
+			}
+			state := f.trialState()
+			stored, ok := state.Sessions[result.Lease.Session]
+			if !ok || stored.CleanupConfirmed != result.Lease.CleanupConfirmed ||
+				stored.CleanupUncertainty != result.Lease.CleanupUncertainty {
+				t.Fatalf("stored trial lease lost the teardown fields: %+v lease=%+v", stored, result.Lease)
+			}
+			reservation, rerr := f.desk.Reservation(f.orderID, result.Lease.Effect)
+			if testCase.destroyFails {
+				if rerr != nil || reservation.Status != V2ReservationOpen {
+					t.Fatalf("uncertain teardown did not hold its reservation: %v %+v", rerr, reservation)
+				}
+			} else if rerr != nil || reservation.Status != V2ReservationSettled {
+				t.Fatalf("confirmed teardown did not settle its reservation: %v %+v", rerr, reservation)
+			}
+		})
 	}
 }

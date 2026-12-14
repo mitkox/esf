@@ -369,6 +369,27 @@ func v2FlowActivitiesFor(f *v2FlowFixture, runner V2FlowAttemptRunner, seals *in
 	}
 }
 
+// TestV2FlowSealAndTrialNilSeamsReturnError makes an unwired verification or
+// trial seam fail explicitly instead of returning Configured=false success and
+// letting the coordinator fence every order at verification-unavailable.
+func TestV2FlowSealAndTrialNilSeamsReturnError(t *testing.T) {
+	acts := &V2FlowActivities{}
+	sealed, err := acts.V2FlowSeal(context.Background(), V2FlowSealRequest{Order: "meter", Seed: "seed"})
+	if !errors.Is(err, ErrV2LifecycleUnavailable) || sealed.Configured {
+		t.Fatalf("nil qualification seam: %+v, %v", sealed, err)
+	}
+	if !strings.Contains(err.Error(), "qualification seam") {
+		t.Fatalf("qualification seam error lost context: %v", err)
+	}
+	opened, err := acts.V2FlowTrial(context.Background(), V2FlowTrialRequest{Order: "meter", Candidate: "candidate", Seed: "seed"})
+	if !errors.Is(err, ErrV2LifecycleUnavailable) || opened.Configured {
+		t.Fatalf("nil trial seam: %+v, %v", opened, err)
+	}
+	if !strings.Contains(err.Error(), "trial seam") {
+		t.Fatalf("trial seam error lost context: %v", err)
+	}
+}
+
 // v2FlowTestEvent builds a unique test-only event for the U7 routing and
 // issue path.
 func v2FlowTestEvent(f *v2FlowFixture, action, id string) V2Event {
@@ -1296,6 +1317,26 @@ func TestV2FlowStartSkipsFinishedOrders(t *testing.T) {
 	}
 }
 
+// TestV2FlowEntrypointsFailFast keeps the library preview honest: every
+// shipped flow entrypoint returns the explicit lifecycle error before opening
+// a desk, reading configuration or starting a Temporal workflow.
+func TestV2FlowEntrypointsFailFast(t *testing.T) {
+	ctx := context.Background()
+	cfg := Config{}
+	if result, err := StartV2Flow(ctx, cfg, "meter"); !errors.Is(err, ErrV2LifecycleUnavailable) || result != (V2FlowStartResult{}) {
+		t.Fatalf("StartV2Flow = %+v, %v; want ErrV2LifecycleUnavailable", result, err)
+	}
+	if results, err := ScanV2FlowStarts(ctx, cfg); !errors.Is(err, ErrV2LifecycleUnavailable) || len(results) != 0 {
+		t.Fatalf("ScanV2FlowStarts = %+v, %v; want ErrV2LifecycleUnavailable", results, err)
+	}
+	if err := WakeV2Flow(ctx, cfg, "meter"); !errors.Is(err, ErrV2LifecycleUnavailable) {
+		t.Fatalf("WakeV2Flow = %v; want ErrV2LifecycleUnavailable", err)
+	}
+	if err := RunV2OrderWorker(ctx, cfg, V2RoleCoordinator); !errors.Is(err, ErrV2LifecycleUnavailable) {
+		t.Fatalf("RunV2OrderWorker = %v; want ErrV2LifecycleUnavailable", err)
+	}
+}
+
 // TestV1OrderWorkflowNamesPinned keeps the V1 history contract: an in-flight V1
 // execution replays only while the registered workflow and activity names stay
 // identical. The V2 coordinator adds its own names and never reuses these.
@@ -1730,9 +1771,9 @@ func v2WorkerMeter(micros int64) V2AttemptMeter {
 	}
 }
 
-// v2WorkerActivities drives the production wiring helper with an injected
-// fake provider and harness; this is exactly the activity set runV2OrderWorker
-// builds for a protected coordinator.
+// v2WorkerActivities drives the library wiring helper with an injected fake
+// provider and harness; this is the activity set v2FlowWorkerWiring exposes to
+// the preview for a protected coordinator.
 func v2WorkerActivities(t *testing.T, cfg Config, flow *v2FlowFixture, provider sandbox.Provider, harness agentharness.Harness, meter V2AttemptMeter) *V2FlowActivities {
 	t.Helper()
 	deps := v2WorkerHostDeps(cfg, flow, provider, harness)
@@ -1740,8 +1781,9 @@ func v2WorkerActivities(t *testing.T, cfg Config, flow *v2FlowFixture, provider 
 	return v2WorkerActivitiesWith(t, cfg, flow, deps)
 }
 
-// v2WorkerHostDeps mirrors the deployment surface v2FlowDefaultAttemptHost
-// builds; tests inject the provider, projection source and harness registry.
+// v2WorkerHostDeps mirrors the host dependency surface the library preview
+// wiring accepts; tests inject the provider, projection source and harness
+// registry.
 func v2WorkerHostDeps(cfg Config, flow *v2FlowFixture, provider sandbox.Provider, harness agentharness.Harness) V2AttemptHostDeps {
 	registry := agentharness.NewRegistry()
 	if err := registry.Register(harness); err != nil {

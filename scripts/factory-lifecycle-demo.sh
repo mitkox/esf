@@ -6,7 +6,7 @@
 # The script starts one `factory worker` per generated configuration against the
 # operator-managed local CubeSandbox and Temporal stack, and drives the real CLI
 # (`intake`, `ci ingest`, `teams decision`, `lifecycle`, `describe`, `evidence
-# verify`) through the U11 acceptance matrix with local fake providers:
+# verify`) through the lifecycle acceptance matrix with local fake providers:
 #
 #   1. low-risk docs change: policy auto-approval -> verify-gated merge ->
 #      deploy -> DEPLOYED, signed bundle verifies offline;

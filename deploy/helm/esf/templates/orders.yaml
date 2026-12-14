@@ -1,52 +1,29 @@
 {{- $ordersEnabled := eq .Values.orders.enabled true -}}
 {{- $v2Mode := default "disabled" .Values.orders.v2Mode -}}
-{{- if and (not $ordersEnabled) (ne $v2Mode "disabled") -}}
-{{- fail "orders.v2Mode requires orders.enabled=true; V2 workers are never enabled by accident" -}}
+{{- if ne $v2Mode "disabled" -}}
+{{- fail "V2 lifecycle wiring is not available in this build; V2 is a library preview" -}}
 {{- end -}}
 {{- if $ordersEnabled }}
 {{- $orders := .Values.orders -}}
+{{- if or $orders.v2Queue $orders.v2ExecutionQueue $orders.v2VerificationQueue -}}
+{{- fail "V2 lifecycle wiring is not available in this build; V2 is a library preview" -}}
+{{- end -}}
 {{- $factory := .Values.factory -}}
 {{- $base := include "esf.name" . -}}
 {{- $app := printf "%s-order" $base -}}
 {{- $image := include "esf.image" $factory.image -}}
-{{- $baseRoles := list "coordinator" "execution" -}}
-{{- if not (has $v2Mode (list "disabled" "shadow" "protected" "drain")) -}}
-{{- fail "orders.v2Mode must be disabled, shadow, protected or drain" -}}
-{{- end -}}
-{{- $v2 := ne $v2Mode "disabled" -}}
-{{- $roles := ternary (append $baseRoles "verification") $baseRoles $v2 -}}
-{{- $accepts := and $v2 (ne $v2Mode "drain") -}}
-{{- $dispatch := eq $v2Mode "protected" -}}
-{{- if and (not $v2) (or $orders.v2Queue $orders.v2ExecutionQueue $orders.v2VerificationQueue) -}}
-{{- fail "orders.v2Queue, orders.v2ExecutionQueue and orders.v2VerificationQueue require an enabled V2 activation row" -}}
-{{- end -}}
-{{- if and $v2 $orders.execution.observerClaim -}}
-{{- fail "orders.execution.observerClaim is V1-only; set orders.coordinator.observerClaim for the V2 attempt host and remove orders.execution.observerClaim" -}}
-{{- end -}}
+{{- $roles := list "coordinator" "execution" -}}
 {{- $queue := required "orders.taskQueue is required" $orders.taskQueue -}}
 {{- $v1ExecQueue := printf "%s-execution" $queue -}}
-{{- /* Empty V2 queues derive from the V1 task queue; Config.V2Queues applies the same defaults to [orders].v2_*_queue. */ -}}
-{{- $v2Queue := default (printf "%s-v2" $queue) $orders.v2Queue -}}
-{{- $v2ExecQueue := default (printf "%s-execution" $v2Queue) $orders.v2ExecutionQueue -}}
-{{- $v2VerifyQueue := default (printf "%s-verification" $v2Queue) $orders.v2VerificationQueue -}}
-{{- $queues := list $queue $v1ExecQueue $v2Queue $v2ExecQueue $v2VerifyQueue -}}
-{{- $checkedQueues := ternary $queues (list $queue $v1ExecQueue) $v2 -}}
-{{- range $id := concat (list $orders.project) $checkedQueues }}
+{{- $queues := list $queue $v1ExecQueue -}}
+{{- range $id := concat (list $orders.project) $queues }}
 {{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$" $id) }}
 {{- fail "orders.project and every order queue must be valid work order identifiers" }}
 {{- end }}
 {{- end }}
-{{- if $v2 }}
-{{- if or (eq $v2Queue $v2ExecQueue) (eq $v2Queue $v2VerifyQueue) (eq $v2ExecQueue $v2VerifyQueue) }}
-{{- fail "V2 coordinator, execution and verification queues must be distinct" }}
-{{- end }}
-{{- if or (eq $v2Queue $queue) (eq $v2Queue $v1ExecQueue) (eq $v2ExecQueue $queue) (eq $v2ExecQueue $v1ExecQueue) (eq $v2VerifyQueue $queue) (eq $v2VerifyQueue $v1ExecQueue) }}
-{{- fail "V2 queues must stay separate from the V1 order queues" }}
-{{- end }}
-{{- end }}
 {{- $legacyQueues := list $factory.taskQueue $factory.lifecycle.taskQueue -}}
-{{- range $q := $checkedQueues }}
-{{- if or (has $q $legacyQueues) (has (printf "%s-execution" $q) $legacyQueues) (has (printf "%s-verification" $q) $legacyQueues) }}
+{{- range $q := $queues }}
+{{- if or (has $q $legacyQueues) (has (printf "%s-execution" $q) $legacyQueues) }}
 {{- fail "order queues must differ from the factory and lifecycle queues" }}
 {{- end }}
 {{- end }}
@@ -54,46 +31,29 @@
 {{- range $role := $roles }}
 {{- range $key := list "configSecret" "credentialSecret" }}
 {{- $secret := required (printf "orders.%s.%s is required" $role $key) (index $orders $role $key) -}}
-{{- if has $secret $secrets }}{{ fail "work order Secrets must be distinct from each other and from factory Secrets" }}{{ end }}
+{{- if has $secret $secrets }}{{ fail "work order Secrets must be distinct from each other and from factory Secrets" }}{{ end -}}
 {{- $secrets = append $secrets $secret -}}
 {{- end }}
 {{- end }}
 {{- /*
-  V2 adds private socket and projection volumes. They are required whenever the
-  activation row is not disabled so a role cannot start with a partial mount
-  set and silently lose its admission, permission or observer boundary.
-  A protected V1 installation (v2Mode disabled) keeps the V1 execution worker's
-  observer claim: that worker hosts Cube guests, measures through the observer
-  socket and clones enrolled sources.
+  The chart renders only the V1 coordinator and execution workers. V2 is a
+  library preview in this build: any non-disabled v2Mode fails the render above
+  so a V2 activation can never deploy workers that could not serve V2 orders.
+  A protected V1 installation keeps the V1 execution worker's observer claim:
+  that worker hosts Cube guests, measures through the observer socket and
+  clones enrolled sources.
 */ -}}
-{{- $v2Claims := list -}}
-{{- if $v2 -}}
-{{- $v2Claims = list
-  (required "orders.coordinator.commandClaim is required when orders.v2Mode is enabled" $orders.coordinator.commandClaim)
-  (required "orders.coordinator.proofClaim is required when orders.v2Mode is enabled" $orders.coordinator.proofClaim)
-  (required "orders.coordinator.permissionClaim is required when orders.v2Mode is enabled" $orders.coordinator.permissionClaim)
-  (required "orders.coordinator.observerClaim is required when orders.v2Mode is enabled" $orders.coordinator.observerClaim)
-  (required "orders.coordinator.projectionClaim is required when orders.v2Mode is enabled" $orders.coordinator.projectionClaim)
-  (required "orders.verification.projectionClaim is required when orders.v2Mode is enabled" $orders.verification.projectionClaim)
-  (required "orders.verification.verifierClaim is required when orders.v2Mode is enabled" $orders.verification.verifierClaim) -}}
-{{- end -}}
 {{- $claims := list $factory.agentClaim (default (printf "%s-factory" $base) $factory.storage.existingClaim) -}}
-{{- $requiredClaims := list $orders.dataClaim $orders.auditClaim -}}
-{{- if $v2 -}}
-{{- $requiredClaims = concat $requiredClaims $v2Claims -}}
-{{- else -}}
-{{- $requiredClaims = append $requiredClaims (required "orders.execution.observerClaim is required when orders.v2Mode is disabled" $orders.execution.observerClaim) -}}
-{{- end -}}
+{{- $requiredClaims := list $orders.dataClaim $orders.auditClaim (required "orders.execution.observerClaim is required when orders.v2Mode is disabled" $orders.execution.observerClaim) -}}
 {{- range $claim := $requiredClaims }}
 {{- if or (empty $claim) (has $claim $claims) }}
-{{- fail "work orders require distinct, non-empty data, audit, observer, command, proof, permission and projection claims independent of factory storage" }}
+{{- fail "work orders require distinct, non-empty data, audit and observer claims independent of factory storage" }}
 {{- end }}
 {{- $claims = append $claims $claim }}
 {{- end }}
 {{- range $role := $roles }}
 {{- $worker := index $orders $role -}}
 {{- $execution := eq $role "execution" -}}
-{{- $verification := eq $role "verification" -}}
 {{- $roleQueue := ternary $v1ExecQueue $queue $execution -}}
 {{- $name := printf "%s-%s" $app $role }}
 ---
@@ -132,52 +92,17 @@ spec:
         - {protocol: TCP, port: {{ . }}}
         {{- end }}
     {{- end }}
-    {{- if and $v2 (not $execution) (not $verification) }}
-    {{- range $worker.relayEgress }}
-    - to:
-        - ipBlock:
-            cidr: {{ required "work order relay egress needs a CIDR" .cidr | quote }}
-      ports:
-        {{- range required "work order relay egress needs explicit TCP ports" .ports }}
-        - {protocol: TCP, port: {{ . }}}
-        {{- end }}
-    {{- end }}
-    {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ $name }}
   annotations:
-    {{- if not $verification }}
     esf.io/order-task-queue: {{ $roleQueue | quote }}
-    {{- end }}
-    esf.io/order-v2-mode: {{ $v2Mode | quote }}
-    esf.io/order-v2-accepts-new-orders: {{ $accepts | quote }}
-    esf.io/order-v2-protected-dispatch: {{ $dispatch | quote }}
-    esf.io/order-v2-serves-decisions: {{ $v2 | quote }}
-    {{- if $v2 }}
-    esf.io/order-v2-coordinator-queue: {{ $v2Queue | quote }}
-    esf.io/order-v2-execution-queue: {{ $v2ExecQueue | quote }}
-    esf.io/order-v2-verification-queue: {{ $v2VerifyQueue | quote }}
-    {{- if $execution }}
-    esf.io/order-v2-journal-signing: "false"
-    esf.io/order-v2-guest-ops: "denied"
-    esf.io/order-v2-guest-create: "denied"
-    esf.io/order-v2-source-fetch: "denied"
-    {{- else if $verification }}
-    esf.io/order-v2-journal-signing: "false"
-    esf.io/order-v2-verifier: "true"
-    esf.io/order-v2-guest-ops: "scoped"
-    esf.io/order-v2-guest-create: "denied"
-    esf.io/order-v2-source-fetch: "denied"
-    {{- else }}
-    esf.io/order-v2-journal-signing: "true"
-    esf.io/order-v2-guest-ops: "host"
-    esf.io/order-v2-guest-create: "guarded"
-    esf.io/order-v2-source-fetch: "denied"
-    {{- end }}
-    {{- end }}
+    esf.io/order-v2-mode: "disabled"
+    esf.io/order-v2-accepts-new-orders: "false"
+    esf.io/order-v2-protected-dispatch: "false"
+    esf.io/order-v2-serves-decisions: "false"
 spec:
   replicas: 1
   strategy: {type: Recreate}
@@ -219,22 +144,10 @@ spec:
         - name: order-{{ $role }}
           image: {{ $image | quote }}
           command: ["/usr/local/bin/factory"]
-          {{- if $verification }}
-          args: ["--config", "/etc/esf/factory.toml", "order", "v2", "worker", "verification"]
-          {{- else }}
           args: ["--config", "/etc/esf/factory.toml", "order", "worker", {{ $role | quote }}]
-          {{- end }}
           env:
-            {{- if not $verification }}
             - {name: ESF_EXPECT_ORDER_QUEUE, value: {{ $queue | quote }}}
-            {{- end }}
             - {name: ESF_EXPECT_ORDER_PROJECT, value: {{ $orders.project | quote }}}
-            {{- if $v2 }}
-            - {name: ESF_EXPECT_V2_MODE, value: {{ $v2Mode | quote }}}
-            - {name: ESF_EXPECT_V2_QUEUE, value: {{ $v2Queue | quote }}}
-            - {name: ESF_EXPECT_V2_EXECUTION_QUEUE, value: {{ $v2ExecQueue | quote }}}
-            - {name: ESF_EXPECT_V2_VERIFICATION_QUEUE, value: {{ $v2VerifyQueue | quote }}}
-            {{- end }}
           resources:
             {{- toYaml $factory.resources | nindent 12 }}
           securityContext:
@@ -245,15 +158,6 @@ spec:
             - {name: config, mountPath: /etc/esf/factory.toml, subPath: factory.toml, readOnly: true}
             - {name: credentials, mountPath: /etc/esf/credentials, subPath: private, readOnly: true}
             - {name: tmp, mountPath: /tmp}
-            {{- if $verification }}
-            # The independent verifier reads the sealed candidate, a reserved
-            # projection volume and its own verifier inputs; it never writes the
-            # journal or fetches pinned sources.
-            - {name: data, mountPath: /var/lib/esf/orders, readOnly: true}
-            - {name: audit, mountPath: /var/lib/esf/order-audit, readOnly: true}
-            - {name: projections, mountPath: /var/lib/esf/projections, readOnly: true}
-            - {name: verifier, mountPath: /var/lib/esf/verifier, readOnly: true}
-            {{- else }}
             - {name: data, mountPath: /var/lib/esf/orders, readOnly: {{ $execution }}}
             - {name: audit, mountPath: /var/lib/esf/order-audit, readOnly: {{ $execution }}}
             {{- if $execution }}
@@ -261,24 +165,9 @@ spec:
             {{- $sub := printf "private/%s/%s" $orders.project $dir }}
             - {name: data, mountPath: /var/lib/esf/orders/{{ $sub }}, subPath: {{ $sub }}}
             {{- end }}
-            {{- if not $v2 }}
             # A V1 execution worker hosts Cube guests and measures through the
-            # observer socket; V2 execution mounts no observer volume.
+            # observer socket.
             - {name: observer, mountPath: /run/esf-observer, readOnly: true}
-            {{- end }}
-            {{- else if $v2 }}
-            # The coordinator is the protected attempt host: it holds the
-            # private decision sockets and permission snapshot, and mounts the
-            # observer socket plus the reserved projection volume read-only.
-            # Approved material is read from local Git mirrors registered in
-            # [repositories].local_paths. Guest creation still requires the
-            # single-use V2CreateGuard claim.
-            - {name: command, mountPath: /run/esf-command, readOnly: true}
-            - {name: proof, mountPath: /run/esf-proof, readOnly: true}
-            - {name: permission, mountPath: /run/esf-permission, readOnly: true}
-            - {name: observer, mountPath: /run/esf-observer, readOnly: true}
-            - {name: projections, mountPath: /var/lib/esf/projections, readOnly: true}
-            {{- end }}
             {{- end }}
       volumes:
         - name: config
@@ -290,34 +179,13 @@ spec:
         - name: tmp
           emptyDir: {sizeLimit: 512Mi}
         - name: data
-          persistentVolumeClaim: {claimName: {{ $orders.dataClaim | quote }}, readOnly: {{ $verification }}}
+          persistentVolumeClaim: {claimName: {{ $orders.dataClaim | quote }}, readOnly: false}
         - name: audit
-          persistentVolumeClaim: {claimName: {{ $orders.auditClaim | quote }}, readOnly: {{ or $execution $verification }}}
-        {{- if $verification }}
-        - name: projections
-          persistentVolumeClaim: {claimName: {{ $worker.projectionClaim | quote }}, readOnly: true}
-        - name: verifier
-          persistentVolumeClaim: {claimName: {{ $worker.verifierClaim | quote }}, readOnly: true}
-        {{- else if $execution }}
-        {{- if not $v2 }}
+          persistentVolumeClaim: {claimName: {{ $orders.auditClaim | quote }}, readOnly: {{ $execution }}}
+        {{- if $execution }}
         # V1 execution mounts the observer socket read-only.
         - name: observer
           persistentVolumeClaim: {claimName: {{ $orders.execution.observerClaim | quote }}, readOnly: true}
-        {{- else }}
-        # With V2 active the execution role is a journal-free workflow host
-        # only: no observer socket and no projection volume are mounted.
-        {{- end }}
-        {{- else if $v2 }}
-        - name: command
-          persistentVolumeClaim: {claimName: {{ $orders.coordinator.commandClaim | quote }}, readOnly: true}
-        - name: proof
-          persistentVolumeClaim: {claimName: {{ $orders.coordinator.proofClaim | quote }}, readOnly: true}
-        - name: permission
-          persistentVolumeClaim: {claimName: {{ $orders.coordinator.permissionClaim | quote }}, readOnly: true}
-        - name: observer
-          persistentVolumeClaim: {claimName: {{ $orders.coordinator.observerClaim | quote }}, readOnly: true}
-        - name: projections
-          persistentVolumeClaim: {claimName: {{ $orders.coordinator.projectionClaim | quote }}, readOnly: true}
         {{- end }}
 {{- end }}
 {{- end }}

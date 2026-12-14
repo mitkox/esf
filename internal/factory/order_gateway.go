@@ -407,7 +407,15 @@ func (g *V2Gateway) Submit(in chat.OrderIntake) (V2GatewayResult, error) {
 		return result, fmt.Errorf("%w: submit needs a request envelope", errV2GatewayWrongOperation)
 	}
 	if g.desk.cfg.Orders.V2Mode == V2Drain {
-		return result, errV2GatewayDrain
+		// Drain refuses only genuinely new orders. A retry of an already
+		// recorded request envelope still resolves its order below and returns
+		// the recorded receipt (or a conflict for differing bytes).
+		orderID := V2OrderID(g.desk.Project(), v2GatewayEventID(g.desk.Project(), in.RequestID))
+		if _, _, loadErr := g.desk.Load(orderID); errors.Is(loadErr, os.ErrNotExist) {
+			return result, errV2GatewayDrain
+		} else if loadErr != nil {
+			return result, loadErr
+		}
 	}
 	member, err := g.gatewayMember(in.Person, in.Team, in.Sponsor, in.TeamsUserID)
 	if err != nil {

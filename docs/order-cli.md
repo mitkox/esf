@@ -5,6 +5,11 @@ host. Keep the order store, audit volume, policy and command output private.
 Start with the [project setup and worked example](industrial-work-orders.md).
 The [console access protocol](order-access.md) covers reviewer access.
 
+V2 is a library preview in this release. The shipped CLI retains V2 intake,
+inspection, health, restore, cutover and offline verification; V2 discovery,
+planning, qualification, trial, package review and feedback are library-only,
+and the internal exported APIs are library seams without production callers.
+
 ## Prepare and inspect
 
 | Command | Result |
@@ -73,50 +78,47 @@ long-running processes with their respective operator configurations.
 `order resume ORDER` reads the existing authorization and requires Temporal
 access. It cannot grant an approval.
 
-## Review a V2 package
+## V2 library preview
 
-The V2 path maps the sealed candidate to its review seats and records exactly
-one decision: accept, return with a concrete correction, or reject. The CLI
-only forwards pre-signed gateway files. It never signs a package decision and
-never handles a gateway private key.
+V2 is a library preview in this release. The shipped CLI exposes only the V2
+operator surfaces that still have production wiring:
 
 | Command | Result |
 | --- | --- |
-| `order v2 package route ORDER` | Record one assignment and delivery per required reviewer seat for the current candidate. |
-| `order v2 package issue ORDER ASSIGNMENT PERSON ANSWER` | Issue a factory-signed invitation bound to that assignment, reviewer and frozen answer. |
-| `order v2 package decide ORDER RESPONSE` | Record the gateway's signed response and print the durable outcome. |
-| `order v2 package status ORDER` | Print the outcome, pending roles, counted principals, retained corrections, trial blockers and current hold. |
-| `order v2 export ORDER [DIGEST]` | Write the current candidate export, or the historical candidate named by `DIGEST`, to stdout. |
+| `order v2 serve SOCKET` | Serve the private V2 gateway socket. |
+| `order v2 submit ENVELOPE` | Submit one gateway-signed feature request. |
+| `order v2 contribute ORDER ENVELOPE` | Add one gateway-signed contribution to an order. |
+| `order v2 inspect ORDER ASSERTION` | Inspect one order through a signed read assertion. |
+| `order v2 team-import ORDER FILE` | Import one signed team statement into an order. |
+| `order v2 cutover bind FILE` / `status` | Bind or inspect the V2 project opening balance. |
+| `order v2 health ORDER STALE_AFTER` | Report private V2 order health for an alert manager. |
+| `order v2 restore baseline` / `check BASELINE` | Capture or verify V2 restore anchors. |
 | `order v2 verify BUNDLE PUBLIC_KEYS [--head DIGEST --generation N --as-of RFC3339] [--require-current]` | Verify an export offline against independently trusted keys and an external head. |
 
-### Package answer files
+V2 discovery, planning, qualification, trial, package review and feedback are
+library-only in this release. They are exercised through the committed Go
+packages and their tests; the internal exported APIs are library seams without
+production callers. The shipped CLI does not advertise V2 package review,
+export, dispatch, scan or wake commands and does not start V2 workers. Those
+unwired commands remain hidden for compatibility only; `order v2 dispatch`,
+`order v2 scan`, `order v2 wake`, `order v2 worker` and `order worker` with a
+non-disabled V2 mode fail fast with:
 
-`ANSWER` is one canonical JSON object in an owner-only regular file. Unknown
-fields, duplicate keys, public files and invalid shapes are refused before any
-configuration is read.
-
-| Verdict | Fields | Meaning |
-| --- | --- | --- |
-| `accept` | `answers` maps every manual judgment assigned to the reviewer's role to `true` | Positive acceptance vote. The coordinator rechecks that the set exactly matches the assignment and that every value is positive. |
-| `return` | `criterion` names the failed obligation; `correction` states the concrete corrected behavior | Return. The correction is signed into the durable correction chain and retained for every replacement. |
-| `reject` | optional `reason` | Close the candidate without success. A rejection carries no correction. |
-
-The `RESPONSE` file holds the gateway reply object:
-
-```json
-{"version":"esf/order/package-response/v2","event":{...},"answer":{...}}
+```text
+V2 lifecycle wiring is not available in this build; V2 is a library preview
 ```
 
-`event` is the gateway-signed decision event and `answer` is the frozen answer
-the invitation bound. The command forwards both; the coordinator verifies the
-event and records at most one disposition.
+The chart refuses any `orders.v2Mode` other than `disabled` with the same
+message; see [deploy protected work order workers](order-deployment.md).
 
 ### Verify a V2 export offline
 
+Export production is library-only in this release: obtain the signed bundle
+from the `V2Desk.V2ExportEvidence` library seam (the CLI `order v2 export`
+command is hidden and not part of the shipped operator flow).
+
 ```sh
 umask 077
-factory --config /etc/esf/factory.toml order v2 package status meter > status.json
-factory --config /etc/esf/factory.toml order v2 export meter > package.json
 factory order v2 verify package.json /etc/esf/trust/order-public-keys.pem \
   --head <trusted candidate digest> --generation <trusted generation> \
   --as-of <trusted RFC 3339 time>
@@ -125,9 +127,8 @@ factory order v2 verify package.json /etc/esf/trust/order-public-keys.pem \
 Pass `--head` and `--generation` together with `--as-of` from an independently
 trusted checkpoint. Add `--require-current` to fail when the export is not the
 trusted active candidate. Omit the head to keep `freshness` visible as
-`unknown`; a decision without a usable anchor is refused. A historical export
-stays verifiable by digest after the active candidate has cleared. Verification
-grants no publication, merge, deployment or release authority.
+`unknown`. A historical export stays verifiable when the trusted head names it.
+Verification grants no publication, merge, deployment or release authority.
 
 ### Exit status
 
@@ -135,13 +136,13 @@ grants no publication, merge, deployment or release authority.
 | --- | --- |
 | 0 | Success; the printed JSON record is authoritative. |
 | 1 | Any other command error. |
-| 2 | Refused: malformed or non-canonical file, failed signature or integrity check, invalid answer shape, unknown digest or blocked routing. |
-| 3 | Stale or no usable anchor: the subject changed or expired, the trusted head is not this candidate, or a decision needs a current anchor. |
-| 4 | Closed or recorded outcome: the decision was already recorded, or the export records a returned or rejected candidate. |
+| 2 | Refused: malformed or non-canonical file, failed signature or integrity check or unknown digest. |
+| 3 | Stale or no usable anchor: the trusted head is not this candidate or the evidence is not current. |
+| 4 | Closed or recorded outcome: the export records a returned or rejected candidate. |
 | 5 | Unavailable dependency: configuration, authority, proof, desk or workflow access is unavailable. |
 
-A closed or recorded result still prints the durable JSON record, so an
-operator can see the winning status and reason.
+A closed or recorded export still prints the JSON verdict, so an operator can
+see the recorded outcome and reason.
 
 ## Poll for problems
 

@@ -213,41 +213,13 @@ func (a *orderActivities) register(w worker.Worker, writer bool) {
 	}
 }
 
-// RunOrderWorkerGroup serves one protected worker role and, when V2 is active,
-// the matching V2 role in the same process. The two paths keep separate
-// workflow types, activity names and queues; a V2 deployment never feeds an
-// active order to a V1 worker.
+// RunOrderWorkerGroup serves one protected V1 worker role. V2 lifecycle wiring
+// is not available in this build: when V2 is not disabled the entrypoint fails
+// fast instead of starting a V1/V2 pair whose V2 worker would fence every
+// order. The V1 path is unchanged.
 func RunOrderWorkerGroup(ctx context.Context, cfg Config, role string) error {
-	if role == V2RoleVerification {
-		// The independent verifier role has no V1 counterpart. It runs only on
-		// its V2 verification queue and must never start a V1 order worker.
-		if cfg.Orders.V2Mode == "" || cfg.Orders.V2Mode == V2Disabled {
-			return errors.New("V2 verification worker requires an enabled V2 activation")
-		}
-		return RunV2OrderWorker(ctx, cfg, role)
+	if cfg.Orders.V2Mode != "" && cfg.Orders.V2Mode != V2Disabled {
+		return ErrV2LifecycleUnavailable
 	}
-	if cfg.Orders.V2Mode == "" || cfg.Orders.V2Mode == V2Disabled {
-		return RunOrderWorker(ctx, cfg, role)
-	}
-	// Fail a misconfigured V2 role before the V1 worker starts.
-	if err := cfg.ValidateV2Worker(role); err != nil {
-		return err
-	}
-	if cfg.Orders.Mode == "" || cfg.Orders.Mode == "disabled" {
-		// A V2-only installation has no V1 worker to start. The V2 role still
-		// enforces its own queue, credential and project checks.
-		return RunV2OrderWorker(ctx, cfg, role)
-	}
-	child, cancel := context.WithCancel(ctx)
-	defer cancel()
-	errs := make(chan error, 2)
-	go func() { errs <- RunOrderWorker(child, cfg, role) }()
-	go func() { errs <- RunV2OrderWorker(child, cfg, role) }()
-	select {
-	case err := <-errs:
-		cancel()
-		return err
-	case <-ctx.Done():
-		return nil
-	}
+	return RunOrderWorker(ctx, cfg, role)
 }

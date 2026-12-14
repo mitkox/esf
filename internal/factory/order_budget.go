@@ -64,6 +64,10 @@ var (
 	errV2Budget  = errors.New("V2 project budget unavailable")
 	errV2Cutover = errors.New("V2 project opening balance is not reconciled")
 	errV2Account = errors.New("V2 billable account does not match the project policy")
+	// errV2UnknownEffect reports a reservation lookup for an effect the order
+	// never reserved. Teardown settlement for a legacy or synthetic lease may
+	// treat it as nothing to settle instead of inventing a charge.
+	errV2UnknownEffect = errors.New("unknown V2 effect")
 )
 
 // Exported aliases let operator tooling classify a refusal without exposing
@@ -224,8 +228,21 @@ type V2AdmissionEvidence struct {
 	Signature      []byte    `json:"signature,omitempty"`
 }
 
-// V2Settlement closes one reserved effect. Exactly one of evidence or usage is
-// required; a call with neither is reported as unresolved and changes nothing.
+// V2ConfirmedTeardown attests that the disposable guest of an unmetered trial
+// or qualification effect was destroyed and is absent from the inventory. The
+// coordinator signs the journal transition that carries it. Because those
+// phases have no lower metered measurement in this build, the closed
+// reservation books its full bounded ceiling.
+type V2ConfirmedTeardown struct {
+	Session   string    `json:"session,omitempty"`
+	GuestID   string    `json:"guest_id"`
+	Confirmed bool      `json:"confirmed"`
+	At        time.Time `json:"at"`
+}
+
+// V2Settlement closes one reserved effect. Exactly one of evidence, usage or a
+// confirmed teardown is required; a call with none is reported as unresolved
+// and changes nothing.
 type V2Settlement struct {
 	Order      string               `json:"order"`
 	EffectID   string               `json:"effect_id"`
@@ -233,6 +250,7 @@ type V2Settlement struct {
 	NoStart    bool                 `json:"no_start"`
 	Evidence   *V2AdmissionEvidence `json:"evidence,omitempty"`
 	Usage      *OrderUsage          `json:"usage,omitempty"`
+	Teardown   *V2ConfirmedTeardown `json:"teardown,omitempty"`
 	LeaseToken string               `json:"-"`
 	Model      string               `json:"-"`
 }
@@ -1273,22 +1291,28 @@ func (d *V2Desk) Reservation(orderID, effectID string) (V2Reservation, error) {
 	}
 	reservation, ok := budget.Reservations[effectID]
 	if !ok {
-		return V2Reservation{}, errors.New("unknown V2 effect")
+		return V2Reservation{}, errV2UnknownEffect
 	}
 	return reservation, nil
 }
 
 // Settle books a signed final measurement once, or closes an unused right with
-// signed no-start evidence. A dropped reply leaves the ceiling outstanding.
+// signed no-start evidence, or closes a confirmed trial/qualification teardown.
+// A dropped reply leaves the ceiling outstanding.
 func (d *V2Desk) Settle(settlement V2Settlement) (V2SettlementResult, error) {
 	var result V2SettlementResult
 	if len(d.journal.key) == 0 {
 		return result, errors.New("V2 budget settlement requires the coordinator key")
 	}
-	if !orderName.MatchString(settlement.Order) || !v2EffectIDShape.MatchString(settlement.EffectID) || settlement.Final && settlement.NoStart {
+	if !orderName.MatchString(settlement.Order) || !v2EffectIDShape.MatchString(settlement.EffectID) || settlement.Final && settlement.NoStart ||
+		settlement.Teardown != nil && (settlement.Final || settlement.NoStart || settlement.Evidence != nil || settlement.Usage != nil) {
 		return result, errors.New("invalid V2 settlement")
 	}
-	if !settlement.Final && !settlement.NoStart {
+	if settlement.Teardown != nil &&
+		(!settlement.Teardown.Confirmed || settlement.Teardown.GuestID == "" || settlement.Teardown.At.IsZero()) {
+		return result, errors.New("invalid V2 teardown settlement")
+	}
+	if !settlement.Final && !settlement.NoStart && settlement.Teardown == nil {
 		reservation, err := d.Reservation(settlement.Order, settlement.EffectID)
 		if err != nil {
 			return result, err
@@ -1314,7 +1338,12 @@ func (d *V2Desk) Settle(settlement V2Settlement) (V2SettlementResult, error) {
 		}
 		reservation, ok := budget.Reservations[settlement.EffectID]
 		if !ok {
-			return result, errors.New("unknown V2 effect")
+			return result, errV2UnknownEffect
+		}
+		if settlement.Teardown != nil {
+			if err = d.verifyTeardownSettlement(order, reservation, *settlement.Teardown); err != nil {
+				return result, err
+			}
 		}
 		actual, at, err := d.settlementAmount(settlement, reservation)
 		if err != nil {
@@ -1350,7 +1379,7 @@ func (d *V2Desk) Settle(settlement V2Settlement) (V2SettlementResult, error) {
 			}
 			reservation, ok := budget.Reservations[settlement.EffectID]
 			if !ok {
-				return "", errors.New("unknown V2 effect")
+				return "", errV2UnknownEffect
 			}
 			if reservation.Status == V2ReservationSettled {
 				if reservation.SettledMicros != actual {
@@ -1416,9 +1445,47 @@ func v2SettledStatus(settlement V2Settlement) string {
 	return "settled"
 }
 
+// verifyTeardownSettlement binds a confirmed teardown to the reserved guest
+// and, for a trial, to its recorded lease effect.
+func (d *V2Desk) verifyTeardownSettlement(order V2Order, reservation V2Reservation, teardown V2ConfirmedTeardown) error {
+	if reservation.Phase != V2PhaseTrial && reservation.Phase != V2PhaseVerification {
+		return errors.New("V2 teardown settlement is only valid for trial or qualification effects")
+	}
+	if reservation.CubeID == "" || reservation.CubeID != teardown.GuestID {
+		return errors.New("V2 teardown does not bind the reserved guest")
+	}
+	if reservation.Phase == V2PhaseVerification {
+		if teardown.Session != "" {
+			return errors.New("V2 qualification teardown does not name a trial session")
+		}
+		return nil
+	}
+	if teardown.Session == "" {
+		return errors.New("V2 trial teardown names no trial session")
+	}
+	state, err := order.trialState()
+	if err != nil {
+		return err
+	}
+	lease, ok := state.Sessions[teardown.Session]
+	if !ok || lease.Effect != reservation.EffectID {
+		return errors.New("V2 trial teardown names no matching trial lease")
+	}
+	if lease.Guest != "" && lease.Guest != teardown.GuestID {
+		return errors.New("V2 trial teardown contradicts the recorded guest")
+	}
+	return nil
+}
+
 // settlementAmount verifies the evidence and returns the booked amount and the
 // signed timestamp. Verification does not trust a caller-supplied zero.
 func (d *V2Desk) settlementAmount(settlement V2Settlement, reservation V2Reservation) (int64, time.Time, error) {
+	if settlement.Teardown != nil {
+		if settlement.Teardown.GuestID == "" || reservation.CubeID == "" || reservation.CubeID != settlement.Teardown.GuestID {
+			return 0, time.Time{}, errors.New("V2 teardown settlement does not bind the reserved guest")
+		}
+		return reservation.Micros, settlement.Teardown.At.UTC(), nil
+	}
 	if settlement.NoStart {
 		if settlement.Evidence == nil {
 			return 0, time.Time{}, errors.New("V2 no-start settlement requires signed evidence")
