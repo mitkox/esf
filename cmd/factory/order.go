@@ -103,7 +103,7 @@ func newOrderCommand(path *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return factory.RunOrderWorker(cmd.Context(), cfg, args[0])
+			return factory.RunOrderWorkerGroup(cmd.Context(), cfg, args[0])
 		},
 	})
 	root.AddCommand(&cobra.Command{
@@ -168,6 +168,57 @@ func newOrderV2Command(path *string) *cobra.Command {
 				return errors.New("read assertion does not bind this order")
 			}
 			return runV2Inspect(cmd, *path, socket, assertion)
+		},
+	})
+	v2.AddCommand(&cobra.Command{
+		Use: "dispatch ORDER", Short: "Start or reconcile the durable V2 coordinator for one order",
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig(*path)
+			if err != nil {
+				return err
+			}
+			result, err := factory.StartV2Flow(cmd.Context(), cfg, args[0])
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+		},
+	})
+	v2.AddCommand(&cobra.Command{
+		Use: "scan", Short: "Start every V2 order whose journal permits a coordinator run",
+		Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig(*path)
+			if err != nil {
+				return err
+			}
+			results, err := factory.ScanV2FlowStarts(cmd.Context(), cfg)
+			if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(results); encodeErr != nil {
+				return encodeErr
+			}
+			return err
+		},
+	})
+	v2.AddCommand(&cobra.Command{
+		Use: "wake ORDER", Short: "Ask the V2 coordinator to reread the journal now",
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig(*path)
+			if err != nil {
+				return err
+			}
+			if err = factory.WakeV2Flow(cmd.Context(), cfg, args[0]); err != nil {
+				return err
+			}
+			return nil
+		},
+	})
+	v2.AddCommand(&cobra.Command{
+		Use: "stop ORDER", Short: "Fence a held V2 order before requesting cancellation",
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := loadConfig(*path)
+			if err != nil {
+				return err
+			}
+			return factory.StopV2Flow(cmd.Context(), cfg, args[0])
 		},
 	})
 	v2.AddCommand(&cobra.Command{

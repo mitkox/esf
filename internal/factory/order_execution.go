@@ -1316,12 +1316,14 @@ func (d *V2Desk) V2RunAttempt(ctx context.Context, id, attemptID string, stager 
 	cleanup := func(staged V2StageResult) bool {
 		return stager.V2Cleanup(ctx, staged) == nil
 	}
-	attempt, err = d.v2BindPacket(id, attemptID, staged.InputTree)
+	attempt, packet, err := d.v2BindPacket(id, attemptID, staged.InputTree)
 	if err != nil {
 		_ = cleanup(staged)
 		return V2AttemptSettlement{}, err
 	}
-	// Reload the state that now carries the bound input tree.
+	// Reload the state that now carries the bound input tree. The packet bytes
+	// come from the binding transition, not a second derivation: a concurrent
+	// sibling settlement may change remaining limits between the two.
 	order, _, err = d.Load(id)
 	if err != nil {
 		_ = cleanup(staged)
@@ -1331,11 +1333,6 @@ func (d *V2Desk) V2RunAttempt(ctx context.Context, id, attemptID string, stager 
 	if err != nil {
 		_ = cleanup(staged)
 		return V2AttemptSettlement{}, err
-	}
-	packet, err := d.v2AttemptPacket(order, state, attempt)
-	if err != nil {
-		_ = cleanup(staged)
-		return settleFailure("stage-failed", "")
 	}
 	execution := V2AttemptExecution{Attempt: attempt, Packet: packet, Directory: staged.Directory}
 	if task.Kind == "sample" {
@@ -1422,12 +1419,13 @@ func (d *V2Desk) v2ClaimAttempt(id, attemptID string) (V2Attempt, error) {
 
 // v2BindPacket records the staged input tree and the bound packet digest before
 // the worker runs. A retried bind is idempotent.
-func (d *V2Desk) v2BindPacket(id, attemptID, inputTree string) (V2Attempt, error) {
+func (d *V2Desk) v2BindPacket(id, attemptID, inputTree string) (V2Attempt, V2WorkerPacket, error) {
 	event, err := d.v2InternalEventE("packet", attemptID, map[string]string{"attempt": attemptID, "input_tree": inputTree})
 	if err != nil {
-		return V2Attempt{}, err
+		return V2Attempt{}, V2WorkerPacket{}, err
 	}
 	var bound V2Attempt
+	var boundPacket V2WorkerPacket
 	_, err = d.Update(id, event, func(order *V2Order) (string, error) {
 		state, err := v2ExecutionState(order)
 		if err != nil {
@@ -1450,13 +1448,13 @@ func (d *V2Desk) v2BindPacket(id, attemptID, inputTree string) (V2Attempt, error
 		}
 		attempt.Packet = packet.Digest
 		state.Attempts[attemptID] = attempt
-		bound = attempt
+		bound, boundPacket = attempt, packet
 		return "packet-bound", state.store(order)
 	})
 	if err != nil {
-		return V2Attempt{}, err
+		return V2Attempt{}, V2WorkerPacket{}, err
 	}
-	return bound, nil
+	return bound, boundPacket, nil
 }
 
 func (d *V2Desk) v2InternalEvent(action, seed string, payload any) V2Event {
