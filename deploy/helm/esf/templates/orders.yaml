@@ -1,38 +1,82 @@
-{{- if eq .Values.orders.enabled true }}
+{{- $ordersEnabled := eq .Values.orders.enabled true -}}
+{{- $v2Mode := default "disabled" .Values.orders.v2Mode -}}
+{{- if and (not $ordersEnabled) (ne $v2Mode "disabled") -}}
+{{- fail "orders.v2Mode requires orders.enabled=true; V2 workers are never enabled by accident" -}}
+{{- end -}}
+{{- if $ordersEnabled }}
 {{- $orders := .Values.orders -}}
 {{- $factory := .Values.factory -}}
 {{- $base := include "esf.name" . -}}
 {{- $app := printf "%s-order" $base -}}
 {{- $image := include "esf.image" $factory.image -}}
 {{- $roles := list "coordinator" "execution" -}}
+{{- if not (has $v2Mode (list "disabled" "shadow" "protected" "drain")) -}}
+{{- fail "orders.v2Mode must be disabled, shadow, protected or drain" -}}
+{{- end -}}
+{{- $v2 := ne $v2Mode "disabled" -}}
+{{- $accepts := and $v2 (ne $v2Mode "drain") -}}
+{{- $dispatch := eq $v2Mode "protected" -}}
+{{- if and (not $v2) (or $orders.v2Queue $orders.v2ExecutionQueue $orders.v2VerificationQueue) -}}
+{{- fail "orders.v2Queue, orders.v2ExecutionQueue and orders.v2VerificationQueue require an enabled V2 activation row" -}}
+{{- end -}}
 {{- $queue := required "orders.taskQueue is required" $orders.taskQueue -}}
-{{- range $id := list $orders.project $queue }}
+{{- $v1ExecQueue := printf "%s-execution" $queue -}}
+{{- $v2Queue := default (printf "%s-v2" $queue) $orders.v2Queue -}}
+{{- $v2ExecQueue := default (printf "%s-execution" $v2Queue) $orders.v2ExecutionQueue -}}
+{{- $v2VerifyQueue := default (printf "%s-verification" $v2Queue) $orders.v2VerificationQueue -}}
+{{- $queues := list $queue $v1ExecQueue $v2Queue $v2ExecQueue $v2VerifyQueue -}}
+{{- $checkedQueues := ternary $queues (list $queue $v1ExecQueue) $v2 -}}
+{{- range $id := concat (list $orders.project) $checkedQueues }}
 {{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$" $id) }}
-{{- fail "orders.project and orders.taskQueue must be valid work order identifiers" }}
+{{- fail "orders.project and every order queue must be valid work order identifiers" }}
+{{- end }}
+{{- end }}
+{{- if $v2 }}
+{{- if or (eq $v2Queue $v2ExecQueue) (eq $v2Queue $v2VerifyQueue) (eq $v2ExecQueue $v2VerifyQueue) }}
+{{- fail "V2 coordinator, execution and verification queues must be distinct" }}
+{{- end }}
+{{- if or (eq $v2Queue $queue) (eq $v2Queue $v1ExecQueue) (eq $v2ExecQueue $queue) (eq $v2ExecQueue $v1ExecQueue) (eq $v2VerifyQueue $queue) (eq $v2VerifyQueue $v1ExecQueue) }}
+{{- fail "V2 queues must stay separate from the V1 order queues" }}
 {{- end }}
 {{- end }}
 {{- $legacyQueues := list $factory.taskQueue $factory.lifecycle.taskQueue -}}
-{{- if or (has $queue $legacyQueues) (has (printf "%s-execution" $queue) $legacyQueues) }}
-{{- fail "both work order queues must differ from the factory and lifecycle queues" }}
+{{- range $q := $checkedQueues }}
+{{- if or (has $q $legacyQueues) (has (printf "%s-execution" $q) $legacyQueues) (has (printf "%s-verification" $q) $legacyQueues) }}
+{{- fail "order queues must differ from the factory and lifecycle queues" }}
+{{- end }}
 {{- end }}
 {{- $secrets := list $factory.configSecret $factory.credentialSecret $factory.lifecycle.credentialSecret -}}
 {{- range $role := $roles }}
 {{- range $key := list "configSecret" "credentialSecret" }}
 {{- $secret := required (printf "orders.%s.%s is required" $role $key) (index $orders $role $key) -}}
 {{- if has $secret $secrets }}{{ fail "work order Secrets must be distinct from each other and from factory Secrets" }}{{ end }}
-{{- $secrets = append $secrets $secret }}
+{{- $secrets = append $secrets $secret -}}
 {{- end }}
 {{- end }}
+{{- /*
+  V2 adds private socket and projection volumes. They are required whenever the
+  activation row is not disabled so a role cannot start with a partial mount
+  set and silently lose its admission, permission or observer boundary.
+*/ -}}
+{{- $v2Claims := list -}}
+{{- if $v2 -}}
+{{- $v2Claims = list
+  (required "orders.coordinator.commandClaim is required when orders.v2Mode is enabled" $orders.coordinator.commandClaim)
+  (required "orders.coordinator.proofClaim is required when orders.v2Mode is enabled" $orders.coordinator.proofClaim)
+  (required "orders.coordinator.permissionClaim is required when orders.v2Mode is enabled" $orders.coordinator.permissionClaim)
+  (required "orders.execution.projectionClaim is required when orders.v2Mode is enabled" $orders.execution.projectionClaim) -}}
+{{- end -}}
 {{- $claims := list $factory.agentClaim (default (printf "%s-factory" $base) $factory.storage.existingClaim) -}}
-{{- range $claim := list $orders.dataClaim $orders.auditClaim $orders.execution.observerClaim }}
+{{- range $claim := concat (list $orders.dataClaim $orders.auditClaim $orders.execution.observerClaim) $v2Claims }}
 {{- if or (empty $claim) (has $claim $claims) }}
-{{- fail "work orders require separate data, audit and observer claims independent of factory storage" }}
+{{- fail "work orders require distinct, non-empty data, audit, observer, command, proof, permission and projection claims independent of factory storage" }}
 {{- end }}
 {{- $claims = append $claims $claim }}
 {{- end }}
 {{- range $role := $roles }}
 {{- $worker := index $orders $role -}}
 {{- $execution := eq $role "execution" -}}
+{{- $roleQueue := ternary $v1ExecQueue $queue $execution -}}
 {{- $name := printf "%s-%s" $app $role }}
 ---
 apiVersion: v1
@@ -49,6 +93,8 @@ spec:
   podSelector:
     matchLabels: {app.kubernetes.io/name: {{ $app }}, app.kubernetes.io/component: {{ $role }}}
   policyTypes: [Ingress, Egress]
+  # Workers accept no inbound connections. The gateway, proof service and
+  # observer talk to the coordinator only through the mounted private sockets.
   ingress: []
   egress:
     - to:
@@ -68,13 +114,44 @@ spec:
         - {protocol: TCP, port: {{ . }}}
         {{- end }}
     {{- end }}
+    {{- if and $execution $v2 }}
+    {{- range $worker.relayEgress }}
+    - to:
+        - ipBlock:
+            cidr: {{ required "work order relay egress needs a CIDR" .cidr | quote }}
+      ports:
+        {{- range required "work order relay egress needs explicit TCP ports" .ports }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
+    {{- end }}
+    {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ $name }}
   annotations:
-    esf.io/order-task-queue: {{ ternary (printf "%s-execution" $queue) $queue $execution | quote }}
+    esf.io/order-task-queue: {{ $roleQueue | quote }}
+    esf.io/order-v2-mode: {{ $v2Mode | quote }}
+    esf.io/order-v2-accepts-new-orders: {{ $accepts | quote }}
+    esf.io/order-v2-protected-dispatch: {{ $dispatch | quote }}
+    esf.io/order-v2-serves-decisions: {{ $v2 | quote }}
+    {{- if $v2 }}
+    esf.io/order-v2-coordinator-queue: {{ $v2Queue | quote }}
+    esf.io/order-v2-execution-queue: {{ $v2ExecQueue | quote }}
+    esf.io/order-v2-verification-queue: {{ $v2VerifyQueue | quote }}
+    {{- if $execution }}
+    esf.io/order-v2-journal-signing: "false"
+    esf.io/order-v2-guest-ops: "scoped"
+    esf.io/order-v2-guest-create: "denied"
+    esf.io/order-v2-source-fetch: "denied"
+    {{- else }}
+    esf.io/order-v2-journal-signing: "true"
+    esf.io/order-v2-guest-ops: "denied"
+    esf.io/order-v2-guest-create: "denied"
+    esf.io/order-v2-source-fetch: "denied"
+    {{- end }}
+    {{- end }}
 spec:
   replicas: 1
   strategy: {type: Recreate}
@@ -120,6 +197,12 @@ spec:
           env:
             - {name: ESF_EXPECT_ORDER_QUEUE, value: {{ $queue | quote }}}
             - {name: ESF_EXPECT_ORDER_PROJECT, value: {{ $orders.project | quote }}}
+            {{- if $v2 }}
+            - {name: ESF_EXPECT_V2_MODE, value: {{ $v2Mode | quote }}}
+            - {name: ESF_EXPECT_V2_QUEUE, value: {{ $v2Queue | quote }}}
+            - {name: ESF_EXPECT_V2_EXECUTION_QUEUE, value: {{ $v2ExecQueue | quote }}}
+            - {name: ESF_EXPECT_V2_VERIFICATION_QUEUE, value: {{ $v2VerifyQueue | quote }}}
+            {{- end }}
           resources:
             {{- toYaml $factory.resources | nindent 12 }}
           securityContext:
@@ -138,6 +221,17 @@ spec:
             - {name: data, mountPath: /var/lib/esf/orders/{{ $sub }}, subPath: {{ $sub }}}
             {{- end }}
             - {name: observer, mountPath: /run/esf-observer, readOnly: true}
+            {{- if $v2 }}
+            # Approved projections come from the trusted staging service; the
+            # execution worker never fetches the pinned source revisions.
+            - {name: projections, mountPath: /var/lib/esf/projections, readOnly: true}
+            {{- end }}
+            {{- else if $v2 }}
+            # Private gateway/proof sockets and the read-only permission
+            # snapshot are the coordinator's decision boundary.
+            - {name: command, mountPath: /run/esf-command, readOnly: true}
+            - {name: proof, mountPath: /run/esf-proof, readOnly: true}
+            - {name: permission, mountPath: /run/esf-permission, readOnly: true}
             {{- end }}
       volumes:
         - name: config
@@ -155,6 +249,17 @@ spec:
         {{- if $execution }}
         - name: observer
           persistentVolumeClaim: {claimName: {{ $worker.observerClaim | quote }}, readOnly: true}
+        {{- if $v2 }}
+        - name: projections
+          persistentVolumeClaim: {claimName: {{ $worker.projectionClaim | quote }}, readOnly: true}
+        {{- end }}
+        {{- else if $v2 }}
+        - name: command
+          persistentVolumeClaim: {claimName: {{ $orders.coordinator.commandClaim | quote }}, readOnly: true}
+        - name: proof
+          persistentVolumeClaim: {claimName: {{ $orders.coordinator.proofClaim | quote }}, readOnly: true}
+        - name: permission
+          persistentVolumeClaim: {claimName: {{ $orders.coordinator.permissionClaim | quote }}, readOnly: true}
         {{- end }}
 {{- end }}
 {{- end }}

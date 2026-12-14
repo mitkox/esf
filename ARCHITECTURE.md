@@ -96,6 +96,25 @@ reserves work after human authorization. Child workflows use a separate
 execution queue. The coordinator seals measured results for a second human
 decision. Attestation ends the order without a provider write.
 
+V2 work orders are a separate, opt-in path for new orders only. They keep
+their own storage root, signature domain, workflow names and three queues
+(coordination, execution and verification), and a versioned reference
+selects every read, recovery and export path; a V2 order is never routed
+through a V1 reader. Activation is an explicit matrix (`disabled`, `shadow`,
+`protected`, `drain`) and the default installation stays inactive. Project
+spend is admitted and settled once under a project lock, and each human action
+is authorized against its own subject through the private coordinator
+sockets. V2 health reports stale dispatch, unfilled decisions, remaining
+authority, unknown charges, orphan leases, dropped notifications and a
+stalled observer as distinct codes without private content. Operators restore
+both order volumes together and compare order anchors, balances, grants and
+owned guests with an independently retained baseline before admission
+resumes; a missing order and an older decision are detected separately.
+
+The console stays a read-only projection. It shows the shared goal, current
+decision, work, spend and evidence and never mutates an order or carries a
+decision credential.
+
 ## Shipping authority
 
 The factory decides whether a change may ship; the forge, CI system and deploy

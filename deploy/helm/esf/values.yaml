@@ -34,20 +34,42 @@ factory:
 # configuration and credentials, and their own egress allowlists.
 orders:
   enabled: false
+  # V2 activation row: disabled, shadow, protected or drain. It must match
+  # [orders].v2_mode in every mounted order configuration. The default keeps
+  # V2 inactive even when the V1 order workers run.
+  v2Mode: disabled
   project: "" # must match the operator policy Project
-  taskQueue: factory-orders # [orders].queue, execution adds -execution
+  # V1 coordinator queue ([orders].queue); V1 execution appends -execution.
+  taskQueue: factory-orders
+  # V2 queues ([orders].v2_queue and friends). Empty derives
+  # <taskQueue>-v2, <taskQueue>-v2-execution and <taskQueue>-v2-verification.
+  v2Queue: ""
+  v2ExecutionQueue: ""
+  v2VerificationQueue: ""
   nodeHostname: "" # node for both RWO claims and the observer socket
   dataClaim: ""
   auditClaim: ""
   coordinator:
     configSecret: ""
     credentialSecret: ""
+    # Private operator-provided volumes. All three are required whenever
+    # v2Mode is not disabled: the gateway command socket, the proof service
+    # socket and a read-only permission snapshot for decision checks.
+    commandClaim: ""
+    proofClaim: ""
+    permissionClaim: ""
     egress: []
   execution:
     configSecret: ""
     credentialSecret: ""
     observerClaim: "" # pre-provisioned socket volume, mounted read-only
+    # Approved source projections from the trusted staging service. Execution
+    # never fetches the pinned source revisions itself.
+    projectionClaim: ""
+    # Cube data plane, Temporal and OTLP only. The private trial relay belongs
+    # in relayEgress so it cannot be confused with a source or control origin.
     egress: []
+    relayEgress: []
 
 networkPolicy:
   enabled: true

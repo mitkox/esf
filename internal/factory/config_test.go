@@ -2501,3 +2501,188 @@ func TestEvidenceDeliveryBuilderFailsClosedOnAnUnusableKey(t *testing.T) {
 		t.Fatalf("disabled lifecycle evidence surface = %+v", disabled)
 	}
 }
+
+// ── V2 activation and worker configuration ──────────────────────────────────
+
+func TestV2ConfigDefaultIsInactive(t *testing.T) {
+	cfg := Default()
+	row, err := V2ActivationRowFor(cfg.Orders.V2Mode)
+	if err != nil || row.Mode != V2Disabled || row.Enabled || row.AcceptsNewOrders || row.ProtectedDispatch {
+		t.Fatalf("default V2 activation = %+v, %v", row, err)
+	}
+	if err = cfg.ValidateV2Activation(); err != nil {
+		t.Fatalf("default V2 activation was rejected: %v", err)
+	}
+	queues, err := cfg.V2Queues()
+	if err != nil || queues != (V2QueueSet{}) {
+		t.Fatalf("default V2 queues = %+v, %v", queues, err)
+	}
+	if err = cfg.ValidateV2Worker(V2RoleCoordinator); err == nil {
+		t.Fatal("disabled V2 accepted a worker role")
+	}
+}
+
+func TestV2ActivationMatrix(t *testing.T) {
+	rows := V2ActivationMatrix()
+	if len(rows) != 4 {
+		t.Fatalf("activation matrix has %d rows", len(rows))
+	}
+	want := map[string]V2ActivationRow{
+		V2Disabled:  {Mode: V2Disabled},
+		V2Shadow:    {Mode: V2Shadow, Enabled: true, AcceptsNewOrders: true, ServesDecisions: true, WritesJournal: true},
+		V2Protected: {Mode: V2Protected, Enabled: true, AcceptsNewOrders: true, ProtectedDispatch: true, ServesDecisions: true, WritesJournal: true},
+		V2Drain:     {Mode: V2Drain, Enabled: true, ServesDecisions: true, WritesJournal: true},
+	}
+	for _, row := range rows {
+		expected, ok := want[row.Mode]
+		if !ok {
+			t.Fatalf("unknown matrix row %q", row.Mode)
+		}
+		expected.Summary = row.Summary
+		if row != expected || row.Summary == "" {
+			t.Fatalf("matrix row %q = %+v", row.Mode, row)
+		}
+	}
+	if row, err := V2ActivationRowFor(""); err != nil || row.Mode != V2Disabled {
+		t.Fatalf("empty mode = %+v, %v", row, err)
+	}
+	if _, err := V2ActivationRowFor("enabled"); err == nil {
+		t.Fatal("unknown activation mode was accepted")
+	}
+	rows[0].Mode = "mutated"
+	if V2ActivationMatrix()[0].Mode != V2Disabled {
+		t.Fatal("activation matrix returned shared mutable state")
+	}
+}
+
+func TestV2ActivationDerivedQueues(t *testing.T) {
+	_, cfg := v2TestDesk(t)
+	for _, mode := range []string{V2Shadow, V2Protected, V2Drain} {
+		enabled := cfg
+		enabled.Orders.V2Mode = mode
+		queues, err := enabled.V2Queues()
+		if err != nil {
+			t.Fatalf("%s: %v", mode, err)
+		}
+		if queues.Coordinator != "orders-v2" || queues.Execution != "orders-v2-execution" || queues.Verification != "orders-v2-verification" {
+			t.Fatalf("%s: unexpected queues %+v", mode, queues)
+		}
+		custom := enabled
+		custom.Orders.V2VerificationQueue = "orders-v2-verify"
+		if queues, err = custom.V2Queues(); err != nil || queues.Verification != "orders-v2-verify" {
+			t.Fatalf("%s: custom verification queue %+v, %v", mode, queues, err)
+		}
+		if err = enabled.ValidateV2Activation(); err != nil {
+			t.Fatalf("%s: valid activation rejected: %v", mode, err)
+		}
+	}
+}
+
+func TestV2ActivationRejectsUnsafeConfiguration(t *testing.T) {
+	_, cfg := v2TestDesk(t)
+	if err := cfg.ValidateV2Activation(); err != nil {
+		t.Fatalf("valid V2 activation was rejected: %v", err)
+	}
+	for name, mutate := range map[string]func(*Config){
+		"unknown mode":              func(c *Config) { c.Orders.V2Mode = "enabled" },
+		"no enrollment":             func(c *Config) { c.Orders.Repositories = nil },
+		"no policy":                 func(c *Config) { c.Orders.PolicyFile = "" },
+		"no trust root":             func(c *Config) { c.Orders.PublicKey = "" },
+		"relative root":             func(c *Config) { c.Orders.Root = "relative/orders" },
+		"relative audit root":       func(c *Config) { c.Orders.AuditRoot = "relative/audit" },
+		"shared roots":              func(c *Config) { c.Orders.AuditRoot = c.Orders.Root },
+		"missing coordinator queue": func(c *Config) { c.Orders.V2Queue = "" },
+		"bad coordinator queue":     func(c *Config) { c.Orders.V2Queue = "bad queue!" },
+		"coordinator collides V1":   func(c *Config) { c.Orders.Queue = "orders-v2" },
+		"coordinator collides temporal": func(c *Config) {
+			c.Temporal.TaskQueue = "orders-v2"
+		},
+		"coordinator collides lifecycle": func(c *Config) {
+			c.Lifecycle.TaskQueue = "orders-v2"
+		},
+		"execution collides coordinator": func(c *Config) { c.Orders.V2ExecutionQueue = c.Orders.V2Queue },
+		"verification collides execution": func(c *Config) {
+			c.Orders.V2VerificationQueue = c.Orders.V2ExecutionQueue
+		},
+		"verification collides V1 execution": func(c *Config) {
+			c.Orders.Queue = "reserved"
+			c.Orders.V2VerificationQueue = "reserved-execution"
+		},
+		"execution collides factory": func(c *Config) { c.Temporal.TaskQueue = "orders-v2-execution" },
+		"verification collides lifecycle": func(c *Config) {
+			c.Lifecycle.TaskQueue = "orders-v2-verification"
+		},
+	} {
+		bad := cfg
+		mutate(&bad)
+		if err := bad.ValidateV2Activation(); err == nil {
+			t.Fatalf("%s: unsafe V2 activation was accepted", name)
+		}
+	}
+}
+
+func TestV2ActivationWorkerCredentials(t *testing.T) {
+	_, cfg := v2TestDesk(t)
+	if err := cfg.ValidateV2Worker(V2RoleCoordinator); err != nil {
+		t.Fatalf("valid coordinator rejected: %v", err)
+	}
+	for name, mutate := range map[string]func(*Config){
+		"coordinator without key":  func(c *Config) { c.Orders.KeyFile = "" },
+		"coordinator key is token": func(c *Config) { c.Orders.PermissionTokenFile = c.Orders.KeyFile },
+		"coordinator key is public": func(c *Config) {
+			c.Orders.KeyFile = c.Orders.PublicKey
+		},
+		"execution with key":      func(c *Config) { c.Orders.KeyFile = cfg.Orders.KeyFile },
+		"execution with token":    func(c *Config) { c.Orders.KeyFile = ""; c.Orders.PermissionTokenFile = "permission.token" },
+		"verification with token": func(c *Config) { c.Orders.KeyFile = ""; c.Orders.PermissionTokenFile = "permission.token" },
+	} {
+		bad := cfg
+		mutate(&bad)
+		role := V2RoleCoordinator
+		if strings.HasPrefix(name, "execution") || strings.HasPrefix(name, "verification") {
+			role = strings.Fields(name)[0]
+		}
+		if err := bad.ValidateV2Worker(role); err == nil {
+			t.Fatalf("%s: unsafe V2 worker was accepted", name)
+		}
+	}
+	execution := cfg
+	execution.Orders.KeyFile = ""
+	execution.Orders.PermissionTokenFile = ""
+	if err := execution.ValidateV2Worker(V2RoleExecution); err != nil {
+		t.Fatalf("valid execution worker rejected: %v", err)
+	}
+	if err := execution.ValidateV2Worker(V2RoleVerification); err != nil {
+		t.Fatalf("valid verification worker rejected: %v", err)
+	}
+	if err := execution.ValidateV2Worker("staging"); err == nil {
+		t.Fatal("journal worker accepted a non-worker role")
+	}
+	disabled := cfg
+	disabled.Orders.V2Mode = V2Disabled
+	if err := disabled.ValidateV2Worker(V2RoleCoordinator); err == nil {
+		t.Fatal("disabled V2 accepted a worker role")
+	}
+}
+
+func TestV2ActivationDisabledKeepsEnrollment(t *testing.T) {
+	cfg := Default()
+	cfg.Orders.Repositories = []string{"https://github.com/acme/api.git"}
+	for _, mode := range []string{"", V2Disabled} {
+		cfg.Orders.V2Mode = mode
+		if err := cfg.ValidateV2Activation(); err != nil {
+			t.Fatalf("%q: disabled activation was rejected: %v", mode, err)
+		}
+		if err := cfg.AllowLegacy("https://github.com/acme/api.git", ""); err == nil {
+			t.Fatalf("%q: disabling admission returned an enrolled repository to automatic publication", mode)
+		}
+	}
+	_, enrolled := v2TestDesk(t)
+	enrolled.Orders.V2Mode = V2Drain
+	if err := enrolled.ValidateV2Activation(); err != nil {
+		t.Fatalf("drain activation was rejected: %v", err)
+	}
+	if err := enrolled.AllowLegacy(enrolled.Orders.Repositories[0], ""); err == nil {
+		t.Fatal("drain returned an enrolled repository to automatic publication")
+	}
+}
