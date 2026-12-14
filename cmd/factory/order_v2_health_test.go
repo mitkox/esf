@@ -89,6 +89,23 @@ func TestOrderV2GuestInventory(t *testing.T) {
 			t.Fatalf("%s: unsafe guest inventory was accepted", name)
 		}
 	}
+	link := filepath.Join(dir, "guests-link.json")
+	if err := os.Symlink(filepath.Join(dir, "guests.json"), link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2OpsGuests(link); err == nil {
+		t.Fatal("symlinked guest inventory was accepted")
+	}
+	public := write("public-guests.json", `[]`)
+	if err := os.Chmod(public, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2OpsGuests(public); err == nil {
+		t.Fatal("group/world-readable guest inventory was accepted")
+	}
+	if _, err := v2OpsGuests(dir); err == nil {
+		t.Fatal("non-regular guest inventory was accepted")
+	}
 }
 
 func TestOrderV2RestoreBaselineDecode(t *testing.T) {
@@ -258,5 +275,45 @@ func TestOrderV2HealthAndRestoreCommands(t *testing.T) {
 	}
 	if _, err = runV2Command(t, []string{"restore", "check"}, "--config", configPath, "--guests", guests, badBaseline); err == nil {
 		t.Fatal("restore check accepted an invalid baseline")
+	}
+	publicBaseline := filepath.Join(dir, "public-baseline.json")
+	if err = os.WriteFile(publicBaseline, []byte(baselineOut), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(publicBaseline, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runV2Command(t, []string{"restore", "check"}, "--config", configPath, "--guests", guests, publicBaseline); err == nil {
+		t.Fatal("restore check accepted a group/world-readable baseline")
+	}
+	linkBaseline := filepath.Join(dir, "baseline-link.json")
+	if err = os.Symlink(baselineFile, linkBaseline); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runV2Command(t, []string{"restore", "check"}, "--config", configPath, "--guests", guests, linkBaseline); err == nil {
+		t.Fatal("restore check accepted a symlinked baseline")
+	}
+	if _, err = runV2Command(t, []string{"restore", "check"}, "--config", configPath, "--guests", guests, dir); err == nil {
+		t.Fatal("restore check accepted a non-regular baseline")
+	}
+	publicGuests := filepath.Join(dir, "public-guests.json")
+	if err = os.WriteFile(publicGuests, []byte(`[]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(publicGuests, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runV2Command(t, []string{"health"}, "--config", configPath, "--guests", publicGuests, orderID, "30m"); err == nil {
+		t.Fatal("health accepted a group/world-readable guest inventory")
+	}
+	linkGuests := filepath.Join(dir, "guests-link.json")
+	if err = os.Symlink(guests, linkGuests); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runV2Command(t, []string{"health"}, "--config", configPath, "--guests", linkGuests, orderID, "30m"); err == nil {
+		t.Fatal("health accepted a symlinked guest inventory")
+	}
+	if _, err = runV2Command(t, []string{"health"}, "--config", configPath, "--guests", dir, orderID, "30m"); err == nil {
+		t.Fatal("health accepted a non-regular guest inventory")
 	}
 }

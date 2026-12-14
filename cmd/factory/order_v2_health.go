@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/mitkox/esf/internal/factory"
 	"github.com/mitkox/esf/internal/sandbox"
+	"github.com/mitkox/esf/internal/secretfile"
 	"github.com/spf13/cobra"
 )
 
@@ -105,7 +105,7 @@ evidence. A non-empty alert set exits nonzero so an alert manager can act on it.
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&guestsPath, "guests", "", "optional JSON list of provider-owned guests ({id, metadata})")
+	cmd.Flags().StringVar(&guestsPath, "guests", "", "optional owner-only JSON list of provider-owned guests ({id, metadata})")
 	cmd.Flags().DurationVar(&authorityWindow, "authority-window", 0, "warn this long before grant expiry (default: the staleness duration)")
 	return cmd
 }
@@ -121,7 +121,8 @@ func newOrderV2RestoreCommand(path *string) *cobra.Command {
 		Long: `Capture the verified order heads, balances and grants as JSON.
 
 Run it while the coordinator is fenced, redirect the output to a private file
-outside the restored volumes, and pass that file to "restore check".`,
+outside the restored volumes, and pass that file to "restore check". Keep the
+file regular and owner-only (chmod 600): symlinks and public files are refused.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			desk, err := openV2ReadDesk(path)
@@ -142,7 +143,8 @@ outside the restored volumes, and pass that file to "restore check".`,
 		Long: `Compare the restored order and audit volumes with an independent baseline.
 
 Mismatched anchors, a missing order, an older decision or balance, and an
-unreconciled guest all block admission. A non-safe report exits nonzero.`,
+unreconciled guest all block admission. The baseline and guest inventory must
+be regular owner-only files (chmod 600). A non-safe report exits nonzero.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			raw, err := v2OpsReadFile(args[0])
@@ -174,7 +176,7 @@ unreconciled guest all block admission. A non-safe report exits nonzero.`,
 			return nil
 		},
 	}
-	check.Flags().StringVar(&guestsPath, "guests", "", "optional JSON list of provider-owned guests ({id, metadata})")
+	check.Flags().StringVar(&guestsPath, "guests", "", "optional owner-only JSON list of provider-owned guests ({id, metadata})")
 	cmd.AddCommand(check)
 	return cmd
 }
@@ -224,17 +226,9 @@ func v2OpsGuests(path string) (func() ([]sandbox.Info, error), error) {
 }
 
 func v2OpsReadFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
+	raw, err := secretfile.Read(path, v2OpsFileMax)
 	if err != nil {
 		return nil, errors.New("cannot read V2 operator file")
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, v2OpsFileMax+1))
-	if err != nil {
-		return nil, errors.New("cannot read V2 operator file")
-	}
-	if len(raw) > v2OpsFileMax {
-		return nil, errors.New("oversized V2 operator file")
 	}
 	return raw, nil
 }

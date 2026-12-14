@@ -622,8 +622,7 @@ func newV2VerifyCommand() *cobra.Command {
 				return encodeErr
 			}
 			if err != nil {
-				message := strings.ToLower(err.Error())
-				if strings.Contains(message, "checkpoint") || strings.Contains(message, "anchor") || strings.Contains(message, "freshness") {
+				if errors.Is(err, evidence.ErrV2Freshness) {
 					return orderStale(err)
 				}
 				return orderRefused(err)

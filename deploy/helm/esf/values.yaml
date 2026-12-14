@@ -42,11 +42,14 @@ orders:
   # V1 coordinator queue ([orders].queue); V1 execution appends -execution.
   taskQueue: factory-orders
   # V2 queues ([orders].v2_queue and friends). Empty derives
-  # <taskQueue>-v2, <taskQueue>-v2-execution and <taskQueue>-v2-verification.
+  # <taskQueue>-v2, <taskQueue>-v2-execution and <taskQueue>-v2-verification;
+  # Config.V2Queues applies the same defaults to empty [orders].v2_*_queue
+  # fields. Explicit names override the defaults; chart and config both reject
+  # collisions with the V1, factory and lifecycle queues.
   v2Queue: ""
   v2ExecutionQueue: ""
   v2VerificationQueue: ""
-  nodeHostname: "" # node for both RWO claims and the observer socket
+  nodeHostname: "" # node for the RWO claims and observer socket volumes
   dataClaim: ""
   auditClaim: ""
   coordinator:
@@ -58,11 +61,12 @@ orders:
     commandClaim: ""
     proofClaim: ""
     permissionClaim: ""
-    # The protected coordinator is the V2 attempt host: it creates every guest
-    # through the single-use V2CreateGuard claim, mounts the observer socket,
-    # and keeps the journal signing key. Approved source material is read from
-    # local Git mirrors registered in [repositories].local_paths.
-    observerClaim: "" # pre-provisioned socket volume, mounted read-only
+    # In protected V2 mode the coordinator is the attempt host: it creates
+    # every guest through the single-use V2CreateGuard claim, mounts the
+    # observer socket, and keeps the journal signing key. Approved source
+    # material is read from local Git mirrors registered in
+    # [repositories].local_paths.
+    observerClaim: "" # V2 attempt-host socket volume, mounted read-only
     projectionClaim: "" # reserved staging volume; current code does not read it
     # Cube data plane, Temporal and OTLP only. Put the private trial relay in
     # relayEgress so it cannot be confused with a source or control origin.
@@ -71,9 +75,16 @@ orders:
   execution:
     configSecret: ""
     credentialSecret: ""
-    # The execution role registers only the per-attempt workflow and holds no
-    # journal key. It never hosts a guest or fetches approved sources, so it
-    # receives Temporal egress only and no observer or projection volume.
+    # A protected V1 installation (v2Mode disabled) runs the V1 execution
+    # worker, which creates Cube guests, measures isolation and metering
+    # through the observer socket and clones enrolled sources. It requires
+    # this pre-provisioned socket volume (mounted read-only at
+    # /run/esf-observer) and Cube/source destinations in egress below.
+    # With V2 active the execution role registers only the per-attempt
+    # workflow: it holds no journal key, mounts no observer or projection
+    # volume and needs Temporal egress only. orders.execution.observerClaim is
+    # rejected when v2Mode is not disabled.
+    observerClaim: "" # V1 execution socket volume, mounted read-only
     egress: []
   # The independent verifier runs only when V2 is active. It gets its own
   # queue, a reserved read-only projection mount and read-only verifier inputs,

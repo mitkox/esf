@@ -6,14 +6,14 @@ import { createServer } from "vite";
 import { clearToken, setToken } from "./api.js";
 
 // Load the same JSX, aliases and React runtime as the SPA, without a listener.
-let vite, OrderList, OrderDetail;
+let vite, OrderList, OrderDetail, V2Example, V2Attachment, AttachmentFailureNotice;
 before(async () => {
   vite = await createServer({
     server: { middlewareMode: true, hmr: false, watch: null },
     optimizeDeps: { noDiscovery: true },
   });
   ({ OrderList } = await vite.ssrLoadModule("/src/pages/orders.jsx"));
-  ({ OrderDetail } = await vite.ssrLoadModule("/src/pages/order-detail.jsx"));
+  ({ OrderDetail, V2Example, V2Attachment, AttachmentFailureNotice } = await vite.ssrLoadModule("/src/pages/order-detail.jsx"));
 });
 after(() => vite?.close());
 
@@ -422,12 +422,122 @@ test("a restricted proof stays hidden while its observed value remains", () => {
   assert.match(html, /2 duplicate event identity/);
 });
 
+test("V2 example proof and media links resolve against the artifact allowlist", async (t) => {
+  const { v2ArtifactIndex, v2ExampleAttachments } = await import("./orders.js");
+  const media = {
+    name: "media-restart.mp4",
+    digest: "sha256:" + "b".repeat(64),
+    size: 3,
+    kind: "media",
+    subject: v2Subject,
+  };
+  const artifacts = [...v2Order.artifacts, media];
+  const example = { ...v2Order.examples[0], proof: v2Proof.name, media: media.name };
+  const html = v2Detail({ examples: [example], artifacts });
+  assert.match(html, /aria-label="Download proof-restart\.bin"/);
+  assert.match(html, /aria-label="Download media-restart\.mp4"/);
+  assert.match(html, />proof-restart\.bin</);
+  assert.match(html, />media-restart\.mp4</);
+
+  const byName = v2ArtifactIndex(artifacts);
+  assert.equal(byName.get(v2Proof.name), v2Proof);
+  const resolved = v2ExampleAttachments(example, byName);
+  assert.equal(resolved.proof, v2Proof);
+  assert.equal(resolved.media, media);
+
+  // The example hands the allowlisted artifact object to download(), and
+  // V2Attachment passes that same object to downloads.start().
+  const seen = [];
+  const starts = t.mock.fn();
+  const downloads = { busy: () => false, start: starts };
+  V2Example({
+    example,
+    artifactByName: byName,
+    download: (file) => {
+      seen.push(file);
+      return createElement(V2Attachment, { file, downloads });
+    },
+  });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0], v2Proof);
+  assert.equal(seen[1], media);
+  const button = V2Attachment({ file: seen[0], downloads });
+  assert.equal(button.props["aria-label"], "Download proof-restart.bin");
+  button.props.onClick();
+  assert.equal(starts.mock.callCount(), 1);
+  assert.equal(starts.mock.calls[0].arguments[0], v2Proof);
+});
+
+test("V2 examples show proof and media as unavailable when the allowlist omits them", () => {
+  const example = { ...v2Order.examples[0], proof: "proof-missing.bin", media: "media-missing.mp4" };
+  const html = v2Detail({ examples: [example], artifacts: v2Order.artifacts });
+  assert.match(html, /Proof unavailable/);
+  assert.match(html, /Media unavailable/);
+  assert.doesNotMatch(html, /Download proof-missing|Download media-missing/);
+  const waiting = v2Detail({
+    examples: [{ ...v2Order.examples[0], status: "waiting", proof: "", media: "" }],
+    artifacts: v2Order.artifacts,
+  });
+  assert.doesNotMatch(waiting, /Proof unavailable|Media unavailable/);
+});
+
 test("failed refresh or another order hides the V2 projection and downloads", () => {
   for (const props of [{ error: { status: 403, message: "private reason" } }, { orderID: "different" }]) {
     const html = v2Detail({}, props);
     assert.match(html, /access|unavailable/i);
     assert.doesNotMatch(html, /v2-abc|Add a|proof-restart|v2Projection|private reason/i);
   }
+});
+
+test("a refused V2 attachment read keeps the projection visible with a refresh path", async (t) => {
+  const { createV2OrderDownloads, orderDetailAvailability } = await import("./orders.js");
+  const saved = globalThis.window;
+  globalThis.window = { location: { origin: "https://console.example" } };
+  t.after(() => { clearToken(); globalThis.window = saved; });
+  setToken("read-only");
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(
+    JSON.stringify({ error: "the projection moved", code: "stale_projection" }),
+    { status: 403, headers: { "Content-Type": "application/json" } },
+  ));
+  const failed = [];
+  const downloads = createV2OrderDownloads(
+    v2Order.id,
+    { head: v2Head, projection: v2Projection },
+    () => assert.fail("denied bytes must not be saved"),
+    () => {},
+    (error) => failed.push(error),
+  );
+  await downloads.start(v2Proof);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].status, 403);
+  assert.equal(failed[0].code, "stale_projection");
+
+  // The detail fetch succeeded, so only the attachment failed and the
+  // projection remains available; a detail-fetch 403 still denies it.
+  const stale = orderDetailAvailability(undefined, v2Order, v2Order.id);
+  assert.equal(stale.available, true);
+  assert.equal(stale.denied, false);
+  const denied = orderDetailAvailability({ status: 403 }, v2Order, v2Order.id);
+  assert.equal(denied.available, false);
+  assert.equal(denied.denied, true);
+  const html = v2Detail();
+  for (const value of [v2Head, v2Projection, "Behavior and evidence", "A restart replay keeps one row per event", "proof-restart.bin"]) {
+    assert.ok(html.includes(value), value);
+  }
+  assert.doesNotMatch(html, /Project access required/);
+
+  // The failure renders next to the projection with a refresh action and the
+  // server's status, code and message instead of replacing the page.
+  const notice = render(AttachmentFailureNotice, {
+    error: failed[0],
+    onRetry: () => {},
+    description: "The download was refused or the projection changed. Refresh the work order before continuing.",
+  });
+  assert.match(notice, /Attachment unavailable/);
+  assert.match(notice, /HTTP 403 · stale_projection · the projection moved/);
+  assert.match(notice, /Refresh/);
+  assert.doesNotMatch(notice, /Project access required/);
 });
 
 test("V2 classification helpers never grant a decision link", async () => {

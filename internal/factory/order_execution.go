@@ -312,6 +312,10 @@ var v2FailureClasses = []string{
 	"product-check-failed", "stale-attempt", "cancelled",
 }
 
+// errV2AttemptCleanupUnconfirmed reports that a failed teardown could not prove
+// the attempt guest is gone. It is never replaced by a clean settlement.
+var errV2AttemptCleanupUnconfirmed = errors.New("V2 attempt guest teardown is unconfirmed")
+
 // V2AttemptUsage is the measured cost of one attempt. Receipt is a digest of
 // the signed meter measurement; the amount can never exceed the reservation.
 type V2AttemptUsage struct {
@@ -662,6 +666,18 @@ func v2SanitizeFailure(class, detail string, private []string) V2SanitizedFailur
 }
 
 func (o V2AttemptObservation) validate() error {
+	if err := o.validateShape(); err != nil {
+		return err
+	}
+	if !o.Cleanup {
+		return errors.New("attempt cleanup is unconfirmed")
+	}
+	return nil
+}
+
+// validateShape checks the observation without requiring confirmed cleanup.
+// Failure and blocker settlements record an unconfirmed cleanup as uncertain.
+func (o V2AttemptObservation) validateShape() error {
 	if !evidenceDigestShapePattern.MatchString(o.Receipt) || len(o.Phases) == 0 || len(o.Phases) > 8 {
 		return errors.New("attempt observation is incomplete")
 	}
@@ -669,9 +685,6 @@ func (o V2AttemptObservation) validate() error {
 		if !slices.Contains([]string{"agent", "sample", "check", "capture"}, phase) {
 			return errors.New("attempt observation names an unknown phase")
 		}
-	}
-	if !o.Cleanup {
-		return errors.New("attempt cleanup is unconfirmed")
 	}
 	return nil
 }
@@ -1266,17 +1279,18 @@ type V2AttemptExecutor interface {
 
 // V2AttemptSettlement reports exactly what one settlement changed.
 type V2AttemptSettlement struct {
-	Order    string            `json:"order"`
-	Attempt  string            `json:"attempt"`
-	Task     string            `json:"task"`
-	Status   string            `json:"status"`
-	Outcome  string            `json:"outcome"`
-	Credited bool              `json:"credited"`
-	Hold     string            `json:"hold,omitempty"`
-	Question *V2AttemptBlocker `json:"question,omitempty"`
-	Usage    V2AttemptUsage    `json:"usage"`
-	Receipt  V2Receipt         `json:"receipt"`
-	Replayed bool              `json:"replayed,omitempty"`
+	Order     string            `json:"order"`
+	Attempt   string            `json:"attempt"`
+	Task      string            `json:"task"`
+	Status    string            `json:"status"`
+	Outcome   string            `json:"outcome"`
+	Credited  bool              `json:"credited"`
+	Hold      string            `json:"hold,omitempty"`
+	Uncertain bool              `json:"uncertain,omitempty"`
+	Question  *V2AttemptBlocker `json:"question,omitempty"`
+	Usage     V2AttemptUsage    `json:"usage"`
+	Receipt   V2Receipt         `json:"receipt"`
+	Replayed  bool              `json:"replayed,omitempty"`
 }
 
 const v2NoUsageReceipt = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
@@ -1312,10 +1326,13 @@ func (d *V2Desk) V2RunAttempt(ctx context.Context, id, attemptID string, stager 
 	if err != nil {
 		return V2AttemptSettlement{}, err
 	}
-	settleFailure := func(class, detail string) (V2AttemptSettlement, error) {
+	cleanup := func(staged V2StageResult) bool {
+		return stager.V2Cleanup(ctx, staged) == nil
+	}
+	settleFailure := func(class, detail string, cleanupConfirmed bool) (V2AttemptSettlement, error) {
 		return d.V2SettleAttempt(id, d.v2InternalEvent("settle", attemptID, map[string]string{"attempt": attemptID}), V2AttemptResult{
 			Attempt: attemptID, Outcome: V2OutcomeFailure, Failure: class, FailureDetail: detail,
-			Observation: V2AttemptObservation{Receipt: digestOfBytes([]byte("attempt-failed")), Phases: []string{"agent"}, Cleanup: true},
+			Observation: V2AttemptObservation{Receipt: digestOfBytes([]byte("attempt-failed")), Phases: []string{"agent"}, Cleanup: cleanupConfirmed},
 			Usage:       V2AttemptUsage{Micros: 0, Receipt: v2NoUsageReceipt},
 		})
 	}
@@ -1324,46 +1341,52 @@ func (d *V2Desk) V2RunAttempt(ctx context.Context, id, attemptID string, stager 
 		Base: attempt.Base, Reads: attempt.Reads, Writes: attempt.Writes, Dependencies: dependencies,
 	})
 	if err != nil {
-		return settleFailure("stage-failed", "")
+		return settleFailure("stage-failed", "", cleanup(staged))
 	}
 	if staged.Directory == "" || staged.InputTree == "" ||
 		staged.Projection != "" && (staged.Base != attempt.Base || !evidenceDigestShapePattern.MatchString(staged.Projection)) {
-		return settleFailure("stage-failed", "")
-	}
-	cleanup := func(staged V2StageResult) bool {
-		return stager.V2Cleanup(ctx, staged) == nil
+		return settleFailure("stage-failed", "", cleanup(staged))
 	}
 	attempt, packet, err := d.v2BindPacket(id, attemptID, staged.InputTree)
 	if err != nil {
-		_ = cleanup(staged)
-		return V2AttemptSettlement{}, err
+		cleaned := cleanup(staged)
+		settlement, settleErr := settleFailure("stage-failed", "", cleaned)
+		if settleErr != nil {
+			if !cleaned {
+				settleErr = errors.Join(settleErr, errV2AttemptCleanupUnconfirmed)
+			}
+			return V2AttemptSettlement{}, errors.Join(err, settleErr)
+		}
+		return settlement, nil
 	}
 	// Reload the state that now carries the bound input tree. The packet bytes
 	// come from the binding transition, not a second derivation: a concurrent
 	// sibling settlement may change remaining limits between the two.
 	order, _, err = d.Load(id)
 	if err != nil {
-		_ = cleanup(staged)
+		if !cleanup(staged) {
+			return V2AttemptSettlement{}, errors.Join(err, errV2AttemptCleanupUnconfirmed)
+		}
 		return V2AttemptSettlement{}, err
 	}
 	state, err = v2ExecutionState(&order)
 	if err != nil {
-		_ = cleanup(staged)
+		if !cleanup(staged) {
+			return V2AttemptSettlement{}, errors.Join(err, errV2AttemptCleanupUnconfirmed)
+		}
 		return V2AttemptSettlement{}, err
 	}
 	execution := V2AttemptExecution{Attempt: attempt, Packet: packet, Directory: staged.Directory}
 	if task.Kind == "sample" {
 		request, requestErr := d.v2TaskSampleRequest(order, proposal, task, attempt, state)
 		if requestErr != nil {
-			_ = cleanup(staged)
-			return settleFailure("probe-failed", "")
+			return settleFailure("probe-failed", "", cleanup(staged))
 		}
 		execution.Sample = &request
 	}
 	result, err := executor.V2Execute(ctx, execution)
 	if err != nil {
-		_ = cleanup(staged)
-		return settleFailure("execution-failed", "")
+		return settleFailure("execution-failed", "", cleanup(staged))
 	}
 	result.Attempt = attemptID
 	if result.Packet == "" && (result.Outcome == V2OutcomeChange || result.Outcome == V2OutcomeSample || result.Outcome == V2OutcomeCheck) {
@@ -1375,30 +1398,25 @@ func (d *V2Desk) V2RunAttempt(ctx context.Context, id, attemptID string, stager 
 		switch {
 		case task.Kind == "code" && result.Outcome == V2OutcomeChange:
 			if len(result.Patch) == 0 {
-				_ = cleanup(staged)
-				return settleFailure("empty-patch", "")
+				return settleFailure("empty-patch", "", cleanup(staged))
 			}
 			capture, captureErr := stager.V2Apply(ctx, staged, result.Patch)
 			if captureErr != nil {
-				_ = cleanup(staged)
 				class, _ := v2DeltaFailure(captureErr)
-				return settleFailure(class, "")
+				return settleFailure(class, "", cleanup(staged))
 			}
 			capture.ItemID, capture.DependsOn, capture.AllowedPaths = task.ID, v2SameRepoAncestors(proposal.Frozen.Tasks, task), slices.Clone(task.Writes)
 			result.Capture = &capture
 		case task.Kind == "sample" && result.Outcome == V2OutcomeSample:
 			if result.Sample == nil {
-				_ = cleanup(staged)
-				return settleFailure("probe-failed", "")
+				return settleFailure("probe-failed", "", cleanup(staged))
 			}
 		case task.Kind == "check" || task.Kind == "readonly" || task.Kind == "capture":
 			if result.Outcome != V2OutcomeCheck {
-				_ = cleanup(staged)
-				return settleFailure("malformed-output", "")
+				return settleFailure("malformed-output", "", cleanup(staged))
 			}
 		default:
-			_ = cleanup(staged)
-			return settleFailure("malformed-output", "")
+			return settleFailure("malformed-output", "", cleanup(staged))
 		}
 	}
 	if !cleanup(staged) {
@@ -1676,7 +1694,12 @@ func (d *V2Desk) V2SettleAttempt(id string, ev V2Event, result V2AttemptResult) 
 		}
 		switch result.Outcome {
 		case V2OutcomeFailure, V2OutcomeBlocker:
+			if err = result.Observation.validateShape(); err != nil {
+				return "", err
+			}
 			settleSpend()
+			attempt.Uncertain = attempt.Uncertain || !result.Observation.Cleanup
+			settlement.Uncertain = attempt.Uncertain
 			if result.Outcome == V2OutcomeBlocker {
 				blocker, blockerErr := v2ValidateBlocker(result.Blocker, attempt, now)
 				if blockerErr != nil {
@@ -1920,6 +1943,7 @@ func (d *V2Desk) v2RecordedSettlement(id, attemptID string, receipt V2Receipt) (
 	settlement.Task, settlement.Status, settlement.Usage = attempt.Task, attempt.Status, attempt.Usage
 	settlement.Credited = attempt.Status == V2AttemptSucceeded
 	settlement.Hold = order.Hold
+	settlement.Uncertain = attempt.Uncertain
 	if attempt.Blocker != nil {
 		copied := *attempt.Blocker
 		settlement.Question = &copied
@@ -1992,7 +2016,7 @@ func (d *V2Desk) V2CancelAttempt(id string, ev V2Event, in V2AttemptCancellation
 		attempt.Observation = V2AttemptObservation{Receipt: in.Usage.Receipt, Phases: []string{"agent"}, Cleanup: in.Cleanup}
 		attempt.Settled = d.Now()
 		state.Attempts[attempt.ID] = attempt
-		settlement = V2AttemptSettlement{Order: order.ID, Attempt: attempt.ID, Task: attempt.Task, Status: attempt.Status, Outcome: "cancel", Usage: in.Usage}
+		settlement = V2AttemptSettlement{Order: order.ID, Attempt: attempt.ID, Task: attempt.Task, Status: attempt.Status, Outcome: "cancel", Uncertain: attempt.Uncertain, Usage: in.Usage}
 		return "cancelled", state.store(order)
 	})
 	if err != nil {
@@ -2037,7 +2061,7 @@ func (d *V2Desk) V2ReconcileAttempt(id string, ev V2Event, attemptID string, cle
 		if !ok {
 			return "", errors.New("unknown V2 attempt")
 		}
-		if attempt.Status != V2AttemptCancelled && attempt.Status != V2AttemptHeld {
+		if !attempt.Uncertain {
 			return "", errors.New("V2 attempt is not uncertain")
 		}
 		attempt.Uncertain = false
@@ -2742,17 +2766,17 @@ func (h *v2AttemptHost) V2Release(ctx context.Context) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 	if err := h.deps.Provider.Destroy(cleanup, id); err != nil {
-		h.releaseErr = errors.New("V2 attempt guest teardown is unconfirmed")
+		h.releaseErr = errV2AttemptCleanupUnconfirmed
 		return h.releaseErr
 	}
 	live, err := h.deps.Provider.List(cleanup)
 	if err != nil {
-		h.releaseErr = errors.New("V2 attempt guest teardown is unconfirmed")
+		h.releaseErr = errV2AttemptCleanupUnconfirmed
 		return h.releaseErr
 	}
 	for _, info := range live {
 		if info.ID == id {
-			h.releaseErr = errors.New("V2 attempt guest teardown is unconfirmed")
+			h.releaseErr = errV2AttemptCleanupUnconfirmed
 			return h.releaseErr
 		}
 	}

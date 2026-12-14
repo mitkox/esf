@@ -11,7 +11,9 @@ Secrets.
 
 The default chart values keep V2 inactive even when the V1 order workers run:
 `orders.v2Mode: disabled` and no V2 configuration in the mounted TOMLs. An
-existing installation upgrades without new claims, credentials or queues.
+existing installation upgrades without new claims, credentials or queues: the
+V1 execution worker keeps `orders.execution.observerClaim` mounted at
+`/run/esf-observer` and its Cube/source egress.
 
 ## Activation matrix
 
@@ -45,7 +47,10 @@ Use the following values as a starting point. Supply `factory.image.digest`
 and the direct worker's settings separately, or set `factory.enabled: false`
 for a release containing only order workers. Replace the example names with
 existing resources in the release namespace. The V2 claims are required only
-when `v2Mode` is not `disabled`.
+when `v2Mode` is not `disabled`. For a V1 protected installation
+(`v2Mode: disabled`) set `orders.execution.observerClaim` instead of the
+coordinator and verification V2 claims; `orders.execution.observerClaim` is
+rejected when V2 is active.
 
 ```yaml
 orders:
@@ -85,25 +90,35 @@ The three V2 queues must be distinct from each other, from the V1 base and
 execution queues, and from `factory.taskQueue` and
 `factory.lifecycle.taskQueue`. The chart refuses a collision, an unknown
 activation mode, a V2 row with `orders.enabled: false`, an empty role claim, a
-shared claim and a reused Secret. Set the same queue names in the mounted
-TOMLs (`[orders].v2_queue`, `[orders].v2_execution_queue` and
-`[orders].v2_verification_queue`); the chart cannot read the Secrets. Each
-worker receives `ESF_EXPECT_V2_MODE` and the three `ESF_EXPECT_V2_*_QUEUE`
-values; V2 worker startup refuses a mismatched mounted configuration before
-registering a poller.
+shared claim and a reused Secret. `orders.v2Queue`, `orders.v2ExecutionQueue`
+and `orders.v2VerificationQueue` may be left empty: the chart derives
+`<taskQueue>-v2`, `<taskQueue>-v2-execution` and
+`<taskQueue>-v2-verification`, and `Config.V2Queues` applies the same defaults
+to empty `[orders].v2_queue`, `[orders].v2_execution_queue` and
+`[orders].v2_verification_queue` fields. Explicit queue names override the
+defaults; set the same queue names in the mounted TOMLs or leave both sides
+empty. The chart cannot read the Secrets. Each worker receives
+`ESF_EXPECT_V2_MODE` and the three `ESF_EXPECT_V2_*_QUEUE` values; V2 worker
+startup refuses a mismatched mounted configuration before registering a
+poller.
 
 Empty egress lists allow only cluster DNS. For each role, add only required
 TCP destinations using entries such as `{cidr: 192.0.2.10/32, ports: [7233]}`.
-The coordinator and execution workers need Temporal. The protected coordinator
-is also the attempt host, so it needs the approved Cube data-plane endpoints
-and the private trial relay; put those destinations in `coordinator.relayEgress`,
-never in `coordinator.egress`. Execution needs Temporal only and must not
-receive Cube, relay, observer or source access. Neither worker fetches a pinned
-source revision. The protected attempt host reads approved material from local
-Git mirrors registered in `[repositories].local_paths`, and the staging service
-(outside this chart) is responsible for making those mirrors available. The
-chart's `/var/lib/esf/projections` mount is reserved for that integration and
-is not consumed by current code: register each approved mirror in
+Every worker needs Temporal. A protected V1 installation (`orders.v2Mode:
+disabled`) runs the V1 execution worker as the attempt host: it hosts Cube
+guests, measures through the observer socket and clones enrolled sources, so
+`orders.execution.observerClaim` is mounted read-only at `/run/esf-observer`
+and `execution.egress` carries the Cube data-plane and source destinations.
+In protected V2 mode the coordinator is the attempt host, so it needs the
+approved Cube data-plane endpoints and the private trial relay; put those
+destinations in `coordinator.relayEgress`, never in `coordinator.egress`. The
+V2 execution role needs Temporal only and must not receive Cube, relay,
+observer or source access. Neither V2 worker fetches a pinned source revision.
+The protected attempt host reads approved material from local Git mirrors
+registered in `[repositories].local_paths`, and the staging service (outside
+this chart) is responsible for making those mirrors available. The chart's
+`/var/lib/esf/projections` mount is reserved for that integration and is not
+consumed by current code: register each approved mirror in
 `[repositories].local_paths` (the path may be on that volume). Verify
 enforcement by the site CNI and account for any other policies selecting these
 pods.
@@ -111,11 +126,14 @@ pods.
 ## Separate the worker authorities
 
 Give each config Secret its own `factory.toml`. Set `[orders].mode` to
-`protected`, `[orders].queue` to the V1 base queue and `[orders].v2_mode` and
-the three V2 queue names to the values above. Keep every queue separate from
-the direct and lifecycle queues. Disable lifecycle, forge publication, the
-GitHub delivery adapter and ordinary evidence signing in both configs. Use
-writable temporary storage under `/tmp` for local runtime scratch.
+`protected` for a V1 protected installation (`v2Mode: disabled`), or to
+`disabled` for a V2-only installation; in a V2 installation set
+`[orders].v2_mode` and leave the three `[orders].v2_*_queue` fields empty or
+set them to match the chart. Set `[orders].queue` to the V1 base queue in
+either case so empty V2 queue fields derive from it. Keep every queue separate
+from the direct and lifecycle queues. Disable lifecycle, forge publication,
+the GitHub delivery adapter and ordinary evidence signing in every worker
+config. Use writable temporary storage under `/tmp` for local runtime scratch.
 
 Point `[orders].policy_file` and `public_key` to files staged under
 `/etc/esf/credentials`. Both roles need the same policy and journal
@@ -124,22 +142,27 @@ files from that role's Secret, up to 64 KiB each and 1 MiB total.
 
 | Worker | Additional access |
 | --- | --- |
-| Coordinator | Journal signing key under `[orders].key_file`, write access to order state and checkpoints, the private gateway command socket (read-only mount `/run/esf-command`), the proof service socket (`/run/esf-proof`) and the read-only permission snapshot (`/run/esf-permission`). In protected mode it is also the attempt host: the observer socket (`/run/esf-observer`, read-only), approved material from local Git mirrors registered in `[repositories].local_paths`, Cube data-plane and private trial relay egress, and guest creation strictly through the single-use `V2CreateGuard` claim. The `/var/lib/esf/projections` mount is reserved for the staging integration and is not read by current code. |
-| Execution | The V2 attempt workflow only. It holds no journal signing key, no observer or projection volume, no permission snapshot and no Cube data-plane access. Leave `key_file` and `permission_token_file` empty. |
+| Coordinator | Journal signing key under `[orders].key_file`, write access to order state and checkpoints, the private gateway command socket (read-only mount `/run/esf-command`), the proof service socket (`/run/esf-proof`) and the read-only permission snapshot (`/run/esf-permission`). When V2 is active in protected mode it is also the attempt host: the observer socket (`/run/esf-observer`, read-only), approved material from local Git mirrors registered in `[repositories].local_paths`, Cube data-plane and private trial relay egress, and guest creation strictly through the single-use `V2CreateGuard` claim. The `/var/lib/esf/projections` mount is reserved for the staging integration and is not read by current code. A V1 coordinator does not mount the observer or V2 sockets. |
+| Execution | A V1 protected installation (`orders.v2Mode: disabled`) runs the V1 execution worker: it hosts Cube guests, measures isolation and metering through the observer socket mounted read-only at `/run/esf-observer` from `orders.execution.observerClaim`, clones enrolled sources and needs Cube/source egress in `execution.egress`. When V2 is active, the V2 execution role registers only the per-attempt workflow: it holds no journal signing key, no observer or projection volume, no permission snapshot and no Cube data-plane, relay or source access. Leave `key_file` and `permission_token_file` empty. |
 | Verification | The verification queue, read-only sealed candidate and audit volumes, a reserved read-only projection mount and its own read-only verifier inputs. It neither signs journal transitions, holds the coordinator's permission token, mounts the observer socket nor fetches sources. The chart renders this worker only when V2 is active. |
 | Staging (outside this chart) | The only role allowed to fetch pinned source revisions. It populates the approved local Git mirrors that the attempt host reads through `[repositories].local_paths`; the chart's projection mount is reserved for it. It shares no worker credential or writable order volume. |
 | Creation adapter | Runs inside the coordinator's attempt host; no separate creation service exists. It requests a new V2 guest only after admission records the effect and a single-use creation claim exists; a direct Cube `Create` without the claim is denied by `V2CreateGuard`. |
 
-The chart enforces the surface it can see: the coordinator mounts the observer
-and approved projection volumes and is the only role with guest-host and
+The chart enforces the surface it can see: in a V1 protected installation
+(`orders.v2Mode: disabled`) the execution Deployment mounts
+`orders.execution.observerClaim` at `/run/esf-observer` read-only and receives
+the destinations configured in `execution.egress`, while the coordinator
+mounts no V2 socket. With V2 active the coordinator mounts the observer and
+approved projection volumes and is the only role with guest-host and
 journal-signing capability; execution mounts no command, proof, permission,
-observer or projection volume, gets no Cube or relay egress and no coordinator
-Secret; verification mounts no journal, command, proof, permission or observer
-surface and no writable order volume; every per-role NetworkPolicy sets
-`ingress: []`. Keep merge, publication, deployment and human decision
-credentials out of all three configurations and Secrets. Protect the
-[decision CLI](order-cli.md) separately. The operator must check the actual
-Secret contents and access controls; a chart render is not proof of separation.
+observer or projection volume, gets no relay egress or coordinator Secret;
+verification mounts no journal, command, proof, permission or observer surface
+and no writable order volume; every per-role NetworkPolicy sets `ingress: []`.
+The chart rejects `orders.execution.observerClaim` while V2 is active. Keep
+merge, publication, deployment and human decision credentials out of all
+worker configurations and Secrets. Protect the [decision CLI](order-cli.md)
+separately. The operator must check the actual Secret contents and access
+controls; a chart render is not proof of separation.
 
 The chart starts the coordinator, execution and verification workers. It does
 not start the staging service; that remains a separate site authority. There
@@ -168,13 +191,16 @@ second cross-queue callout and trusted boundary for no security gain.
 The coordinator therefore carries the highest-trust V2 data-plane surface: the
 single-use `V2CreateGuard` creation claim, the observer meter socket, and
 read-only approved source material. Treat it as a trusted coordinator, not as
-a low-privilege dispatcher. The execution worker hosts only the per-attempt
+a low-privilege dispatcher. The V2 execution role hosts only the per-attempt
 workflow: it polls its queue, delivers the attempt reference and activity
 result, and has no journal key, no observer or projection mount, no
 guest-creation capability and no Cube data-plane egress. A compromise of the
-execution worker cannot sign a journal transition, create a guest or read
-approved source material. The guard keeps even the coordinator from creating a
-guest outside a claimed, funded effect.
+V2 execution worker cannot sign a journal transition, create a guest or read
+approved source material. This split applies when V2 is active; a protected V1
+installation (`orders.v2Mode: disabled`) keeps its V1 execution worker as the
+attempt host with the observer socket and Cube/source egress described above.
+The guard keeps even the coordinator from creating a guest outside a claimed,
+funded effect.
 
 ## Prepare and test the volumes
 
@@ -189,7 +215,8 @@ starting either pod.
 | --- | --- |
 | `dataClaim` | Create `private` and `private/power/{journal,blobs,claims,isolation}`. Set `[orders].root` to `/var/lib/esf/orders/private`. Substitute your project for `power`. |
 | `auditClaim` | Create `private`. Set `[orders].audit_root` to `/var/lib/esf/order-audit/private`. Provide independently retained append-only checkpoints. |
-| `coordinator.observerClaim` | Provide an operator-approved, same-node volume containing only the live Unix socket. Configure the policy's `Runtime.SocketPath` under `/run/esf-observer`. Keep the observer signing key outside both pods. |
+| `coordinator.observerClaim` | V2 attempt host. Provide an operator-approved, same-node volume containing only the live Unix socket. Configure the policy's `Runtime.SocketPath` under `/run/esf-observer`. Required when `v2Mode` is not `disabled`. Keep the observer signing key outside every worker pod. |
+| `execution.observerClaim` | V1 protected execution (`orders.v2Mode: disabled`). Provide an operator-approved, same-node volume containing only the live Unix socket, mounted read-only at `/run/esf-observer`; configure `Runtime.SocketPath` under `/run/esf-observer`. Keep the observer signing key outside every worker pod. |
 | `coordinator.commandClaim` | Provide the gateway command socket volume. Point the gateway process (`factory order v2 serve SOCKET`) at a socket under `/run/esf-command`; the volume is read-only in the coordinator. |
 | `coordinator.proofClaim` | Provide the proof service socket volume and set the policy's `Approvals.ProofSocket` under `/run/esf-proof`. |
 | `coordinator.permissionClaim` | Provide a read-only permission snapshot and set `[orders].permission_token_file` under `/run/esf-permission`. The coordinator rechecks current permissions for every counted decision; an unavailable authority denies. |
@@ -199,8 +226,9 @@ starting either pod.
 
 Execution mounts the data and audit roots read-only. Only the project's
 `blobs`, `claims` and `isolation` subdirectories receive writable mounts.
-The observer volume is read-only and exclusive to the coordinator attempt host.
-The projection volumes are mounted read-only for the coordinator and
+The observer volume is read-only and exclusive to the attempt host: the V1
+execution worker while `v2Mode` is `disabled`, or the V2 coordinator while V2
+is active. The projection volumes are mounted read-only for the coordinator and
 verification but are reserved: current code does not consume
 `/var/lib/esf/projections`; approved material comes from local Git mirrors
 registered in `[repositories].local_paths`. The command, proof and permission
@@ -217,9 +245,13 @@ of credentials. Chart rendering cannot establish these properties.
 ## Start the V2 workers
 
 The chart starts `factory order worker coordinator` and
-`factory order worker execution` on the V1 queues and, when `v2Mode` is not
-`disabled`, the same processes also serve their V2 queues. The verification
-role uses its own command and queue:
+`factory order worker execution`. With `v2Mode: disabled` and
+`[orders].mode = protected` they serve the V1 queues. When `v2Mode` is not
+`disabled`, the same processes serve their V2 queues when `[orders].mode` is
+enabled, or only the V2 queues when `[orders].mode` is `disabled`. The chart
+mounts the V1 execution observer volume only when `v2Mode: disabled`; keep V1
+attempts off a V2-enabled execution Deployment. The verification role uses its
+own command and queue:
 
 ```sh
 factory --config /etc/esf/verification.toml order v2 worker verification

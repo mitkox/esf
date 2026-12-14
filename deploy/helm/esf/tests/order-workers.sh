@@ -49,6 +49,10 @@ orders:
   execution:
     configSecret: exec-config
     credentialSecret: exec-credentials
+    observerClaim: exec-observer
+    egress:
+      - {cidr: 192.0.2.6/32, ports: [443]}
+      - {cidr: 192.0.2.7/32, ports: [443]}
 YAML
 
 cat >"$tmp/v2.yaml" <<'YAML'
@@ -98,8 +102,11 @@ orders:
       - {cidr: 192.0.2.5/32, ports: [7233]}
 YAML
 
+sed '/^  v2Queue:/d; /^  v2ExecutionQueue:/d; /^  v2VerificationQueue:/d' "$tmp/v2.yaml" >"$tmp/v2-derived.yaml"
+
 helm lint "$chart" -f "$tmp/default.yaml" -f "$tmp/v1.yaml" >/dev/null
 helm lint "$chart" -f "$tmp/default.yaml" -f "$tmp/v2.yaml" >/dev/null
+helm lint "$chart" -f "$tmp/default.yaml" -f "$tmp/v2-derived.yaml" >/dev/null
 
 helm template esf "$chart" -f "$tmp/default.yaml" >"$tmp/default"
 test "$(grep -c '^kind: Deployment' "$tmp/default")" = 1
@@ -113,6 +120,35 @@ grep -q 'esf.io/order-v2-mode: "disabled"' "$tmp/v1"
 grep -q 'esf.io/order-v2-accepts-new-orders: "false"' "$tmp/v1"
 if grep -Eq 'esf-command|esf-proof|esf-permission|esf/projections' "$tmp/v1"; then
   echo "V2 mounts rendered while V2 is inactive" >&2
+  exit 1
+fi
+# The V1 execution worker hosts Cube guests, measures isolation/metering
+# through the observer socket and clones enrolled sources. It keeps its
+# observer claim mount and Cube/source egress; the V1 coordinator does not.
+awk 'BEGIN {RS="---"} /kind: Deployment/ && index($0, "name: esf-esf-order-coordinator\n") {print}' "$tmp/v1" >"$tmp/v1-coordinator"
+awk 'BEGIN {RS="---"} /kind: Deployment/ && index($0, "name: esf-esf-order-execution\n") {print}' "$tmp/v1" >"$tmp/v1-execution"
+test -s "$tmp/v1-coordinator"
+test -s "$tmp/v1-execution"
+grep -Fq '"order", "worker", "execution"' "$tmp/v1-execution"
+grep -q 'mountPath: /run/esf-observer, readOnly: true' "$tmp/v1-execution"
+grep -q 'claimName: "exec-observer"' "$tmp/v1-execution"
+if grep -q 'esf-observer' "$tmp/v1-coordinator"; then
+  echo "V1 coordinator inherited the execution observer mount" >&2
+  exit 1
+fi
+awk 'BEGIN {RS="---"} /kind: NetworkPolicy/ && index($0, "app.kubernetes.io/component: execution") {print}' "$tmp/v1" >"$tmp/v1-policy-execution"
+test "$(grep -c '^kind: NetworkPolicy' "$tmp/v1-policy-execution")" = 1
+grep -q '192.0.2.6/32' "$tmp/v1-policy-execution"
+grep -q '192.0.2.7/32' "$tmp/v1-policy-execution"
+
+# A V1 installation still needs its execution observer claim, and the claim
+# must stay distinct from order storage and factory storage.
+if helm template esf "$chart" -f "$tmp/default.yaml" -f "$tmp/v1.yaml" --set orders.execution.observerClaim= >/dev/null 2>&1; then
+  echo "V1 execution worker rendered without its observer claim" >&2
+  exit 1
+fi
+if helm template esf "$chart" -f "$tmp/default.yaml" -f "$tmp/v1.yaml" --set orders.execution.observerClaim=independent-audit >/dev/null 2>&1; then
+  echo "V1 execution observer claim reused an order claim" >&2
   exit 1
 fi
 
@@ -164,6 +200,21 @@ for role in coordinator execution verification; do
   grep -q 'ESF_EXPECT_V2_VERIFICATION_QUEUE' "$tmp/$role"
   grep -q 'esf.io/order-v2-accepts-new-orders: "true"' "$tmp/$role"
   grep -q 'esf.io/order-v2-protected-dispatch: "true"' "$tmp/$role"
+done
+
+# Empty V2 queues derive <taskQueue>-v2 and its role suffixes, matching
+# Config.V2Queues when [orders].v2_queue and friends are empty.
+helm template esf "$chart" -f "$tmp/default.yaml" -f "$tmp/v2-derived.yaml" >"$tmp/derived"
+for role in coordinator execution verification; do
+  awk -v role="$role" 'BEGIN {RS="---"} /kind: Deployment/ && index($0, "name: esf-esf-order-" role "\n") {print}' "$tmp/derived" >"$tmp/derived-$role"
+  test -s "$tmp/derived-$role"
+  grep -q 'esf.io/order-v2-mode: "protected"' "$tmp/derived-$role"
+  grep -q 'esf.io/order-v2-coordinator-queue: "protected-v2"' "$tmp/derived-$role"
+  grep -q 'esf.io/order-v2-execution-queue: "protected-v2-execution"' "$tmp/derived-$role"
+  grep -q 'esf.io/order-v2-verification-queue: "protected-v2-verification"' "$tmp/derived-$role"
+  grep -Fq '{name: ESF_EXPECT_V2_QUEUE, value: "protected-v2"}' "$tmp/derived-$role"
+  grep -Fq '{name: ESF_EXPECT_V2_EXECUTION_QUEUE, value: "protected-v2-execution"}' "$tmp/derived-$role"
+  grep -Fq '{name: ESF_EXPECT_V2_VERIFICATION_QUEUE, value: "protected-v2-verification"}' "$tmp/derived-$role"
 done
 
 # Coordinator authority: the protected coordinator is the attempt host. It
@@ -271,6 +322,7 @@ for invalid in \
   orders.coordinator.credentialSecret=shipping \
   orders.execution.credentialSecret=coord-credentials \
   orders.verification.credentialSecret=exec-credentials \
+  orders.execution.observerClaim=legacy-observer \
   orders.dataClaim=independent-audit \
   orders.taskQueue=factory \
   orders.project=../unsafe; do
@@ -290,6 +342,10 @@ fi
 # as a V1 setting would route work to the wrong worker.
 if render --set orders.v2Mode=disabled --set orders.v2ExecutionQueue=other >/dev/null 2>&1; then
   echo "accepted a V2 queue while V2 is disabled" >&2
+  exit 1
+fi
+if helm template esf "$chart" -f "$tmp/default.yaml" -f "$tmp/v2-derived.yaml" --set factory.lifecycle.taskQueue=protected-v2 >/dev/null 2>&1; then
+  echo "accepted a derived V2 queue colliding with the lifecycle queue" >&2
   exit 1
 fi
 

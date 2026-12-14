@@ -25,7 +25,7 @@ type OrderView struct {
 	Revision   uint64    `json:"revision"`
 	Generation uint64    `json:"generation"`
 	Updated    time.Time `json:"updated"`
-	Subject    string    `json:"subject"`
+	Subject    string    `json:"subject,omitempty"`
 	// Version and Head identify the V2 team projection. V1 rows leave both
 	// fields empty, so existing clients keep the same shape.
 	Version     string           `json:"version,omitempty"`
@@ -871,37 +871,30 @@ func (d *V2Desk) v2ViewAccess(order V2Order, proposal V2ProposalState, decisions
 		return "", ErrV2ViewAccess
 	}
 	// A higher class never trusts the caller's word; a lower one may be chosen
-	// deliberately because it grants strictly less.
-	held := slices.Contains(person.Roles, role) || v2RoleHolder(proposal.Envelope, user, role)
-	if role != class && role != V2RoleReader && !held {
+	// deliberately because it grants strictly less. Only the live policy can
+	// grant a requested class: a frozen envelope or historical assignment must
+	// never outlive a revoked role.
+	if role != class && role != V2RoleReader && !slices.Contains(person.Roles, role) {
 		return "", ErrV2ViewAccess
 	}
 	return role, nil
 }
 
 // v2RoleClass derives the strongest current read class from the live policy and
-// the recorded assignments. A contributor is an author; a reviewer is an
-// operator-enrolled reviewer, an assignment owner or alternate, or a counted
-// voter; a trial user is an operator-enrolled trial role.
+// the order record. A contributor is an author; a trial user is an
+// operator-enrolled trial role. The reviewer class requires the live policy to
+// still grant the reviewer role: assignments and votes are historical evidence
+// only, and retired assignments or invalid or retired votes never preserve it.
 func (d *V2Desk) v2RoleClass(order V2Order, proposal V2ProposalState, decisions V2DecisionState, user string) string {
 	person := d.policy.Approvals.People[user]
 	if slices.Contains(person.Roles, V2RoleTrial) || v2RoleHolder(proposal.Envelope, user, V2RoleTrial) {
 		return V2RoleTrial
 	}
+	// Assignments and votes are historical evidence only while the live policy
+	// still grants the reviewer role. Retired assignments and invalid or
+	// retired votes never derive a reviewer class after role removal.
 	if slices.Contains(person.Roles, V2RoleReviewer) {
 		return V2RoleReviewer
-	}
-	for _, assignment := range decisions.Assignments {
-		if assignment.Owner == user || slices.Contains(assignment.Alternates, user) {
-			return V2RoleReviewer
-		}
-	}
-	for _, votes := range decisions.Votes {
-		for _, vote := range votes {
-			if vote.Principal == user {
-				return V2RoleReviewer
-			}
-		}
 	}
 	if request, ok, err := order.Request(); err == nil && ok && request.Author == user {
 		return V2RoleContributor
@@ -1724,22 +1717,73 @@ func v2SubjectDeadline(state V2DecisionState, subject string) time.Time {
 	return at
 }
 
-// v2MayReviewSubject reports whether this person can act on the subject.
+// v2VoteRetired reports whether a retained vote has already been retired for
+// this assignment and voter. Retired vote records are bound to the reviewer
+// identity while the stored vote may also carry the linked principal.
+func v2VoteRetired(state V2DecisionState, assignment, user string, vote V2DecisionVote) bool {
+	reviewer := vote.Event.Challenge.Binding.Reviewer
+	matches := func(retired V2RetiredVote) bool {
+		if retired.Assignment != assignment {
+			return false
+		}
+		return retired.Reviewer == user || (reviewer != "" && retired.Reviewer == reviewer) ||
+			(vote.Principal != "" && retired.Reviewer == vote.Principal)
+	}
+	for _, retired := range state.Retired {
+		if matches(retired) {
+			return true
+		}
+	}
+	for _, handled := range state.Handled {
+		for _, retired := range handled.Retired {
+			if matches(retired) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// v2ViewVoteCurrent reports whether a retained vote still binds its assignment
+// and has not expired. The caller has already verified the assignment belongs
+// to the order being projected.
+func v2ViewVoteCurrent(assignment V2Assignment, vote V2DecisionVote, now time.Time, lifetime time.Duration) bool {
+	binding := vote.Event.Challenge.Binding
+	if binding.OrderID == "" || binding.Assignment != assignment.ID || binding.SubjectDigest != assignment.SubjectDigest ||
+		binding.ScopeDigest != assignment.ScopeDigest || binding.ScopeRevision != assignment.ScopeRevision ||
+		binding.Generation != assignment.Generation || binding.PolicyDigest != assignment.PolicyDigest || binding.Purpose != assignment.Purpose {
+		return false
+	}
+	if !now.Before(vote.Event.Challenge.Deadline) || !now.Before(vote.Event.ConfirmedAt.Add(lifetime)) {
+		return false
+	}
+	return true
+}
+
+// v2MayReviewSubject reports whether this person can act on the subject. The
+// live policy must still grant the reviewer role; retired assignments and
+// invalid or retired votes never authorize a packet.
 func (d *V2Desk) v2MayReviewSubject(proposal V2ProposalState, state V2DecisionState, user, subject string) bool {
 	person := d.policy.Approvals.People[user]
+	if !slices.Contains(person.Roles, V2RoleReviewer) {
+		return false
+	}
+	now := d.Now()
+	lifetime := d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy).Policy.ApprovalLifetime.Std()
 	for id, assignment := range state.Assignments {
-		if assignment.SubjectDigest != subject {
+		if assignment.SubjectDigest != subject || assignment.Retired != "" || assignment.Blocked != "" {
 			continue
 		}
 		if assignment.Owner == user || slices.Contains(assignment.Alternates, user) {
 			return true
 		}
 		for _, vote := range state.Votes[id] {
-			if vote.Principal == user {
+			reviewer := vote.Event.Challenge.Binding.Reviewer
+			if (vote.Principal == user || reviewer == user) && !v2VoteRetired(state, id, user, vote) && v2ViewVoteCurrent(assignment, vote, now, lifetime) {
 				return true
 			}
 		}
-		if slices.Contains(person.Roles, V2RoleReviewer) && v2RoleHolder(proposal.Envelope, user, assignment.Role) {
+		if v2RoleHolder(proposal.Envelope, user, assignment.Role) {
 			return true
 		}
 	}

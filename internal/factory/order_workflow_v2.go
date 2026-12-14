@@ -1627,8 +1627,8 @@ type V2FlowRunner struct {
 }
 
 // V2RunFlowAttempt implements V2FlowAttemptRunner.
-func (r V2FlowRunner) V2RunFlowAttempt(ctx context.Context, req V2FlowOutcomeRequest) (V2FlowOutcome, error) {
-	out := V2FlowOutcome{Schema: v2FlowOutcomeSchema, Order: req.Order, Attempt: req.Attempt}
+func (r V2FlowRunner) V2RunFlowAttempt(ctx context.Context, req V2FlowOutcomeRequest) (out V2FlowOutcome, err error) {
+	out = V2FlowOutcome{Schema: v2FlowOutcomeSchema, Order: req.Order, Attempt: req.Attempt}
 	if r.Desk == nil || (r.Environment == nil && (r.Stage == nil || r.Execute == nil)) {
 		return out, errV2FlowUnavailable
 	}
@@ -1641,10 +1641,10 @@ func (r V2FlowRunner) V2RunFlowAttempt(ctx context.Context, req V2FlowOutcomeReq
 		return v2FlowRecordedOutcome(attempt, true), nil
 	case V2AttemptRunning:
 		// A previous invocation held the claim but recorded no terminal report.
-		// An empty packet proves the harness never received work, so the effect
-		// cannot have started: settle it as a bounded failure and let the loop
-		// admit a repair. A bound packet may have run, so only then does the
-		// attempt become visibly uncertain.
+		// An empty packet proves the harness never received work, but a guest
+		// may already have been created before packet binding, so cleanup is not
+		// confirmed until reconciliation. A bound packet may have run, so both
+		// crash states stay visibly uncertain.
 		if attempt.Packet == "" {
 			return r.v2FlowFailUnstarted(req)
 		}
@@ -1661,8 +1661,18 @@ func (r V2FlowRunner) V2RunFlowAttempt(ctx context.Context, req V2FlowOutcomeReq
 			return out, errV2FlowUnavailable
 		}
 		// The environment owns the guest even when staging or settlement fails
-		// before V2RunAttempt takes its cleanup path.
-		defer func() { _ = environment.V2Release(context.WithoutCancel(ctx)) }()
+		// before V2RunAttempt takes its cleanup path. A release failure is
+		// propagated instead of discarded so the activity boundary sees it.
+		defer func() {
+			if releaseErr := environment.V2Release(context.WithoutCancel(ctx)); releaseErr != nil {
+				wrapped := fmt.Errorf("%w: %v", errV2FlowUnavailable, releaseErr)
+				if err == nil {
+					err = wrapped
+				} else {
+					err = errors.Join(err, wrapped)
+				}
+			}
+		}()
 		stager, executor = environment, v2FlowBoundPacket{inner: environment}
 	} else {
 		var stageErr, executeErr error
@@ -1685,7 +1695,7 @@ func (r V2FlowRunner) V2RunFlowAttempt(ctx context.Context, req V2FlowOutcomeReq
 	if settlement.Receipt.EventID == "" {
 		return out, errV2FlowUnavailable
 	}
-	out.Status, out.Credited, out.Held = settlement.Status, settlement.Credited, settlement.Hold != ""
+	out.Status, out.Credited, out.Held, out.Uncertain = settlement.Status, settlement.Credited, settlement.Hold != "", settlement.Uncertain
 	out.UsageMicros = settlement.Usage.Micros
 	out.Digest = settlement.Receipt.EventDigest
 	return out, nil
@@ -1717,19 +1727,21 @@ func (e v2FlowBoundPacket) V2Execute(ctx context.Context, req V2AttemptExecution
 }
 
 // v2FlowFailUnstarted settles a claim whose packet was never bound. The harness
-// could not have run, so this is a bounded failure, not an uncertain effect.
+// could not have run, but the claimant may have created a guest before binding
+// failed, so cleanup is unconfirmed and the failure stays uncertain until
+// reconciliation proves the guest is gone.
 func (r V2FlowRunner) v2FlowFailUnstarted(req V2FlowOutcomeRequest) (V2FlowOutcome, error) {
 	out := V2FlowOutcome{Schema: v2FlowOutcomeSchema, Order: req.Order, Attempt: req.Attempt}
 	event := r.Desk.v2InternalEvent("settle", req.Attempt, map[string]string{"attempt": req.Attempt})
 	settlement, err := r.Desk.V2SettleAttempt(req.Order, event, V2AttemptResult{
 		Attempt: req.Attempt, Outcome: V2OutcomeFailure, Failure: "stage-failed",
-		Observation: V2AttemptObservation{Receipt: digestOfBytes([]byte("attempt-failed")), Phases: []string{"agent"}, Cleanup: true},
+		Observation: V2AttemptObservation{Receipt: digestOfBytes([]byte("attempt-failed")), Phases: []string{"agent"}, Cleanup: false},
 		Usage:       V2AttemptUsage{Micros: 0, Receipt: v2NoUsageReceipt},
 	})
 	if err != nil {
 		return out, errV2FlowUnavailable
 	}
-	out.Status, out.Credited = settlement.Status, false
+	out.Status, out.Credited, out.Uncertain = settlement.Status, false, settlement.Uncertain
 	return out, nil
 }
 
@@ -1749,7 +1761,7 @@ func (r V2FlowRunner) v2FlowFenceUnproven(req V2FlowOutcomeRequest) (V2FlowOutco
 	if err != nil {
 		return out, errV2FlowUnavailable
 	}
-	out.Status, out.Credited, out.Uncertain = settlement.Status, false, true
+	out.Status, out.Credited, out.Uncertain = settlement.Status, false, settlement.Uncertain
 	return out, nil
 }
 
@@ -2101,13 +2113,14 @@ func v2FlowCurrentDelivery(state V2DecisionState, now time.Time) bool {
 // the scan: the recorded run already owns the order.
 func (d *V2Desk) v2FlowStartOrder(ctx context.Context, flow V2FlowClient, queue, order string) (V2FlowStartResult, error) {
 	result := V2FlowStartResult{Order: order}
-	if flow == nil || !orderName.MatchString(queue) {
+	queues, queueErr := d.cfg.V2Queues()
+	if flow == nil || queueErr != nil || !orderName.MatchString(queue) || queue != queues.Coordinator {
 		return result, errors.New("V2 coordinator start is unavailable")
 	}
 	run, err := flow.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID: V2OrderFlowID(order), TaskQueue: queue,
+		ID: V2OrderFlowID(order), TaskQueue: queues.Coordinator,
 		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
-	}, V2OrderWorkflowName, V2FlowInput{Schema: v2FlowInputSchema, Order: order, ExecutionQueue: d.cfg.Orders.V2ExecutionQueue})
+	}, V2OrderWorkflowName, V2FlowInput{Schema: v2FlowInputSchema, Order: order, ExecutionQueue: queues.Execution})
 	if err == nil {
 		result.Started = true
 		if run != nil {
@@ -2234,15 +2247,19 @@ func WakeV2Flow(ctx context.Context, cfg Config, order string) error {
 	if err := validateV2Orders(cfg); err != nil {
 		return err
 	}
+	queues, err := cfg.V2Queues()
+	if err != nil {
+		return err
+	}
 	c, err := NewTemporalClient(cfg, nil)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
 	run, err := c.SignalWithStartWorkflow(ctx, V2OrderFlowID(order), V2FlowSignalName, nil, client.StartWorkflowOptions{
-		ID: V2OrderFlowID(order), TaskQueue: cfg.Orders.V2Queue,
+		ID: V2OrderFlowID(order), TaskQueue: queues.Coordinator,
 		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
-	}, V2OrderWorkflowName, V2FlowInput{Schema: v2FlowInputSchema, Order: order, ExecutionQueue: cfg.Orders.V2ExecutionQueue})
+	}, V2OrderWorkflowName, V2FlowInput{Schema: v2FlowInputSchema, Order: order, ExecutionQueue: queues.Execution})
 	if err != nil {
 		return errors.New("V2 wake-up is unavailable")
 	}

@@ -2569,12 +2569,83 @@ func TestV2ActivationDerivedQueues(t *testing.T) {
 		}
 		custom := enabled
 		custom.Orders.V2VerificationQueue = "orders-v2-verify"
-		if queues, err = custom.V2Queues(); err != nil || queues.Verification != "orders-v2-verify" {
+		if queues, err = custom.V2Queues(); err != nil || queues.Coordinator != "orders-v2" || queues.Execution != "orders-v2-execution" || queues.Verification != "orders-v2-verify" {
 			t.Fatalf("%s: custom verification queue %+v, %v", mode, queues, err)
 		}
 		if err = enabled.ValidateV2Activation(); err != nil {
 			t.Fatalf("%s: valid activation rejected: %v", mode, err)
 		}
+	}
+}
+
+func TestV2ActivationDerivesCoordinatorQueue(t *testing.T) {
+	_, cfg := v2TestDesk(t)
+	cfg.Orders.Queue = "protected"
+	cfg.Orders.V2Queue = ""
+	cfg.Orders.V2ExecutionQueue = ""
+	cfg.Orders.V2VerificationQueue = ""
+	want := V2QueueSet{Coordinator: "protected-v2", Execution: "protected-v2-execution", Verification: "protected-v2-verification"}
+	for _, mode := range []string{V2Shadow, V2Protected, V2Drain} {
+		enabled := cfg
+		enabled.Orders.V2Mode = mode
+		queues, err := enabled.V2Queues()
+		if err != nil || queues != want {
+			t.Fatalf("%s: derived queues = %+v, %v; want %+v", mode, queues, err, want)
+		}
+		if err = enabled.ValidateV2Activation(); err != nil {
+			t.Fatalf("%s: derived activation rejected: %v", mode, err)
+		}
+		if err = validateV2Orders(enabled); err != nil {
+			t.Fatalf("%s: derived order validation rejected the configuration: %v", mode, err)
+		}
+	}
+	protected := cfg
+	protected.Orders.V2Mode = V2Protected
+	if err := protected.ValidateV2Worker(V2RoleCoordinator); err != nil {
+		t.Fatalf("coordinator rejected with derived queues: %v", err)
+	}
+	execution := protected
+	execution.Orders.KeyFile = ""
+	if err := execution.ValidateV2Worker(V2RoleExecution); err != nil {
+		t.Fatalf("execution rejected with derived queues: %v", err)
+	}
+	// Explicit overrides win over the derived names.
+	overrides := protected
+	overrides.Orders.V2Queue = "custom-v2"
+	overrides.Orders.V2ExecutionQueue = "custom-exec"
+	overrides.Orders.V2VerificationQueue = "custom-verify"
+	if queues, err := overrides.V2Queues(); err != nil || queues != (V2QueueSet{Coordinator: "custom-v2", Execution: "custom-exec", Verification: "custom-verify"}) {
+		t.Fatalf("explicit queue overrides = %+v, %v", queues, err)
+	}
+	partial := protected
+	partial.Orders.V2ExecutionQueue = "custom-exec"
+	partial.Orders.V2VerificationQueue = "custom-verify"
+	if queues, err := partial.V2Queues(); err != nil || queues != (V2QueueSet{Coordinator: "protected-v2", Execution: "custom-exec", Verification: "custom-verify"}) {
+		t.Fatalf("partial queue overrides = %+v, %v", queues, err)
+	}
+	// Derived names still reject collisions with V1, factory and lifecycle queues.
+	for name, mutate := range map[string]func(*Config){
+		"derived coordinator collides temporal":      func(c *Config) { c.Temporal.TaskQueue = "protected-v2" },
+		"derived coordinator collides lifecycle":     func(c *Config) { c.Lifecycle.TaskQueue = "protected-v2" },
+		"derived execution collides coordinator":     func(c *Config) { c.Orders.V2ExecutionQueue = "protected-v2" },
+		"derived execution collides temporal":        func(c *Config) { c.Temporal.TaskQueue = "protected-v2-execution" },
+		"derived verification collides V1 execution": func(c *Config) { c.Orders.V2VerificationQueue = "protected-execution" },
+		"explicit coordinator collides V1 base":      func(c *Config) { c.Orders.V2Queue = "protected" },
+	} {
+		bad := protected
+		mutate(&bad)
+		if err := bad.ValidateV2Activation(); err == nil {
+			t.Fatalf("%s: derived collision accepted", name)
+		}
+		if err := validateV2Orders(bad); err == nil {
+			t.Fatalf("%s: derived collision accepted by order validation", name)
+		}
+	}
+	// An empty V1 base queue cannot derive a usable coordinator name.
+	underived := protected
+	underived.Orders.Queue = ""
+	if _, err := underived.V2Queues(); err == nil {
+		t.Fatal("empty V1 queue accepted as a derived coordinator source")
 	}
 }
 
@@ -2584,16 +2655,36 @@ func TestV2ActivationRejectsUnsafeConfiguration(t *testing.T) {
 		t.Fatalf("valid V2 activation was rejected: %v", err)
 	}
 	for name, mutate := range map[string]func(*Config){
-		"unknown mode":              func(c *Config) { c.Orders.V2Mode = "enabled" },
-		"no enrollment":             func(c *Config) { c.Orders.Repositories = nil },
-		"no policy":                 func(c *Config) { c.Orders.PolicyFile = "" },
-		"no trust root":             func(c *Config) { c.Orders.PublicKey = "" },
-		"relative root":             func(c *Config) { c.Orders.Root = "relative/orders" },
-		"relative audit root":       func(c *Config) { c.Orders.AuditRoot = "relative/audit" },
-		"shared roots":              func(c *Config) { c.Orders.AuditRoot = c.Orders.Root },
-		"missing coordinator queue": func(c *Config) { c.Orders.V2Queue = "" },
-		"bad coordinator queue":     func(c *Config) { c.Orders.V2Queue = "bad queue!" },
-		"coordinator collides V1":   func(c *Config) { c.Orders.Queue = "orders-v2" },
+		"unknown mode":                           func(c *Config) { c.Orders.V2Mode = "enabled" },
+		"no enrollment":                          func(c *Config) { c.Orders.Repositories = nil },
+		"no policy":                              func(c *Config) { c.Orders.PolicyFile = "" },
+		"no trust root":                          func(c *Config) { c.Orders.PublicKey = "" },
+		"relative root":                          func(c *Config) { c.Orders.Root = "relative/orders" },
+		"relative audit root":                    func(c *Config) { c.Orders.AuditRoot = "relative/audit" },
+		"shared roots":                           func(c *Config) { c.Orders.AuditRoot = c.Orders.Root },
+		"empty V1 and derived coordinator queue": func(c *Config) { c.Orders.V2Queue = "" },
+		"bad coordinator queue":                  func(c *Config) { c.Orders.V2Queue = "bad queue!" },
+		"derived coordinator collides temporal": func(c *Config) {
+			c.Orders.Queue = "orders"
+			c.Orders.V2Queue = ""
+			c.Temporal.TaskQueue = "orders-v2"
+		},
+		"derived coordinator collides lifecycle": func(c *Config) {
+			c.Orders.Queue = "orders"
+			c.Orders.V2Queue = ""
+			c.Lifecycle.TaskQueue = "orders-v2"
+		},
+		"derived execution collides coordinator": func(c *Config) {
+			c.Orders.Queue = "orders"
+			c.Orders.V2Queue = ""
+			c.Orders.V2ExecutionQueue = "orders-v2"
+		},
+		"derived verification collides V1 execution": func(c *Config) {
+			c.Orders.Queue = "orders"
+			c.Orders.V2Queue = ""
+			c.Orders.V2VerificationQueue = "orders-execution"
+		},
+		"coordinator collides V1": func(c *Config) { c.Orders.Queue = "orders-v2" },
 		"coordinator collides temporal": func(c *Config) {
 			c.Temporal.TaskQueue = "orders-v2"
 		},
@@ -2714,6 +2805,18 @@ func TestV2ConfigValidateWiresActivation(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate rejected a valid V2 activation: %v", err)
 	}
+	// Empty v2_queue entries match the chart default and derive from the V1
+	// order queue through the validation wired into Config.Validate.
+	cfg.Orders.Queue = "protected"
+	cfg.Orders.V2Queue = ""
+	cfg.Orders.V2ExecutionQueue = ""
+	cfg.Orders.V2VerificationQueue = ""
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate rejected derived V2 queues: %v", err)
+	}
+	if queues, err := cfg.V2Queues(); err != nil || queues != (V2QueueSet{Coordinator: "protected-v2", Execution: "protected-v2-execution", Verification: "protected-v2-verification"}) {
+		t.Fatalf("derived V2 queues = %+v, %v", queues, err)
+	}
 	// The empty/disabled row keeps existing installations valid.
 	disabled := cfg
 	disabled.Orders.V2Mode = ""
@@ -2761,5 +2864,16 @@ func TestV2WorkerStartupRejectsUnsafeRoles(t *testing.T) {
 				t.Fatalf("V2 worker ignored %s: %v", env.key, err)
 			}
 		})
+	}
+	// Startup resolves the derived coordinator queue instead of the raw empty
+	// v2_queue field when checking ESF_EXPECT_V2_QUEUE.
+	derived := cfg
+	derived.Orders.Queue = "orders"
+	derived.Orders.V2Queue = ""
+	derived.Orders.V2ExecutionQueue = ""
+	derived.Orders.V2VerificationQueue = ""
+	t.Setenv("ESF_EXPECT_V2_QUEUE", "orders")
+	if err := RunV2OrderWorker(ctx, derived, V2RoleCoordinator); err == nil || !strings.Contains(err.Error(), "unexpected V2 coordinator queue") {
+		t.Fatalf("V2 worker did not use the derived coordinator queue: %v", err)
 	}
 }

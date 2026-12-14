@@ -603,18 +603,10 @@ func validateV2Orders(cfg Config) error {
 	if len(o.Repositories) == 0 || o.PolicyFile == "" || o.PublicKey == "" || !filepath.IsAbs(o.Root) || !filepath.IsAbs(o.AuditRoot) || o.Root == o.AuditRoot {
 		return errors.New("invalid V2 orders enrollment, policy or trust roots")
 	}
-	if !orderName.MatchString(o.V2Queue) || o.V2Queue == o.Queue {
-		return errors.New("invalid or colliding V2 coordinator queue")
-	}
-	exec := o.V2ExecutionQueue
-	if exec == "" {
-		exec = o.V2Queue + "-execution"
-	}
-	if !orderName.MatchString(exec) || exec == o.V2Queue || exec == o.Queue || exec == o.Queue+"-execution" {
-		return errors.New("invalid or colliding V2 execution queue")
-	}
-	if v := o.V2VerificationQueue; v != "" && (!orderName.MatchString(v) || v == o.V2Queue || v == exec || v == o.Queue || v == o.Queue+"-execution") {
-		return errors.New("invalid or colliding V2 verification queue")
+	// Validation and workers share V2Queues so an empty v2_queue derives
+	// <orders.queue>-v2 exactly as the chart derives <taskQueue>-v2.
+	if _, err := cfg.V2Queues(); err != nil {
+		return err
 	}
 	if o.V2Mode == V2Protected && o.KeyFile == "" {
 		return errors.New("protected V2 orders need a signing key")

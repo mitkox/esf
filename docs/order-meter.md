@@ -10,9 +10,12 @@ require separate deployment evidence.
 
 Use the private Unix stream socket and Ed25519 public key configured in
 `OrderRuntime.SocketPath` and `ObserverKey` for [order isolation](order-isolation.md).
-The protected coordinator is the attempt host, so it mounts the observer socket
-read-only at `/run/esf-observer`; the execution role never sees the socket or
-the observer key. Keep the observer signing key outside every worker pod.
+In protected V2 mode the coordinator is the attempt host, so it mounts the
+observer socket read-only at `/run/esf-observer` and the V2 execution role
+never sees the socket or the observer key. A protected V1 installation
+(`orders.v2Mode: disabled`) runs the V1 execution worker as the attempt host, so
+that worker mounts its own `orders.execution.observerClaim` read-only at
+`/run/esf-observer`. Keep the observer signing key outside every worker pod.
 Dispatch by protocol version on each fresh connection. Restrict access to
 authorized workers. Keep signing keys, metering credentials and observation
 data outside the guest. Synchronize worker and observer clocks.

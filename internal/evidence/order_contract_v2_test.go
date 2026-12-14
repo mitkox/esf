@@ -953,6 +953,84 @@ func TestOrderV2FreshnessAndHistoricalVerification(t *testing.T) {
 	})
 }
 
+func TestOrderV2FreshnessErrorsAreTyped(t *testing.T) {
+	freshness := map[string]func(*orderV2Fixture){
+		"stale anchor time": func(f *orderV2Fixture) {
+			f.opts.AsOf = orderV2TestBase
+		},
+		"mismatched trusted head": func(f *orderV2Fixture) {
+			f.opts.ActiveCandidate = testDigest("other-candidate")
+			f.opts.ActiveGeneration = f.candidate.Generation
+		},
+		"trusted head generation differs": func(f *orderV2Fixture) {
+			f.opts.ActiveCandidate = f.bundle.Candidate.Digest
+			f.opts.ActiveGeneration = f.candidate.Generation + 1
+		},
+		"older anchor": func(f *orderV2Fixture) {
+			f.headCandidate = testDigest("older-candidate")
+			f.headGeneration = f.candidate.Generation - 1
+			f.seal(t)
+		},
+		"decision without a trusted checkpoint": func(f *orderV2Fixture) {
+			f.withCheckpoint = false
+			f.seal(t)
+			f.unanchor()
+		},
+	}
+	for name, mutate := range freshness {
+		t.Run("freshness/"+name, func(t *testing.T) {
+			f := newOrderV2Fixture(t)
+			mutate(f)
+			_, err := f.verify(t)
+			if err == nil || !errors.Is(err, ErrV2Freshness) {
+				t.Fatalf("freshness failure %v does not match ErrV2Freshness", err)
+			}
+		})
+	}
+	refused := map[string]func(t *testing.T, f *orderV2Fixture){
+		"tampered checkpoint signature": func(t *testing.T, f *orderV2Fixture) {
+			f.bundle.Checkpoint.Signature = append([]byte(nil), f.bundle.Checkpoint.Signature...)
+			f.bundle.Checkpoint.Signature[0] ^= 0xff
+		},
+		"unknown checkpoint key": func(t *testing.T, f *orderV2Fixture) {
+			var checkpoint OrderV2Checkpoint
+			if err := VerifyOrderSeal(f.bundle.Checkpoint, OrderKindCheckpointV2, []ed25519.PublicKey{testPublicKey(1)}, &checkpoint); err != nil {
+				t.Fatal(err)
+			}
+			seal, err := SealOrder(OrderKindCheckpointV2, checkpoint, testPrivateKey(2))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.bundle.Checkpoint = seal
+		},
+		"malformed checkpoint structure": func(t *testing.T, f *orderV2Fixture) {
+			var checkpoint OrderV2Checkpoint
+			if err := VerifyOrderSeal(f.bundle.Checkpoint, OrderKindCheckpointV2, []ed25519.PublicKey{testPublicKey(1)}, &checkpoint); err != nil {
+				t.Fatal(err)
+			}
+			checkpoint.Candidate = "not-a-digest"
+			f.bundle.Checkpoint = orderSeal(t, OrderKindCheckpointV2, checkpoint)
+		},
+		"checkpoint contradicts disposition": func(t *testing.T, f *orderV2Fixture) {
+			f.checkpoint.Corrections = []string{testDigest("wrong-correction")}
+			f.resealCheckpoint(t)
+		},
+	}
+	for name, mutate := range refused {
+		t.Run("refused/"+name, func(t *testing.T) {
+			f := newOrderV2Fixture(t)
+			mutate(t, f)
+			_, err := f.verify(t)
+			if err == nil || errors.Is(err, ErrV2Freshness) {
+				t.Fatalf("checkpoint refusal %v must not match ErrV2Freshness", err)
+			}
+			if !errors.Is(err, ErrInvalidBundle) && !errors.Is(err, ErrInvalidSignature) && !errors.Is(err, ErrUnknownSigningKey) {
+				t.Fatalf("checkpoint refusal %v was not an integrity failure", err)
+			}
+		})
+	}
+}
+
 func TestOrderV2RetainedCorrections(t *testing.T) {
 	t.Run("complete candidate carries the correction", func(t *testing.T) {
 		f := newOrderV2Fixture(t)

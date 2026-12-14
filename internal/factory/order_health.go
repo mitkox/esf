@@ -133,7 +133,9 @@ func (q V2QueueSet) All() []string {
 }
 
 // V2Queues derives and validates the three V2 queues from the order
-// configuration. A disabled installation returns an empty set.
+// configuration. An empty V2 coordinator queue derives <orders.queue>-v2,
+// matching the chart's <taskQueue>-v2 default; explicit names override the
+// derived values. A disabled installation returns an empty set.
 func (c Config) V2Queues() (V2QueueSet, error) {
 	var queues V2QueueSet
 	row, err := V2ActivationRowFor(c.Orders.V2Mode)
@@ -144,7 +146,11 @@ func (c Config) V2Queues() (V2QueueSet, error) {
 		return queues, nil
 	}
 	o := c.Orders
-	queues = V2QueueSet{Coordinator: o.V2Queue, Execution: o.V2ExecutionQueue, Verification: o.V2VerificationQueue}
+	coordinator := o.V2Queue
+	if coordinator == "" {
+		coordinator = o.Queue + "-v2"
+	}
+	queues = V2QueueSet{Coordinator: coordinator, Execution: o.V2ExecutionQueue, Verification: o.V2VerificationQueue}
 	if queues.Execution == "" {
 		queues.Execution = queues.Coordinator + "-execution"
 	}

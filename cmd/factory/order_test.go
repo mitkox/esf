@@ -770,6 +770,74 @@ func TestOrderV2ExportStatusVerify(t *testing.T) {
 	if _, err := executeFactoryCommand(t, "order", "v2", "verify", tamperedPath, publicKeys); err == nil || orderExitCode(err) != orderExitRefused {
 		t.Fatalf("tampered export was not refused: %v", err)
 	}
+	var candidateDoc evidence.OrderV2Candidate
+	if err := evidence.VerifyOrderSeal(bundle.Candidate, evidence.OrderKindCandidateV2, []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}, &candidateDoc); err != nil {
+		t.Fatal(err)
+	}
+	checkpointDoc := evidence.OrderV2Checkpoint{
+		OrderID: candidateDoc.OrderID, Revision: candidateDoc.Revision, Generation: candidateDoc.Generation,
+		Sequence: 1, Candidate: bundle.Candidate.Digest, ObservedAt: time.Now().UTC(),
+	}
+	checkpointSeal, err := evidence.SealOrder(evidence.OrderKindCheckpointV2, checkpointDoc, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchoredBundle := bundle
+	anchoredBundle.Checkpoint = checkpointSeal
+	anchoredPath := writeIngressFile(t, dir, "checkpoint-anchored.json", string(mustJSON(t, anchoredBundle)))
+	if _, err := executeFactoryCommand(t, "order", "v2", "verify", anchoredPath, publicKeys,
+		"--head", candidateSeal.Digest, "--generation", "1", "--as-of", asOf); err != nil {
+		t.Fatalf("anchored checkpoint export did not verify: %v", err)
+	}
+	tamperedCheckpoint := anchoredBundle
+	tamperedCheckpoint.Checkpoint = checkpointSeal
+	tamperedCheckpoint.Checkpoint.Signature = append([]byte(nil), checkpointSeal.Signature...)
+	tamperedCheckpoint.Checkpoint.Signature[0] ^= 0xff
+	tamperedCheckpointPath := writeIngressFile(t, dir, "checkpoint-tampered.json", string(mustJSON(t, tamperedCheckpoint)))
+	if _, err := executeFactoryCommand(t, "order", "v2", "verify", tamperedCheckpointPath, publicKeys); err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatalf("tampered checkpoint seal was not refused: %v", err)
+	}
+	_, _, otherKey := cliEvidenceKeys(t, 0x72)
+	foreignCheckpoint, err := evidence.SealOrder(evidence.OrderKindCheckpointV2, checkpointDoc, otherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignBundle := anchoredBundle
+	foreignBundle.Checkpoint = foreignCheckpoint
+	foreignPath := writeIngressFile(t, dir, "checkpoint-foreign.json", string(mustJSON(t, foreignBundle)))
+	if _, err := executeFactoryCommand(t, "order", "v2", "verify", foreignPath, publicKeys); err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatalf("checkpoint signed by an unknown key was not refused: %v", err)
+	}
+	malformedDoc := checkpointDoc
+	malformedDoc.Candidate = "not-a-digest"
+	malformedCheckpoint, err := evidence.SealOrder(evidence.OrderKindCheckpointV2, malformedDoc, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformedBundle := anchoredBundle
+	malformedBundle.Checkpoint = malformedCheckpoint
+	malformedPath := writeIngressFile(t, dir, "checkpoint-malformed.json", string(mustJSON(t, malformedBundle)))
+	if _, err := executeFactoryCommand(t, "order", "v2", "verify", malformedPath, publicKeys); err == nil || orderExitCode(err) != orderExitRefused {
+		t.Fatalf("malformed checkpoint structure was not refused: %v", err)
+	}
+	if _, err := executeFactoryCommand(t, "order", "v2", "verify", anchoredPath, publicKeys,
+		"--head", other, "--generation", "1", "--as-of", asOf); err == nil || orderExitCode(err) != orderExitStale {
+		t.Fatalf("mismatched trusted head was not stale: %v", err)
+	}
+	otherAnchorDoc := checkpointDoc
+	otherAnchorDoc.Candidate = other
+	otherAnchorDoc.Generation = 1
+	otherAnchor, err := evidence.SealOrder(evidence.OrderKindCheckpointV2, otherAnchorDoc, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAnchorBundle := anchoredBundle
+	otherAnchorBundle.Checkpoint = otherAnchor
+	otherAnchorPath := writeIngressFile(t, dir, "checkpoint-other-anchor.json", string(mustJSON(t, otherAnchorBundle)))
+	if _, err := executeFactoryCommand(t, "order", "v2", "verify", otherAnchorPath, publicKeys,
+		"--head", other, "--generation", "1", "--as-of", asOf); err == nil || orderExitCode(err) != orderExitStale {
+		t.Fatalf("checkpoint naming another candidate was not stale: %v", err)
+	}
 	if _, err := executeFactoryCommand(t, "--config", config, "order", "v2", "export", orderID, v2CLIDigest("missing")); err == nil || orderExitCode(err) != orderExitRefused {
 		t.Fatalf("unknown digest was not refused: %v", err)
 	}

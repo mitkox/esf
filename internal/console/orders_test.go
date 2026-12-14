@@ -306,6 +306,17 @@ func TestOrderIndexPages(t *testing.T) {
 			Page   PageMeta
 		}
 		decode(t, body, &result)
+		var raw struct {
+			Orders []map[string]json.RawMessage `json:"orders"`
+		}
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range raw.Orders {
+			if subject, ok := row["subject"]; !ok || string(subject) == `""` {
+				t.Errorf("V1 index row lost its subject for cursor %s: %s", cursor, body)
+			}
+		}
 		if status != http.StatusOK || result.Page.Total != 1 || result.Page.Limit != 1 || result.Page.NextCursor != "" ||
 			result.Orders == nil || result.Page.Offset != parseOffset(cursor) || len(result.Orders) != 1-result.Page.Offset {
 			t.Errorf("unexpected order page for cursor %s: %d %s", cursor, status, body)
@@ -655,6 +666,21 @@ func v2IndexHead(t *testing.T, server *httptest.Server) (string, string) {
 	decode(t, body, &rows)
 	if len(rows) != 1 || rows[0].Version != factory.V2ViewVersion || !strings.HasPrefix(rows[0].Head, "h2-") {
 		t.Fatalf("unexpected V2 index: %s", body)
+	}
+	var raw []map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 1 {
+		t.Fatalf("unexpected V2 raw index: %s", body)
+	}
+	if _, ok := raw[0]["subject"]; ok {
+		t.Fatalf("V2 index row emitted the V1 subject field: %s", body)
+	}
+	for _, key := range []string{"version", "head"} {
+		if _, ok := raw[0][key]; !ok {
+			t.Fatalf("V2 index row is missing %s: %s", key, body)
+		}
 	}
 	return rows[0].ID, rows[0].Head
 }

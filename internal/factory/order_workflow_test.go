@@ -790,10 +790,10 @@ func TestV2FlowRunnerRecoversRecordedSettlement(t *testing.T) {
 }
 
 // TestV2FlowRunnerFencesUnprovenClaim covers the other half of AE5: a claim
-// without a terminal report is either provably unstarted or unproven, and the
-// two are handled differently.
+// without a terminal report cannot prove teardown, so an unstarted and a bound
+// claim both stay uncertain until reconciliation.
 func TestV2FlowRunnerFencesUnprovenClaim(t *testing.T) {
-	t.Run("unstarted claim is a bounded failure", func(t *testing.T) {
+	t.Run("unstarted claim stays uncertain without cleanup confirmation", func(t *testing.T) {
 		f := v2FlowFixtureFor(t)
 		attempts, err := f.admit(t, "admit-1")
 		if err != nil || len(attempts) != 2 {
@@ -806,7 +806,9 @@ func TestV2FlowRunnerFencesUnprovenClaim(t *testing.T) {
 			}
 		}
 		// A worker claimed the attempt and disappeared before binding a packet.
-		// The harness could not have run, so this is a repair-eligible failure.
+		// The harness could not have run, but the claimant may have created a
+		// guest before packet binding, so cleanup is not confirmed and the
+		// failure stays uncertain until reconciliation proves the guest is gone.
 		if _, err = f.desk.v2ClaimAttempt(f.order.ID, target.ID); err != nil {
 			t.Fatalf("claim: %v", err)
 		}
@@ -823,12 +825,17 @@ func TestV2FlowRunnerFencesUnprovenClaim(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unstarted claim: %v", err)
 		}
-		if outcome.Uncertain || outcome.Credited || outcome.Status != V2AttemptFailed {
-			t.Fatalf("an unstarted claim was not settled as a bounded failure: %+v", outcome)
+		if !outcome.Uncertain || outcome.Credited || outcome.Status != V2AttemptFailed {
+			t.Fatalf("an unstarted claim was not settled as an uncertain failure: %+v", outcome)
 		}
 		settled := f.attempt(t, "client-site")
-		if settled.Status != V2AttemptFailed || settled.Uncertain {
-			t.Fatalf("the journal claim is not a clean failure: %+v", settled)
+		if settled.Status != V2AttemptFailed || !settled.Uncertain || settled.Observation.Cleanup {
+			t.Fatalf("the journal claim did not record unconfirmed cleanup: %+v", settled)
+		}
+		// Reconciliation is the only path that clears the hold and returns the
+		// task to admission.
+		if reconciled, reconcileErr := f.desk.V2ReconcileAttempt(f.order.ID, f.event(t, "reconcile", "reconcile-unstarted"), target.ID, true); reconcileErr != nil || reconciled.Uncertain || !reconciled.Observation.Cleanup {
+			t.Fatalf("unstarted claim cleanup was not reconciled: %+v %v", reconciled, reconcileErr)
 		}
 	})
 
@@ -882,6 +889,62 @@ func TestV2FlowRunnerFencesUnprovenClaim(t *testing.T) {
 			t.Fatalf("a second retry did not return the recorded state: %+v %v", again, err)
 		}
 	})
+}
+
+// v2FlowReleaseEnv isolates the runner's deferred teardown: staging fails, the
+// stager cleanup is unconfirmed, and the separate release failure must reach
+// the caller instead of being discarded.
+type v2FlowReleaseEnv struct {
+	V2SandboxStager
+	stageCalls   int
+	cleanupCalls int
+	releaseCalls int
+}
+
+func (e *v2FlowReleaseEnv) V2Stage(context.Context, V2StageRequest) (V2StageResult, error) {
+	e.stageCalls++
+	return V2StageResult{}, errors.New("stage failed")
+}
+
+func (e *v2FlowReleaseEnv) V2Execute(context.Context, V2AttemptExecution) (V2AttemptResult, error) {
+	return V2AttemptResult{}, errors.New("executor must not run after a failed stage")
+}
+
+func (e *v2FlowReleaseEnv) V2Cleanup(context.Context, V2StageResult) error {
+	e.cleanupCalls++
+	return errors.New("cleanup failed")
+}
+
+func (e *v2FlowReleaseEnv) V2Release(context.Context) error {
+	e.releaseCalls++
+	return errors.New("release failed")
+}
+
+func TestV2FlowRunnerPropagatesReleaseError(t *testing.T) {
+	f := v2FlowFixtureFor(t)
+	attempts, err := f.admit(t, "admit-1")
+	if err != nil || len(attempts) != 2 {
+		t.Fatalf("admit: %+v %v", attempts, err)
+	}
+	target := v2AttemptByTask(t, attempts, "service-replay")
+	env := &v2FlowReleaseEnv{}
+	runner := V2FlowRunner{
+		Desk: f.desk,
+		Environment: func(context.Context, V2Attempt) (V2AttemptEnvironment, error) {
+			return env, nil
+		},
+	}
+	_, err = runner.V2RunFlowAttempt(t.Context(), V2FlowOutcomeRequest{Order: f.order.ID, Attempt: target.ID})
+	if err == nil || !errors.Is(err, errV2FlowUnavailable) || !strings.Contains(err.Error(), "release failed") {
+		t.Fatalf("release error was not propagated: %v", err)
+	}
+	if env.stageCalls != 1 || env.cleanupCalls != 1 || env.releaseCalls != 1 {
+		t.Fatalf("teardown calls: stage=%d cleanup=%d release=%d", env.stageCalls, env.cleanupCalls, env.releaseCalls)
+	}
+	settled := f.attempt(t, "service-replay")
+	if settled.Status != V2AttemptFailed || settled.Observation.Cleanup || !settled.Uncertain {
+		t.Fatalf("failed cleanup did not settle as uncertain: %+v", settled)
+	}
 }
 
 // v2FlowScripted is a deterministic journal seam for loop-ordering tests. It
@@ -1090,6 +1153,8 @@ type v2FlowFakeClient struct {
 	describeType string
 	describeErr  error
 	absent       bool
+	lastOptions  client.StartWorkflowOptions
+	lastInput    V2FlowInput
 }
 
 func (c *v2FlowFakeClient) ExecuteWorkflow(ctx context.Context, options client.StartWorkflowOptions, wf any, args ...any) (client.WorkflowRun, error) {
@@ -1103,6 +1168,12 @@ func (c *v2FlowFakeClient) ExecuteWorkflow(ctx context.Context, options client.S
 	}
 	c.starts++
 	c.live[options.ID] = fmt.Sprintf("run-%d", c.starts)
+	c.lastOptions = options
+	for _, arg := range args {
+		if in, ok := arg.(V2FlowInput); ok {
+			c.lastInput = in
+		}
+	}
 	if c.loseReply {
 		c.loseReply = false
 		return nil, errors.New("lost start reply")
@@ -1176,6 +1247,30 @@ func TestV2FlowStartReconcilesDuplicate(t *testing.T) {
 	}
 	if results, err = v2FlowScan(t.Context(), f.desk, flow, "orders-v2"); err != nil || len(results) != 1 || !results[0].Reconciled {
 		t.Fatalf("retry did not reconcile the lost start: %+v %v", results, err)
+	}
+}
+
+// TestV2FlowStartUsesDerivedExecutionQueue covers the documented default that
+// omits v2_execution_queue: the start must carry the derived queue instead of
+// the empty raw config value that V2OrderWorkflow rejects as an invalid
+// coordinator identity.
+func TestV2FlowStartUsesDerivedExecutionQueue(t *testing.T) {
+	f := v2DecisionFixtureFor(t)
+	f.desk.cfg.Orders.V2ExecutionQueue = ""
+	queues, queueErr := f.desk.cfg.V2Queues()
+	if queueErr != nil || queues.Execution != "orders-v2-execution" {
+		t.Fatalf("fixture did not derive the execution queue: %+v %v", queues, queueErr)
+	}
+	flow := &v2FlowFakeClient{}
+	result, err := f.desk.v2FlowStartOrder(t.Context(), flow, queues.Coordinator, f.order.ID)
+	if err != nil || !result.Started {
+		t.Fatalf("start with omitted v2_execution_queue: %+v %v", result, err)
+	}
+	if flow.lastOptions.TaskQueue != "orders-v2" {
+		t.Fatalf("start used the wrong coordinator queue: %q", flow.lastOptions.TaskQueue)
+	}
+	if flow.lastInput.Order != f.order.ID || flow.lastInput.ExecutionQueue != "orders-v2-execution" {
+		t.Fatalf("start input did not carry the derived execution queue: %+v", flow.lastInput)
 	}
 }
 
@@ -1464,11 +1559,13 @@ func (h *v2WorkerTestHarness) Run(ctx context.Context, sb sandbox.Sandbox, task 
 // inside a per-guest root, and /workspace and /opt paths are translated so the
 // production staging commands need no test-only branch.
 type v2WorkerTestProvider struct {
-	mu         sync.Mutex
-	root       string
-	live       map[string]*v2WorkerTestSandbox
-	created    int
-	failCreate error
+	mu          sync.Mutex
+	root        string
+	live        map[string]*v2WorkerTestSandbox
+	created     int
+	failCreate  error
+	failDestroy error
+	failList    error
 }
 
 func newV2WorkerTestProvider(t *testing.T) *v2WorkerTestProvider {
@@ -1521,6 +1618,9 @@ func (p *v2WorkerTestProvider) Reattach(_ context.Context, id string) (sandbox.S
 func (p *v2WorkerTestProvider) Destroy(_ context.Context, id string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.failDestroy != nil {
+		return p.failDestroy
+	}
 	delete(p.live, id)
 	return nil
 }
@@ -1528,6 +1628,9 @@ func (p *v2WorkerTestProvider) Destroy(_ context.Context, id string) error {
 func (p *v2WorkerTestProvider) List(context.Context) ([]sandbox.Info, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.failList != nil {
+		return nil, p.failList
+	}
 	info := make([]sandbox.Info, 0, len(p.live))
 	for id := range p.live {
 		info = append(info, sandbox.Info{ID: id})
@@ -1747,6 +1850,53 @@ func TestV2WorkerActivityFailsClosedOnLostClaim(t *testing.T) {
 	}
 	if len(flow.status(t).Outputs) != 0 {
 		t.Fatal("a lost claim earned credit")
+	}
+}
+
+// TestV2WorkerCleanupFailureLeavesAttemptUncertain injects a provider Destroy or
+// List failure into the production environment. The failed attempt must record
+// Observation.Cleanup=false and Uncertain=true, and the release error must be
+// propagated instead of discarded.
+func TestV2WorkerCleanupFailureLeavesAttemptUncertain(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		inject func(*v2WorkerTestProvider)
+	}{
+		{name: "destroy failure", inject: func(p *v2WorkerTestProvider) { p.failDestroy = errors.New("destroy refused") }},
+		{name: "list failure", inject: func(p *v2WorkerTestProvider) { p.failList = errors.New("list refused") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flow, cfg, harness := v2WorkerFixtureFor(t)
+			provider := newV2WorkerTestProvider(t)
+			harness.failRun = true
+			acts := v2WorkerActivities(t, cfg, flow, provider, harness, v2WorkerMeter(1_000))
+			admission, err := acts.V2FlowAdmit(t.Context(), V2FlowAdmitRequest{Order: flow.order.ID, Seed: "worker-cleanup", At: flow.now()})
+			if err != nil || admission.Reason != "" || len(admission.Attempts) != 2 {
+				t.Fatalf("admission: %+v %v", admission, err)
+			}
+			var target V2FlowAttemptRef
+			for _, ref := range admission.Attempts {
+				if ref.Task == "service-replay" {
+					target = ref
+				}
+			}
+			if target.ID == "" {
+				t.Fatal("admission did not start the service task")
+			}
+			tc.inject(provider)
+			runner, ok := acts.Attempts.(V2FlowRunner)
+			if !ok || runner.Environment == nil {
+				t.Fatal("worker did not build the production environment seam")
+			}
+			_, err = runner.V2RunFlowAttempt(t.Context(), V2FlowOutcomeRequest{Order: flow.order.ID, Attempt: target.ID})
+			if err == nil || !errors.Is(err, errV2FlowUnavailable) || !strings.Contains(err.Error(), "teardown is unconfirmed") {
+				t.Fatalf("unconfirmed teardown was not propagated: %v", err)
+			}
+			settled := flow.attempt(t, "service-replay")
+			if settled.Status != V2AttemptFailed || settled.Observation.Cleanup || !settled.Uncertain {
+				t.Fatalf("failed cleanup settled without uncertainty: %+v", settled)
+			}
+		})
 	}
 }
 

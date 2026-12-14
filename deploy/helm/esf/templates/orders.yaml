@@ -20,8 +20,12 @@
 {{- if and (not $v2) (or $orders.v2Queue $orders.v2ExecutionQueue $orders.v2VerificationQueue) -}}
 {{- fail "orders.v2Queue, orders.v2ExecutionQueue and orders.v2VerificationQueue require an enabled V2 activation row" -}}
 {{- end -}}
+{{- if and $v2 $orders.execution.observerClaim -}}
+{{- fail "orders.execution.observerClaim is V1-only; set orders.coordinator.observerClaim for the V2 attempt host and remove orders.execution.observerClaim" -}}
+{{- end -}}
 {{- $queue := required "orders.taskQueue is required" $orders.taskQueue -}}
 {{- $v1ExecQueue := printf "%s-execution" $queue -}}
+{{- /* Empty V2 queues derive from the V1 task queue; Config.V2Queues applies the same defaults to [orders].v2_*_queue. */ -}}
 {{- $v2Queue := default (printf "%s-v2" $queue) $orders.v2Queue -}}
 {{- $v2ExecQueue := default (printf "%s-execution" $v2Queue) $orders.v2ExecutionQueue -}}
 {{- $v2VerifyQueue := default (printf "%s-verification" $v2Queue) $orders.v2VerificationQueue -}}
@@ -58,6 +62,9 @@
   V2 adds private socket and projection volumes. They are required whenever the
   activation row is not disabled so a role cannot start with a partial mount
   set and silently lose its admission, permission or observer boundary.
+  A protected V1 installation (v2Mode disabled) keeps the V1 execution worker's
+  observer claim: that worker hosts Cube guests, measures through the observer
+  socket and clones enrolled sources.
 */ -}}
 {{- $v2Claims := list -}}
 {{- if $v2 -}}
@@ -71,7 +78,13 @@
   (required "orders.verification.verifierClaim is required when orders.v2Mode is enabled" $orders.verification.verifierClaim) -}}
 {{- end -}}
 {{- $claims := list $factory.agentClaim (default (printf "%s-factory" $base) $factory.storage.existingClaim) -}}
-{{- range $claim := concat (list $orders.dataClaim $orders.auditClaim) $v2Claims }}
+{{- $requiredClaims := list $orders.dataClaim $orders.auditClaim -}}
+{{- if $v2 -}}
+{{- $requiredClaims = concat $requiredClaims $v2Claims -}}
+{{- else -}}
+{{- $requiredClaims = append $requiredClaims (required "orders.execution.observerClaim is required when orders.v2Mode is disabled" $orders.execution.observerClaim) -}}
+{{- end -}}
+{{- range $claim := $requiredClaims }}
 {{- if or (empty $claim) (has $claim $claims) }}
 {{- fail "work orders require distinct, non-empty data, audit, observer, command, proof, permission and projection claims independent of factory storage" }}
 {{- end }}
@@ -248,6 +261,11 @@ spec:
             {{- $sub := printf "private/%s/%s" $orders.project $dir }}
             - {name: data, mountPath: /var/lib/esf/orders/{{ $sub }}, subPath: {{ $sub }}}
             {{- end }}
+            {{- if not $v2 }}
+            # A V1 execution worker hosts Cube guests and measures through the
+            # observer socket; V2 execution mounts no observer volume.
+            - {name: observer, mountPath: /run/esf-observer, readOnly: true}
+            {{- end }}
             {{- else if $v2 }}
             # The coordinator is the protected attempt host: it holds the
             # private decision sockets and permission snapshot, and mounts the
@@ -281,8 +299,14 @@ spec:
         - name: verifier
           persistentVolumeClaim: {claimName: {{ $worker.verifierClaim | quote }}, readOnly: true}
         {{- else if $execution }}
-        # The execution role is a journal-free workflow host only: no observer
-        # socket and no projection volume are mounted.
+        {{- if not $v2 }}
+        # V1 execution mounts the observer socket read-only.
+        - name: observer
+          persistentVolumeClaim: {claimName: {{ $orders.execution.observerClaim | quote }}, readOnly: true}
+        {{- else }}
+        # With V2 active the execution role is a journal-free workflow host
+        # only: no observer socket and no projection volume are mounted.
+        {{- end }}
         {{- else if $v2 }}
         - name: command
           persistentVolumeClaim: {claimName: {{ $orders.coordinator.commandClaim | quote }}, readOnly: true}

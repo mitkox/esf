@@ -17,6 +17,18 @@ export function isV2Order(order) {
   return Boolean(order && (order.version === "v2" || typeof order.head === "string"));
 }
 
+// Only the detail fetch decides whether the order is available. An attachment
+// read can be refused with 401/403 when the signed head or projection has
+// advanced; that is a refreshable download failure, not loss of the order.
+export function orderDetailAvailability(error, data, orderID) {
+  const status = error?.status;
+  return {
+    status,
+    denied: status === 401 || status === 403,
+    available: !error && data?.id === orderID,
+  };
+}
+
 const V2_STATE_LABELS = {
   waiting: "Waiting",
   running: "Running",
@@ -60,6 +72,23 @@ export function v2ExampleLabel(status) {
 
 export function v2ArtifactSubject(file) {
   return typeof file?.subject === "string" ? file.subject : "";
+}
+
+// Examples name their proof and sanitized media by filename. Only the
+// projection's artifact allowlist supplies the download binding, so an
+// example can never make the page request an unlisted artifact.
+export function v2ArtifactIndex(artifacts) {
+  const index = new Map();
+  for (const file of artifacts || []) {
+    if (file && typeof file.name === "string" && file.name) index.set(file.name, file);
+  }
+  return index;
+}
+
+export function v2ExampleAttachments(example, byName) {
+  const index = byName instanceof Map ? byName : v2ArtifactIndex(byName);
+  const lookup = (name) => (typeof name === "string" && name ? index.get(name) : undefined);
+  return { proof: lookup(example?.proof), media: lookup(example?.media) };
 }
 
 export async function readOrderArtifact(id, { name, digest, size }, subject, signal) {

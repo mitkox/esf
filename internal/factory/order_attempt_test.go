@@ -479,6 +479,54 @@ func TestV2AttemptSanitizedFailureChangesTactics(t *testing.T) {
 	}
 }
 
+// v2CleanupErrorStager stages normally but cannot confirm teardown. It proves
+// that a failed or blocked attempt records the observed cleanup result.
+type v2CleanupErrorStager struct{ V2SandboxStager }
+
+func (v2CleanupErrorStager) V2Cleanup(context.Context, V2StageResult) error {
+	return errors.New("cleanup refused")
+}
+
+func TestV2AttemptFailureAndBlockerRecordUnconfirmedCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		outcome string
+		status  string
+	}{
+		{V2OutcomeFailure, V2AttemptFailed},
+		{V2OutcomeBlocker, V2AttemptBlocked},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			f := v2AttemptFixtureFor(t)
+			admitted, err := f.admit(t, "admit-1")
+			if err != nil || len(admitted) != 2 {
+				t.Fatalf("admit: %+v %v", admitted, err)
+			}
+			target := v2AttemptByTask(t, admitted, "service-replay")
+			executor := v2ExecutorFunc(func(_ context.Context, req V2AttemptExecution) (V2AttemptResult, error) {
+				result := V2AttemptResult{
+					Outcome: tc.outcome, Packet: req.Packet.Digest,
+					Observation: v2Observed("agent"), Usage: v2TestUsage(),
+				}
+				if tc.outcome == V2OutcomeFailure {
+					result.Failure = "product-check-failed"
+				} else {
+					result.Blocker = &V2AttemptBlocker{Question: "Which event key should legacy readings use?", Options: []string{"site-device-sequence", "refuse-legacy"}}
+				}
+				return result, nil
+			})
+			stager := v2CleanupErrorStager{V2SandboxStager: f.stager(t, "service")}
+			settled, err := f.desk.V2RunAttempt(t.Context(), f.order.ID, target.ID, stager, executor)
+			if err != nil || settled.Status != tc.status || settled.Credited {
+				t.Fatalf("settlement: %+v %v", settled, err)
+			}
+			attempt := f.attempt(t, "service-replay")
+			if attempt.Status != tc.status || attempt.Observation.Cleanup || !attempt.Uncertain {
+				t.Fatalf("unconfirmed cleanup was not recorded as uncertain: %+v", attempt)
+			}
+		})
+	}
+}
+
 func TestV2AttemptRefusesUnprovenOutput(t *testing.T) {
 	t.Run("out of scope", func(t *testing.T) {
 		f := v2AttemptFixtureFor(t)

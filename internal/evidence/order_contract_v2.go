@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path"
@@ -496,6 +497,17 @@ type OrderV2Verdict struct {
 
 func orderV2Invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: V2 "+format, append([]any{ErrInvalidBundle}, args...)...)
+}
+
+// ErrV2Freshness reports that intact V2 evidence has no usable freshness
+// anchor: the checkpoint observation is outside the trusted time, the
+// checkpoint and external head disagree, or a decision needs a current or
+// newer checkpoint. A broken checkpoint seal, unknown key or malformed
+// checkpoint structure is a refusal and never carries this sentinel.
+var ErrV2Freshness = errors.New("evidence: V2 order freshness anchor is not current")
+
+func orderV2Freshness(format string, args ...any) error {
+	return fmt.Errorf("%w: %w: V2 "+format, append([]any{ErrV2Freshness, ErrInvalidBundle}, args...)...)
 }
 
 func orderV2Digest(field, value string) error {
@@ -1021,10 +1033,10 @@ func VerifyOrderV2(b OrderV2Bundle, opts OrderV2VerifyOptions) (OrderV2Verdict, 
 		}
 		if anchored {
 			if checkpoint.ObservedAt.After(opts.AsOf) {
-				return v, orderV2Invalid("checkpoint observation postdates trusted time")
+				return v, orderV2Freshness("checkpoint observation postdates trusted time")
 			}
 			if headCandidate != "" && checkpoint.Candidate != "" && headCandidate != checkpoint.Candidate {
-				return v, orderV2Invalid("signed checkpoint and external head disagree")
+				return v, orderV2Freshness("signed checkpoint and external head disagree")
 			}
 			if headCandidate == "" {
 				headCandidate = checkpoint.Candidate
@@ -1042,16 +1054,16 @@ func VerifyOrderV2(b OrderV2Bundle, opts OrderV2VerifyOptions) (OrderV2Verdict, 
 		case headCandidate == b.Candidate.Digest:
 			v.Freshness, v.Current = "current", true
 			if headGeneration != 0 && headGeneration != candidate.Generation {
-				return v, orderV2Invalid("current head generation differs from the candidate")
+				return v, orderV2Freshness("current head generation differs from the candidate")
 			}
 		case headGeneration > candidate.Generation:
 			v.Freshness, v.Historical = "historical", true
 		default:
-			return v, orderV2Invalid("checkpoint does not anchor this candidate")
+			return v, orderV2Freshness("checkpoint does not anchor this candidate")
 		}
 	}
 	if !dispositionSeal.IsZero() && v.Freshness == "unknown" {
-		return v, orderV2Invalid("decision requires a trusted current or newer checkpoint")
+		return v, orderV2Freshness("decision requires a trusted current or newer checkpoint")
 	}
 	return v, nil
 }
@@ -1085,12 +1097,12 @@ func (cp OrderV2Checkpoint) matchBundle(scope OrderV2Scope, cpSeal, candidateSea
 	}
 	if cp.Candidate != candidateSeal.Digest {
 		if cp.Generation <= generation {
-			return orderV2Invalid("checkpoint does not anchor this candidate")
+			return orderV2Freshness("checkpoint does not anchor this candidate")
 		}
 		return nil
 	}
 	if cp.Revision != scope.Revision || cp.Generation != generation {
-		return orderV2Invalid("checkpoint identity differs from the candidate")
+		return orderV2Freshness("checkpoint identity differs from the candidate")
 	}
 	if dispositionSeal.IsZero() {
 		if cp.Disposition != "" {

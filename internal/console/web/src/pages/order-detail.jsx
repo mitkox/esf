@@ -1,5 +1,5 @@
-import { useLayoutEffect, useMemo, useReducer, useState } from "react";
-import { Download, ExternalLink, GitBranch, ListChecks, PackageCheck, TriangleAlert } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useReducer, useState } from "react";
+import { Download, ExternalLink, GitBranch, ListChecks, PackageCheck, RefreshCw, TriangleAlert } from "lucide-react";
 import { ErrorPanel } from "@/components/flows/error-panel";
 import { Notice } from "@/components/flows/notice";
 import { downloadBlob } from "@/components/runs/utils";
@@ -13,8 +13,11 @@ import {
   createV2OrderDownloads,
   decisionLink,
   isV2Order,
+  orderDetailAvailability,
   orderStage,
   reviewRows,
+  v2ArtifactIndex,
+  v2ExampleAttachments,
   v2ExampleLabel,
   v2HoldLabel,
   v2StateLabel,
@@ -26,9 +29,7 @@ export function OrderDetail(props) {
 
 function OrderDetailV1({ orderID, data, error, onRetry }) {
   const [failedRead, setFailedRead] = useState(null);
-  const status = error?.status || failedRead?.status;
-  const denied = status === 401 || status === 403;
-  const available = !error && !denied && data?.id === orderID;
+  const { status, denied, available } = orderDetailAvailability(error, data, orderID);
   const [, updateButtons] = useReducer((version) => version + 1, 0);
   const downloads = useMemo(() => createOrderDownloads(orderID, data?.subject, downloadBlob, updateButtons, setFailedRead),
     [orderID, data?.subject]);
@@ -76,9 +77,11 @@ function OrderDetailV1({ orderID, data, error, onRetry }) {
             ) : null}
           </div>
           {failedRead ? (
-            <Notice tone="danger" title="Attachment unavailable" role="alert" icon={<TriangleAlert />}>
-              The download failed or its bytes no longer match this revision. Refresh before continuing.
-            </Notice>
+            <AttachmentFailureNotice
+              error={failedRead}
+              onRetry={onRetry}
+              description="The download failed or its bytes no longer match this revision. Refresh before continuing."
+            />
           ) : null}
           {data.blockers?.length || blockers.length ? (
             <Notice tone="danger" title="Review blockers" icon={<TriangleAlert />}>
@@ -315,9 +318,7 @@ function v2Micros(value) {
 
 function V2OrderDetail({ orderID, data, error, onRetry }) {
   const [failedRead, setFailedRead] = useState(null);
-  const status = error?.status || failedRead?.status;
-  const denied = status === 401 || status === 403;
-  const available = !error && !denied && data?.id === orderID;
+  const { status, denied, available } = orderDetailAvailability(error, data, orderID);
   const [, updateButtons] = useReducer((version) => version + 1, 0);
   const downloads = useMemo(
     () => createV2OrderDownloads(orderID, { head: data?.head, projection: data?.projection }, downloadBlob, updateButtons, setFailedRead),
@@ -326,6 +327,9 @@ function V2OrderDetail({ orderID, data, error, onRetry }) {
   useLayoutEffect(() => {
     if (available) return downloads.abort;
   }, [available, downloads]);
+  useEffect(() => {
+    setFailedRead(null);
+  }, [orderID, data?.head, data?.projection]);
   if (!available) {
     const message = denied
       ? "Sign in through the identity gateway with read access to this project and revision."
@@ -340,6 +344,7 @@ function V2OrderDetail({ orderID, data, error, onRetry }) {
   const examples = data.examples || [];
   const tasks = data.tasks || [];
   const artifacts = data.artifacts || [];
+  const artifactByName = v2ArtifactIndex(artifacts);
   const spend = data.spend || {};
   const trial = data.trial;
   const judgments = data.judgments || [];
@@ -369,9 +374,11 @@ function V2OrderDetail({ orderID, data, error, onRetry }) {
           </div>
           {state.reason ? <p className="font-semibold">{state.reason}</p> : null}
           {failedRead ? (
-            <Notice tone="danger" title="Attachment unavailable" role="alert" icon={<TriangleAlert />}>
-              The download failed or the projection changed. Refresh before continuing.
-            </Notice>
+            <AttachmentFailureNotice
+              error={failedRead}
+              onRetry={onRetry}
+              description="The download was refused or the projection changed. Refresh the work order before continuing."
+            />
           ) : null}
           <Field label="Goal">
             <span className="whitespace-pre-wrap">{goals.text || "No recorded request"}</span>
@@ -442,7 +449,9 @@ function V2OrderDetail({ orderID, data, error, onRetry }) {
               description={`${passed} passing · ${failed} failed · ${pending} awaiting judgment`} />
             {examples.length ? (
               <div className="divide-y divide-border">
-                {examples.map((example) => <V2Example key={example.id} example={example} download={download} />)}
+                {examples.map((example) => (
+                  <V2Example key={example.id} example={example} artifactByName={artifactByName} download={download} />
+                ))}
               </div>
             ) : <EmptyState compact title="No examples recorded" />}
           </Card>
@@ -710,11 +719,12 @@ function V2OrderDetail({ orderID, data, error, onRetry }) {
   );
 }
 
-function V2Example({ example, download }) {
+export function V2Example({ example, artifactByName, download }) {
   const tone = example.status === "fail" ? "danger" : example.status === "pass" ? "success"
     : example.status === "pending_human" ? "warning" : "muted";
   const measure = (value, unit) => value === undefined || value === null || value === ""
     ? "Not recorded" : `${value} ${unit || ""}`.trim();
+  const { proof, media } = v2ExampleAttachments(example, artifactByName);
   return (
     <article className="space-y-3 px-4 py-4 sm:px-5">
       <div className="flex flex-wrap items-center gap-2">
@@ -739,10 +749,12 @@ function V2Example({ example, download }) {
       {example.rubric ? <p className="whitespace-pre-wrap"><strong>Review question</strong> · {example.rubric}</p> : null}
       {example.proofRestricted ? (
         <p className="font-semibold text-warning">Proof restricted to assigned reviewers.</p>
-      ) : example.proof ? download(example.proof) : example.status !== "waiting" ? (
+      ) : proof ? download(proof) : example.proof || example.status !== "waiting" ? (
         <p className="font-semibold text-danger">Proof unavailable</p>
       ) : null}
-      {example.media ? download(example.media) : null}
+      {media ? download(media) : example.media ? (
+        <p className="font-semibold text-danger">Media unavailable</p>
+      ) : null}
       {example.decisionSubject ? (
         <p className="mono text-[11px] text-muted-foreground">Decision subject · {example.decisionSubject}</p>
       ) : null}
@@ -752,7 +764,31 @@ function V2Example({ example, download }) {
   );
 }
 
-function V2Attachment({ file, downloads }) {
+// Attachment failures stay next to the projection they belong to. The detail
+// fetch alone decides access; a refused attachment read offers a refresh.
+export function AttachmentFailureNotice({ error, onRetry, description }) {
+  const detail = [
+    error?.status ? `HTTP ${error.status}` : "",
+    error?.code || "",
+    error?.message || "",
+  ].filter(Boolean).join(" · ");
+  return (
+    <Notice
+      tone="danger"
+      title="Attachment unavailable"
+      role="alert"
+      icon={<TriangleAlert />}
+      action={onRetry ? (
+        <Button variant="secondary" size="sm" onClick={onRetry} icon={<RefreshCw />}>Refresh</Button>
+      ) : null}
+    >
+      <p>{description}</p>
+      {detail ? <p className="mt-0.5">{detail}</p> : null}
+    </Notice>
+  );
+}
+
+export function V2Attachment({ file, downloads }) {
   const busy = downloads.busy(file);
   return (
     <button type="button" className="flex min-w-0 items-center gap-1.5 text-left font-semibold text-primary hover:underline disabled:opacity-60"

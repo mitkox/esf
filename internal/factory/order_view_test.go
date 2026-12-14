@@ -3,8 +3,10 @@ package factory
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -82,6 +84,17 @@ func TestOrderIndexLoadsOnlyRequestedJournals(t *testing.T) {
 	rows, total, err := d.Index(0, 1)
 	if err != nil || total != 2 || len(rows) != 1 || rows[0].ID != "meter" {
 		t.Fatalf("first page = %+v, total %d, %v", rows, total, err)
+	}
+	raw, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded) != 1 || string(decoded[0]["subject"]) == "" || string(decoded[0]["subject"]) == `""` {
+		t.Fatalf("V1 index row lost its subject: %s", raw)
 	}
 	if _, _, err := d.Index(1, 1); err == nil {
 		t.Fatal("invalid journal on the requested page was accepted")
@@ -636,8 +649,199 @@ func TestV2ViewIndexListsOpaqueSignedHeads(t *testing.T) {
 	if digest == "" || row.Head == digest || strings.Contains(row.Head, strings.TrimPrefix(digest, "sha256:")) {
 		t.Fatalf("head token is not opaque: %q vs %q", row.Head, digest)
 	}
+	raw, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded) != 1 {
+		t.Fatalf("V2 index shape = %s", raw)
+	}
+	if _, ok := decoded[0]["subject"]; ok {
+		t.Fatalf("V2 index row emitted the V1 subject field: %s", raw)
+	}
+	for _, key := range []string{"version", "head"} {
+		if _, ok := decoded[0][key]; !ok {
+			t.Fatalf("V2 index row is missing %s: %s", key, raw)
+		}
+	}
 	again, _, err := f.desk.Index(0, 10)
 	if err != nil || again[0].Head != row.Head {
 		t.Fatalf("head token is not stable: %v", err)
+	}
+}
+
+func v2ArtifactIndex(view V2TeamView) map[string]V2ArtifactView {
+	index := map[string]V2ArtifactView{}
+	for _, artifact := range view.Artifacts {
+		index[artifact.Name] = artifact
+	}
+	return index
+}
+
+func v2PacketArtifact(view V2TeamView) (V2ArtifactView, bool) {
+	for _, artifact := range view.Artifacts {
+		if artifact.Kind == "packet" {
+			return artifact, true
+		}
+	}
+	return V2ArtifactView{}, false
+}
+
+func TestV2ViewRevokedReviewersLoseReviewerArtifactsAndPackets(t *testing.T) {
+	f := v2ViewFixture(t)
+	route := f.scopeRoute(t, "route-scope")
+	reviewer := v2RouteAssignment(t, route, "reviewer")
+	if reviewer.Owner != "rev1" || !slices.Contains(reviewer.Alternates, "rev2") {
+		t.Fatalf("unexpected reviewer assignment: %+v", reviewer)
+	}
+	// Record one reviewer vote before the candidate exists so rev1 is both a
+	// current assignment owner and a past voter.
+	answer := V2DecisionAnswer{Verdict: "authorize"}
+	challenge := f.issue(t, "revoked-owner-vote", reviewer.ID, "rev1", answer)
+	if out, err := f.decide(t, challenge, answer); err != nil || out.Complete {
+		t.Fatalf("reviewer vote = %+v, %v", out, err)
+	}
+	v2ViewPublishCandidate(t, f)
+
+	active, err := f.desk.V2ViewFor(f.order.ID, "rev1", V2RoleReviewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeArtifacts := v2ArtifactIndex(active)
+	for _, name := range []string{"proof-restart.bin", "fixture-restart.bin"} {
+		if _, ok := activeArtifacts[name]; !ok {
+			t.Fatalf("active reviewer is missing %s: %+v", name, active.Artifacts)
+		}
+	}
+	packet, ok := v2PacketArtifact(active)
+	if !ok {
+		t.Fatalf("active reviewer is missing the decision packet: %+v", active.Artifacts)
+	}
+	if data, err := f.desk.V2Attachment(active, packet.Name, packet.Subject); err != nil || len(data) == 0 {
+		t.Fatalf("active reviewer packet = %d bytes, %v", len(data), err)
+	}
+
+	alternate, err := f.desk.V2ViewFor(f.order.ID, "rev2", V2RoleReviewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := v2ArtifactIndex(alternate)["proof-restart.bin"]; !ok {
+		t.Fatalf("active alternate is missing reviewer artifacts: %+v", alternate.Artifacts)
+	}
+	if _, ok := v2PacketArtifact(alternate); !ok {
+		t.Fatalf("active alternate is missing the decision packet: %+v", alternate.Artifacts)
+	}
+
+	revoke := func(user string) {
+		t.Helper()
+		person := f.desk.policy.Approvals.People[user]
+		person.Roles = slices.DeleteFunc(slices.Clone(person.Roles), func(role string) bool { return role == V2RoleReviewer })
+		f.desk.policy.Approvals.People[user] = person
+	}
+	for _, user := range []string{"rev1", "rev2"} {
+		revoke(user)
+		if _, err := f.desk.V2ViewFor(f.order.ID, user, V2RoleReviewer); !errors.Is(err, ErrV2ViewAccess) {
+			t.Fatalf("revoked reviewer %s kept the reviewer class: %v", user, err)
+		}
+		view, err := f.desk.V2ViewFor(f.order.ID, user, V2RoleReader)
+		if err != nil || view.Role != V2RoleReader {
+			t.Fatalf("revoked reviewer %s reader view = %q, %v", user, view.Role, err)
+		}
+		artifacts := v2ArtifactIndex(view)
+		for _, name := range []string{"proof-restart.bin", "fixture-restart.bin", packet.Name} {
+			if _, ok := artifacts[name]; ok {
+				t.Fatalf("revoked reviewer %s saw reviewer-only artifact %s", user, name)
+			}
+		}
+		for _, example := range view.Examples {
+			if example.ID == "restart" && (example.Proof != "" || !example.ProofRestricted) {
+				t.Fatalf("revoked reviewer %s kept a reviewer proof binding: %+v", user, example)
+			}
+		}
+		if _, err := f.desk.V2Attachment(view, "proof-restart.bin", ""); !errors.Is(err, ErrV2ViewArtifact) {
+			t.Fatalf("revoked reviewer %s fetched proof: %v", user, err)
+		}
+		if _, err := f.desk.V2Attachment(view, "fixture-restart.bin", ""); !errors.Is(err, ErrV2ViewArtifact) {
+			t.Fatalf("revoked reviewer %s fetched fixture: %v", user, err)
+		}
+		if _, err := f.desk.V2Attachment(view, packet.Name, packet.Subject); !errors.Is(err, ErrV2ViewArtifact) {
+			t.Fatalf("revoked reviewer %s fetched packet: %v", user, err)
+		}
+	}
+}
+
+func TestV2ViewReviewerEvidenceRequiresLiveRole(t *testing.T) {
+	f := v2ViewFixture(t)
+	route := f.scopeRoute(t, "route-scope")
+	assignment := v2RouteAssignment(t, route, "reviewer")
+	answer := V2DecisionAnswer{Verdict: "authorize"}
+	challenge := f.issue(t, "live-role-vote", assignment.ID, "rev1", answer)
+	if _, err := f.decide(t, challenge, answer); err != nil {
+		t.Fatal(err)
+	}
+	order, _, err := f.desk.Load(f.order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decisions V2DecisionState
+	if err := order.Unit(v2DecisionUnit, &decisions); err != nil {
+		t.Fatal(err)
+	}
+	decisions.init()
+	seat := decisions.Assignments[assignment.ID]
+	votes := decisions.Votes[assignment.ID]
+	if seat.Owner != "rev1" || len(votes) == 0 || votes[0].Principal == "" {
+		t.Fatalf("reviewer vote was not retained: %+v %+v", seat, votes)
+	}
+	// Remove the owner/alternate and envelope-holder paths so only the counted
+	// vote could authorize the subject.
+	seat.Owner, seat.Alternates = "operator", nil
+	decisions.Assignments = maps.Clone(decisions.Assignments)
+	decisions.Assignments[assignment.ID] = seat
+	proposal := V2ProposalState{}
+	if got := f.desk.v2RoleClass(order, proposal, decisions, "rev1"); got != V2RoleReviewer {
+		t.Fatalf("active reviewer class = %q", got)
+	}
+	if !f.desk.v2MayReviewSubject(proposal, decisions, "rev1", route.SubjectDigest) {
+		t.Fatal("active reviewer with a counted vote was refused the subject")
+	}
+	// Removing the live reviewer role revokes access despite the retained vote.
+	person := f.desk.policy.Approvals.People["rev1"]
+	person.Roles = []string{"owner"}
+	f.desk.policy.Approvals.People["rev1"] = person
+	if got := f.desk.v2RoleClass(order, proposal, decisions, "rev1"); got == V2RoleReviewer {
+		t.Fatalf("revoked voter kept reviewer class %q", got)
+	}
+	if f.desk.v2MayReviewSubject(proposal, decisions, "rev1", route.SubjectDigest) {
+		t.Fatal("revoked voter was allowed to review the subject")
+	}
+	// Restore the live role to check that invalid or retired votes and retired
+	// assignments are ignored.
+	person.Roles = []string{"reviewer", "owner"}
+	f.desk.policy.Approvals.People["rev1"] = person
+	expiredVotes := slices.Clone(votes)
+	expiredVotes[0].Event.Challenge.Deadline = f.now().Add(-time.Minute)
+	expired := decisions
+	expired.Votes = maps.Clone(decisions.Votes)
+	expired.Votes[assignment.ID] = expiredVotes
+	if f.desk.v2MayReviewSubject(proposal, expired, "rev1", route.SubjectDigest) {
+		t.Fatal("expired vote authorized the subject")
+	}
+	retiredVote := decisions
+	retiredVote.Retired = []V2RetiredVote{{Assignment: assignment.ID, Reviewer: "rev1", Reason: "revoked", At: f.now()}}
+	if f.desk.v2MayReviewSubject(proposal, retiredVote, "rev1", route.SubjectDigest) {
+		t.Fatal("retired vote authorized the subject")
+	}
+	retiredAssignment := decisions
+	retiredAssignment.Assignments = maps.Clone(decisions.Assignments)
+	retiredSeat := retiredAssignment.Assignments[assignment.ID]
+	retiredSeat.Retired = "reassigned"
+	retiredAssignment.Assignments[assignment.ID] = retiredSeat
+	if f.desk.v2MayReviewSubject(proposal, retiredAssignment, "rev1", route.SubjectDigest) {
+		t.Fatal("retired assignment authorized the subject")
 	}
 }
