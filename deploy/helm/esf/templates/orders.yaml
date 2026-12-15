@@ -1,4 +1,12 @@
-{{- if eq .Values.orders.enabled true }}
+{{- $ordersEnabled := eq .Values.orders.enabled true -}}
+{{- $v2Mode := default "disabled" .Values.orders.v2Mode -}}
+{{- if ne $v2Mode "disabled" -}}
+{{- fail "V2 lifecycle wiring is not available in this build; V2 is a library preview" -}}
+{{- end -}}
+{{- if or .Values.orders.v2Queue .Values.orders.v2ExecutionQueue .Values.orders.v2VerificationQueue -}}
+{{- fail "V2 lifecycle wiring is not available in this build; V2 is a library preview" -}}
+{{- end -}}
+{{- if $ordersEnabled }}
 {{- $orders := .Values.orders -}}
 {{- $factory := .Values.factory -}}
 {{- $base := include "esf.name" . -}}
@@ -6,33 +14,47 @@
 {{- $image := include "esf.image" $factory.image -}}
 {{- $roles := list "coordinator" "execution" -}}
 {{- $queue := required "orders.taskQueue is required" $orders.taskQueue -}}
-{{- range $id := list $orders.project $queue }}
+{{- $v1ExecQueue := printf "%s-execution" $queue -}}
+{{- $queues := list $queue $v1ExecQueue -}}
+{{- range $id := concat (list $orders.project) $queues }}
 {{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$" $id) }}
-{{- fail "orders.project and orders.taskQueue must be valid work order identifiers" }}
+{{- fail "orders.project and every order queue must be valid work order identifiers" }}
 {{- end }}
 {{- end }}
 {{- $legacyQueues := list $factory.taskQueue $factory.lifecycle.taskQueue -}}
-{{- if or (has $queue $legacyQueues) (has (printf "%s-execution" $queue) $legacyQueues) }}
-{{- fail "both work order queues must differ from the factory and lifecycle queues" }}
+{{- range $q := $queues }}
+{{- if or (has $q $legacyQueues) (has (printf "%s-execution" $q) $legacyQueues) }}
+{{- fail "order queues must differ from the factory and lifecycle queues" }}
+{{- end }}
 {{- end }}
 {{- $secrets := list $factory.configSecret $factory.credentialSecret $factory.lifecycle.credentialSecret -}}
 {{- range $role := $roles }}
 {{- range $key := list "configSecret" "credentialSecret" }}
 {{- $secret := required (printf "orders.%s.%s is required" $role $key) (index $orders $role $key) -}}
-{{- if has $secret $secrets }}{{ fail "work order Secrets must be distinct from each other and from factory Secrets" }}{{ end }}
-{{- $secrets = append $secrets $secret }}
+{{- if has $secret $secrets }}{{ fail "work order Secrets must be distinct from each other and from factory Secrets" }}{{ end -}}
+{{- $secrets = append $secrets $secret -}}
 {{- end }}
 {{- end }}
+{{- /*
+  The chart renders only the V1 coordinator and execution workers. V2 is a
+  library preview in this build: any non-disabled v2Mode fails the render above
+  so a V2 activation can never deploy workers that could not serve V2 orders.
+  A protected V1 installation keeps the V1 execution worker's observer claim:
+  that worker hosts Cube guests, measures through the observer socket and
+  clones enrolled sources.
+*/ -}}
 {{- $claims := list $factory.agentClaim (default (printf "%s-factory" $base) $factory.storage.existingClaim) -}}
-{{- range $claim := list $orders.dataClaim $orders.auditClaim $orders.execution.observerClaim }}
+{{- $requiredClaims := list $orders.dataClaim $orders.auditClaim (required "orders.execution.observerClaim is required when orders.v2Mode is disabled" $orders.execution.observerClaim) -}}
+{{- range $claim := $requiredClaims }}
 {{- if or (empty $claim) (has $claim $claims) }}
-{{- fail "work orders require separate data, audit and observer claims independent of factory storage" }}
+{{- fail "work orders require distinct, non-empty data, audit and observer claims independent of factory storage" }}
 {{- end }}
 {{- $claims = append $claims $claim }}
 {{- end }}
 {{- range $role := $roles }}
 {{- $worker := index $orders $role -}}
 {{- $execution := eq $role "execution" -}}
+{{- $roleQueue := ternary $v1ExecQueue $queue $execution -}}
 {{- $name := printf "%s-%s" $app $role }}
 ---
 apiVersion: v1
@@ -49,6 +71,8 @@ spec:
   podSelector:
     matchLabels: {app.kubernetes.io/name: {{ $app }}, app.kubernetes.io/component: {{ $role }}}
   policyTypes: [Ingress, Egress]
+  # Workers accept no inbound connections. The gateway, proof service and
+  # observer talk to the coordinator only through the mounted private sockets.
   ingress: []
   egress:
     - to:
@@ -74,7 +98,11 @@ kind: Deployment
 metadata:
   name: {{ $name }}
   annotations:
-    esf.io/order-task-queue: {{ ternary (printf "%s-execution" $queue) $queue $execution | quote }}
+    esf.io/order-task-queue: {{ $roleQueue | quote }}
+    esf.io/order-v2-mode: "disabled"
+    esf.io/order-v2-accepts-new-orders: "false"
+    esf.io/order-v2-protected-dispatch: "false"
+    esf.io/order-v2-serves-decisions: "false"
 spec:
   replicas: 1
   strategy: {type: Recreate}
@@ -137,6 +165,8 @@ spec:
             {{- $sub := printf "private/%s/%s" $orders.project $dir }}
             - {name: data, mountPath: /var/lib/esf/orders/{{ $sub }}, subPath: {{ $sub }}}
             {{- end }}
+            # A V1 execution worker hosts Cube guests and measures through the
+            # observer socket.
             - {name: observer, mountPath: /run/esf-observer, readOnly: true}
             {{- end }}
       volumes:
@@ -149,12 +179,13 @@ spec:
         - name: tmp
           emptyDir: {sizeLimit: 512Mi}
         - name: data
-          persistentVolumeClaim: {claimName: {{ $orders.dataClaim | quote }}}
+          persistentVolumeClaim: {claimName: {{ $orders.dataClaim | quote }}, readOnly: false}
         - name: audit
           persistentVolumeClaim: {claimName: {{ $orders.auditClaim | quote }}, readOnly: {{ $execution }}}
         {{- if $execution }}
+        # V1 execution mounts the observer socket read-only.
         - name: observer
-          persistentVolumeClaim: {claimName: {{ $worker.observerClaim | quote }}, readOnly: true}
+          persistentVolumeClaim: {claimName: {{ $orders.execution.observerClaim | quote }}, readOnly: true}
         {{- end }}
 {{- end }}
 {{- end }}

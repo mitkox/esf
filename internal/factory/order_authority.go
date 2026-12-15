@@ -157,3 +157,22 @@ func (d *OrderDesk) proofAccess(ctx context.Context, a OrderAuthority, s WorkOrd
 		Tenant: d.policy.Approvals.Tenant, Teams: person.Teams, GitHub: person.GitHub, Evidence: attachments,
 	})
 }
+
+// trialReviewer resolves one live trial assignment against the operator's
+// person registry. A trial observer holds the dedicated trial role or the
+// assigned role; an unregistered, unlinked or revoked person cannot launch or
+// keep satisfying a trial, and the next launch or acceptance check denies
+// without a restart.
+func (d *V2Desk) trialReviewer(assignment evidence.OrderV2TrialAssignment) (OrderPerson, error) {
+	if d == nil || assignment.Reviewer == "" || assignment.Role == "" {
+		return OrderPerson{}, errors.New("trial assignment is missing its reviewer or role")
+	}
+	person, ok := d.policy.Approvals.People[assignment.Reviewer]
+	if !ok || person.GitHub == "" || person.Teams == "" {
+		return OrderPerson{}, errors.New("trial reviewer is not a currently linked person: " + assignment.Reviewer)
+	}
+	if !slices.Contains(person.Roles, V2RoleTrial) && !slices.Contains(person.Roles, assignment.Role) {
+		return OrderPerson{}, errors.New("trial reviewer no longer holds the trial role: " + assignment.Reviewer)
+	}
+	return person, nil
+}

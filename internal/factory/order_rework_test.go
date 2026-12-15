@@ -2,6 +2,7 @@ package factory
 
 import (
 	"crypto/ed25519"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -177,5 +178,240 @@ func TestOrderNovelRubricNeedsAuthorization(t *testing.T) {
 	f := OrderFeedback{ID: "new", Criterion: "once", Item: "storage", ManualRole: "review", Rubric: "Requires an additional storage engine"}
 	if d.covered(s, f) {
 		t.Fatal("unapproved rubric was in scope")
+	}
+}
+
+// ── V2 correction retention and historical export (U13/KTD6/KTD9) ──────────
+
+func v2ExportClone(bundle evidence.OrderV2Bundle) evidence.OrderV2Bundle {
+	cloned := bundle
+	cloned.Attachments = map[string][]byte{}
+	for name, data := range bundle.Attachments {
+		cloned.Attachments[name] = slices.Clone(data)
+	}
+	cloned.Trials = slices.Clone(bundle.Trials)
+	cloned.History = slices.Clone(bundle.History)
+	cloned.Scope.Payload = slices.Clone(bundle.Scope.Payload)
+	cloned.Candidate.Payload = slices.Clone(bundle.Candidate.Payload)
+	return cloned
+}
+
+func TestV2CorrectionSurvivesTwoReturns(t *testing.T) {
+	f := newV2CloseFixture(t, 1, trialV2Assignments())
+	route := f.route("route-one")
+	f.mustLaunch("trial-ana", "trial-one")
+	quoting := V2PackageAnswer{Verdict: "return", Criterion: "replay", Correction: "quote embedded commas and quotation marks"}
+	first, err := f.vote(route, "ana", quoting, "return-quoting")
+	if err != nil || first.Outcome != evidence.OrderV2OutcomeReturned || first.Correction == nil {
+		t.Fatalf("first return: %+v %v", first, err)
+	}
+	// Replace the returned candidate, carrying the retained correction.
+	secondSeal, _ := f.replacement(2, first.Seal.Digest, []string{first.Correction.ID})
+	f.publishReplacement("package-two", secondSeal, 2)
+	f.trialFor("trial-ana", "trial-two", f.qual.Bundle.Scope, secondSeal)
+	secondRoute := f.route("route-two")
+	ordering := V2PackageAnswer{Verdict: "return", Criterion: "page", Correction: "sort the rows by site"}
+	second, err := f.vote(secondRoute, "ana", ordering, "return-ordering")
+	if err != nil || second.Outcome != evidence.OrderV2OutcomeReturned || second.Correction == nil {
+		t.Fatalf("second return: %+v %v", second, err)
+	}
+	if second.Correction.ID == first.Correction.ID {
+		t.Fatal("two different failed obligations shared one correction")
+	}
+	// The third package carries both conditions and needs a fresh judgment.
+	thirdSeal, _ := f.replacement(3, second.Seal.Digest, []string{first.Correction.ID, second.Correction.ID})
+	f.publishReplacement("package-three", thirdSeal, 3)
+	f.trialFor("trial-ana", "trial-three", f.qual.Bundle.Scope, thirdSeal)
+	thirdRoute := f.route("route-three")
+	fresh := V2PackageAnswer{Verdict: "accept", Answers: map[string]bool{"review": true}}
+	accepted, err := f.vote(thirdRoute, "ana", fresh, "accept-three")
+	if err != nil || accepted.Outcome != evidence.OrderV2OutcomeAccepted || len(accepted.Disposition.TrialRefs) != 1 {
+		t.Fatalf("replacement acceptance: %+v %v", accepted, err)
+	}
+	verdict, err := f.verify(f.export(""), accepted.Candidate, accepted.Generation)
+	if err != nil || !verdict.Current || verdict.Outcome != evidence.OrderV2OutcomeAccepted {
+		t.Fatalf("current export: %+v %v", verdict, err)
+	}
+	// The original candidate stays addressable by digest and verifies only as
+	// historical.
+	historical := f.export(first.Candidate)
+	verdict, err = f.verify(historical, accepted.Candidate, accepted.Generation)
+	if err != nil || !verdict.Historical || verdict.Current || verdict.Outcome != evidence.OrderV2OutcomeReturned {
+		t.Fatalf("historical export: %+v %v", verdict, err)
+	}
+	// Stripping the winning receipt, substituting a losing outcome for the
+	// same candidate or omitting a required trial never verifies as current.
+	stripped := v2ExportClone(f.export(""))
+	stripped.Disposition = evidence.OrderSeal{}
+	if _, err := f.verify(stripped, accepted.Candidate, accepted.Generation); err == nil {
+		t.Fatal("verified a candidate export without its disposition")
+	}
+	substituted := v2ExportClone(f.export(""))
+	var disposition evidence.OrderV2Disposition
+	if err := evidence.VerifyOrderSeal(substituted.Disposition, evidence.OrderKindDispositionV2,
+		[]ed25519.PublicKey{f.desk.journal.pub}, &disposition); err != nil {
+		t.Fatal(err)
+	}
+	disposition.Outcome = evidence.OrderV2OutcomeRejected
+	disposition.Corrections = nil
+	disposition.HumanEvents = []evidence.OrderV2HumanEvent{{
+		ID: "reject-1", Actor: "ana", Role: "reviewer", Purpose: "package_review",
+		Subject: evidence.OrderV2OutcomeSubject, Answer: evidence.OrderV2AnswerReject, Digest: digestOf("reject"),
+	}}
+	loser, err := evidence.SealOrder(evidence.OrderKindDispositionV2, disposition, f.desk.journal.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	substituted.Disposition = loser
+	if _, err := f.verify(substituted, accepted.Candidate, accepted.Generation); err == nil {
+		t.Fatal("verified a substituted losing outcome for the winning candidate")
+	}
+	missingTrial := v2ExportClone(f.export(""))
+	missingTrial.Trials = nil
+	if _, err := f.verify(missingTrial, accepted.Candidate, accepted.Generation); err == nil {
+		t.Fatal("verified an acceptance that omitted its required trial")
+	}
+}
+
+func TestV2CorrectionOmissionFailsOffline(t *testing.T) {
+	f := newV2CloseFixture(t, 1, trialV2Assignments())
+	route := f.route("route-one")
+	f.mustLaunch("trial-ana", "trial-one")
+	quoting := V2PackageAnswer{Verdict: "return", Criterion: "replay", Correction: "quote embedded commas"}
+	first, err := f.vote(route, "ana", quoting, "return-quoting")
+	if err != nil || first.Correction == nil {
+		t.Fatalf("return: %+v %v", first, err)
+	}
+	// The replacement claims the return but omits the covered correction.
+	seal, _ := f.replacement(2, first.Seal.Digest, nil)
+	f.publishReplacement("package-two", seal, 2)
+	bundle := f.export(seal.Digest)
+	if _, err := f.verify(bundle, seal.Digest, 2); err == nil {
+		t.Fatal("verified a replacement that omitted a retained correction")
+	}
+}
+
+func TestV2CorrectionSupersessionNeedsNamedReceipt(t *testing.T) {
+	f := newV2CloseFixture(t, 1, trialV2Assignments())
+	route := f.route("route-one")
+	f.mustLaunch("trial-ana", "trial-one")
+	quoting := V2PackageAnswer{Verdict: "return", Criterion: "replay", Correction: "quote embedded commas"}
+	out, err := f.vote(route, "ana", quoting, "return-quoting")
+	if err != nil || out.Correction == nil {
+		t.Fatalf("return: %+v %v", out, err)
+	}
+	request := V2SupersessionRequest{
+		Correction: out.Correction.ID, Receipt: out.Correction.Digest,
+		Authority: "ops", Reason: "the reauthorized scope retires the check",
+	}
+	badReceipt := request
+	badReceipt.Receipt = out.Seal.Digest
+	if _, err := f.desk.V2SupersedeCorrection(f.orderID, f.event(v2ImpactSupersede, "supersede-bad-receipt"), badReceipt); err == nil {
+		t.Fatal("superseded a correction without naming the correction or return receipt")
+	}
+	badAuthority := request
+	badAuthority.Authority = "ana"
+	if _, err := f.desk.V2SupersedeCorrection(f.orderID, f.event(v2ImpactSupersede, "supersede-bad-authority"), badAuthority); err == nil {
+		t.Fatal("an unrelated reviewer retired a correction")
+	}
+	if _, err := f.desk.V2SupersedeCorrection(f.orderID, f.event(v2ImpactSupersede, "supersede-good"), request); err != nil {
+		t.Fatalf("eligible owner could not retire the correction: %v", err)
+	}
+	if active, err := f.desk.V2ActiveCorrections(f.orderID); err != nil || len(active) != 0 {
+		t.Fatalf("superseded correction still binds: %+v %v", active, err)
+	}
+	if _, err := f.desk.V2SupersedeCorrection(f.orderID, f.event(v2ImpactSupersede, "supersede-again"), request); err == nil {
+		t.Fatal("superseded the same correction twice")
+	}
+}
+
+func (f *v2CloseFixture) replacementWith(generation uint64, previous string, corrections []string, mutate func(*evidence.OrderV2Candidate)) (evidence.OrderSeal, evidence.OrderV2Candidate) {
+	seal, candidate := f.replacement(generation, previous, corrections)
+	if mutate != nil {
+		mutate(&candidate)
+		var err error
+		if seal, err = evidence.SealOrder(evidence.OrderKindCandidateV2, candidate, f.desk.journal.key); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	return seal, candidate
+}
+
+func TestV2CorrectionThirdPackageBreaksQuoting(t *testing.T) {
+	f := newV2CloseFixture(t, 1, trialV2Assignments())
+	route := f.route("route-one")
+	f.mustLaunch("trial-ana", "trial-one")
+	quoting := V2PackageAnswer{Verdict: "return", Criterion: "replay", Correction: "quote embedded commas"}
+	first, err := f.vote(route, "ana", quoting, "return-quoting")
+	if err != nil || first.Correction == nil {
+		t.Fatalf("return: %+v %v", first, err)
+	}
+	// The replacement carries the correction but its own check now fails.
+	seal, _ := f.replacementWith(2, first.Seal.Digest, []string{first.Correction.ID}, func(candidate *evidence.OrderV2Candidate) {
+		for index := range candidate.Results {
+			if candidate.Results[index].ID == "replay" {
+				candidate.Results[index].Status = evidence.OrderV2StatusFail
+			}
+		}
+	})
+	f.publishReplacement("package-two", seal, 2)
+	f.trialFor("trial-ana", "trial-two", f.qual.Bundle.Scope, seal)
+	route2 := f.route("route-two")
+	accept := V2PackageAnswer{Verdict: "accept", Answers: map[string]bool{"review": true}}
+	if _, err := f.vote(route2, "ana", accept, "accept-broken"); err == nil {
+		t.Fatal("accepted a third package that broke the retained quoting correction")
+	}
+	if order, _, err := f.desk.Load(f.orderID); err != nil || order.Stage == V2StageAccepted {
+		t.Fatalf("broken replacement was accepted: %q %v", order.Stage, err)
+	}
+}
+
+func TestV2ExportFlagsUnknownFreshness(t *testing.T) {
+	f := newV2CloseFixture(t, 1, trialV2Assignments())
+	f.route("route-package")
+	bundle := f.export("")
+	verdict, err := VerifyV2OrderEvidence(bundle, V2EvidenceTrust{PublicKeys: []ed25519.PublicKey{f.desk.journal.pub}})
+	if err != nil || verdict.Freshness != "unknown" || verdict.Current || verdict.Historical {
+		t.Fatalf("unanchored candidate: %+v %v", verdict, err)
+	}
+	// A disposition without a trusted anchor is refused rather than guessed.
+	closed := newV2CloseFixture(t, 1, trialV2Assignments())
+	closedRoute := closed.route("route-package")
+	if _, err := closed.vote(closedRoute, "ana", V2PackageAnswer{Verdict: "reject"}, "reject-closed"); err != nil {
+		t.Fatal(err)
+	}
+	unanchored, err := VerifyV2OrderEvidence(closed.export(""), V2EvidenceTrust{PublicKeys: []ed25519.PublicKey{closed.desk.journal.pub}})
+	if err == nil || unanchored.Freshness != "unknown" {
+		t.Fatalf("disposition without an anchor: %+v %v", unanchored, err)
+	}
+}
+
+func TestV2CorrectionSameObligationReturnedTwice(t *testing.T) {
+	f := newV2CloseFixture(t, 1, trialV2Assignments())
+	route := f.route("route-one")
+	f.mustLaunch("trial-ana", "trial-one")
+	firstAnswer := V2PackageAnswer{Verdict: "return", Criterion: "replay", Correction: "quote embedded commas"}
+	first, err := f.vote(route, "ana", firstAnswer, "return-quoting-one")
+	if err != nil || first.Correction == nil {
+		t.Fatalf("first return: %+v %v", first, err)
+	}
+	secondSeal, _ := f.replacement(2, first.Seal.Digest, []string{first.Correction.ID})
+	f.publishReplacement("package-two", secondSeal, 2)
+	f.trialFor("trial-ana", "trial-two", f.qual.Bundle.Scope, secondSeal)
+	secondRoute := f.route("route-two")
+	secondAnswer := V2PackageAnswer{Verdict: "return", Criterion: "replay", Correction: "escape the quote character too"}
+	second, err := f.vote(secondRoute, "ana", secondAnswer, "return-quoting-two")
+	if err != nil || second.Correction == nil || second.Correction.ID == first.Correction.ID {
+		t.Fatalf("second return on the same obligation: %+v %v", second, err)
+	}
+	if second.Correction.Prior != first.Correction.Digest {
+		t.Fatalf("second correction does not record the earlier one: %+v", second.Correction)
+	}
+	// Both retained correction events stay verifiable in the export.
+	thirdSeal, _ := f.replacement(3, second.Seal.Digest, []string{first.Correction.ID, second.Correction.ID})
+	f.publishReplacement("package-three", thirdSeal, 3)
+	verdict, err := f.verify(f.export(thirdSeal.Digest), thirdSeal.Digest, 3)
+	if err != nil || !verdict.Current || !verdict.MachineReady {
+		t.Fatalf("two corrections for one obligation: %+v %v", verdict, err)
 	}
 }

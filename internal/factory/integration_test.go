@@ -538,3 +538,15 @@ func TestOrderTemporal(t *testing.T) {
 		}
 	})
 }
+
+// TestOrderV2TemporalLiveGate records the live Temporal gate for the V2
+// coordinator. It is a skipped gate, not a pass: the deterministic evidence for
+// U10 comes from the Temporal test suite. Enabling it requires an isolated
+// cluster and the V2 queues from the deployment contract, and the result must
+// be retained separately from the unit-suite result.
+func TestOrderV2TemporalLiveGate(t *testing.T) {
+	if os.Getenv("ESF_V2_TEMPORAL_LIVE") == "1" {
+		t.Skip("recorded live gate: the operator must run the procedure in docs/order-deployment.md, retain the run, worker identities and queue evidence separately, and review it as its own result; this test never reports a live pass")
+	}
+	t.Skip("live V2 Temporal evidence is a separate operator gate: set ESF_V2_TEMPORAL_LIVE=1 only under an authorized isolated cluster")
+}

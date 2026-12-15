@@ -34,19 +34,30 @@ factory:
 # configuration and credentials, and their own egress allowlists.
 orders:
   enabled: false
+  # V2 is a library preview in this build. The chart renders only the V1
+  # coordinator and execution workers and refuses any other value with the
+  # explicit lifecycle-unavailable message. Leave this disabled.
+  v2Mode: disabled
   project: "" # must match the operator policy Project
-  taskQueue: factory-orders # [orders].queue, execution adds -execution
-  nodeHostname: "" # node for both RWO claims and the observer socket
+  # V1 coordinator queue ([orders].queue); V1 execution appends -execution.
+  taskQueue: factory-orders
+  nodeHostname: "" # node for the RWO claims and observer socket volumes
   dataClaim: ""
   auditClaim: ""
   coordinator:
     configSecret: ""
     credentialSecret: ""
+    # Temporal and OTLP only for the V1 coordinator.
     egress: []
   execution:
     configSecret: ""
     credentialSecret: ""
-    observerClaim: "" # pre-provisioned socket volume, mounted read-only
+    # A protected V1 installation (v2Mode disabled) runs the V1 execution
+    # worker, which creates Cube guests, measures isolation and metering
+    # through the observer socket and clones enrolled sources. It requires
+    # this pre-provisioned socket volume (mounted read-only at
+    # /run/esf-observer) and Cube/source destinations in egress below.
+    observerClaim: "" # V1 execution socket volume, mounted read-only
     egress: []
 
 networkPolicy:

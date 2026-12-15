@@ -1,8 +1,11 @@
 # Contributing
 
 ESF is a self-hosted software factory written in Go. The factory CLI, Temporal
-workflow, CubeSandbox execution and verification gates are the product surface;
-there is no browser interface or separate control-plane service.
+workflow, CubeSandbox execution and verification gates are the product surface.
+The read-only operator console (`factory console`) serves a GET-only JSON API
+and embedded SPA over the durable evidence store; it is not a mutable
+control-plane service and exposes no route that changes a run, order or
+configuration.
 
 Before starting a change, search existing issues and keep the scope focused. Do
 not include credentials, private repository data, or sensitive task content.
@@ -28,7 +31,13 @@ Run the project checks before opening a pull request:
 make lint
 make test
 go test -race ./...
+sh deploy/helm/esf/tests/order-workers.sh
 ```
+
+The chart script needs `helm`; when it is unavailable, record that instead of
+treating the render checks as passed. V2 work orders are opt-in and the default
+configuration keeps them inactive; run the order and chart checks when changing
+the activation matrix, queues or role mounts.
 
 CI separately proves that Go formatting is current without changing files,
 runs `go vet`, runs the Go suite with the race detector on Linux and macOS,

@@ -3,13 +3,18 @@ package factory
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"path"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/repository"
@@ -325,4 +330,1877 @@ func orderReadArtifact(ctx context.Context, sb sandbox.Sandbox, name string) ([]
 		return nil, fmt.Errorf("order artifact %s failed integrity check", name)
 	}
 	return data, nil
+}
+
+// ── V2 qualification pipeline ───────────────────────────────────────────────
+//
+// The V2 verifier protocol under KTD8 turns one generation of authorized task
+// captures into a sealed candidate. Four distinct, disposable guests run in
+// the fixed scope order:
+//
+//	builder   builds the exact installable bytes from the approved KTD3
+//	          projection of the replayed sources and is destroyed afterwards
+//	target    installs those exact bytes in a fresh guest and keeps serving
+//	verifier  observes the running target without executing candidate code
+//	capture   observes visible criteria from a separately administered browser
+//	          and exports only a bounded, sanitized derivative
+//
+// Only a completed, ordered and cleaned phase set can seal. A sealed candidate
+// with failed, missing or inconclusive measurements still verifies offline but
+// is never ready. The pipeline never dispatches a repair, never writes a
+// journal transition and never returns a candidate that VerifyOrderV2 rejects.
+// The caller (U8 settlement or U10 workflow) commits the result.
+
+const (
+	orderV2QualifSchema             = "esf/order/qualification/v2"
+	orderV2QualifMaxProjectionFiles = 4096
+	orderV2QualifMaxProjectionBytes = 128 << 20
+	orderV2QualifMaxDocuments       = 64
+	orderV2QualifMaxObligations     = 256
+	orderV2QualifMaxRawMediaBytes   = 256 << 20
+	orderV2QualifMaxGuestSeconds    = 7200
+)
+
+var (
+	// ErrOrderV2Qualification reports a V2 qualification input, transfer, phase
+	// or sealed candidate that cannot be trusted. Evidence that verifies but
+	// blocks readiness is returned as a sealed candidate instead.
+	ErrOrderV2Qualification = errors.New("V2 qualification rejected")
+
+	orderV2QualifToken  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@#-]{0,255}$`)
+	orderV2QualifName   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	orderV2QualifCommit = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
+
+	orderV2QualifPhaseOrder = map[string]int{
+		evidence.OrderV2PhaseBuilder:  0,
+		evidence.OrderV2PhaseTarget:   1,
+		evidence.OrderV2PhaseVerifier: 2,
+		evidence.OrderV2PhaseCapture:  3,
+	}
+
+	// orderV2QualifBuilderDocuments is the fixed supporting-document set the
+	// builder program supplies with package.bin. The authorized scope must
+	// require every one of them.
+	orderV2QualifBuilderDocuments = []string{"sbom.json", "provenance.json", "reproduction.json", "runbook.md", "rollback.md"}
+
+	orderV2QualifReservedPrefixes = []string{"source-", "attempt-", "proof-", "fixture-", "media-"}
+)
+
+// OrderV2QualifyPins pins the disposable guest template and every program a
+// qualification may run. Every digest must equal the authorized scope.
+type OrderV2QualifyPins struct {
+	Template       string
+	TimeoutSeconds int
+	AllowOut       []string
+	Builder        OrderProgram
+	Installer      OrderProgram
+	Verifier       OrderProgram
+	Observer       OrderProgram
+	Sanitizer      OrderProgram
+}
+
+func (p OrderV2QualifyPins) phaseProgram(phase string) OrderProgram {
+	switch phase {
+	case evidence.OrderV2PhaseBuilder:
+		return p.Builder
+	case evidence.OrderV2PhaseTarget:
+		return p.Installer
+	case evidence.OrderV2PhaseVerifier:
+		return p.Verifier
+	case evidence.OrderV2PhaseCapture:
+		return p.Observer
+	}
+	return OrderProgram{}
+}
+
+// OrderV2ProjectedFile is one permitted file in the builder's materialized
+// KTD3 projection. Data is the exact approved content and Digest binds it.
+type OrderV2ProjectedFile struct {
+	Path   string
+	Digest string
+	Data   []byte
+}
+
+// OrderV2AssembledRepository is the trusted assembly output for one approved
+// repository: the pinned base, the combined tree commit, the combined change
+// and the materialized projection of the replayed sources. The builder never
+// receives Git history, excluded paths, submodule content or a remote.
+type OrderV2AssembledRepository struct {
+	Base  string
+	Tree  string
+	Patch []byte
+	Files []OrderV2ProjectedFile
+}
+
+// OrderV2AttemptCapture is one authorized final task capture together with the
+// exact patch bytes that produced it.
+type OrderV2AttemptCapture struct {
+	Attempt evidence.OrderV2Attempt
+	Patch   []byte
+}
+
+// OrderV2QualifyAuthorization is the current grant for this generation. Risk
+// is evaluated against MaxRisk and Votes even when a product check fails. A
+// negative value means the fact cannot be determined and holds the candidate.
+type OrderV2QualifyAuthorization struct {
+	MaxRisk        RiskTier
+	Votes          int
+	RepairAttempts int
+}
+
+// OrderV2QualifyInput is everything one V2 qualification run may use. The
+// coordinator supplies the signed scope, the trusted assembly projection and
+// captures, and the operator program pins; the untrusted worker report is
+// never an input. The provider must implement V2GuardedProvider (for example
+// through NewV2GuardedProvider); an unguarded provider is refused before any
+// guest is created.
+type OrderV2QualifyInput struct {
+	OrderID         string
+	Revision        uint64
+	Generation      uint64
+	PreviousReceipt string
+	History         []evidence.OrderSeal
+	Corrections     []evidence.OrderV2Correction
+	Scope           evidence.OrderV2Scope
+	// ScopeSeal is the pre-authorized scope seal. When zero the coordinator
+	// signs the supplied scope with the V2 journal key.
+	ScopeSeal         evidence.OrderSeal
+	Repositories      map[string]OrderV2AssembledRepository
+	Attempts          []OrderV2AttemptCapture
+	Reuse             []evidence.OrderV2Reuse
+	TrialInstructions []byte
+	Documents         map[string][]byte
+	Pins              OrderV2QualifyPins
+	Authorization     OrderV2QualifyAuthorization
+}
+
+// OrderV2CandidateRef is the factory's addressable reference to one sealed
+// qualification result. Every attachment, the candidate seal and the
+// qualification record are addressable in the private V2 blob store.
+type OrderV2CandidateRef struct {
+	OrderID         string            `json:"order_id"`
+	Revision        uint64            `json:"revision"`
+	Generation      uint64            `json:"generation"`
+	ScopeDigest     string            `json:"scope_digest"`
+	CandidateDigest string            `json:"candidate_digest"`
+	PackageDigest   string            `json:"package_digest"`
+	Challenge       string            `json:"challenge"`
+	Manifest        map[string]string `json:"manifest"`
+	ProofManifest   map[string]string `json:"proof_manifest"`
+	CandidateBlob   string            `json:"candidate_blob"`
+	Record          string            `json:"record"`
+}
+
+// OrderV2QualifyDecision is the coordinator-facing recommendation. This
+// pipeline only reports it; it never dispatches a repair or changes a stage.
+type OrderV2QualifyDecision struct {
+	Ready              bool         `json:"ready"`
+	Hold               string       `json:"hold,omitempty"`
+	NeedsAuthorization bool         `json:"needs_authorization,omitempty"`
+	ReworkEligible     bool         `json:"rework_eligible,omitempty"`
+	ProductVerified    bool         `json:"product_verified"`
+	Risk               RiskDecision `json:"risk"`
+}
+
+// OrderV2Qualification is one complete qualification result. Bundle is ready
+// for evidence.VerifyOrderV2; Decision says whether the coordinator may treat
+// the candidate as ready.
+type OrderV2Qualification struct {
+	Ref       OrderV2CandidateRef
+	Candidate evidence.OrderV2Candidate
+	Bundle    evidence.OrderV2Bundle
+	Verdict   evidence.OrderV2Verdict
+	Decision  OrderV2QualifyDecision
+}
+
+type orderV2QualifRecord struct {
+	Schema       string                                  `json:"schema"`
+	Ref          OrderV2CandidateRef                     `json:"ref"`
+	Decision     OrderV2QualifyDecision                  `json:"decision"`
+	Results      []evidence.OrderV2Result                `json:"results"`
+	Phases       map[string]evidence.OrderV2PhaseReceipt `json:"phases"`
+	Media        []evidence.OrderV2MediaBinding          `json:"media,omitempty"`
+	ChangedPaths []string                                `json:"changed_paths"`
+	RawMedia     map[string]string                       `json:"raw_media,omitempty"`
+}
+
+type orderV2QualifChange struct {
+	Before, After string
+}
+
+type orderV2QualifPlan struct {
+	scope          evidence.OrderV2Scope
+	scopeSeal      evidence.OrderSeal
+	orderID        string
+	generation     uint64
+	previous       string
+	history        []evidence.OrderSeal
+	corrections    []evidence.OrderV2Correction
+	reuse          []evidence.OrderV2Reuse
+	pins           OrderV2QualifyPins
+	programs       map[string]OrderProgram
+	attempts       map[string]evidence.OrderV2Attempt
+	attemptPatches map[string][]byte
+	attemptChanges map[string][]orderV2QualifChange
+	repositories   map[string]evidence.OrderV2CombinedTree
+	repoPatches    map[string][]byte
+	projections    map[string][]OrderV2ProjectedFile
+	changedPaths   []string
+	verifierChecks []orderV2QualifProbe
+	captureChecks  []orderV2QualifProbe
+	trialDocument  []byte
+	documents      map[string][]byte
+	verifierFiles  []string
+	authorization  OrderV2QualifyAuthorization
+	guard          *V2CreateGuard
+	policy         V2BudgetPolicy
+	runID          string
+	reserveMicros  int64
+}
+
+type orderV2QualifBuildSource struct{ Dir, Base, Tree string }
+type orderV2QualifBuildInput struct {
+	Repositories map[string]orderV2QualifBuildSource
+}
+type orderV2QualifBuilt struct {
+	Package       []byte
+	PackageDigest string
+	InputDigest   string
+	Documents     map[string][]byte
+}
+
+type orderV2QualifProbe struct {
+	ID, Check, FixtureDigest string
+}
+type orderV2QualifProbeInput struct {
+	TargetCubeID, Challenge string
+	Manifest                map[string]string
+	Checks                  []orderV2QualifProbe
+}
+type orderV2QualifObservation struct {
+	ID, Check, Actual, Unit, PackageDigest, FixtureDigest, ProofDigest string
+	Status                                                             string
+}
+type orderV2QualifProbeReport struct {
+	TargetCubeID, Challenge string
+	Observations            []orderV2QualifObservation
+}
+
+type orderV2QualifCapture struct {
+	ID, Check, FixtureDigest, RawFile, RawDigest, Actual, Unit, PackageDigest string
+	Status                                                                    string
+}
+type orderV2QualifCaptureInput struct {
+	TargetCubeID, Challenge string
+	Manifest                map[string]string
+	Checks                  []orderV2QualifProbe
+}
+type orderV2QualifCaptureReport struct {
+	TargetCubeID, Challenge string
+	Captures                []orderV2QualifCapture
+}
+type orderV2QualifSanitizeInput struct {
+	Criterion, RawFile, RawDigest, Derivative string
+}
+type orderV2QualifSanitizeReport struct {
+	Derivative, SanitizedDigest string
+	Redactions                  int
+}
+
+type orderV2QualifMedia struct {
+	ID         string
+	Derivative string
+	Sanitized  []byte
+	Redactions int
+}
+type orderV2QualifSeen struct {
+	ID, Check, Status, Actual, Unit string
+	Fixture, RawProof, Proof        []byte
+	Media                           *orderV2QualifMedia
+}
+type orderV2QualifPhaseRun struct {
+	CubeID         string
+	Started, Ended time.Time
+}
+type orderV2QualifAssembled struct {
+	Attachments   map[string][]byte
+	Manifest      map[string]string
+	ProofManifest map[string]string
+	Results       []evidence.OrderV2Result
+	Media         []evidence.OrderV2MediaBinding
+	RawMedia      map[string][]byte
+}
+
+// QualifyOrderV2 runs the complete KTD8 qualification pipeline for one
+// authorized generation and returns the sealed candidate, the protected V2
+// bundle, the factory reference and the coordinator-facing decision. The
+// provider must implement V2GuardedProvider (for example through the
+// factory-owned NewV2GuardedProvider wrapper) so every guest creation consumes
+// a provider-side single-use claim; an unguarded provider is refused before
+// any guest is created. Each qualification phase reserves a bounded share of
+// the verification phase, claims its first-use right through V2CreationAdapter
+// and settles the reservation after a confirmed teardown; the caller still
+// commits the sealed candidate to the order journal.
+func (d *V2Desk) QualifyOrderV2(ctx context.Context, provider sandbox.Provider, in OrderV2QualifyInput) (out OrderV2Qualification, err error) {
+	if provider == nil || ctx.Err() != nil {
+		return out, fmt.Errorf("%w: missing context or admitted V2 guest provider", ErrOrderV2Qualification)
+	}
+	plan, err := d.orderV2QualifPrepare(&in)
+	if err != nil {
+		return out, err
+	}
+	guard, err := v2CreateGuardFor(provider)
+	if err != nil {
+		return out, fmt.Errorf("%w: %v", ErrOrderV2Qualification, err)
+	}
+	policy, err := d.BudgetPolicy()
+	if err != nil {
+		return out, fmt.Errorf("%w: V2 qualification budget is unavailable: %v", ErrOrderV2Qualification, err)
+	}
+	challenge := rand.Text()
+	plan.guard, plan.policy, plan.runID = guard, policy, challenge
+	if plan.reserveMicros, err = d.v2QualifReservationMicros(plan, policy); err != nil {
+		return out, fmt.Errorf("%w: %v", ErrOrderV2Qualification, err)
+	}
+	runs := map[string]orderV2QualifPhaseRun{}
+
+	var built orderV2QualifBuilt
+	builderRun, err := d.orderV2QualifRunPhase(ctx, provider, plan, evidence.OrderV2PhaseBuilder, func(phaseCtx context.Context, sb sandbox.Sandbox) error {
+		got, buildErr := d.orderV2QualifBuild(phaseCtx, sb, plan)
+		if buildErr != nil {
+			return buildErr
+		}
+		built = got
+		return nil
+	})
+	if err != nil {
+		return out, err
+	}
+	runs[evidence.OrderV2PhaseBuilder] = builderRun
+
+	target, targetStarted, err := d.orderV2QualifOpenGuest(ctx, provider, plan, evidence.OrderV2PhaseTarget)
+	if err != nil {
+		return out, err
+	}
+	targetClosed := false
+	defer func() {
+		if targetClosed {
+			return
+		}
+		if _, closeErr := d.orderV2QualifCloseGuest(ctx, provider, plan, evidence.OrderV2PhaseTarget, target); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	targetEnded := targetStarted
+	installErr := func() error {
+		if err := orderV2QualifWrite(ctx, target, "/workspace/package.bin", built.Package, built.PackageDigest); err != nil {
+			return err
+		}
+		if _, err := plan.programs[evidence.OrderV2PhaseTarget].run(ctx, target, orderPackage{built.PackageDigest}); err != nil {
+			return fmt.Errorf("%w: installer failed: %v", ErrOrderV2Qualification, err)
+		}
+		targetEnded = time.Now().UTC()
+		return nil
+	}()
+	if installErr != nil {
+		return out, installErr
+	}
+
+	var observed map[string]orderV2QualifSeen
+	verifierRun, err := d.orderV2QualifRunPhase(ctx, provider, plan, evidence.OrderV2PhaseVerifier, func(phaseCtx context.Context, sb sandbox.Sandbox) error {
+		got, observeErr := d.orderV2QualifVerify(phaseCtx, sb, plan, target.ID(), challenge, built)
+		if observeErr != nil {
+			return observeErr
+		}
+		observed = got
+		return nil
+	})
+	if err != nil {
+		return out, err
+	}
+	runs[evidence.OrderV2PhaseVerifier] = verifierRun
+
+	if len(plan.captureChecks) > 0 {
+		captureRun, captureErr := d.orderV2QualifRunPhase(ctx, provider, plan, evidence.OrderV2PhaseCapture, func(phaseCtx context.Context, sb sandbox.Sandbox) error {
+			captured, observeErr := d.orderV2QualifCapture(phaseCtx, sb, plan, target.ID(), challenge, built)
+			if observeErr != nil {
+				return observeErr
+			}
+			for id, row := range captured {
+				if _, exists := observed[id]; exists {
+					return fmt.Errorf("%w: duplicate captured criterion %q", ErrOrderV2Qualification, id)
+				}
+				observed[id] = row
+			}
+			return nil
+		})
+		if captureErr != nil {
+			return out, captureErr
+		}
+		runs[evidence.OrderV2PhaseCapture] = captureRun
+	}
+
+	if _, err = d.orderV2QualifCloseGuest(ctx, provider, plan, evidence.OrderV2PhaseTarget, target); err != nil {
+		return out, err
+	}
+	targetClosed = true
+	runs[evidence.OrderV2PhaseTarget] = orderV2QualifPhaseRun{CubeID: target.ID(), Started: targetStarted, Ended: targetEnded}
+
+	phases, err := orderV2QualifPhases(plan, challenge, runs, built.PackageDigest, built.InputDigest)
+	if err != nil {
+		return out, err
+	}
+	assembled, err := d.orderV2QualifAssemble(plan, built, challenge, target.ID(), observed)
+	if err != nil {
+		return out, err
+	}
+	risk, admitted, riskHold := d.orderV2QualifRisk(plan)
+
+	candidate := evidence.OrderV2Candidate{
+		OrderID:           plan.orderID,
+		Revision:          plan.scope.Revision,
+		ScopeDigest:       plan.scopeSeal.Digest,
+		Generation:        plan.generation,
+		PreviousReceipt:   plan.previous,
+		Challenge:         challenge,
+		Attempts:          plan.attemptList(),
+		Reuse:             plan.reuse,
+		Repositories:      plan.repositories,
+		Phases:            phases,
+		PackageDigest:     built.PackageDigest,
+		Manifest:          assembled.Manifest,
+		ProofManifest:     assembled.ProofManifest,
+		Results:           assembled.Results,
+		Media:             assembled.Media,
+		Corrections:       plan.correctionIDs(),
+		TrialInstructions: digestOfBytes(plan.trialDocument),
+	}
+	seal, err := evidence.SealOrder(evidence.OrderKindCandidateV2, candidate, d.journal.key)
+	if err != nil {
+		return out, fmt.Errorf("%w: cannot seal candidate: %v", ErrOrderV2Qualification, err)
+	}
+	bundle := evidence.OrderV2Bundle{Scope: plan.scopeSeal, Candidate: seal, History: plan.history, Attachments: assembled.Attachments}
+	verdict, err := evidence.VerifyOrderV2(bundle, evidence.OrderV2VerifyOptions{PublicKeys: []ed25519.PublicKey{d.journal.pub}})
+	if err != nil {
+		return out, fmt.Errorf("%w: sealed candidate does not verify: %v", ErrOrderV2Qualification, err)
+	}
+	decision := orderV2QualifDecision(plan, assembled.Results, verdict, risk, admitted, riskHold)
+
+	for _, name := range slices.Sorted(maps.Keys(assembled.Attachments)) {
+		digest, storeErr := d.StoreBlob(assembled.Attachments[name])
+		if storeErr != nil {
+			return out, fmt.Errorf("%w: cannot store %s: %v", ErrOrderV2Qualification, name, storeErr)
+		}
+		if digest != assembled.Manifest[name] {
+			return out, fmt.Errorf("%w: stored %s digest differs from its manifest", ErrOrderV2Qualification, name)
+		}
+	}
+	for criterion, raw := range assembled.RawMedia {
+		digest, storeErr := d.StoreBlob(raw)
+		if storeErr != nil {
+			return out, fmt.Errorf("%w: cannot store private raw media: %v", ErrOrderV2Qualification, storeErr)
+		}
+		if digest != assembled.ProofManifest[criterion] {
+			return out, fmt.Errorf("%w: stored raw media digest differs from its proof", ErrOrderV2Qualification)
+		}
+	}
+	candidateBlob, err := d.StoreBlob(orderJSON(seal))
+	if err != nil {
+		return out, fmt.Errorf("%w: cannot store sealed candidate: %v", ErrOrderV2Qualification, err)
+	}
+	ref := OrderV2CandidateRef{
+		OrderID: plan.orderID, Revision: plan.scope.Revision, Generation: plan.generation,
+		ScopeDigest: plan.scopeSeal.Digest, CandidateDigest: seal.Digest, PackageDigest: built.PackageDigest,
+		Challenge: challenge, Manifest: assembled.Manifest, ProofManifest: assembled.ProofManifest,
+		CandidateBlob: candidateBlob,
+	}
+	rawMedia := map[string]string{}
+	for criterion := range assembled.RawMedia {
+		rawMedia[criterion] = assembled.ProofManifest[criterion]
+	}
+	record := orderV2QualifRecord{
+		Schema: orderV2QualifSchema, Ref: ref, Decision: decision, Results: assembled.Results,
+		Phases: phases, Media: assembled.Media, ChangedPaths: slices.Clone(plan.changedPaths), RawMedia: rawMedia,
+	}
+	recordDigest, err := d.StoreBlob(orderJSON(record))
+	if err != nil {
+		return out, fmt.Errorf("%w: cannot store qualification record: %v", ErrOrderV2Qualification, err)
+	}
+	ref.Record = recordDigest
+	return OrderV2Qualification{Ref: ref, Candidate: candidate, Bundle: bundle, Verdict: verdict, Decision: decision}, nil
+}
+
+// v2QualifReservationMicros bounds one qualification guest's admission. The
+// four qualification phases each reserve a quarter of the smallest approved
+// verification/order/scope ceiling, so two concurrent guests (target and
+// verifier) stay inside the phase while an empty or unreadable budget blocks
+// qualification instead of silently creating unfunded guests.
+func (d *V2Desk) v2QualifReservationMicros(plan *orderV2QualifPlan, policy V2BudgetPolicy) (int64, error) {
+	ceiling := int64(0)
+	for _, candidate := range []int64{
+		policy.Phases[V2PhaseVerification],
+		policy.orderCeiling(),
+		plan.scope.Limits.SpendMicros,
+	} {
+		if candidate > 0 && (ceiling == 0 || candidate < ceiling) {
+			ceiling = candidate
+		}
+	}
+	if ceiling <= 0 {
+		return 0, errors.New("qualification budget has no bounded verification ceiling")
+	}
+	if micros := ceiling / 4; micros > 0 {
+		return micros, nil
+	}
+	return 1, nil
+}
+
+func (p *orderV2QualifPlan) phaseLease(phase string) string {
+	digest := strings.TrimPrefix(digestOfBytes([]byte("qualification-lease\x00"+p.runID+"\x00"+phase)), "sha256:")
+	return "qualification-" + digest[:24]
+}
+
+func (p *orderV2QualifPlan) phaseEffect(phase string) string {
+	digest := strings.TrimPrefix(digestOfBytes([]byte("qualification-effect\x00"+p.runID+"\x00"+phase)), "sha256:")
+	return "qualification-" + phase + "-" + digest[:16]
+}
+
+// orderV2QualifPrepare validates every authorized input before any guest is
+// created. It derives the exact projection, capture, check and file sets the
+// pipeline may use; nothing here trusts a worker summary.
+func (d *V2Desk) orderV2QualifPrepare(in *OrderV2QualifyInput) (*orderV2QualifPlan, error) {
+	if d == nil || !d.Protected() {
+		return nil, fmt.Errorf("%w: protected V2 mode is required", ErrOrderV2Qualification)
+	}
+	if len(d.journal.key) != ed25519.PrivateKeySize || len(d.journal.pub) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("%w: qualification requires the coordinator signing key", ErrOrderV2Qualification)
+	}
+	if in == nil || !orderName.MatchString(in.OrderID) || in.Revision == 0 {
+		return nil, fmt.Errorf("%w: incomplete order qualification identity", ErrOrderV2Qualification)
+	}
+	plan := &orderV2QualifPlan{
+		orderID: in.OrderID, authorization: in.Authorization,
+		pins:           in.Pins,
+		programs:       map[string]OrderProgram{},
+		attempts:       map[string]evidence.OrderV2Attempt{},
+		repositories:   map[string]evidence.OrderV2CombinedTree{},
+		repoPatches:    map[string][]byte{},
+		projections:    map[string][]OrderV2ProjectedFile{},
+		documents:      map[string][]byte{},
+		attemptPatches: map[string][]byte{},
+		attemptChanges: map[string][]orderV2QualifChange{},
+	}
+	if err := orderV2QualifScopeShape(in.Scope); err != nil {
+		return nil, err
+	}
+	scope := in.Scope
+	if scope.OrderID != in.OrderID || scope.Revision != in.Revision {
+		return nil, fmt.Errorf("%w: supplied scope identity differs from the qualification request", ErrOrderV2Qualification)
+	}
+	if in.Pins.Template == "" || in.Pins.TimeoutSeconds <= 0 || in.Pins.TimeoutSeconds > orderV2QualifMaxGuestSeconds {
+		return nil, fmt.Errorf("%w: invalid qualification guest settings", ErrOrderV2Qualification)
+	}
+	captureRequired := slices.Contains(scope.Phases, evidence.OrderV2PhaseCapture)
+	for _, program := range []struct {
+		name string
+		p    OrderProgram
+	}{{"builder", in.Pins.Builder}, {"installer", in.Pins.Installer}, {"verifier", in.Pins.Verifier}, {"observer", in.Pins.Observer}, {"sanitizer", in.Pins.Sanitizer}} {
+		optional := (program.name == "observer" || program.name == "sanitizer") && !captureRequired
+		if optional && program.p.Path == "" {
+			continue
+		}
+		if !strings.HasPrefix(program.p.Path, "/opt/") || path.Clean(program.p.Path) != program.p.Path ||
+			!orderV2QualifDigest(program.p.Digest) {
+			return nil, fmt.Errorf("%w: invalid or unpinned %s program", ErrOrderV2Qualification, program.name)
+		}
+	}
+	if captureRequired && len(in.Pins.AllowOut) == 0 {
+		return nil, fmt.Errorf("%w: visible capture needs an approved observation allowlist", ErrOrderV2Qualification)
+	}
+
+	// The authorized scope seal is the review subject. Reusing a persisted seal
+	// proves the caller did not rewrite it at qualification time.
+	if in.ScopeSeal.IsZero() {
+		seal, err := evidence.SealOrder(evidence.OrderKindScopeV2, scope, d.journal.key)
+		if err != nil {
+			return nil, fmt.Errorf("%w: cannot seal authorized scope: %v", ErrOrderV2Qualification, err)
+		}
+		plan.scope, plan.scopeSeal = scope, seal
+	} else {
+		var sealed evidence.OrderV2Scope
+		if err := evidence.VerifyOrderSeal(in.ScopeSeal, evidence.OrderKindScopeV2, []ed25519.PublicKey{d.journal.pub}, &sealed); err != nil {
+			return nil, fmt.Errorf("%w: authorized scope seal does not verify: %v", ErrOrderV2Qualification, err)
+		}
+		if !orderV2QualifSameJSON(scope, sealed) {
+			return nil, fmt.Errorf("%w: supplied scope differs from its authorized seal", ErrOrderV2Qualification)
+		}
+		plan.scope, plan.scopeSeal = sealed, in.ScopeSeal
+	}
+	scope = plan.scope
+
+	// Program pins must equal the authorized scope. A changed mandatory tool
+	// invalidates the generation before any guest starts.
+	wantPrograms := map[string]string{
+		evidence.OrderV2PhaseBuilder:  scope.Programs.Builder,
+		evidence.OrderV2PhaseTarget:   scope.Programs.Installer,
+		evidence.OrderV2PhaseVerifier: scope.Programs.Verifier,
+		evidence.OrderV2PhaseCapture:  scope.Programs.Observer,
+	}
+	plan.programs[evidence.OrderV2PhaseBuilder] = in.Pins.Builder
+	plan.programs[evidence.OrderV2PhaseTarget] = in.Pins.Installer
+	plan.programs[evidence.OrderV2PhaseVerifier] = in.Pins.Verifier
+	if slices.Contains(scope.Phases, evidence.OrderV2PhaseCapture) {
+		plan.programs[evidence.OrderV2PhaseCapture] = in.Pins.Observer
+		if in.Pins.Sanitizer.Path == "" || in.Pins.Sanitizer.Digest != scope.Programs.Sanitizer {
+			return nil, fmt.Errorf("%w: the sanitizer pin differs from the authorized scope", ErrOrderV2Qualification)
+		}
+	}
+	for phase, program := range plan.programs {
+		if program.Digest != wantPrograms[phase] {
+			return nil, fmt.Errorf("%w: the %s program pin differs from the authorized scope", ErrOrderV2Qualification, phase)
+		}
+	}
+
+	// Generation and return-chain continuity.
+	plan.history = slices.Clone(in.History)
+	rows, err := orderV2QualifHistory(scope, plan.history, []ed25519.PublicKey{d.journal.pub})
+	if err != nil {
+		return nil, err
+	}
+	plan.generation = in.Generation
+	if plan.generation == 0 {
+		plan.generation = scope.Generation
+	}
+	if plan.generation < scope.Generation {
+		return nil, fmt.Errorf("%w: candidate generation predates the authorized scope", ErrOrderV2Qualification)
+	}
+	if len(plan.history) == 0 {
+		if in.PreviousReceipt != "" {
+			return nil, fmt.Errorf("%w: a previous receipt needs a signed return history", ErrOrderV2Qualification)
+		}
+	} else {
+		last := plan.history[len(plan.history)-1]
+		if in.PreviousReceipt != last.Digest {
+			return nil, fmt.Errorf("%w: previous receipt does not identify the last return", ErrOrderV2Qualification)
+		}
+		if rows[len(rows)-1].Generation >= plan.generation {
+			return nil, fmt.Errorf("%w: replacement generation does not follow the return history", ErrOrderV2Qualification)
+		}
+	}
+	plan.previous = in.PreviousReceipt
+
+	// Retained corrections are carried into the replacement and re-observed.
+	seenCorrections := map[string]bool{}
+	for _, correction := range in.Corrections {
+		obligation, ok := orderV2QualifObligation(scope, correction.Criterion)
+		if !orderV2QualifName.MatchString(correction.ID) || seenCorrections[correction.ID] ||
+			!orderV2QualifDigest(correction.Source) || !orderV2QualifDigest(correction.Digest) ||
+			correction.SupersededBy != "" || !ok || correction.Check != obligation.Check {
+			return nil, fmt.Errorf("%w: invalid retained correction %q", ErrOrderV2Qualification, correction.ID)
+		}
+		seenCorrections[correction.ID] = true
+		plan.corrections = append(plan.corrections, correction)
+	}
+
+	// Attempts: one final captured change per authorized task, within the task
+	// write grant and equal to the paths its own patch captures.
+	tasks := map[string]evidence.OrderV2Task{}
+	for _, task := range scope.Tasks {
+		tasks[task.ID] = task
+	}
+	changed := map[string]bool{}
+	for _, capture := range in.Attempts {
+		attempt := capture.Attempt
+		task, ok := tasks[attempt.Task]
+		if !ok || attempt.ID != attempt.Task {
+			return nil, fmt.Errorf("%w: attempt does not name an authorized task", ErrOrderV2Qualification)
+		}
+		if plan.attempts[attempt.Task].ID != "" {
+			return nil, fmt.Errorf("%w: repeated attempt for task %q", ErrOrderV2Qualification, attempt.Task)
+		}
+		if !orderV2QualifCommit.MatchString(attempt.InputTree) || !orderV2QualifCommit.MatchString(attempt.OutputTree) ||
+			attempt.InputTree == attempt.OutputTree || !orderV2QualifDigest(attempt.PatchDigest) {
+			return nil, fmt.Errorf("%w: attempt %q is not a bounded captured change", ErrOrderV2Qualification, attempt.ID)
+		}
+		if len(capture.Patch) == 0 || !bytes.HasPrefix(capture.Patch, []byte("diff --git ")) ||
+			digestOfBytes(capture.Patch) != attempt.PatchDigest {
+			return nil, fmt.Errorf("%w: attempt %q patch is missing, unbound or substituted", ErrOrderV2Qualification, attempt.ID)
+		}
+		changes, err := orderV2QualifPatchChanges(capture.Patch)
+		if err != nil {
+			return nil, err
+		}
+		paths := map[string]bool{}
+		for _, change := range changes {
+			for _, changedPath := range []string{change.Before, change.After} {
+				if changedPath == "" {
+					continue
+				}
+				if err := orderV2QualifPath("attempt path", changedPath); err != nil {
+					return nil, err
+				}
+				if !orderV2QualifWithin(task.WritePaths, changedPath) {
+					return nil, fmt.Errorf("%w: attempt %q changed a path outside its write grant", ErrOrderV2Qualification, attempt.ID)
+				}
+				paths[changedPath] = true
+				if !changed[changedPath] {
+					changed[changedPath] = true
+					plan.changedPaths = append(plan.changedPaths, changedPath)
+				}
+			}
+		}
+		recorded := map[string]bool{}
+		for _, changedPath := range attempt.Paths {
+			if orderV2QualifPath("attempt path", changedPath) != nil || recorded[changedPath] || !paths[changedPath] {
+				return nil, fmt.Errorf("%w: attempt %q recorded paths differ from its captured patch", ErrOrderV2Qualification, attempt.ID)
+			}
+			recorded[changedPath] = true
+		}
+		if len(recorded) != len(paths) {
+			return nil, fmt.Errorf("%w: attempt %q recorded paths differ from its captured patch", ErrOrderV2Qualification, attempt.ID)
+		}
+		plan.attempts[attempt.Task] = attempt
+		plan.attemptPatches[attempt.Task] = capture.Patch
+		plan.attemptChanges[attempt.Task] = changes
+	}
+	if len(plan.attempts) != len(scope.Tasks) {
+		return nil, fmt.Errorf("%w: the qualification omits an authorized task capture", ErrOrderV2Qualification)
+	}
+	slices.Sort(plan.changedPaths)
+
+	// Reuse links bind an already confirmed attempt to this generation.
+	historyCandidates := map[string]bool{}
+	for _, row := range rows {
+		historyCandidates[row.CandidateDigest] = true
+	}
+	reused := map[string]bool{}
+	for _, reuse := range in.Reuse {
+		attempt, ok := plan.attempts[reuse.Task]
+		if !ok || reuse.Attempt != reuse.Task || reused[reuse.Task] ||
+			!orderV2QualifDigest(reuse.SourceCandidate) || !orderV2QualifName.MatchString(reuse.SourceAttempt) ||
+			reuse.SourceAttempt != reuse.Task || !historyCandidates[reuse.SourceCandidate] {
+			return nil, fmt.Errorf("%w: reuse link does not name a confirmed attempt", ErrOrderV2Qualification)
+		}
+		if reuse.SourceTree != attempt.InputTree || reuse.TargetTree != attempt.OutputTree ||
+			reuse.SourcePatchDigest != attempt.PatchDigest || reuse.TargetPatchDigest != attempt.PatchDigest {
+			return nil, fmt.Errorf("%w: reuse link differs from the copied attempt", ErrOrderV2Qualification)
+		}
+		reused[reuse.Task] = true
+		plan.reuse = append(plan.reuse, reuse)
+	}
+	for task, attempt := range plan.attempts {
+		if attempt.Reused != reused[task] {
+			return nil, fmt.Errorf("%w: attempt %q reuse flag differs from its reuse link", ErrOrderV2Qualification, attempt.ID)
+		}
+	}
+	if len(plan.reuse) > 0 && plan.previous == "" {
+		return nil, fmt.Errorf("%w: reuse requires a replacement generation", ErrOrderV2Qualification)
+	}
+
+	// Repositories: the approved base, the combined tree, the combined patch
+	// and exactly the materialized projection the builder may receive.
+	if len(in.Repositories) != len(scope.Repositories) {
+		return nil, fmt.Errorf("%w: the qualification omits or adds a repository", ErrOrderV2Qualification)
+	}
+	for repository, approved := range scope.Repositories {
+		assembled, ok := in.Repositories[repository]
+		if !ok || assembled.Base != approved.Base || !orderV2QualifCommit.MatchString(assembled.Tree) ||
+			assembled.Tree == assembled.Base {
+			return nil, fmt.Errorf("%w: repository %q has no bound assembled tree", ErrOrderV2Qualification, repository)
+		}
+		if len(assembled.Patch) == 0 || !bytes.HasPrefix(assembled.Patch, []byte("diff --git ")) {
+			return nil, fmt.Errorf("%w: repository %q combined change is not a patch", ErrOrderV2Qualification, repository)
+		}
+		combinedChanges, err := orderV2QualifPatchChanges(assembled.Patch)
+		if err != nil {
+			return nil, err
+		}
+		want := map[string]bool{}
+		for _, task := range scope.Tasks {
+			if task.Repository != repository {
+				continue
+			}
+			for _, change := range plan.attemptChanges[task.ID] {
+				if change.Before != "" {
+					want[change.Before] = true
+				}
+				if change.After != "" {
+					want[change.After] = true
+				}
+			}
+		}
+		got := map[string]bool{}
+		for _, change := range combinedChanges {
+			if change.Before != "" {
+				got[change.Before] = true
+			}
+			if change.After != "" {
+				got[change.After] = true
+			}
+		}
+		if !orderV2QualifSameSet(want, got) {
+			return nil, fmt.Errorf("%w: repository %q assembly differs from its captured changes", ErrOrderV2Qualification, repository)
+		}
+
+		if len(assembled.Files) == 0 || len(assembled.Files) > orderV2QualifMaxProjectionFiles {
+			return nil, fmt.Errorf("%w: repository %q projection is empty or oversized", ErrOrderV2Qualification, repository)
+		}
+		present := map[string]bool{}
+		var total int64
+		files := make([]OrderV2ProjectedFile, 0, len(assembled.Files))
+		for _, file := range assembled.Files {
+			if orderV2QualifProjectionPath(file.Path) != nil || present[file.Path] || !orderV2QualifDigest(file.Digest) ||
+				digestOfBytes(file.Data) != file.Digest {
+				return nil, fmt.Errorf("%w: repository %q projection entry is unsafe or substituted", ErrOrderV2Qualification, repository)
+			}
+			total += int64(len(file.Data))
+			if total > orderV2QualifMaxProjectionBytes {
+				return nil, fmt.Errorf("%w: repository %q projection exceeds its bound", ErrOrderV2Qualification, repository)
+			}
+			present[file.Path] = true
+			files = append(files, file)
+		}
+		for _, task := range scope.Tasks {
+			if task.Repository != repository {
+				continue
+			}
+			for _, change := range plan.attemptChanges[task.ID] {
+				if change.After != "" && !present[change.After] {
+					return nil, fmt.Errorf("%w: repository %q projection omits the captured %q", ErrOrderV2Qualification, repository, change.After)
+				}
+				if change.Before != "" && change.Before != change.After && present[change.Before] {
+					return nil, fmt.Errorf("%w: repository %q projection retains the removed %q", ErrOrderV2Qualification, repository, change.Before)
+				}
+			}
+		}
+		slices.SortFunc(files, func(a, b OrderV2ProjectedFile) int { return strings.Compare(a.Path, b.Path) })
+		plan.repositories[repository] = evidence.OrderV2CombinedTree{
+			Base: assembled.Base, Tree: assembled.Tree, PatchDigest: digestOfBytes(assembled.Patch),
+		}
+		plan.repoPatches[repository] = assembled.Patch
+		plan.projections[repository] = files
+	}
+
+	// Required files: the operator's exact exported set, the package and the
+	// trial instructions, and the fixed builder documents.
+	required := map[string]bool{}
+	for _, name := range scope.Files {
+		if orderV2QualifPath("required file", name) != nil || required[name] || !orderV2QualifFileName(name) {
+			return nil, fmt.Errorf("%w: invalid or repeated required file %q", ErrOrderV2Qualification, name)
+		}
+		required[name] = true
+	}
+	for _, name := range append([]string{"package.bin", evidence.OrderV2TrialInstructionsFile}, orderV2QualifBuilderDocuments...) {
+		if !required[name] {
+			return nil, fmt.Errorf("%w: the authorized scope does not require %s", ErrOrderV2Qualification, name)
+		}
+	}
+	if len(in.TrialInstructions) == 0 || int64(len(in.TrialInstructions)) > evidence.MaxAttachmentBytes ||
+		len(bytes.TrimSpace(in.TrialInstructions)) == 0 {
+		return nil, fmt.Errorf("%w: missing or oversized trial instructions", ErrOrderV2Qualification)
+	}
+	plan.trialDocument = in.TrialInstructions
+	if len(in.Documents) > orderV2QualifMaxDocuments {
+		return nil, fmt.Errorf("%w: too many supplied documents", ErrOrderV2Qualification)
+	}
+	for name, data := range in.Documents {
+		if !required[name] || name == "package.bin" || name == evidence.OrderV2TrialInstructionsFile ||
+			slices.Contains(orderV2QualifBuilderDocuments, name) {
+			return nil, fmt.Errorf("%w: supplied document %q is not an authorized supporting file", ErrOrderV2Qualification, name)
+		}
+		if len(data) == 0 || int64(len(data)) > evidence.MaxAttachmentBytes {
+			return nil, fmt.Errorf("%w: supplied document %q is empty or oversized", ErrOrderV2Qualification, name)
+		}
+		plan.documents[name] = data
+	}
+
+	plan.verifierChecks, plan.captureChecks = orderV2QualifProbes(scope)
+	for _, probe := range plan.captureChecks {
+		if !orderV2QualifName.MatchString("media-" + probe.ID) {
+			return nil, fmt.Errorf("%w: visible criterion %q is too long for a media binding", ErrOrderV2Qualification, probe.ID)
+		}
+	}
+	for _, name := range scope.Files {
+		if name != evidence.OrderV2TrialInstructionsFile {
+			plan.verifierFiles = append(plan.verifierFiles, name)
+		}
+	}
+	for repository := range plan.repoPatches {
+		plan.verifierFiles = append(plan.verifierFiles, evidence.OrderV2SourcePatchName(repository))
+	}
+	for _, task := range scope.Tasks {
+		plan.verifierFiles = append(plan.verifierFiles, evidence.OrderV2AttemptPatchName(task.ID))
+	}
+	slices.Sort(plan.verifierFiles)
+	return plan, nil
+}
+
+// orderV2QualifScopeShape mirrors the contract's structural scope checks so an
+// unusable scope is refused before any program runs. The sealed candidate is
+// still re-verified by evidence.VerifyOrderV2 afterwards.
+func orderV2QualifScopeShape(scope evidence.OrderV2Scope) error {
+	bad := func(format string, args ...any) error {
+		return fmt.Errorf("%w: "+format, append([]any{ErrOrderV2Qualification}, args...)...)
+	}
+	if !orderV2QualifToken.MatchString(scope.OrderID) || scope.Revision == 0 || scope.Generation == 0 {
+		return bad("incomplete scope identity")
+	}
+	if !orderV2QualifDigest(scope.PolicyDigest) || !orderV2QualifDigest(scope.ContextDigest) {
+		return bad("scope policy or context digest is invalid")
+	}
+	if len(scope.Repositories) == 0 || len(scope.Tasks) == 0 || len(scope.Checks) == 0 || len(scope.Obligations) == 0 {
+		return bad("scope is missing repositories, tasks, checks or obligations")
+	}
+	repositories := map[string]bool{}
+	for id, repository := range scope.Repositories {
+		if !orderV2QualifName.MatchString(id) || !orderV2QualifCommit.MatchString(repository.Base) {
+			return bad("invalid approved repository %q", id)
+		}
+		repositories[id] = true
+	}
+	tasks := map[string]evidence.OrderV2Task{}
+	for _, task := range scope.Tasks {
+		if !orderV2QualifName.MatchString(task.ID) || tasks[task.ID].ID != "" || !repositories[task.Repository] {
+			return bad("invalid or repeated task %q", task.ID)
+		}
+		if !orderV2QualifToken.MatchString(task.Owner) || len(task.WritePaths) == 0 {
+			return bad("task %q has no owner or write grant", task.ID)
+		}
+		for _, root := range append(slices.Clone(task.ReadPaths), task.WritePaths...) {
+			if orderV2QualifPath("task path", root) != nil {
+				return bad("task %q has an invalid path grant", task.ID)
+			}
+		}
+		for name, version := range task.Interfaces {
+			if !orderV2QualifName.MatchString(name) || !orderV2QualifToken.MatchString(version) {
+				return bad("task %q has an invalid interface version", task.ID)
+			}
+		}
+		tasks[task.ID] = task
+	}
+	for _, task := range scope.Tasks {
+		for _, dependency := range task.DependsOn {
+			if dependency == task.ID || tasks[dependency].ID == "" {
+				return bad("task %q has an unknown dependency", task.ID)
+			}
+		}
+	}
+	visible, mandatoryAutomation := false, false
+	usedChecks := map[string]bool{}
+	for name, check := range scope.Checks {
+		if !orderV2QualifName.MatchString(name) || strings.TrimSpace(check.Expected) == "" || strings.TrimSpace(check.Unit) == "" {
+			return bad("check %q has no bounded identity, expected value or unit", name)
+		}
+		switch check.Family {
+		case evidence.OrderV2FamilyManual:
+			if check.ManualRole == "" || !orderV2QualifToken.MatchString(check.ManualRole) ||
+				strings.TrimSpace(check.Rubric) == "" || check.FixtureDigest != "" || check.ToolDigest != "" {
+				return bad("manual check %q is not a bounded reviewer rubric", name)
+			}
+		case evidence.OrderV2FamilyProgrammatic, evidence.OrderV2FamilyVisible:
+			if check.ManualRole != "" || !orderV2QualifDigest(check.FixtureDigest) || !orderV2QualifDigest(check.ToolDigest) {
+				return bad("machine check %q is missing its approved fixture or tool", name)
+			}
+			if check.Family == evidence.OrderV2FamilyVisible {
+				visible = true
+			}
+		default:
+			return bad("check %q has an unknown family", name)
+		}
+		if check.Mandatory && check.Family != evidence.OrderV2FamilyManual {
+			mandatoryAutomation = true
+		}
+	}
+	if !mandatoryAutomation {
+		return bad("scope has no mandatory automated check")
+	}
+	if len(scope.Obligations) > orderV2QualifMaxObligations {
+		return bad("scope declares too many criteria")
+	}
+	obligations := map[string]evidence.OrderV2Obligation{}
+	for _, obligation := range scope.Obligations {
+		check, ok := scope.Checks[obligation.Check]
+		if !orderV2QualifName.MatchString(obligation.ID) || obligations[obligation.ID].ID != "" || !ok ||
+			tasks[obligation.Task].ID == "" || obligation.Manual != (check.Family == evidence.OrderV2FamilyManual) {
+			return bad("invalid or repeated obligation %q", obligation.ID)
+		}
+		obligations[obligation.ID] = obligation
+		usedChecks[obligation.Check] = true
+	}
+	for name, check := range scope.Checks {
+		if check.Mandatory && !usedChecks[name] {
+			return bad("mandatory check %q is not bound to any criterion", name)
+		}
+	}
+	if !orderV2QualifDigest(scope.Programs.Builder) || !orderV2QualifDigest(scope.Programs.Installer) ||
+		!orderV2QualifDigest(scope.Programs.Verifier) {
+		return bad("scope is missing a pinned builder, installer or verifier")
+	}
+	if visible {
+		if !orderV2QualifDigest(scope.Programs.Observer) || !orderV2QualifDigest(scope.Programs.Sanitizer) {
+			return bad("visible checks require pinned observer and sanitizer programs")
+		}
+	}
+	if scope.Limits.AttachmentBytes <= 0 || scope.Limits.AttachmentFiles <= 0 || scope.Limits.SpendMicros <= 0 ||
+		scope.Limits.RepairAttempts < 0 || scope.Limits.TrialMinutes < 0 {
+		return bad("scope limits are not bounded")
+	}
+	seenPhases := map[string]bool{}
+	previousPhase := -1
+	for _, phase := range scope.Phases {
+		index, ok := orderV2QualifPhaseOrder[phase]
+		if !ok || seenPhases[phase] || index <= previousPhase {
+			return bad("invalid or out-of-order phase %q", phase)
+		}
+		seenPhases[phase] = true
+		previousPhase = index
+	}
+	for _, requiredPhase := range []string{evidence.OrderV2PhaseBuilder, evidence.OrderV2PhaseTarget, evidence.OrderV2PhaseVerifier} {
+		if !seenPhases[requiredPhase] {
+			return bad("scope does not require the %s phase", requiredPhase)
+		}
+	}
+	if visible != seenPhases[evidence.OrderV2PhaseCapture] {
+		return bad("capture phase must be required exactly when a visible check exists")
+	}
+	requiredFiles := map[string]bool{}
+	for _, name := range scope.Files {
+		if orderV2QualifPath("required file", name) != nil || requiredFiles[name] || !orderV2QualifFileName(name) {
+			return bad("invalid or repeated required file %q", name)
+		}
+		requiredFiles[name] = true
+	}
+	for _, name := range []string{"package.bin", evidence.OrderV2TrialInstructionsFile} {
+		if !requiredFiles[name] {
+			return bad("scope does not require %s", name)
+		}
+	}
+	assignments := map[string]bool{}
+	for _, assignment := range scope.Trials {
+		if !orderV2QualifName.MatchString(assignment.ID) || assignments[assignment.ID] ||
+			!orderV2QualifToken.MatchString(assignment.Reviewer) || !orderV2QualifToken.MatchString(assignment.Role) {
+			return bad("invalid or repeated trial assignment %q", assignment.ID)
+		}
+		assignments[assignment.ID] = true
+	}
+	if len(scope.Trials) == 0 {
+		return bad("scope assigns no trial reviewer")
+	}
+	for _, supersession := range scope.Supersessions {
+		if !orderV2QualifName.MatchString(supersession.ID) || strings.TrimSpace(supersession.Authority) == "" ||
+			strings.TrimSpace(supersession.Reason) == "" {
+			return bad("invalid scope supersession")
+		}
+	}
+	return nil
+}
+
+func orderV2QualifProbes(scope evidence.OrderV2Scope) (verifier, capture []orderV2QualifProbe) {
+	for _, obligation := range scope.Obligations {
+		check := scope.Checks[obligation.Check]
+		if obligation.Manual || check.Family == evidence.OrderV2FamilyManual {
+			continue
+		}
+		probe := orderV2QualifProbe{ID: obligation.ID, Check: obligation.Check, FixtureDigest: check.FixtureDigest}
+		if check.Family == evidence.OrderV2FamilyVisible {
+			capture = append(capture, probe)
+		} else {
+			verifier = append(verifier, probe)
+		}
+	}
+	return verifier, capture
+}
+
+func orderV2QualifHistory(scope evidence.OrderV2Scope, seals []evidence.OrderSeal, keys []ed25519.PublicKey) ([]evidence.OrderV2Disposition, error) {
+	rows := make([]evidence.OrderV2Disposition, len(seals))
+	previous := ""
+	var lastGeneration, lastRevision uint64
+	for index := range seals {
+		if err := evidence.VerifyOrderSeal(seals[index], evidence.OrderKindDispositionV2, keys, &rows[index]); err != nil {
+			return nil, fmt.Errorf("%w: return history does not verify: %v", ErrOrderV2Qualification, err)
+		}
+		row := rows[index]
+		if row.OrderID != scope.OrderID || row.Revision == 0 || row.Revision < lastRevision || row.Revision > scope.Revision ||
+			row.Generation <= lastGeneration || !orderV2QualifDigest(row.CandidateDigest) ||
+			row.Outcome != evidence.OrderV2OutcomeReturned || row.PreviousReceipt != previous {
+			return nil, fmt.Errorf("%w: invalid V2 return history", ErrOrderV2Qualification)
+		}
+		previous = seals[index].Digest
+		lastGeneration, lastRevision = row.Generation, row.Revision
+	}
+	return rows, nil
+}
+
+func (p *orderV2QualifPlan) attemptList() []evidence.OrderV2Attempt {
+	out := make([]evidence.OrderV2Attempt, 0, len(p.scope.Tasks))
+	for _, task := range p.scope.Tasks {
+		out = append(out, p.attempts[task.ID])
+	}
+	return out
+}
+
+func (p *orderV2QualifPlan) correctionIDs() []string {
+	ids := make([]string, 0, len(p.corrections))
+	for _, correction := range p.corrections {
+		ids = append(ids, correction.ID)
+	}
+	return ids
+}
+
+// orderV2QualifRunPhase creates one disposable guest, runs the phase callback
+// and destroys the guest. It is used for builder, verifier and capture. The
+// target is installed separately because it must keep serving.
+func (d *V2Desk) orderV2QualifRunPhase(ctx context.Context, provider sandbox.Provider, plan *orderV2QualifPlan, phase string, run func(context.Context, sandbox.Sandbox) error) (orderV2QualifPhaseRun, error) {
+	var result orderV2QualifPhaseRun
+	phaseCtx, cancel := context.WithTimeout(ctx, time.Duration(plan.pins.TimeoutSeconds)*time.Second)
+	defer cancel()
+	sb, started, err := d.orderV2QualifOpenGuest(phaseCtx, provider, plan, phase)
+	if err != nil {
+		return result, err
+	}
+	if err := run(phaseCtx, sb); err != nil {
+		phaseErr := fmt.Errorf("%w: %s phase failed: %v", ErrOrderV2Qualification, phase, err)
+		if _, closeErr := d.orderV2QualifCloseGuest(phaseCtx, provider, plan, phase, sb); closeErr != nil {
+			return result, errors.Join(phaseErr, closeErr)
+		}
+		return result, phaseErr
+	}
+	ended, err := d.orderV2QualifCloseGuest(phaseCtx, provider, plan, phase, sb)
+	if err != nil {
+		return result, err
+	}
+	return orderV2QualifPhaseRun{CubeID: sb.ID(), Started: started, Ended: ended}, nil
+}
+
+func (d *V2Desk) orderV2QualifOpenGuest(ctx context.Context, provider sandbox.Provider, plan *orderV2QualifPlan, phase string) (sandbox.Sandbox, time.Time, error) {
+	started := time.Now().UTC()
+	timeout := time.Duration(plan.pins.TimeoutSeconds) * time.Second
+	internet := false
+	effect, lease := plan.phaseEffect(phase), plan.phaseLease(phase)
+	if _, err := d.Reserve(V2ReserveRequest{
+		Order: plan.orderID, EffectID: effect, Phase: V2PhaseVerification, Lease: lease,
+		Account: plan.policy.Account, Principal: "coordinator", Micros: plan.reserveMicros, At: d.Now(),
+	}); err != nil {
+		return nil, started, fmt.Errorf("%w: cannot reserve the %s guest: %v", ErrOrderV2Qualification, phase, err)
+	}
+	adapter := V2CreationAdapter{
+		Provider: provider, Authority: d, Guard: plan.guard, Account: plan.policy.Account, Now: d.Now,
+	}
+	sb, err := adapter.Create(ctx, plan.orderID, effect, V2PhaseVerification, lease, sandbox.Spec{
+		Template:    plan.pins.Template,
+		IdleTimeout: timeout,
+		Metadata: map[string]string{
+			v2MetadataOrigin:  v2OriginV2,
+			v2MetadataOrder:   plan.orderID,
+			v2MetadataEffect:  effect,
+			v2MetadataPurpose: "qualification-" + phase,
+		},
+		Network: sandbox.Network{AllowInternet: &internet, AllowOut: slices.Clone(plan.pins.AllowOut)},
+	})
+	if err != nil {
+		return nil, started, fmt.Errorf("%w: cannot create the %s guest: %v", ErrOrderV2Qualification, phase, err)
+	}
+	if sb.Template() != plan.pins.Template {
+		templateErr := fmt.Errorf("%w: %s guest came from the wrong template", ErrOrderV2Qualification, phase)
+		if _, closeErr := d.orderV2QualifCloseGuest(ctx, provider, plan, phase, sb); closeErr != nil {
+			return nil, started, errors.Join(templateErr, closeErr)
+		}
+		return nil, started, templateErr
+	}
+	return sb, started, nil
+}
+
+// orderV2QualifCloseGuest destroys one guest and confirms it is gone. An
+// unconfirmed teardown invalidates the whole qualification.
+func (d *V2Desk) orderV2QualifCloseGuest(ctx context.Context, provider sandbox.Provider, plan *orderV2QualifPlan, phase string, sb sandbox.Sandbox) (time.Time, error) {
+	if sb == nil {
+		return time.Time{}, fmt.Errorf("%w: missing qualification guest", ErrOrderV2Qualification)
+	}
+	id := sb.ID()
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	if err := provider.Destroy(cleanup, id); err != nil {
+		return time.Time{}, fmt.Errorf("%w: cannot destroy qualification guest %s: %v", ErrOrderV2Qualification, id, err)
+	}
+	live, err := provider.List(cleanup)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: cannot confirm qualification cleanup: %v", ErrOrderV2Qualification, err)
+	}
+	for _, info := range live {
+		if info.ID == id {
+			return time.Time{}, fmt.Errorf("%w: qualification guest %s cleanup is unconfirmed", ErrOrderV2Qualification, id)
+		}
+	}
+	ended := time.Now().UTC()
+	effect := plan.phaseEffect(phase)
+	reservation, err := d.Reservation(plan.orderID, effect)
+	if err != nil && !errors.Is(err, errV2UnknownEffect) {
+		return time.Time{}, fmt.Errorf("%w: cannot read qualification reservation: %v", ErrOrderV2Qualification, err)
+	}
+	if err == nil && reservation.Status == V2ReservationOpen {
+		if _, err = d.Settle(V2Settlement{
+			Order: plan.orderID, EffectID: effect,
+			Teardown: &V2ConfirmedTeardown{GuestID: id, Confirmed: true, At: ended},
+		}); err != nil {
+			return time.Time{}, fmt.Errorf("%w: cannot settle qualification guest %s: %v", ErrOrderV2Qualification, id, err)
+		}
+	}
+	return ended, nil
+}
+
+func orderV2QualifWrite(ctx context.Context, sb sandbox.Sandbox, name string, data []byte, digest string) error {
+	if !orderV2QualifDigest(digest) {
+		return fmt.Errorf("%w: transfer %s has no approved digest", ErrOrderV2Qualification, name)
+	}
+	if err := sb.WriteFile(ctx, name, data); err != nil {
+		return fmt.Errorf("%w: cannot transfer %s: %v", ErrOrderV2Qualification, name, err)
+	}
+	got, err := sb.ReadFile(ctx, name)
+	if err != nil || digestOfBytes(got) != digest {
+		return fmt.Errorf("%w: %s did not transfer intact", ErrOrderV2Qualification, name)
+	}
+	return nil
+}
+
+func (d *V2Desk) orderV2QualifBuild(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan) (orderV2QualifBuilt, error) {
+	var built orderV2QualifBuilt
+	input := orderV2QualifBuildInput{Repositories: map[string]orderV2QualifBuildSource{}}
+	for _, repository := range slices.Sorted(maps.Keys(plan.projections)) {
+		dir := "/workspace/repo-" + repository
+		for _, file := range plan.projections[repository] {
+			if err := orderV2QualifWrite(ctx, sb, dir+"/"+file.Path, file.Data, file.Digest); err != nil {
+				return built, err
+			}
+		}
+		combined := plan.repositories[repository]
+		input.Repositories[repository] = orderV2QualifBuildSource{Dir: dir, Base: combined.Base, Tree: combined.Tree}
+	}
+	raw, err := plan.programs[evidence.OrderV2PhaseBuilder].run(ctx, sb, input)
+	if err != nil {
+		return built, fmt.Errorf("%w: builder failed: %v", ErrOrderV2Qualification, err)
+	}
+	var pkg orderPackage
+	if !orderProgramOutput(raw, &pkg) || !orderV2QualifDigest(pkg.PackageDigest) {
+		return built, fmt.Errorf("%w: builder did not identify one package", ErrOrderV2Qualification)
+	}
+	built.PackageDigest = pkg.PackageDigest
+	built.InputDigest = digestOfBytes(orderJSON(input))
+	built.Documents = map[string][]byte{}
+	for _, name := range append([]string{"package.bin"}, orderV2QualifBuilderDocuments...) {
+		data, err := orderReadArtifact(ctx, sb, name)
+		if err != nil {
+			return built, fmt.Errorf("%w: builder artifact %s is missing: %v", ErrOrderV2Qualification, name, err)
+		}
+		if name == "package.bin" {
+			if digestOfBytes(data) != pkg.PackageDigest {
+				return built, fmt.Errorf("%w: package bytes differ from the builder digest", ErrOrderV2Qualification)
+			}
+			built.Package = data
+			continue
+		}
+		if err := orderV2QualifDocument(name, data); err != nil {
+			return built, err
+		}
+		built.Documents[name] = data
+	}
+	return built, nil
+}
+
+func (d *V2Desk) orderV2QualifVerify(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan, targetCube, challenge string, built orderV2QualifBuilt) (map[string]orderV2QualifSeen, error) {
+	manifest := map[string]string{}
+	for _, name := range plan.verifierFiles {
+		data, ok := orderV2QualifFileData(plan, built, name)
+		if !ok {
+			return nil, fmt.Errorf("%w: verifier transfer %s has no trusted source", ErrOrderV2Qualification, name)
+		}
+		digest := digestOfBytes(data)
+		if err := orderV2QualifWrite(ctx, sb, "/workspace/"+name, data, digest); err != nil {
+			return nil, err
+		}
+		manifest[name] = digest
+	}
+	input := orderV2QualifProbeInput{TargetCubeID: targetCube, Challenge: challenge, Manifest: manifest, Checks: plan.verifierChecks}
+	raw, err := plan.programs[evidence.OrderV2PhaseVerifier].run(ctx, sb, input)
+	if err != nil {
+		return nil, fmt.Errorf("%w: verifier failed: %v", ErrOrderV2Qualification, err)
+	}
+	var report orderV2QualifProbeReport
+	if !orderProgramOutput(raw, &report) || report.TargetCubeID != targetCube || report.Challenge != challenge {
+		return nil, fmt.Errorf("%w: invalid, stale or unbound verifier observations", ErrOrderV2Qualification)
+	}
+	rows := map[string]orderV2QualifObservation{}
+	for _, row := range report.Observations {
+		if _, exists := rows[row.ID]; exists {
+			return nil, fmt.Errorf("%w: repeated verifier observation", ErrOrderV2Qualification)
+		}
+		rows[row.ID] = row
+	}
+	expected := map[string]orderV2QualifProbe{}
+	for _, probe := range plan.verifierChecks {
+		expected[probe.ID] = probe
+	}
+	seen := map[string]orderV2QualifSeen{}
+	for id, probe := range expected {
+		row, ok := rows[id]
+		if !ok {
+			seen[id] = orderV2QualifSeen{ID: id, Check: probe.Check, Status: evidence.OrderV2StatusMissing}
+			continue
+		}
+		if row.Check != probe.Check {
+			return nil, fmt.Errorf("%w: verifier observation %q differs from its approved check", ErrOrderV2Qualification, id)
+		}
+		if row.Status != "" && row.Status != evidence.OrderV2StatusInconclusive {
+			return nil, fmt.Errorf("%w: verifier observation %q is a verdict, not a measurement", ErrOrderV2Qualification, id)
+		}
+		if row.Status == evidence.OrderV2StatusInconclusive && row.Actual == "" && row.Unit == "" && row.ProofDigest == "" {
+			seen[id] = orderV2QualifSeen{ID: id, Check: probe.Check, Status: evidence.OrderV2StatusInconclusive}
+			continue
+		}
+		if strings.TrimSpace(row.Actual) == "" || strings.TrimSpace(row.Unit) == "" ||
+			row.PackageDigest != built.PackageDigest || row.FixtureDigest != probe.FixtureDigest ||
+			!orderV2QualifDigest(row.ProofDigest) {
+			return nil, fmt.Errorf("%w: verifier observation %q is not bound to the approved installation", ErrOrderV2Qualification, id)
+		}
+		proof, err := orderReadArtifact(ctx, sb, evidence.OrderV2ProofName(id))
+		if err != nil || digestOfBytes(proof) != row.ProofDigest {
+			return nil, fmt.Errorf("%w: verifier observation %q proof is missing or substituted", ErrOrderV2Qualification, id)
+		}
+		fixture, err := orderReadArtifact(ctx, sb, evidence.OrderV2FixtureName(id))
+		if err != nil || digestOfBytes(fixture) != probe.FixtureDigest {
+			return nil, fmt.Errorf("%w: verifier observation %q fixture is missing or substituted", ErrOrderV2Qualification, id)
+		}
+		status := orderV2QualifMeasuredStatus(plan.scope.Checks[probe.Check], row.Actual, row.Unit)
+		if row.Status == evidence.OrderV2StatusInconclusive {
+			status = evidence.OrderV2StatusInconclusive
+		}
+		seen[id] = orderV2QualifSeen{ID: id, Check: probe.Check, Status: status, Actual: row.Actual, Unit: row.Unit, Fixture: fixture, RawProof: proof, Proof: proof}
+	}
+	for id := range rows {
+		if _, ok := expected[id]; !ok {
+			return nil, fmt.Errorf("%w: verifier returned an unexpected observation %q", ErrOrderV2Qualification, id)
+		}
+	}
+	return seen, nil
+}
+
+func (d *V2Desk) orderV2QualifCapture(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan, targetCube, challenge string, built orderV2QualifBuilt) (map[string]orderV2QualifSeen, error) {
+	manifest := map[string]string{"package.bin": built.PackageDigest}
+	if err := orderV2QualifWrite(ctx, sb, "/workspace/package.bin", built.Package, built.PackageDigest); err != nil {
+		return nil, err
+	}
+	input := orderV2QualifCaptureInput{TargetCubeID: targetCube, Challenge: challenge, Manifest: manifest, Checks: plan.captureChecks}
+	raw, err := plan.programs[evidence.OrderV2PhaseCapture].run(ctx, sb, input)
+	if err != nil {
+		return nil, fmt.Errorf("%w: capture phase failed: %v", ErrOrderV2Qualification, err)
+	}
+	var report orderV2QualifCaptureReport
+	if !orderProgramOutput(raw, &report) || report.TargetCubeID != targetCube || report.Challenge != challenge {
+		return nil, fmt.Errorf("%w: invalid, stale or unbound capture observations", ErrOrderV2Qualification)
+	}
+	rows := map[string]orderV2QualifCapture{}
+	for _, row := range report.Captures {
+		if _, exists := rows[row.ID]; exists {
+			return nil, fmt.Errorf("%w: repeated capture observation", ErrOrderV2Qualification)
+		}
+		rows[row.ID] = row
+	}
+	expected := map[string]orderV2QualifProbe{}
+	for _, probe := range plan.captureChecks {
+		expected[probe.ID] = probe
+	}
+	seen := map[string]orderV2QualifSeen{}
+	for id, probe := range expected {
+		row, ok := rows[id]
+		if !ok {
+			seen[id] = orderV2QualifSeen{ID: id, Check: probe.Check, Status: evidence.OrderV2StatusMissing}
+			continue
+		}
+		if row.Check != probe.Check {
+			return nil, fmt.Errorf("%w: capture observation %q differs from its approved check", ErrOrderV2Qualification, id)
+		}
+		if row.Status != "" && row.Status != evidence.OrderV2StatusInconclusive {
+			return nil, fmt.Errorf("%w: capture observation %q is a verdict, not a measurement", ErrOrderV2Qualification, id)
+		}
+		if row.Status == evidence.OrderV2StatusInconclusive && row.Actual == "" && row.Unit == "" && row.RawDigest == "" {
+			seen[id] = orderV2QualifSeen{ID: id, Check: probe.Check, Status: evidence.OrderV2StatusInconclusive}
+			continue
+		}
+		if strings.TrimSpace(row.Actual) == "" || strings.TrimSpace(row.Unit) == "" ||
+			row.PackageDigest != built.PackageDigest || row.FixtureDigest != probe.FixtureDigest ||
+			!orderV2QualifRawFile(row.RawFile) || !orderV2QualifDigest(row.RawDigest) {
+			return nil, fmt.Errorf("%w: capture observation %q is not bound to the approved installation", ErrOrderV2Qualification, id)
+		}
+		fixture, err := orderReadArtifact(ctx, sb, evidence.OrderV2FixtureName(id))
+		if err != nil || digestOfBytes(fixture) != probe.FixtureDigest {
+			return nil, fmt.Errorf("%w: capture observation %q fixture is missing or substituted", ErrOrderV2Qualification, id)
+		}
+		rawProof, err := orderReadArtifact(ctx, sb, row.RawFile)
+		if err != nil || digestOfBytes(rawProof) != row.RawDigest {
+			return nil, fmt.Errorf("%w: capture observation %q raw proof is missing or substituted", ErrOrderV2Qualification, id)
+		}
+		derivative := evidence.OrderV2MediaName(id, "png")
+		rawReport, err := plan.pins.Sanitizer.run(ctx, sb, orderV2QualifSanitizeInput{
+			Criterion: id, RawFile: row.RawFile, RawDigest: row.RawDigest, Derivative: derivative,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%w: media sanitizer failed: %v", ErrOrderV2Qualification, err)
+		}
+		var sanitized orderV2QualifSanitizeReport
+		if !orderProgramOutput(rawReport, &sanitized) || sanitized.Derivative != derivative ||
+			!orderV2QualifDigest(sanitized.SanitizedDigest) || sanitized.Redactions < 1 {
+			return nil, fmt.Errorf("%w: media was not sanitized by the approved program", ErrOrderV2Qualification)
+		}
+		derivativeBytes, err := orderReadArtifact(ctx, sb, derivative)
+		if err != nil || digestOfBytes(derivativeBytes) != sanitized.SanitizedDigest {
+			return nil, fmt.Errorf("%w: sanitized media derivative is missing or substituted", ErrOrderV2Qualification)
+		}
+		if sanitized.SanitizedDigest == row.RawDigest || digestOfBytes(derivativeBytes) == digestOfBytes(rawProof) {
+			return nil, fmt.Errorf("%w: media derivative is the unredacted raw proof", ErrOrderV2Qualification)
+		}
+		status := orderV2QualifMeasuredStatus(plan.scope.Checks[probe.Check], row.Actual, row.Unit)
+		if row.Status == evidence.OrderV2StatusInconclusive {
+			status = evidence.OrderV2StatusInconclusive
+		}
+		seen[id] = orderV2QualifSeen{
+			ID: id, Check: probe.Check, Status: status, Actual: row.Actual, Unit: row.Unit,
+			Fixture: fixture, RawProof: rawProof,
+			Media: &orderV2QualifMedia{ID: "media-" + id, Derivative: derivative, Sanitized: derivativeBytes, Redactions: sanitized.Redactions},
+		}
+	}
+	for id := range rows {
+		if _, ok := expected[id]; !ok {
+			return nil, fmt.Errorf("%w: capture returned an unexpected observation %q", ErrOrderV2Qualification, id)
+		}
+	}
+	return seen, nil
+}
+
+func (d *V2Desk) orderV2QualifAssemble(plan *orderV2QualifPlan, built orderV2QualifBuilt, challenge, targetCube string, observed map[string]orderV2QualifSeen) (orderV2QualifAssembled, error) {
+	assembled := orderV2QualifAssembled{
+		Attachments: map[string][]byte{}, Manifest: map[string]string{},
+		ProofManifest: map[string]string{}, RawMedia: map[string][]byte{},
+	}
+	var rawMediaBytes int64
+	add := func(name string, data []byte) error {
+		if len(data) == 0 || int64(len(data)) > evidence.MaxAttachmentBytes || orderV2QualifPath("attachment", name) != nil {
+			return fmt.Errorf("%w: evidence file %q is empty, oversized or unsafe", ErrOrderV2Qualification, name)
+		}
+		if _, exists := assembled.Attachments[name]; exists {
+			return fmt.Errorf("%w: repeated evidence file %q", ErrOrderV2Qualification, name)
+		}
+		assembled.Attachments[name] = data
+		assembled.Manifest[name] = digestOfBytes(data)
+		return nil
+	}
+	for _, name := range plan.scope.Files {
+		data, ok := orderV2QualifFileData(plan, built, name)
+		if !ok {
+			return assembled, fmt.Errorf("%w: required file %q has no trusted source", ErrOrderV2Qualification, name)
+		}
+		if err := orderV2QualifDocument(name, data); err != nil {
+			return assembled, err
+		}
+		if err := add(name, data); err != nil {
+			return assembled, err
+		}
+	}
+	for _, repository := range slices.Sorted(maps.Keys(plan.repoPatches)) {
+		if err := add(evidence.OrderV2SourcePatchName(repository), plan.repoPatches[repository]); err != nil {
+			return assembled, err
+		}
+	}
+	for _, task := range plan.scope.Tasks {
+		if err := add(evidence.OrderV2AttemptPatchName(task.ID), plan.attemptPatches[task.ID]); err != nil {
+			return assembled, err
+		}
+	}
+	for _, obligation := range plan.scope.Obligations {
+		check := plan.scope.Checks[obligation.Check]
+		result := evidence.OrderV2Result{
+			ID: obligation.ID, Check: obligation.Check, PackageDigest: built.PackageDigest,
+			TargetCubeID: targetCube, Challenge: challenge,
+		}
+		if check.Family == evidence.OrderV2FamilyManual {
+			result.Status = evidence.OrderV2StatusPendingHuman
+			assembled.Results = append(assembled.Results, result)
+			continue
+		}
+		row, ok := observed[obligation.ID]
+		if !ok {
+			row = orderV2QualifSeen{ID: obligation.ID, Check: obligation.Check, Status: evidence.OrderV2StatusMissing}
+		}
+		if row.ID != obligation.ID || row.Check != obligation.Check {
+			return assembled, fmt.Errorf("%w: observation differs from its obligation", ErrOrderV2Qualification)
+		}
+		switch {
+		case row.Status == evidence.OrderV2StatusMissing:
+			result.Status = evidence.OrderV2StatusMissing
+		case row.Status == evidence.OrderV2StatusInconclusive && len(row.RawProof) == 0:
+			result.Status = evidence.OrderV2StatusInconclusive
+		default:
+			if row.Status != evidence.OrderV2StatusPass && row.Status != evidence.OrderV2StatusFail &&
+				row.Status != evidence.OrderV2StatusInconclusive {
+				return assembled, fmt.Errorf("%w: observation %q has an unknown status", ErrOrderV2Qualification, obligation.ID)
+			}
+			if len(row.RawProof) == 0 || len(row.Fixture) == 0 || strings.TrimSpace(row.Actual) == "" || strings.TrimSpace(row.Unit) == "" {
+				return assembled, fmt.Errorf("%w: measured observation %q is incomplete", ErrOrderV2Qualification, obligation.ID)
+			}
+			if digestOfBytes(row.Fixture) != check.FixtureDigest {
+				return assembled, fmt.Errorf("%w: observation %q fixture digest differs from the approved check", ErrOrderV2Qualification, obligation.ID)
+			}
+			matches := row.Actual == check.Expected && row.Unit == check.Unit
+			if row.Status == evidence.OrderV2StatusPass && !matches || row.Status == evidence.OrderV2StatusFail && matches {
+				return assembled, fmt.Errorf("%w: observation %q contradicts the approved measurement", ErrOrderV2Qualification, obligation.ID)
+			}
+			result.Status, result.Actual, result.Unit = row.Status, row.Actual, row.Unit
+			result.FixtureDigest, result.ToolDigest = check.FixtureDigest, check.ToolDigest
+			result.RawProofDigest = digestOfBytes(row.RawProof)
+			assembled.ProofManifest[obligation.ID] = result.RawProofDigest
+			switch check.Family {
+			case evidence.OrderV2FamilyProgrammatic:
+				if len(row.Proof) == 0 || digestOfBytes(row.Proof) != result.RawProofDigest {
+					return assembled, fmt.Errorf("%w: observation %q raw proof is unbound", ErrOrderV2Qualification, obligation.ID)
+				}
+				result.Proof = evidence.OrderV2ProofName(obligation.ID)
+				if err := add(result.Proof, row.Proof); err != nil {
+					return assembled, err
+				}
+			case evidence.OrderV2FamilyVisible:
+				if row.Media == nil || !orderV2QualifName.MatchString(row.Media.ID) ||
+					row.Media.ID != "media-"+obligation.ID || row.Media.Redactions < 1 ||
+					row.Media.Derivative != evidence.OrderV2MediaName(obligation.ID, "png") || len(row.Media.Sanitized) == 0 {
+					return assembled, fmt.Errorf("%w: visible observation %q has no bounded sanitized media", ErrOrderV2Qualification, obligation.ID)
+				}
+				sanitizedDigest := digestOfBytes(row.Media.Sanitized)
+				if sanitizedDigest == result.RawProofDigest {
+					return assembled, fmt.Errorf("%w: visible observation %q media is the raw proof", ErrOrderV2Qualification, obligation.ID)
+				}
+				result.MediaRef = row.Media.ID
+				if err := add(row.Media.Derivative, row.Media.Sanitized); err != nil {
+					return assembled, err
+				}
+				assembled.Media = append(assembled.Media, evidence.OrderV2MediaBinding{
+					ID: row.Media.ID, Result: obligation.ID, TargetCubeID: targetCube, Challenge: challenge,
+					PackageDigest: built.PackageDigest, Criterion: obligation.ID, FixtureDigest: check.FixtureDigest,
+					RawProofDigest: result.RawProofDigest, SanitizedDigest: sanitizedDigest,
+					Derivative: row.Media.Derivative, SanitizerDigest: plan.scope.Programs.Sanitizer,
+					Redactions: row.Media.Redactions,
+				})
+				assembled.RawMedia[obligation.ID] = row.RawProof
+				rawMediaBytes += int64(len(row.RawProof))
+				if rawMediaBytes > orderV2QualifMaxRawMediaBytes {
+					return assembled, fmt.Errorf("%w: private raw media exceeds its storage bound", ErrOrderV2Qualification)
+				}
+			default:
+				return assembled, fmt.Errorf("%w: observation %q has an unsupported check family", ErrOrderV2Qualification, obligation.ID)
+			}
+			if err := add(evidence.OrderV2FixtureName(obligation.ID), row.Fixture); err != nil {
+				return assembled, err
+			}
+		}
+		assembled.Results = append(assembled.Results, result)
+	}
+	for id := range observed {
+		found := slices.ContainsFunc(plan.scope.Obligations, func(o evidence.OrderV2Obligation) bool { return o.ID == id })
+		if !found {
+			return assembled, fmt.Errorf("%w: unexpected observation %q", ErrOrderV2Qualification, id)
+		}
+	}
+	if len(assembled.Manifest) > plan.scope.Limits.AttachmentFiles {
+		return assembled, fmt.Errorf("%w: evidence exceeds the authorized file count", ErrOrderV2Qualification)
+	}
+	var total int64
+	for _, data := range assembled.Attachments {
+		total += int64(len(data))
+	}
+	if total > plan.scope.Limits.AttachmentBytes {
+		return assembled, fmt.Errorf("%w: evidence exceeds the authorized export size", ErrOrderV2Qualification)
+	}
+	for _, media := range assembled.Media {
+		for _, digest := range assembled.Manifest {
+			if digest == media.RawProofDigest {
+				return assembled, fmt.Errorf("%w: raw media proof was exported", ErrOrderV2Qualification)
+			}
+		}
+	}
+	return assembled, nil
+}
+
+// orderV2QualifPhases reserves and verifies every required phase before the
+// candidate is sealed: exact set, order, distinct guests, program binding,
+// challenge binding, package input and confirmed cleanup.
+func orderV2QualifPhases(plan *orderV2QualifPlan, challenge string, runs map[string]orderV2QualifPhaseRun, packageDigest, builderInputDigest string) (map[string]evidence.OrderV2PhaseReceipt, error) {
+	if len(runs) != len(plan.scope.Phases) {
+		return nil, fmt.Errorf("%w: the qualification did not reserve exactly the required phases", ErrOrderV2Qualification)
+	}
+	inputDigest := map[string]string{
+		evidence.OrderV2PhaseBuilder:  builderInputDigest,
+		evidence.OrderV2PhaseTarget:   packageDigest,
+		evidence.OrderV2PhaseVerifier: packageDigest,
+		evidence.OrderV2PhaseCapture:  packageDigest,
+	}
+	cubes := map[string]bool{}
+	now := time.Now().UTC()
+	var previousEnd time.Time
+	phases := map[string]evidence.OrderV2PhaseReceipt{}
+	for _, phase := range plan.scope.Phases {
+		run, ok := runs[phase]
+		if !ok || run.CubeID == "" || cubes[run.CubeID] {
+			return nil, fmt.Errorf("%w: phase %q has no distinct guest", ErrOrderV2Qualification, phase)
+		}
+		cubes[run.CubeID] = true
+		if run.Started.IsZero() || run.Ended.IsZero() || run.Ended.Before(run.Started) || run.Ended.After(now) {
+			return nil, fmt.Errorf("%w: phase %q has invalid times", ErrOrderV2Qualification, phase)
+		}
+		if !previousEnd.IsZero() && run.Started.Before(previousEnd) {
+			return nil, fmt.Errorf("%w: phase %q starts before the prior phase ends", ErrOrderV2Qualification, phase)
+		}
+		previousEnd = run.Ended
+		phases[phase] = evidence.OrderV2PhaseReceipt{
+			Phase: phase, CubeID: run.CubeID, Challenge: challenge,
+			ProgramDigest: plan.programs[phase].Digest, InputDigest: inputDigest[phase],
+			Outcome: evidence.OrderV2PhasePass, Cleanup: true, Fresh: true,
+			StartedAt: run.Started, EndedAt: run.Ended,
+		}
+	}
+	return phases, nil
+}
+
+// orderV2QualifRisk evaluates cumulative captured paths independently of the
+// product outcome using the shared KTD8 helper. A failed check can never hide
+// path risk, and an unusable tier or vote grant holds the candidate.
+func (d *V2Desk) orderV2QualifRisk(plan *orderV2QualifPlan) (RiskDecision, bool, string) {
+	snapshot := d.cfg.RiskPolicySnapshot(d.policy.RiskPolicy)
+	admission := V2EvaluateCapturedRisk(snapshot, d.policy.WorkType, d.policy.Project, d.policy.Environment,
+		slices.Clone(plan.changedPaths), V2RiskGrant{MaxRisk: string(plan.authorization.MaxRisk), Votes: plan.authorization.Votes})
+	return admission.Decision, admission.Admitted, admission.Hold
+}
+
+func orderV2QualifDecision(plan *orderV2QualifPlan, results []evidence.OrderV2Result, verdict evidence.OrderV2Verdict, risk RiskDecision, admitted bool, riskHold string) OrderV2QualifyDecision {
+	decision := OrderV2QualifyDecision{Risk: risk}
+	productVerified := true
+	missing, inconclusive, failed := false, false, false
+	for _, result := range results {
+		switch result.Status {
+		case evidence.OrderV2StatusPass, evidence.OrderV2StatusPendingHuman:
+		case evidence.OrderV2StatusFail:
+			failed, productVerified = true, false
+		case evidence.OrderV2StatusMissing:
+			missing, productVerified = true, false
+		case evidence.OrderV2StatusInconclusive:
+			inconclusive, productVerified = true, false
+		default:
+			productVerified = false
+		}
+	}
+	decision.ProductVerified = productVerified
+	switch {
+	case !admitted:
+		decision.NeedsAuthorization = true
+		decision.Hold = "cumulative captured path risk is not authorized: " + riskHold
+	case missing || inconclusive:
+		decision.Hold = "required machine evidence is missing or inconclusive"
+	case failed:
+		switch {
+		case plan.authorization.RepairAttempts < 0:
+			decision.Hold = "the remaining repair allowance cannot be determined"
+		case plan.authorization.RepairAttempts >= plan.scope.Limits.RepairAttempts:
+			decision.Hold = "the product check failed and the repair limit is exhausted"
+		default:
+			decision.ReworkEligible = true
+			decision.Hold = "the product check failed within the authorized repair limit"
+		}
+	case !verdict.Trusted || !verdict.Integrity || !verdict.Complete || !verdict.MachineReady:
+		decision.Hold = "the sealed evidence is not machine ready"
+	default:
+		decision.Ready = true
+	}
+	return decision
+}
+
+func orderV2QualifFileData(plan *orderV2QualifPlan, built orderV2QualifBuilt, name string) ([]byte, bool) {
+	switch name {
+	case "package.bin":
+		return built.Package, true
+	case evidence.OrderV2TrialInstructionsFile:
+		return plan.trialDocument, true
+	}
+	if data, ok := built.Documents[name]; ok {
+		return data, true
+	}
+	if data, ok := plan.documents[name]; ok {
+		return data, true
+	}
+	for repository, patch := range plan.repoPatches {
+		if name == evidence.OrderV2SourcePatchName(repository) {
+			return patch, true
+		}
+	}
+	for task, patch := range plan.attemptPatches {
+		if name == evidence.OrderV2AttemptPatchName(task) {
+			return patch, true
+		}
+	}
+	return nil, false
+}
+
+func orderV2QualifMeasuredStatus(check evidence.OrderV2Check, actual, unit string) string {
+	if actual == check.Expected && unit == check.Unit {
+		return evidence.OrderV2StatusPass
+	}
+	return evidence.OrderV2StatusFail
+}
+
+func orderV2QualifDocument(name string, data []byte) error {
+	if len(data) == 0 || int64(len(data)) > evidence.MaxAttachmentBytes {
+		return fmt.Errorf("%w: required file %q is empty or oversized", ErrOrderV2Qualification, name)
+	}
+	document := bytes.TrimSpace(data)
+	switch {
+	case strings.HasSuffix(name, ".json"):
+		if !json.Valid(document) || len(document) < 2 || document[0] != '{' ||
+			len(bytes.TrimSpace(document[1:len(document)-1])) == 0 {
+			return fmt.Errorf("%w: required document %q is incomplete", ErrOrderV2Qualification, name)
+		}
+	case strings.HasSuffix(name, ".md"):
+		if len(document) == 0 {
+			return fmt.Errorf("%w: required document %q is empty", ErrOrderV2Qualification, name)
+		}
+	}
+	return nil
+}
+
+// orderV2QualifPatchChanges extracts every path a unified diff touches,
+// including both sides of renames. A malformed header fails closed.
+func orderV2QualifPatchChanges(patch []byte) ([]orderV2QualifChange, error) {
+	if len(patch) == 0 || !bytes.HasPrefix(patch, []byte("diff --git ")) {
+		return nil, fmt.Errorf("%w: captured change is not a patch", ErrOrderV2Qualification)
+	}
+	var changes []orderV2QualifChange
+	index := -1
+	for _, line := range strings.Split(string(patch), "\n") {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			before, after, err := orderV2QualifPair(strings.TrimPrefix(line, "diff --git "))
+			if err != nil {
+				return nil, err
+			}
+			changes = append(changes, orderV2QualifChange{Before: before, After: after})
+			index = len(changes) - 1
+		case strings.HasPrefix(line, "--- ") && index >= 0:
+			if strings.TrimSpace(strings.TrimPrefix(line, "--- ")) == "/dev/null" {
+				changes[index].Before = ""
+			}
+		case strings.HasPrefix(line, "+++ ") && index >= 0:
+			if strings.TrimSpace(strings.TrimPrefix(line, "+++ ")) == "/dev/null" {
+				changes[index].After = ""
+			}
+		}
+	}
+	if len(changes) == 0 || slices.ContainsFunc(changes, func(c orderV2QualifChange) bool { return c.Before == "" && c.After == "" }) {
+		return nil, fmt.Errorf("%w: captured change has no usable diff header", ErrOrderV2Qualification)
+	}
+	return changes, nil
+}
+
+func orderV2QualifPair(value string) (before, after string, err error) {
+	value = strings.TrimSpace(value)
+	if strings.HasPrefix(value, `"`) {
+		return "", "", fmt.Errorf("%w: quoted diff paths are not supported", ErrOrderV2Qualification)
+	}
+	parts := strings.SplitN(value, " ", 2)
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("%w: malformed diff header", ErrOrderV2Qualification)
+	}
+	trim := func(candidate string) string {
+		candidate = strings.TrimPrefix(strings.TrimPrefix(candidate, "a/"), "b/")
+		return candidate
+	}
+	before, after = trim(parts[0]), trim(parts[1])
+	if before == "" || before == "/dev/null" {
+		before = ""
+	}
+	if after == "" || after == "/dev/null" {
+		after = ""
+	}
+	return before, after, nil
+}
+
+func orderV2QualifPath(field, value string) error {
+	if value == "" || len(value) > 1024 || strings.HasPrefix(value, "/") || strings.HasPrefix(value, "./") ||
+		strings.HasSuffix(value, "/") || strings.Contains(value, "\\") {
+		return fmt.Errorf("%w: %s %q is not a clean relative path", ErrOrderV2Qualification, field, value)
+	}
+	for _, segment := range strings.Split(value, "/") {
+		if segment == "" || segment == "." || segment == ".." || strings.ContainsFunc(segment, unicode.IsControl) {
+			return fmt.Errorf("%w: %s %q is not a clean relative path", ErrOrderV2Qualification, field, value)
+		}
+	}
+	return nil
+}
+
+func orderV2QualifProjectionPath(value string) error {
+	if err := orderV2QualifPath("projection file", value); err != nil {
+		return err
+	}
+	for _, segment := range strings.Split(value, "/") {
+		if segment == ".git" {
+			return fmt.Errorf("%w: projection file %q exposes Git metadata", ErrOrderV2Qualification, value)
+		}
+	}
+	return nil
+}
+
+// orderV2QualifFileName keeps the operator's required-file set away from
+// hidden names and the fixed evidence names this package derives.
+func orderV2QualifFileName(name string) bool {
+	for _, segment := range strings.Split(name, "/") {
+		if strings.HasPrefix(segment, ".") {
+			return false
+		}
+	}
+	base := path.Base(name)
+	return !slices.ContainsFunc(orderV2QualifReservedPrefixes, func(prefix string) bool { return strings.HasPrefix(base, prefix) })
+}
+
+func orderV2QualifRawFile(name string) bool {
+	return name != "" && len(name) <= 128 && !strings.Contains(name, "/") &&
+		orderV2QualifName.MatchString(name) && strings.HasPrefix(name, "raw-")
+}
+
+func orderV2QualifWithin(roots []string, target string) bool {
+	return slices.ContainsFunc(roots, func(root string) bool {
+		return target == root || strings.HasPrefix(target, root+"/")
+	})
+}
+
+func orderV2QualifDigest(value string) bool {
+	return evidenceDigestShapePattern.MatchString(value)
+}
+
+func orderV2QualifSameSet(left, right map[string]bool) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for key := range left {
+		if !right[key] {
+			return false
+		}
+	}
+	return true
+}
+
+func orderV2QualifSameJSON(left, right any) bool {
+	first, firstErr := evidence.Canonicalize(orderJSON(left))
+	second, secondErr := evidence.Canonicalize(orderJSON(right))
+	return firstErr == nil && secondErr == nil && bytes.Equal(first, second)
+}
+
+func orderV2QualifObligation(scope evidence.OrderV2Scope, id string) (evidence.OrderV2Obligation, bool) {
+	for _, obligation := range scope.Obligations {
+		if obligation.ID == id {
+			return obligation, true
+		}
+	}
+	return evidence.OrderV2Obligation{}, false
 }

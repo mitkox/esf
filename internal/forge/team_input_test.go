@@ -112,6 +112,73 @@ func TestTeamImportRejectsInvalidManifest(t *testing.T) {
 	}
 }
 
+func TestTeamInputIntakeKeepsTeamAuthorship(t *testing.T) {
+	in, key, teams := teamFixture(t)
+	raw := teamBytes(t, in, key)
+	got, err := ImportTeam(raw, in.Order, in.Project, teams, map[string]TeamInput{}, in.SignedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	principal, err := got.TeamPrincipal()
+	if err != nil || principal != "team:product" {
+		t.Fatalf("team principal = %q, %v", principal, err)
+	}
+	for _, person := range []string{got.Owner, got.Requester, got.Sponsor} {
+		if person != "" && strings.Contains(principal, person) {
+			t.Fatalf("team principal invented the individual author %q", person)
+		}
+	}
+	text, err := got.IntakeText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(text, in.Statements[0].Text) {
+		t.Fatalf("statement text was not preserved: %q", text)
+	}
+	for _, person := range []string{got.Owner, got.Requester, got.Sponsor} {
+		if strings.Contains(text, "by "+person) || strings.HasPrefix(text, person) {
+			t.Fatalf("team statement text invented an individual author %q", person)
+		}
+	}
+	// A second statement keeps its signed order and stays attributed to the
+	// same team.
+	in.Statements = append(in.Statements, Statement{ID: "order", Text: "Sort by reading time.", Mandatory: true})
+	in.Revision, in.Supersedes = 8, 7
+	raw = teamBytes(t, in, key)
+	got, err = ImportTeam(raw, in.Order, in.Project, teams, map[string]TeamInput{in.Team: got}, in.SignedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err = got.IntakeText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Index(text, in.Statements[0].Text) > strings.Index(text, in.Statements[1].Text) {
+		t.Fatalf("statement order changed: %q", text)
+	}
+	var blank TeamInput
+	if _, err = blank.TeamPrincipal(); err == nil {
+		t.Fatal("empty team export produced a principal")
+	}
+	if _, err = blank.IntakeText(); err == nil {
+		t.Fatal("empty team export produced statement text")
+	}
+}
+
+func TestTeamInputIntakeBoundsStatementText(t *testing.T) {
+	// A signed export is already capped at MaxTeamInputBytes, so an oversized
+	// statement can only reach IntakeText through a direct caller. Keep the
+	// render-side bound as defense in depth and prove it independently of the
+	// transport refusal covered by the import tests.
+	in := TeamInput{
+		Team:       "product",
+		Statements: []Statement{{ID: "big", Text: strings.Repeat("a", MaxTeamIntakeText+1)}},
+	}
+	if _, err := in.IntakeText(); err == nil {
+		t.Fatal("oversized team statement was rendered")
+	}
+}
+
 func TestTeamImportAuthenticatesBeforeIndexing(t *testing.T) {
 	in, key, teams := teamFixture(t)
 	raw := teamBytes(t, in, key)

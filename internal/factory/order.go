@@ -50,6 +50,14 @@ type OrderConfig struct {
 	PublicKey           string   `toml:"public_key"`
 	Queue               string   `toml:"queue"`
 	PermissionTokenFile string   `toml:"permission_token_file"`
+
+	// V2 is a separate, opt-in path. Empty or "disabled" keeps every existing
+	// installation on V1; the other values select the activation row in the
+	// operator matrix. The queues are deliberately distinct from V1.
+	V2Mode              string `toml:"v2_mode"`
+	V2Queue             string `toml:"v2_queue"`
+	V2ExecutionQueue    string `toml:"v2_execution_queue"`
+	V2VerificationQueue string `toml:"v2_verification_queue"`
 }
 
 func orderRepository(source string) (string, error) {

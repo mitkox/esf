@@ -15,6 +15,19 @@ import (
 	"go.temporal.io/sdk/workflow"
 )
 
+// V1 workflow and activity names are pinned. An in-flight V1 history replays
+// only when the registered names and command shape stay identical, so the V2
+// coordinator adds its own names and never reuses these.
+const (
+	OrderWorkflowName     = "OrderWorkflow"
+	OrderItemWorkflowName = "OrderItemWorkflow"
+
+	OrderReserveActivity = "ReserveOrder"
+	OrderHoldActivity    = "HoldOrder"
+	OrderJoinActivity    = "JoinOrder"
+	OrderExecuteActivity = "ExecuteOrder"
+)
+
 func orderFlowID(ref OrderRef) string { return "order-" + strings.TrimPrefix(digestOf(ref), "sha256:") }
 func (d *OrderDesk) Dispatch(ctx context.Context, id string) error {
 	var s WorkOrder
@@ -190,12 +203,23 @@ func RunOrderWorker(ctx context.Context, cfg Config, role string) error {
 
 func (a *orderActivities) register(w worker.Worker, writer bool) {
 	if writer {
-		w.RegisterWorkflow(OrderWorkflow)
-		w.RegisterActivity(a.ReserveOrder)
-		w.RegisterActivity(a.JoinOrder)
-		w.RegisterActivity(a.HoldOrder)
+		w.RegisterWorkflowWithOptions(OrderWorkflow, workflow.RegisterOptions{Name: OrderWorkflowName})
+		w.RegisterActivityWithOptions(a.ReserveOrder, activity.RegisterOptions{Name: OrderReserveActivity})
+		w.RegisterActivityWithOptions(a.JoinOrder, activity.RegisterOptions{Name: OrderJoinActivity})
+		w.RegisterActivityWithOptions(a.HoldOrder, activity.RegisterOptions{Name: OrderHoldActivity})
 	} else {
-		w.RegisterWorkflow(OrderItemWorkflow)
-		w.RegisterActivity(a.ExecuteOrder)
+		w.RegisterWorkflowWithOptions(OrderItemWorkflow, workflow.RegisterOptions{Name: OrderItemWorkflowName})
+		w.RegisterActivityWithOptions(a.ExecuteOrder, activity.RegisterOptions{Name: OrderExecuteActivity})
 	}
+}
+
+// RunOrderWorkerGroup serves one protected V1 worker role. V2 lifecycle wiring
+// is not available in this build: when V2 is not disabled the entrypoint fails
+// fast instead of starting a V1/V2 pair whose V2 worker would fence every
+// order. The V1 path is unchanged.
+func RunOrderWorkerGroup(ctx context.Context, cfg Config, role string) error {
+	if cfg.Orders.V2Mode != "" && cfg.Orders.V2Mode != V2Disabled {
+		return ErrV2LifecycleUnavailable
+	}
+	return RunOrderWorker(ctx, cfg, role)
 }

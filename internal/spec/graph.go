@@ -3,10 +3,8 @@ package spec
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"slices"
-	"strings"
 )
 
 type Item struct {
@@ -31,7 +29,7 @@ func graph(criteria []Criterion, items map[string]Item) ([]Task, error) {
 			return fmt.Errorf("unknown, invalid or cyclic item %q", id)
 		}
 		for _, p := range item.Paths {
-			if !fs.ValidPath(p) || p == "." || strings.ContainsAny(p, "\\\x00") || strings.Contains("/"+p+"/", "/.git/") {
+			if !validWorkPath(p) {
 				return errors.New("unsafe work scope")
 			}
 		}
@@ -98,12 +96,8 @@ func graph(criteria []Criterion, items map[string]Item) ([]Task, error) {
 				if prior.Repository != t.Repository {
 					continue
 				}
-				for _, p := range prior.Paths {
-					for _, q := range t.Paths {
-						if strings.HasPrefix(p+"/", q+"/") || strings.HasPrefix(q+"/", p+"/") {
-							return nil, fmt.Errorf("unordered writes by %s and %s", prior.ID, t.ID)
-						}
-					}
+				if workPathsOverlap(prior.Paths, t.Paths) {
+					return nil, fmt.Errorf("unordered writes by %s and %s", prior.ID, t.ID)
 				}
 			}
 			slices.Sort(t.Criteria)

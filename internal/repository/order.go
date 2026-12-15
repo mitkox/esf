@@ -43,6 +43,25 @@ var (
 	errOrderScope = errors.New("repository: work order path outside permitted scope")
 )
 
+// OrderRejection classifies a refused worker change without exposing its
+// content. The factory records only the class and its own bounded summary.
+type OrderRejection string
+
+func (e OrderRejection) Error() string {
+	return "repository: work order change refused: " + string(e)
+}
+
+const (
+	// OrderRejectEmpty is a patch that applies but changes no bytes. An empty
+	// result is not work and earns no credit.
+	OrderRejectEmpty OrderRejection = "empty change"
+	// OrderRejectMalformed is a patch that does not apply to the staged base.
+	OrderRejectMalformed OrderRejection = "unreadable change"
+	// OrderRejectScope is a patch that reaches outside its allowed paths,
+	// including either side of a rename and repository control files.
+	OrderRejectScope OrderRejection = "path outside permitted scope"
+)
+
 // StageOrder starts with a fresh, prepared clone at the authorized commit.
 // It verifies each contribution on its own inputs and separately materializes
 // the union. An empty set freezes the unmodified base for a first task.
@@ -101,6 +120,49 @@ func CaptureOrder(ctx context.Context, sb sandbox.Sandbox, dest string, staged O
 		return OrderDelta{}, errOrderProof
 	}
 	return r.delta(ctx, staged.OutputTree, output, allowed)
+}
+
+// ApplyOrderPatch replays one worker-proposed patch against the frozen staged
+// base in a scratch index and recaptures the authoritative delta. The worker's
+// working tree, index and history are never evidence: only the patch's effect
+// on the trusted base counts, and only inside the authorized paths. It reports
+// an empty, unreadable or out-of-scope change as a typed OrderRejection.
+func ApplyOrderPatch(ctx context.Context, sb sandbox.Sandbox, dest string, staged OrderDelta, patch []byte, allowed []string) (OrderDelta, error) {
+	if !orderOID.MatchString(staged.OutputTree) || len(staged.ConfigSHA256) != 64 || len(allowed) == 0 {
+		return OrderDelta{}, errOrderProof
+	}
+	if len(patch) == 0 {
+		return OrderDelta{}, OrderRejectEmpty
+	}
+	if len(patch) > orderMaxDiffBytes {
+		return OrderDelta{}, OrderRejectMalformed
+	}
+	r, err := openOrderRepo(ctx, sb, dest, staged.ConfigSHA256)
+	if err != nil {
+		return OrderDelta{}, err
+	}
+	defer r.close(ctx)
+	file := path.Join(r.scratch, "worker.patch")
+	if err := r.sb.WriteFile(ctx, file, patch); err != nil {
+		return OrderDelta{}, errOrderGit
+	}
+	output, err := r.reconstruct(ctx, staged.OutputTree, []string{file})
+	if err != nil {
+		// Failing to apply against the exact staged tree cannot become credit.
+		return OrderDelta{}, OrderRejectMalformed
+	}
+	if output == staged.OutputTree {
+		return OrderDelta{}, OrderRejectEmpty
+	}
+	delta, err := r.delta(ctx, staged.OutputTree, output, allowed)
+	if err != nil {
+		if errors.Is(err, errOrderScope) {
+			return OrderDelta{}, OrderRejectScope
+		}
+		return OrderDelta{}, err
+	}
+	delta.AllowedPaths = slices.Clone(allowed)
+	return delta, nil
 }
 
 func (r orderRepo) snapshot(ctx context.Context, input string) (string, error) {
@@ -349,4 +411,118 @@ func (r orderRepo) run(ctx context.Context, args ...string) (string, error) {
 		return "", errOrderGit
 	}
 	return result.Stdout, nil
+}
+
+// ── approved KTD3 projection staging ────────────────────────────────────────
+
+const (
+	orderProjectionMaxFiles = 4096
+	orderProjectionMaxBytes = 128 << 20
+)
+
+// OrderProjectionFile is one verified file of an approved KTD3 projection.
+// Data is the exact permitted content and Digest binds it.
+type OrderProjectionFile struct {
+	Path   string
+	Digest string
+	Data   []byte
+}
+
+// OrderProjectedBase is one projection materialized as a single-commit Git
+// base. The commit is synthetic and local to the staging guest: it carries the
+// approved files only, with no history, remote or submodule content. Manifest
+// binds the exact path and content digest set.
+type OrderProjectedBase struct {
+	Commit       string
+	Tree         string
+	ConfigSHA256 string
+	Manifest     string
+}
+
+// PrepareOrderProjection writes one approved projection into a fresh Git
+// repository and commits it as the attempt's staginng base. Every path, digest
+// and byte is rechecked before the commit; ignored files are force-added so the
+// staged tree equals the manifest. The returned commit is then usable with
+// StageOrder for the dependency deltas.
+func PrepareOrderProjection(ctx context.Context, sb sandbox.Sandbox, dest string, files []OrderProjectionFile) (OrderProjectedBase, error) {
+	var base OrderProjectedBase
+	if !path.IsAbs(dest) || path.Clean(dest) != dest || dest == "/" {
+		return base, errOrderGit
+	}
+	if len(files) == 0 || len(files) > orderProjectionMaxFiles {
+		return base, OrderRejection("empty or oversized projection")
+	}
+	seen := map[string]bool{}
+	var total int64
+	manifest := make([]string, 0, len(files))
+	for _, file := range files {
+		if !projectionPathOK(file.Path) || seen[file.Path] || len(file.Digest) != 71 ||
+			!strings.HasPrefix(file.Digest, "sha256:") || "sha256:"+orderHash(file.Data) != file.Digest {
+			return base, OrderRejection("unbound or duplicate projection file")
+		}
+		total += int64(len(file.Data))
+		if total > orderProjectionMaxBytes {
+			return base, OrderRejection("oversized projection")
+		}
+		seen[file.Path] = true
+		manifest = append(manifest, file.Path+"\x00"+file.Digest)
+	}
+	slices.Sort(manifest)
+	base.Manifest = "sha256:" + orderHash([]byte(strings.Join(manifest, "\n")))
+	if exec, err := sb.Execute(ctx, sandbox.Command{Argv: []string{"mkdir", "-p", "--", dest}, Description: "create projected base"}); err != nil || !exec.Succeeded() {
+		return OrderProjectedBase{}, errOrderGit
+	}
+	init, err := sb.Execute(ctx, sandbox.Command{
+		Argv:        []string{"env", "-i", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "git", "init", "-q", dest},
+		Description: "initialize projected base",
+	})
+	if err != nil || !init.Succeeded() {
+		return OrderProjectedBase{}, errOrderGit
+	}
+	for _, file := range files {
+		if err := sb.WriteFile(ctx, path.Join(dest, file.Path), file.Data); err != nil {
+			return OrderProjectedBase{}, errOrderGit
+		}
+	}
+	r, err := openOrderRepo(ctx, sb, dest, "")
+	if err != nil {
+		return OrderProjectedBase{}, err
+	}
+	defer r.close(ctx)
+	// Commit through the repository's real index so the checkout git status and
+	// StageOrder inspect is clean. The scratch index exists only for proofs.
+	actual := r
+	actual.index = ""
+	if _, err = actual.git(ctx, "add", "--force", "--all", "--", "."); err != nil {
+		return OrderProjectedBase{}, err
+	}
+	if _, err = actual.git(ctx, "-c", "user.name=esf-projection", "-c", "user.email=projection@localhost", "commit", "-qm", "projected base"); err != nil {
+		return OrderProjectedBase{}, err
+	}
+	if status, err := actual.git(ctx, "status", "--porcelain", "--ignored", "--untracked-files=all"); err != nil || status != "" {
+		return OrderProjectedBase{}, errOrderProof
+	}
+	base.Commit, base.ConfigSHA256 = "", r.config
+	if base.Tree, err = actual.tree(ctx, "rev-parse", "HEAD^{tree}"); err != nil {
+		return OrderProjectedBase{}, err
+	}
+	if base.Commit, err = actual.tree(ctx, "rev-parse", "HEAD"); err != nil {
+		return OrderProjectedBase{}, err
+	}
+	return base, nil
+}
+
+// projectionPathOK rechecks the projected path class. It never widens what the
+// projection manifest already selected.
+func projectionPathOK(name string) bool {
+	if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\\x00\r\n\t") {
+		return false
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		switch strings.ToLower(part) {
+		case ".git", ".gitconfig", ".gitattributes", ".gitmodules":
+			return false
+		}
+	}
+	return true
 }

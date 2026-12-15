@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -931,5 +932,56 @@ func TestPostGateRiskSpecIsDeterministicVersionedAndBindable(t *testing.T) {
 	}
 	if record.SpecVersion != firstVersion+1 || record.SpecDigest == firstDigest {
 		t.Fatalf("changed decision did not version the spec: version %d digest %q", record.SpecVersion, record.SpecDigest)
+	}
+}
+
+// V2 decides captured-path risk independently of any product check. A failed
+// check cannot skip the path decision and a passing one cannot widen it.
+func TestV2CapturedRiskIsIndependentOfProductChecks(t *testing.T) {
+	t.Parallel()
+	snapshot := riskTestSnapshot(t)
+	grant := V2RiskGrant{MaxRisk: "human-approval", Votes: 2}
+
+	docsOnly := V2EvaluateCapturedRisk(snapshot, "feature", "power", "test", []string{"docs/guide.md"}, grant)
+	if !docsOnly.Admitted || docsOnly.Decision.Tier != RiskTierHumanApproval || docsOnly.Decision.RequiredApprovals != 1 {
+		t.Fatalf("docs-only captured change: %+v", docsOnly)
+	}
+	source := V2EvaluateCapturedRisk(snapshot, "feature", "power", "test", []string{"web/src/export.js"}, grant)
+	if !source.Admitted || source.Decision.Tier != RiskTierHumanApproval {
+		t.Fatalf("in-grant source change: %+v", source)
+	}
+	// Required votes above the grant hold.
+	noVotes := grant
+	noVotes.Votes = 0
+	heldVotes := V2EvaluateCapturedRisk(snapshot, "feature", "power", "test", []string{"web/src/export.js"}, noVotes)
+	if heldVotes.Admitted || !strings.Contains(heldVotes.Hold, "exceed the 0 granted votes") {
+		t.Fatalf("missing votes did not hold: %+v", heldVotes)
+	}
+	// A tier above the grant holds, and both sides of a rename are included.
+	rename := V2EvaluateCapturedRisk(snapshot, "feature", "power", "test", []string{"deploy/prod.yaml", "config/prod.yaml"}, grant)
+	if rename.Admitted || rename.Decision.Tier != RiskTierHigh || !strings.Contains(rename.Hold, "exceeds the granted") {
+		t.Fatalf("always-human rename did not hold: %+v", rename)
+	}
+	if !slices.Contains(rename.Cumulative, "deploy/prod.yaml") || !slices.Contains(rename.Cumulative, "config/prod.yaml") {
+		t.Fatalf("rename sides were dropped: %+v", rename.Cumulative)
+	}
+	// An empty capture and an unusable policy or grant cannot authorize credit.
+	if empty := V2EvaluateCapturedRisk(snapshot, "feature", "power", "test", nil, grant); empty.Admitted {
+		t.Fatalf("empty capture was admitted: %+v", empty)
+	}
+	badGrant := V2EvaluateCapturedRisk(snapshot, "feature", "power", "test", []string{"web/src/export.js"}, V2RiskGrant{MaxRisk: "unknown", Votes: 2})
+	if badGrant.Admitted {
+		t.Fatalf("an unusable grant was admitted: %+v", badGrant)
+	}
+	var unusable RiskPolicySnapshot
+	unavailable := V2EvaluateCapturedRisk(unusable, "feature", "power", "test", []string{"web/src/export.js"}, grant)
+	if unavailable.Admitted || unavailable.Hold == "" {
+		t.Fatalf("an unavailable risk policy was admitted: %+v", unavailable)
+	}
+	// V1 behavior is intact: a failed product check still fails closed before
+	// any path evaluation.
+	v1 := EvaluateRisk(snapshot, RiskFacts{WorkType: "feature", Scope: "power", Environment: "test", VerificationSucceeded: false, ChangedPaths: []string{"docs/guide.md"}})
+	if !v1.FailClosed || v1.RequiredApprovals < 1 {
+		t.Fatalf("V1 failed verification path changed: %+v", v1)
 	}
 }

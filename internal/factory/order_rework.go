@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/secretfile"
@@ -22,6 +23,35 @@ func (s WorkOrder) previousReceipt() string {
 		return s.History[n-1].Digest
 	}
 	return ""
+}
+
+// v2CorrectionObligations is the order's complete active correction chain. U9
+// files it in the decision unit so every replacement packet carries the
+// obligation even when no reviewer formally returned a package. The latest
+// signed correction for one obligation ID wins; an authorized supersession
+// removes that ID from every later candidate.
+func v2CorrectionObligations(state V2ImpactState) []V2Correction {
+	superseded := map[string]bool{}
+	for _, event := range state.Supersessions {
+		superseded[event.Correction] = true
+	}
+	latest := map[string]V2Correction{}
+	var ids []string
+	for _, correction := range state.Corrections {
+		if _, ok := latest[correction.ID]; !ok {
+			ids = append(ids, correction.ID)
+		}
+		latest[correction.ID] = correction
+	}
+	var active []V2Correction
+	for _, id := range ids {
+		if superseded[id] {
+			continue
+		}
+		active = append(active, latest[id])
+	}
+	slices.SortFunc(active, func(a, b V2Correction) int { return strings.Compare(a.ID, b.ID) })
+	return active
 }
 
 func feedbackCondition(f OrderFeedback) evidence.OrderCondition {
@@ -246,4 +276,141 @@ func (d *OrderDesk) Export(id string) (evidence.OrderBundle, error) {
 		return evidence.OrderBundle{}, err
 	}
 	return d.bundle(s)
+}
+
+// ── V2 offline export (U13/KTD2/KTD9) ──────────────────────────────────────
+
+// V2EvidenceTrust carries the verifier's independently trusted facts. The
+// exporting party supplies none of them: public keys, the trusted time, the
+// revocation list and the external active head come from the verifier.
+type V2EvidenceTrust struct {
+	PublicKeys       []ed25519.PublicKey
+	Revoked          map[string]bool
+	AsOf             time.Time
+	ActiveCandidate  string
+	ActiveGeneration uint64
+}
+
+// VerifyV2OrderEvidence re-derives every V2 binding offline. A nil error
+// records intact evidence; Current or Historical says whether the independent
+// head still names this candidate, and an unanchored decision is refused.
+func VerifyV2OrderEvidence(bundle evidence.OrderV2Bundle, trust V2EvidenceTrust) (evidence.OrderV2Verdict, error) {
+	return evidence.VerifyOrderV2(bundle, evidence.OrderV2VerifyOptions{
+		PublicKeys: trust.PublicKeys, Revoked: trust.Revoked, AsOf: trust.AsOf,
+		ActiveCandidate: trust.ActiveCandidate, ActiveGeneration: trust.ActiveGeneration,
+	})
+}
+
+// v2PackageBundle rebuilds the exact signed export for one recorded candidate.
+// Anchor names the order head whose checkpoint the verifier should trust; an
+// empty value uses the candidate's own checkpoint. Attachments are rehashed
+// from the private blob store; a missing or altered byte never becomes
+// evidence.
+func (d *V2Desk) v2PackageBundle(closure v2ClosureState, record V2CandidateEvidence, withDecision bool, anchor string) (evidence.OrderV2Bundle, error) {
+	var bundle evidence.OrderV2Bundle
+	_, candidate, scopeSeal, candidateSeal, err := d.v2PackageDocs(record)
+	if err != nil {
+		return bundle, err
+	}
+	bundle = evidence.OrderV2Bundle{
+		Scope: scopeSeal, Candidate: candidateSeal, Attachments: map[string][]byte{},
+	}
+	if bundle.History, err = d.v2PackageHistory(closure, record); err != nil {
+		return bundle, err
+	}
+	for name, digest := range candidate.Manifest {
+		data, blobErr := d.Blob(digest)
+		if blobErr != nil || digestOfBytes(data) != digest {
+			return bundle, fmt.Errorf("%w: attachment %q is missing or altered", errV2PackageEvidence, name)
+		}
+		bundle.Attachments[name] = data
+	}
+	for _, blob := range record.Trials {
+		seal, loadErr := d.v2ClosureLoadSeal(blob)
+		if loadErr != nil {
+			return bundle, loadErr
+		}
+		var trial evidence.OrderV2Trial
+		if verifyErr := d.v2ClosureSeal(seal, evidence.OrderKindTrialV2, &trial); verifyErr != nil {
+			return bundle, verifyErr
+		}
+		if trial.CandidateDigest != record.Candidate || trial.Generation != record.Generation {
+			return bundle, errors.New("stored trial receipt names another candidate")
+		}
+		bundle.Trials = append(bundle.Trials, seal)
+	}
+	if !withDecision || record.Disposition == "" {
+		return bundle, nil
+	}
+	if bundle.Disposition, err = d.v2ClosureLoadSeal(record.Disposition); err != nil {
+		return bundle, err
+	}
+	var disposition evidence.OrderV2Disposition
+	if err = d.v2ClosureSeal(bundle.Disposition, evidence.OrderKindDispositionV2, &disposition); err != nil {
+		return bundle, err
+	}
+	if disposition.CandidateDigest != record.Candidate || disposition.Generation != record.Generation || disposition.Outcome != record.Outcome {
+		return bundle, errors.New("stored disposition does not identify its candidate")
+	}
+	anchorDigest := anchor
+	if anchorDigest == "" {
+		anchorDigest = record.Candidate
+	}
+	if anchorRecord, ok := closure.Candidates[anchorDigest]; ok && anchorRecord.Checkpoint != "" {
+		if bundle.Checkpoint, err = d.v2ClosureLoadSeal(anchorRecord.Checkpoint); err != nil {
+			return bundle, err
+		}
+	}
+	return bundle, nil
+}
+
+// V2ExportEvidence exports one candidate and every signed record it needs,
+// addressed by digest. An empty digest exports the current candidate, or the
+// most recently recorded one after the active candidate has cleared. It
+// enforces no reader identity: the console or CLI must authorize the download
+// against the projection before calling it.
+func (d *V2Desk) V2ExportEvidence(id, candidateDigest string) (evidence.OrderV2Bundle, error) {
+	var bundle evidence.OrderV2Bundle
+	order, _, err := d.Load(id)
+	if err != nil {
+		return bundle, err
+	}
+	closure, err := v2ClosureStateFor(&order)
+	if err != nil {
+		return bundle, err
+	}
+	record, found := closure.Candidates[candidateDigest]
+	if candidateDigest == "" {
+		found = false
+		if current, ok, currentErr := order.CurrentCandidate(); currentErr == nil && ok {
+			record, found = closure.Candidates[current.Digest]
+		}
+		if !found && len(closure.Sequence) > 0 {
+			record, found = closure.Candidates[closure.Sequence[len(closure.Sequence)-1]]
+		}
+		if !found {
+			return bundle, errors.New("the order has no recorded candidate evidence")
+		}
+	}
+	if !found {
+		return bundle, errors.New("unknown V2 candidate evidence digest")
+	}
+	anchor := record.Candidate
+	if current, ok, currentErr := order.CurrentCandidate(); currentErr == nil && ok {
+		anchor = current.Digest
+	}
+	return d.v2PackageBundle(closure, record, true, anchor)
+}
+
+// V2ActiveHead returns the independently readable head the offline verifier
+// should trust for this order.
+func (d *V2Desk) V2ActiveHead(id string) (string, uint64, error) {
+	order, _, err := d.Load(id)
+	if err != nil {
+		return "", 0, err
+	}
+	if candidate, ok, err := order.CurrentCandidate(); err == nil && ok {
+		return candidate.Digest, candidate.Generation, nil
+	}
+	return "", 0, nil
 }

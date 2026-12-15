@@ -259,3 +259,115 @@ func meterObserver(t *testing.T, fault string, cancel func()) OrderRuntime {
 	}()
 	return runtime
 }
+
+func TestOrderMeterV2Lookup(t *testing.T) {
+	dir := t.TempDir()
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := OrderRuntime{
+		SocketPath: filepath.Join(dir, "meter.sock"), ObserverKey: pub,
+		PolicyDigest: "sha256:" + strings.Repeat("a", 64), TimeoutSeconds: 5, Model: meterModel,
+	}
+	listener, err := net.Listen("unix", runtime.SocketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() { _ = listener.Close(); <-done })
+	sign := func(v any) []byte {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Error(err)
+			return nil
+		}
+		return ed25519.Sign(key, raw)
+	}
+	go func() {
+		defer close(done)
+		// Connection one meters the work and loses the completion reply after
+		// the charge has been recorded.
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		in := bufio.NewReader(conn)
+		line, err := in.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var first meterRequest
+		if json.Unmarshal(line, &first) != nil {
+			t.Error("malformed meter request")
+			conn.Close()
+			return
+		}
+		report := meterReport{Request: first, At: time.Now().UTC(), ReservedMicros: 40, Cost: "reserved", Integrity: "armed", Behavior: "armed"}
+		reservation := meterProof{Report: report, Signature: sign(report)}
+		reservationRaw, _ := json.Marshal(reservation)
+		if _, err = fmt.Fprintln(conn, string(reservationRaw)); err != nil {
+			conn.Close()
+			return
+		}
+		line, err = in.ReadBytes('\n')
+		if err != nil {
+			conn.Close()
+			return
+		}
+		var second meterRequest
+		if json.Unmarshal(line, &second) != nil || second.Reservation != digestOfBytes(reservationRaw) {
+			t.Error("completion request did not bind the reservation")
+			conn.Close()
+			return
+		}
+		completion := meterReport{Request: second, At: time.Now().UTC(), ReservedMicros: 40, SpentMicros: 17, Cost: "reconciled", Integrity: "pass", Behavior: "pass"}
+		usage := OrderUsage{Reservation: reservation, Completion: meterProof{Report: completion, Signature: sign(completion)}}
+		conn.Close()
+
+		// Connection two returns the stored final pair under a fresh challenge.
+		conn, err = listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		in = bufio.NewReader(conn)
+		line, err = in.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var lookup meterLookupRequest
+		if json.Unmarshal(line, &lookup) != nil || lookup.Version != meterLookupVersion || lookup.Mode != meterLookupMode ||
+			lookup.CubeID != "trusted-cube" || lookup.PolicyDigest != runtime.PolicyDigest ||
+			lookup.TokenDigest != fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(meterToken))) ||
+			lookup.ModelDigest != fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(meterModel))) ||
+			lookup.LimitMicros != 50 || len(lookup.Nonce) != 32 || !lookup.Deadline.After(time.Now()) {
+			t.Error("unbound meter lookup request")
+			return
+		}
+		reply := meterLookupReport{Request: lookup, At: time.Now().UTC(), Found: true, Usage: usage}
+		raw, _ := json.Marshal(reply)
+		proof := meterLookupProof{Report: reply, Signature: ed25519.Sign(key, append([]byte(meterLookupDomain), raw...))}
+		encoded, _ := json.Marshal(proof)
+		_, _ = fmt.Fprintln(conn, string(encoded))
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	usage, err := runtime.Meter(ctx, "trusted-cube", meterToken, meterModel, 50, func(context.Context) error { return nil })
+	if err == nil {
+		t.Fatalf("a dropped completion reply was accepted: %+v", usage)
+	}
+	recovered, err := runtime.LookupUsage(ctx, "trusted-cube", meterToken, meterModel, 50)
+	if err != nil {
+		t.Fatalf("authoritative lookup by original lease: %v", err)
+	}
+	if recovered.Completion.Report.SpentMicros != 17 || recovered.Reservation.Report.ReservedMicros != 40 {
+		t.Fatalf("lookup did not recover the signed final pair: %+v", recovered)
+	}
+	if err = runtime.VerifyUsage(recovered, "trusted-cube", meterToken, meterModel, 50); err != nil {
+		t.Fatalf("recovered pair does not verify: %v", err)
+	}
+}

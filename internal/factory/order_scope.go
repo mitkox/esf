@@ -144,7 +144,9 @@ func (d *OrderDesk) freeze(s *WorkOrder) error {
 	if l.LifetimeSeconds <= 0 || l.LifetimeSeconds > 604800 || l.Parallel < 1 || l.Parallel > 32 || l.MaxAttempts < len(s.Draft.Graph) || l.MaxAttempts > 1000 || l.Repairs < 0 || l.Repairs > 10 || l.AttemptMicros < 1 || d.limitFor("verifier") < 1 || l.MaxCostMicros <= l.VerificationMicros || int64(len(s.Draft.Graph)) > (l.MaxCostMicros-l.VerificationMicros)/l.AttemptMicros {
 		return errors.New("unfunded or unbounded order")
 	}
-	if len(p.Approvals.Start) == 0 || len(p.Approvals.Final) == 0 || !p.MaxRisk.Valid() || len(p.Approvals.GatewayKey) != ed25519.PublicKeySize || len(p.ReadPublicKey) != ed25519.PublicKeySize {
+	if len(p.Approvals.Start) == 0 || len(p.Approvals.Final) == 0 || !p.MaxRisk.Valid() ||
+		len(p.Approvals.GatewayKey) != ed25519.PublicKeySize || len(p.ReadPublicKey) != ed25519.PublicKeySize ||
+		(len(p.Approvals.DecisionKey) != 0 && len(p.Approvals.DecisionKey) != ed25519.PublicKeySize) {
 		return errors.New("missing trust settings or review roles")
 	}
 	if !p.Approvals.canFill(*s, p.Approvals.Start) || !p.Approvals.canFill(*s, p.Approvals.Final) {
@@ -241,4 +243,182 @@ func (d *OrderDesk) begin(s *WorkOrder) error {
 	s.Attempts, s.Repairs, s.Spent = 0, 0, 0
 	s.Hold = ""
 	return nil
+}
+
+// validateV2Envelope confines a caller-supplied operator envelope to the
+// enrolled repositories, trusted check families, limits, budget and risk the
+// operator policy permits. It then seals the exact envelope for the proposal.
+func (d *V2Desk) validateV2Envelope(env *spec.V2Envelope, evidence spec.V2Evidence) error {
+	if env == nil {
+		return errors.New("missing V2 operator envelope")
+	}
+	env.Schema = spec.V2EnvelopeSchema
+	if env.Project == "" {
+		env.Project = d.policy.Project
+	}
+	if env.Project != d.policy.Project {
+		return errors.New("V2 envelope names another project")
+	}
+	if err := spec.ValidateV2Envelope(*env); err != nil {
+		return fmt.Errorf("V2 envelope: %w", err)
+	}
+	for _, name := range slices.Sorted(maps.Keys(env.Repositories)) {
+		repo := env.Repositories[name]
+		pinned, ok := d.policy.Repositories[name]
+		if !ok {
+			return fmt.Errorf("V2 envelope repository %q is not enrolled", name)
+		}
+		if !pinnedOrderRevision.MatchString(pinned.Base) || repo.Base != pinned.Base {
+			return fmt.Errorf("V2 envelope repository %q is not pinned to the operator base", name)
+		}
+		if !slices.Contains(d.cfg.Orders.Repositories, pinned.Source) {
+			return fmt.Errorf("V2 envelope repository %q is not enrolled for orders", name)
+		}
+		if revision, ok := evidence.Repositories[name]; !ok || revision != repo.Base {
+			return fmt.Errorf("V2 envelope repository %q is not discovered at its pinned base", name)
+		}
+	}
+	limits := d.policy.Limits
+	if limits.Parallel < 1 || limits.MaxAttempts < 1 || limits.MaxCostMicros < 1 ||
+		limits.AttemptMicros < 1 || limits.VerificationMicros < 1 ||
+		env.Limits.Parallel > limits.Parallel || env.Limits.MaxTasks > limits.MaxAttempts ||
+		env.Limits.MaxAttempts > limits.MaxAttempts || env.Limits.Repairs > limits.Repairs ||
+		env.Limits.LifetimeSeconds > limits.LifetimeSeconds ||
+		env.Limits.AttemptMicros > limits.AttemptMicros ||
+		env.Limits.VerificationMicros > limits.VerificationMicros ||
+		env.Limits.MaxCostMicros > limits.MaxCostMicros {
+		return errors.New("V2 envelope exceeds the operator limits")
+	}
+	budget, err := d.BudgetPolicy()
+	if err != nil {
+		return err
+	}
+	if env.Budget.PlanningMicros > budget.Phases[V2PhasePlanning] ||
+		env.Budget.AttemptMicros > budget.Phases[V2PhaseAttempt] ||
+		env.Budget.VerificationMicros > budget.Phases[V2PhaseVerification] ||
+		env.Budget.RepairMicros > budget.Phases[V2PhaseRepair] ||
+		env.Budget.TrialMicros > budget.Phases[V2PhaseTrial] ||
+		env.Budget.TotalMicros > budget.orderCeiling() {
+		return errors.New("V2 envelope budget exceeds the operator phase ceilings")
+	}
+	for rank, name := range env.Risk.Tiers {
+		tier := RiskTier(name)
+		if !tier.Valid() || tier.Rank() != rank {
+			return errors.New("V2 envelope risk ladder is not the operator ladder")
+		}
+	}
+	tier := RiskTier(env.Risk.Max)
+	if !tier.Valid() || !d.policy.MaxRisk.Valid() || tier.Rank() > d.policy.MaxRisk.Rank() {
+		return errors.New("V2 envelope risk exceeds the operator ceiling")
+	}
+	for _, name := range slices.Sorted(maps.Keys(env.Checks)) {
+		family := env.Checks[name]
+		checks := d.v2FamilyChecks(name)
+		if len(checks) != 1 {
+			return fmt.Errorf("check family %q has %d operator bindings", name, len(checks))
+		}
+		check := checks[0]
+		if family.Manual != (check.ManualRole != "") || family.ManualRole != check.ManualRole || family.Mandatory != check.Mandatory {
+			return fmt.Errorf("check family %q does not match the operator catalog", name)
+		}
+		if family.Manual {
+			if strings.TrimSpace(check.Rubric) == "" {
+				return fmt.Errorf("manual check family %q has no operator rubric", name)
+			}
+			if _, ok := env.Roles[family.ManualRole]; !ok {
+				return fmt.Errorf("manual check family %q needs required role %q", name, family.ManualRole)
+			}
+			continue
+		}
+		if !evidenceDigestShapePattern.MatchString(check.FixtureDigest) || check.ToolDigest != d.policy.Runtime.Verifier.Digest ||
+			!evidenceDigestShapePattern.MatchString(check.ToolDigest) {
+			return fmt.Errorf("check family %q has no trusted pinned fixture and verifier", name)
+		}
+	}
+	provided := env.Digest
+	env.Seal()
+	if provided != "" && provided != env.Digest {
+		return errors.New("V2 envelope changed after sealing")
+	}
+	return nil
+}
+
+func (d *V2Desk) v2FamilyChecks(family string) []spec.Check {
+	var checks []spec.Check
+	for _, name := range slices.Sorted(maps.Keys(d.policy.Catalog.Checks)) {
+		check := d.policy.Catalog.Checks[name]
+		owner := check.Family
+		if owner == "" {
+			owner = name
+		}
+		if owner == family {
+			checks = append(checks, check)
+		}
+	}
+	return checks
+}
+
+// validateV2CheckBindings refuses any resolved binding that differs from the
+// operator catalog, so a resolver cannot widen or weaken a trusted check.
+func (d *V2Desk) validateV2CheckBindings(env spec.V2Envelope, checks map[string]spec.V2CheckBinding) error {
+	for _, example := range slices.Sorted(maps.Keys(checks)) {
+		binding := checks[example]
+		family, ok := env.Checks[binding.Family]
+		if !ok {
+			return fmt.Errorf("example %q binds an unapproved check family", example)
+		}
+		matched := d.v2FamilyChecks(binding.Family)
+		if len(matched) != 1 {
+			return fmt.Errorf("check family %q has %d operator bindings", binding.Family, len(matched))
+		}
+		check := matched[0]
+		if binding.PublicExpected != check.PublicExpected || binding.Expected != check.Expected ||
+			binding.Unit != check.Unit || binding.Mandatory != check.Mandatory ||
+			binding.ManualRole != check.ManualRole || binding.Rubric != check.Rubric ||
+			binding.FixtureDigest != check.FixtureDigest || binding.ToolDigest != check.ToolDigest ||
+			binding.Measure != family.Measure {
+			return fmt.Errorf("example %q: check binding does not match the operator catalog", example)
+		}
+		if binding.ManualRole == "" && binding.ToolDigest != d.policy.Runtime.Verifier.Digest {
+			return fmt.Errorf("example %q: check binding uses an unapproved verifier", example)
+		}
+	}
+	return nil
+}
+
+// v2CatalogCheckResolver binds a V2 check family to exactly one trusted
+// operator catalog entry. It never reads planner-provided expected results and
+// never selects an executable.
+type v2CatalogCheckResolver struct {
+	env    spec.V2Envelope
+	checks map[string]spec.Check
+}
+
+func newV2CatalogCheckResolver(env spec.V2Envelope, checks map[string]spec.Check) v2CatalogCheckResolver {
+	return v2CatalogCheckResolver{env: env, checks: checks}
+}
+
+func (r v2CatalogCheckResolver) ResolveV2Check(request spec.V2CheckRequest) (spec.V2CheckBinding, error) {
+	var matched []spec.Check
+	for _, name := range slices.Sorted(maps.Keys(r.checks)) {
+		check := r.checks[name]
+		owner := check.Family
+		if owner == "" {
+			owner = name
+		}
+		if owner == request.Family {
+			matched = append(matched, check)
+		}
+	}
+	if len(matched) != 1 {
+		return spec.V2CheckBinding{}, fmt.Errorf("check family %q has %d operator bindings", request.Family, len(matched))
+	}
+	check := matched[0]
+	family := r.env.Checks[request.Family]
+	return spec.V2CheckBinding{
+		Family: request.Family, Parameters: maps.Clone(request.Parameters),
+		PublicExpected: check.PublicExpected, Expected: check.Expected, Unit: check.Unit,
+		Measure: family.Measure, FixtureDigest: check.FixtureDigest, ToolDigest: check.ToolDigest,
+		Mandatory: check.Mandatory, ManualRole: check.ManualRole, Rubric: check.Rubric,
+	}, nil
 }

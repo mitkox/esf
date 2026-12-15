@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net"
 	"os"
@@ -252,5 +253,61 @@ func TestOrderAuthorityGateway(t *testing.T) {
 		if (err == nil) != (mode == "allow") {
 			t.Errorf("%s returned %v", mode, err)
 		}
+	}
+}
+
+// ── V2 decision authority (U7) ──────────────────────────────────────────────
+
+func TestV2AuthorityRechecksRegistryRiskAndProof(t *testing.T) {
+	f := v2DecisionFixtureFor(t)
+	route := f.scopeRoute(t, "route-scope")
+	proposal, err := f.desk.ProposalStatus(f.order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewer := v2RouteAssignment(t, route, "reviewer")
+	subject := route.SubjectDigest
+	// The recorded requester and every linked or sponsor alias are refused.
+	for _, person := range []string{"alice", "alias", "sponsor"} {
+		if _, err := f.desk.v2Authority(t.Context(), f.access, f.order, proposal.Frozen, proposal.Envelope, person, "reviewer", subject); !errors.Is(err, errV2DecisionIneligible) {
+			t.Errorf("requester or sponsor alias %q was eligible: %v", person, err)
+		}
+	}
+	// A person registered for another role is refused.
+	if _, err := f.desk.v2Authority(t.Context(), f.access, f.order, proposal.Frozen, proposal.Envelope, "bob", "reviewer", subject); !errors.Is(err, errV2DecisionIneligible) {
+		t.Errorf("unassigned role was eligible: %v", err)
+	}
+	// Current repository permission and proof access are rechecked.
+	if _, err := f.desk.v2Authority(t.Context(), f.access, f.order, proposal.Frozen, proposal.Envelope, reviewer.Owner, "reviewer", subject); err != nil {
+		t.Fatal(err)
+	}
+	f.access.revoke = "first"
+	if _, err := f.desk.v2Authority(t.Context(), f.access, f.order, proposal.Frozen, proposal.Envelope, reviewer.Owner, "reviewer", subject); !errors.Is(err, errV2DecisionIneligible) {
+		t.Errorf("lost repository permission stayed eligible: %v", err)
+	}
+	f.access.revoke = ""
+	f.access.revokeProof = "rev1"
+	if _, err := f.desk.v2Authority(t.Context(), f.access, f.order, proposal.Frozen, proposal.Envelope, reviewer.Owner, "reviewer", subject); err == nil {
+		t.Error("lost proof access stayed eligible")
+	}
+	f.access.revokeProof = ""
+	f.access.readErr = true
+	if _, err := f.desk.v2Authority(t.Context(), f.access, f.order, proposal.Frozen, proposal.Envelope, reviewer.Owner, "reviewer", subject); !errors.Is(err, errV2DecisionUnavailable) {
+		t.Errorf("unavailable permission service did not deny: %v", err)
+	}
+	f.access.readErr = false
+	// A work type above the operator ceiling denies every decision.
+	release := riskTestPolicy()
+	release.WorkTypes["feature"] = WorkTypeRisk{Tier: "high"}
+	f.desk.cfg.Policies["standard"] = release
+	if _, err := f.desk.v2Authority(t.Context(), f.access, f.order, proposal.Frozen, proposal.Envelope, reviewer.Owner, "reviewer", subject); err == nil {
+		t.Fatal("a risk tier above the operator ceiling stayed eligible")
+	}
+	f.desk.cfg.Policies = riskTestConfig().Policies
+	// Too few distinct seats cannot meet the provisional approval minimum.
+	empty := proposal.Frozen
+	empty.Roles = map[string][]string{}
+	if _, err := f.desk.v2ApprovalFloor(empty); err == nil {
+		t.Fatal("a scope without seats passed the risk floor")
 	}
 }
