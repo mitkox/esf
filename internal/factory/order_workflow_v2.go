@@ -1,0 +1,2093 @@
+package factory
+
+// V2 coordinator workflow (KTD7).
+//
+// The V2 order has one deterministic Temporal event loop bound to the signed
+// journal. Workflow code performs no I/O: every journal read and write is a
+// narrow activity, so replay reconstructs the same decisions. The loop selects
+// ready work from the journal in stable order up to the approved parallel
+// limit, runs each admitted attempt as its own child workflow with a unique
+// attempt identity and cancellation handle, and settles each child as it
+// finishes.
+//
+// Everything that crosses Temporal is an opaque reference, a digest or a
+// bounded status: an order id, attempt id, cancellation handle, subject digest,
+// stage name, counter and closed reason code. Prompts, patches, expected
+// results, fixtures, trial input and credentials never appear in a workflow
+// input, activity request, child result, signal or error.
+//
+// A committed journal action schedules a durable wake-up: the coordinator scans
+// pending starts after a restart and periodically, a stable workflow id makes a
+// duplicate start reconcile against the recorded execution, a signal prompts a
+// reread and a durable timer recovers a lost signal. None of those paths grant
+// authority; only the journal does.
+//
+// History stays bounded: with a command reserve left, the loop stops new
+// dispatch, settles the outstanding children and activities, drains wake hints
+// and continues as new with only compact references. The new run reconciles
+// from the journal on entry, so it never needs a live child future.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/mitkox/esf/internal/chat"
+	"github.com/mitkox/esf/internal/forge"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/workflow"
+)
+
+const (
+	// V2OrderWorkflowName is the registered V2 coordinator workflow type. It is
+	// deliberately distinct from OrderWorkflow so a V1 execution can never be
+	// reinterpreted by V2 code or the reverse.
+	V2OrderWorkflowName = "V2OrderWorkflow"
+	// V2AttemptWorkflowName is the registered per-attempt child workflow type.
+	V2AttemptWorkflowName = "V2AttemptWorkflow"
+	// V2FlowSignalName is the wake signal. It prompts a journal reread only.
+	V2FlowSignalName = "v2-order-wake"
+
+	v2OrderFlowPrefix    = "order-v2-"
+	v2AttemptFlowPrefix  = "attempt-v2-"
+	v2FlowSchema         = "esf/order/flow/v2"
+	v2FlowInputSchema    = "esf/order/flow/input/v2"
+	v2FlowSnapshotSchema = "esf/order/flow/snapshot/v2"
+	v2FlowOutcomeSchema  = "esf/order/flow/outcome/v2"
+
+	// v2FlowDefaultCommands bounds how many Temporal commands one coordinator
+	// run may append. The operator can lower it; a stored input above the
+	// supported ceiling is clamped so a ticket cannot pin a huge history.
+	v2FlowDefaultCommands = 2048
+	v2FlowMaxCommands     = 8192
+	// v2FlowFinishReserve keeps room to settle the in-flight children, drain
+	// hints and append the continue-as-new command.
+	v2FlowFinishReserve = 24
+
+	// v2FlowLongWake bounds a human wait that the journal gives no deadline.
+	v2FlowLongWake = 15 * time.Minute
+	// v2FlowRecoveryStale bounds the recovery probe's staleness horizon.
+	v2FlowRecoveryStale = 30 * time.Minute
+
+	v2FlowActivityTimeout  = 2 * time.Minute
+	v2FlowAttemptTimeout   = 8 * time.Hour
+	v2FlowAttemptHeartbeat = time.Minute
+)
+
+// The closed set of fence reasons the loop may write as its own hold. The hold
+// stays a reason code: the private explanation lives in the journal record the
+// operator reads, never in the code that crosses Temporal.
+const (
+	v2FenceJournalUnavailable  = "journal-unavailable"
+	v2FenceStartUnavailable    = "start-unavailable"
+	v2FenceBudgetUnavailable   = "budget-unavailable"
+	v2FenceAllowanceExhausted  = "allowance-exhausted"
+	v2FenceAttemptUnreported   = "attempt-unreported"
+	v2FenceReconciliation      = "reconciliation-required"
+	v2FenceCheckpointExpired   = "checkpoint-expired"
+	v2FenceAuthorityExpired    = "authority-expired"
+	v2FenceVerification        = "verification-unavailable"
+	v2FenceVerificationBlocked = "verification-blocked"
+	v2FenceTrialUnavailable    = "trial-unavailable"
+	v2FenceTrialBlocked        = "trial-blocked"
+	v2FenceUnknownStage        = "unknown-stage"
+	v2FenceOperatorStop        = "operator-stop"
+	v2FenceGateUnavailable     = "gate-routing-unavailable"
+	v2FenceGateUnroutable      = "gate-unroutable"
+	v2FenceRiskHold            = "risk-hold"
+	v2FenceUnreportedOutcome   = "attempt-unreported"
+	v2FenceUnconfirmedAttempt  = "attempt-unconfirmed"
+	v2FlowHoldPrefix           = "flow:"
+)
+
+var v2FlowFences = []string{
+	v2FenceJournalUnavailable, v2FenceStartUnavailable, v2FenceBudgetUnavailable,
+	v2FenceAllowanceExhausted, v2FenceAttemptUnreported, v2FenceReconciliation,
+	v2FenceCheckpointExpired, v2FenceAuthorityExpired, v2FenceVerification,
+	v2FenceVerificationBlocked, v2FenceTrialUnavailable, v2FenceTrialBlocked,
+	v2FenceUnknownStage, v2FenceOperatorStop, v2FenceGateUnavailable,
+	v2FenceGateUnroutable, v2FenceRiskHold, v2FenceUnconfirmedAttempt,
+}
+
+// Additional bounded statuses the flow uses on top of the execution states.
+const (
+	V2FlowOutcomeUnknown = "unknown"
+)
+
+var (
+	// errV2FlowFenced marks a run that stopped because the journal cannot
+	// authorize further work. The message is deliberately generic: the reason
+	// code is logged and recorded in the journal's hold.
+	errV2FlowFenced = errors.New("V2 order requires reconciliation")
+	// errV2FlowUnavailable marks an unwired seam. It never carries the private
+	// reason.
+	errV2FlowUnavailable = errors.New("V2 flow seam is unavailable")
+	// ErrV2LifecycleUnavailable reports that this build ships no V2 lifecycle
+	// worker or workflow wiring. V2 remains a library preview with no
+	// production caller for discovery, planning, qualification, trial, package
+	// review or feedback; the shipped entrypoints fail fast instead of
+	// starting workers or workflows that would fence every order.
+	ErrV2LifecycleUnavailable = errors.New("V2 lifecycle wiring is not available in this build; V2 is a library preview")
+)
+
+// ── identity ────────────────────────────────────────────────────────────────
+
+// V2OrderFlowID derives the stable coordinator workflow id for one order. The
+// id is a pure function of the order reference, so a duplicate start lands on
+// the recorded execution instead of a second one.
+func V2OrderFlowID(order string) string {
+	return v2OrderFlowPrefix + strings.TrimPrefix(digestOf(order), "sha256:")
+}
+
+// V2AttemptFlowID derives the stable child workflow id for one attempt. Each
+// admitted attempt has its own identity, so cancelling one child cannot disturb
+// a sibling.
+func V2AttemptFlowID(attempt string) string {
+	return v2AttemptFlowPrefix + strings.TrimPrefix(digestOf(attempt), "sha256:")
+}
+
+// ── compact Temporal-visible types ──────────────────────────────────────────
+
+// V2FlowInput is the complete replayable coordinator input. It carries the
+// opaque order reference, the isolated execution queue and the remaining
+// command budget. Nothing else crosses a continue-as-new boundary.
+type V2FlowInput struct {
+	Schema         string `json:"schema"`
+	Order          string `json:"order"`
+	ExecutionQueue string `json:"execution_queue"`
+	Commands       int    `json:"commands,omitempty"`
+}
+
+// V2FlowRef names one order for a read-only journal activity.
+type V2FlowRef struct {
+	Order string `json:"order"`
+}
+
+// V2FlowBeginRequest names the dispatch a run acknowledges. At is the same
+// deterministic workflow time on every activity retry, so the recorded event
+// bytes match.
+type V2FlowBeginRequest struct {
+	Order string    `json:"order"`
+	At    time.Time `json:"at"`
+}
+
+// V2FlowAttemptRef is one attempt's opaque identity and its own cancellation
+// handle. Status is bound to the journal record, not to a worker claim.
+type V2FlowAttemptRef struct {
+	ID      string    `json:"id"`
+	Task    string    `json:"task"`
+	Kind    string    `json:"kind"`
+	Cancel  string    `json:"cancel"`
+	Status  string    `json:"status"`
+	Started time.Time `json:"started,omitempty"`
+}
+
+// V2FlowGateRef is one open checkpoint decision. Subject is the opaque digest
+// of the sample subject; Deadline is empty until the gate is routed.
+type V2FlowGateRef struct {
+	Checkpoint string    `json:"checkpoint"`
+	Subject    string    `json:"subject"`
+	Deadline   time.Time `json:"deadline,omitempty"`
+	Routed     bool      `json:"routed,omitempty"`
+	Expired    bool      `json:"expired,omitempty"`
+}
+
+// V2FlowSnapshot is the compact journal projection the workflow decides from.
+// It is derived from the signed journal on every reread and never from process
+// memory or a worker claim.
+type V2FlowSnapshot struct {
+	Schema     string             `json:"schema"`
+	Order      string             `json:"order"`
+	Stage      string             `json:"stage"`
+	Held       bool               `json:"held,omitempty"`
+	Revision   uint64             `json:"revision"`
+	Generation uint64             `json:"generation"`
+	Grant      string             `json:"grant,omitempty"`
+	GrantEnds  time.Time          `json:"grant_ends,omitempty"`
+	Parallel   int                `json:"parallel,omitempty"`
+	Ready      int                `json:"ready,omitempty"`
+	Active     []V2FlowAttemptRef `json:"active,omitempty"`
+	Uncertain  []string           `json:"uncertain,omitempty"`
+	Cancelled  []string           `json:"cancelled,omitempty"`
+	Open       []V2FlowGateRef    `json:"open,omitempty"`
+	Credited   int                `json:"credited,omitempty"`
+	Tasks      int                `json:"tasks,omitempty"`
+	Renewal    bool               `json:"renewal,omitempty"`
+	Terminal   bool               `json:"terminal,omitempty"`
+	Wake       time.Time          `json:"wake,omitempty"`
+}
+
+func (s V2FlowSnapshot) active(attempt string) bool {
+	for _, ref := range s.Active {
+		if ref.ID == attempt {
+			return true
+		}
+	}
+	return false
+}
+
+func (s V2FlowSnapshot) expiredGate() bool {
+	for _, gate := range s.Open {
+		if gate.Expired {
+			return true
+		}
+	}
+	return false
+}
+
+// V2FlowAdmitRequest asks the journal to admit the next ready work in stable
+// order. Seed is the deterministic admission identity, so a retried activity
+// recovers the same attempts.
+type V2FlowAdmitRequest struct {
+	Order string    `json:"order"`
+	Seed  string    `json:"seed"`
+	At    time.Time `json:"at"`
+}
+
+// V2FlowAdmission reports the attempts that were admitted and the bounded
+// reason when nothing could start.
+type V2FlowAdmission struct {
+	Snapshot V2FlowSnapshot     `json:"snapshot"`
+	Attempts []V2FlowAttemptRef `json:"attempts,omitempty"`
+	Reason   string             `json:"reason,omitempty"` // "", "blocked", "parallel", "limit", "budget"
+}
+
+// V2FlowOutcome is one settled attempt, recovered or new. It carries only the
+// journal's sanitized status, never worker output.
+type V2FlowOutcome struct {
+	Schema      string `json:"schema"`
+	Order       string `json:"order"`
+	Attempt     string `json:"attempt"`
+	Status      string `json:"status"`
+	Credited    bool   `json:"credited,omitempty"`
+	Held        bool   `json:"held,omitempty"`
+	Uncertain   bool   `json:"uncertain,omitempty"`
+	Recovered   bool   `json:"recovered,omitempty"`
+	UsageMicros int64  `json:"usage_micros,omitempty"`
+	Digest      string `json:"digest,omitempty"`
+}
+
+// V2FlowOutcomeRequest names one attempt for the execution seam.
+type V2FlowOutcomeRequest struct {
+	Order   string `json:"order"`
+	Attempt string `json:"attempt"`
+}
+
+// V2FlowReconcileRequest asks the coordinator to settle claims that outlived
+// their Temporal execution. A child terminated by its parent's close leaves no
+// terminal report, so the claim becomes visibly uncertain instead of retryable.
+type V2FlowReconcileRequest struct {
+	Order string `json:"order"`
+}
+
+// V2FlowReconcileResult reports the reconciled claim count.
+type V2FlowReconcileResult struct {
+	Order      string `json:"order"`
+	Reconciled int    `json:"reconciled,omitempty"`
+}
+
+// V2FlowHoldRequest records one bounded fence reason.
+type V2FlowHoldRequest struct {
+	Order string    `json:"order"`
+	Fence string    `json:"fence"`
+	At    time.Time `json:"at"`
+}
+
+// V2FlowGateRequest names one checkpoint gate.
+type V2FlowGateRequest struct {
+	Order      string    `json:"order"`
+	Checkpoint string    `json:"checkpoint"`
+	At         time.Time `json:"at"`
+}
+
+// V2FlowGateResult reports the gate's routed state.
+type V2FlowGateResult struct {
+	Order      string    `json:"order"`
+	Checkpoint string    `json:"checkpoint"`
+	Subject    string    `json:"subject,omitempty"`
+	Deadline   time.Time `json:"deadline,omitempty"`
+	Routed     bool      `json:"routed,omitempty"`
+	Blocked    bool      `json:"blocked,omitempty"`
+}
+
+// V2FlowSealRequest asks the verification seam for one sealed candidate.
+type V2FlowSealRequest struct {
+	Order string `json:"order"`
+	Seed  string `json:"seed"`
+}
+
+// V2FlowSealResult reports the qualification outcome. Configured distinguishes
+// an unwired seam from a failed seal.
+type V2FlowSealResult struct {
+	Order      string `json:"order"`
+	Candidate  string `json:"candidate,omitempty"`
+	Ready      bool   `json:"ready,omitempty"`
+	Configured bool   `json:"configured,omitempty"`
+}
+
+// V2FlowTrialRequest asks the trial seam to open one candidate trial.
+type V2FlowTrialRequest struct {
+	Order     string `json:"order"`
+	Candidate string `json:"candidate"`
+	Seed      string `json:"seed"`
+}
+
+// V2FlowTrialResult reports the trial outcome.
+type V2FlowTrialResult struct {
+	Order      string `json:"order"`
+	Opened     bool   `json:"opened,omitempty"`
+	Configured bool   `json:"configured,omitempty"`
+}
+
+// V2FlowRecovery is the compact reconciliation report. Alerts are health codes.
+type V2FlowRecovery struct {
+	Order           string   `json:"order"`
+	Anchored        bool     `json:"anchored,omitempty"`
+	Healthy         bool     `json:"healthy,omitempty"`
+	Configured      bool     `json:"configured,omitempty"`
+	OpenClaims      int      `json:"open_claims,omitempty"`
+	OwnedGuests     int      `json:"owned_guests,omitempty"`
+	OpenCharges     int      `json:"open_charges,omitempty"`
+	AvailableMicros int64    `json:"available_micros,omitempty"`
+	Alerts          []string `json:"alerts,omitempty"`
+}
+
+// ── seams ───────────────────────────────────────────────────────────────────
+
+// V2FlowAttemptRunner is the trusted execution seam for one admitted attempt.
+// The default coordinator runner settles the journal; a later slice moves the
+// staging and harness callout to the execution role without changing the
+// workflow. Implementations must be idempotent: a retried call after a lost
+// reply returns the recorded settlement instead of repeating the effect.
+type V2FlowAttemptRunner interface {
+	V2RunFlowAttempt(ctx context.Context, req V2FlowOutcomeRequest) (V2FlowOutcome, error)
+}
+
+// V2FlowQualifier is the verification seam. No production implementation is
+// wired in this build; library tests inject their own seam.
+type V2FlowQualifier interface {
+	V2SealFlow(ctx context.Context, req V2FlowSealRequest) (V2FlowSealResult, error)
+}
+
+// V2FlowTrialLauncher is the trial seam. No production implementation is
+// wired in this build; library tests inject their own seam.
+type V2FlowTrialLauncher interface {
+	V2OpenFlowTrial(ctx context.Context, req V2FlowTrialRequest) (V2FlowTrialResult, error)
+}
+
+// V2FlowRecoveryProbe is the reconciliation seam. It reads claims, guests and
+// usage and returns only compact counts and alert codes.
+type V2FlowRecoveryProbe interface {
+	V2ProbeFlow(ctx context.Context, order string) (V2FlowRecovery, error)
+}
+
+// V2FlowBudget is the project-ledger seam. The admit activity reserves each
+// attempt's ceiling before any work starts; settlement with the signed final
+// measurement lands with the observer/meter integration.
+type V2FlowBudget interface {
+	V2FundFlow(ctx context.Context, ref V2FlowAttemptRef, order string) error
+}
+
+// V2FlowActivities is the coordinator activity set. Seams are optional in the
+// library preview: a nil seam returns an explicit lifecycle-unavailable error
+// instead of inventing a result.
+type V2FlowActivities struct {
+	Desk     *V2Desk
+	Attempts V2FlowAttemptRunner
+	Qualify  V2FlowQualifier
+	Trial    V2FlowTrialLauncher
+	Recover  V2FlowRecoveryProbe
+	Budget   V2FlowBudget
+	// Gates routes checkpoint decisions. Nil leaves routing unavailable.
+	Gates OrderAuthority
+}
+
+// ── journal projection ──────────────────────────────────────────────────────
+
+// v2FlowTerminal reports a stage no coordinator run should act on.
+func v2FlowTerminal(stage string) bool {
+	return oneOf(stage, V2StageAccepted, V2StageRejected, V2StageCancelled)
+}
+
+// v2FlowFinished reports a stage whose execution work is complete and that a
+// later unit owns (verification, trial, review, rework).
+func v2FlowFinished(stage string) bool {
+	return oneOf(stage, V2StageVerified, V2StageTrial, V2StageReview, V2StageReturned)
+}
+
+func v2FlowAttemptRef(attempt V2Attempt) V2FlowAttemptRef {
+	started := attempt.Started
+	if started.IsZero() {
+		started = attempt.Admitted
+	}
+	return V2FlowAttemptRef{ID: attempt.ID, Task: attempt.Task, Kind: attempt.Kind, Cancel: attempt.Cancel, Status: attempt.Status, Started: started}
+}
+
+// v2FlowSnapshotFor projects the signed journal into the compact snapshot. It
+// is a read: it takes no lock the journal does not already take and writes
+// nothing.
+func (d *V2Desk) v2FlowSnapshotFor(orderID string) (V2FlowSnapshot, error) {
+	order, _, err := d.Load(orderID)
+	if err != nil {
+		return V2FlowSnapshot{}, errors.New("V2 journal unavailable")
+	}
+	now := d.Now()
+	snap := V2FlowSnapshot{
+		Schema: v2FlowSnapshotSchema, Order: order.ID, Stage: order.Stage,
+		Held: order.Hold != "", Revision: order.Revision, Generation: order.Generation,
+		Terminal: v2FlowTerminal(order.Stage),
+	}
+	var decisionState V2DecisionState
+	_ = order.Unit(v2DecisionUnit, &decisionState)
+	decisionState.init()
+
+	grant, grantErr := v2CurrentGrant(order, now)
+	if grantErr == nil {
+		snap.Grant, snap.GrantEnds = grant.ID, grant.Expires
+	} else if oneOf(order.Stage, V2StageApproved, V2StageRunning) {
+		// The journal distinguishes "no current authority" from a read
+		// failure. A missing or expired grant never becomes permission.
+		snap.Renewal = true
+	}
+
+	if v2FlowFinished(order.Stage) || snap.Terminal || snap.Renewal {
+		return snap, nil
+	}
+	proposal, err := v2AttemptProposal(order)
+	if err != nil {
+		if oneOf(order.Stage, V2StageApproved, V2StageRunning) {
+			return V2FlowSnapshot{}, errors.New("V2 order has no sealed scope")
+		}
+		return snap, nil
+	}
+	state, err := v2ExecutionState(&order)
+	if err != nil {
+		return V2FlowSnapshot{}, errors.New("V2 execution state is unreadable")
+	}
+	snap.Tasks = len(proposal.Frozen.Tasks)
+	snap.Credited = len(state.Outputs)
+	snap.Parallel = v2MinPositive(d.policy.Limits.Parallel, proposal.Envelope.Limits.Parallel)
+	if snap.Parallel <= 0 {
+		snap.Parallel = 1
+	}
+	for _, attempt := range state.Attempts {
+		if attempt.Generation != order.Generation && attempt.Generation != 0 {
+			continue
+		}
+		switch attempt.Status {
+		case V2AttemptAdmitted, V2AttemptRunning:
+			snap.Active = append(snap.Active, v2FlowAttemptRef(attempt))
+			if attempt.Uncertain {
+				snap.Uncertain = append(snap.Uncertain, attempt.ID)
+			}
+		case V2AttemptCancelled:
+			// A recorded cancellation is the one case where the coordinator
+			// interrupts its own child. A normal completion is never cancelled.
+			snap.Cancelled = append(snap.Cancelled, attempt.ID)
+			if attempt.Uncertain {
+				snap.Uncertain = append(snap.Uncertain, attempt.ID)
+			}
+		default:
+			if attempt.Uncertain {
+				snap.Uncertain = append(snap.Uncertain, attempt.ID)
+			}
+		}
+	}
+	slices.SortFunc(snap.Active, func(a, b V2FlowAttemptRef) int { return strings.Compare(a.ID, b.ID) })
+	slices.Sort(snap.Uncertain)
+	if grantErr == nil {
+		rev := grant.ScopeRevision
+		snap.Ready = len(v2ReadyTasks(state, decisionState, proposal.Frozen.Tasks, v2TaskIndex(proposal.Frozen.Tasks), proposal.Frozen.Digest, rev, order.Generation))
+		if gated := v2FlowGateRefs(order, proposal, state, decisionState, rev, now); len(gated) > 0 {
+			snap.Open = gated
+			for _, gate := range gated {
+				if gate.Expired || gate.Deadline.IsZero() {
+					continue
+				}
+				if snap.Wake.IsZero() || gate.Deadline.Before(snap.Wake) {
+					snap.Wake = gate.Deadline
+				}
+			}
+		}
+	}
+	if !snap.GrantEnds.IsZero() && (snap.Wake.IsZero() || snap.GrantEnds.Before(snap.Wake)) {
+		snap.Wake = snap.GrantEnds
+	}
+	return snap, nil
+}
+
+// v2FlowPendingStart returns the first committed start request that has not
+// been acknowledged by a coordinator run.
+func v2FlowPendingStart(order V2Order, state V2DecisionState, now time.Time) (V2Dispatch, bool) {
+	keys := make([]string, 0, len(state.Dispatch))
+	for key := range state.Dispatch {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		dispatch := state.Dispatch[key]
+		if dispatch.Status != "pending" {
+			continue
+		}
+		if grant, ok := v2FlowGrantByID(state, dispatch.Grant); ok && grant.Order == order.ID &&
+			grant.Generation == order.Generation && now.Before(grant.Expires) {
+			return dispatch, true
+		}
+	}
+	return V2Dispatch{}, false
+}
+
+// v2FlowGrantByID finds the grant a dispatch names. Grants are keyed by their
+// decision subject, so the current grant is the one whose id matches.
+func v2FlowGrantByID(state V2DecisionState, id string) (V2Grant, bool) {
+	if id == "" {
+		return V2Grant{}, false
+	}
+	for _, grant := range state.Grants {
+		if grant.ID == id {
+			return grant, true
+		}
+	}
+	return V2Grant{}, false
+}
+
+// v2FlowGateRefs lists the checkpoint gates that still need a current decision.
+// A gate is open only while a current sample exists; a retired sample or an
+// approved decision is not a gate.
+func v2FlowGateRefs(order V2Order, proposal V2ProposalState, state V2ExecutionState, decisions V2DecisionState, scopeRevision uint64, now time.Time) []V2FlowGateRef {
+	var gates []V2FlowGateRef
+	for _, checkpoint := range proposal.Frozen.Checkpoints {
+		if v2CheckpointApproved(state, decisions, checkpoint.ID, proposal.Frozen.Digest, scopeRevision, order.Generation) {
+			continue
+		}
+		record, ok := state.Samples[checkpoint.ID]
+		if !ok || record.Retired != "" {
+			continue
+		}
+		subject := record.subject()
+		gate := V2FlowGateRef{Checkpoint: checkpoint.ID, Subject: digestOf(subject)}
+		for key, packet := range decisions.Presentations {
+			if packet.Checkpoint == nil || *packet.Checkpoint != subject || key != packet.SubjectDigest {
+				continue
+			}
+			gate.Routed = true
+			for _, assignment := range decisions.Assignments {
+				if assignment.SubjectDigest != key || assignment.Purpose != chat.V2DecisionCheckpoint || assignment.Resolved {
+					continue
+				}
+				delivery, ok := decisions.Deliveries[assignment.Delivery]
+				if !ok || delivery.Retired != "" || !delivery.Acknowledged.IsZero() || delivery.Recipient != assignment.Owner {
+					continue
+				}
+				if gate.Deadline.IsZero() || delivery.Deadline.Before(gate.Deadline) {
+					gate.Deadline = delivery.Deadline
+				}
+			}
+		}
+		gate.Expired = !gate.Deadline.IsZero() && !now.Before(gate.Deadline)
+		gates = append(gates, gate)
+	}
+	slices.SortFunc(gates, func(a, b V2FlowGateRef) int { return strings.Compare(a.Checkpoint, b.Checkpoint) })
+	return gates
+}
+
+// v2FlowAttemptPhase maps an attempt to its project-ledger phase.
+func (d *V2Desk) v2FlowAttemptPhase(attempt V2Attempt) string {
+	order, _, err := d.Load(attempt.Order)
+	if err != nil {
+		return V2PhaseAttempt
+	}
+	state, err := v2ExecutionState(&order)
+	if err != nil {
+		return V2PhaseAttempt
+	}
+	if attempt.Kind != "code" {
+		return V2PhaseVerification
+	}
+	if v2TaskNeedsRepair(state, attempt.Task) {
+		return V2PhaseRepair
+	}
+	return V2PhaseAttempt
+}
+
+// v2FlowAttemptFor loads one attempt's durable record.
+func (d *V2Desk) v2FlowAttemptFor(orderID, attemptID string) (V2Attempt, error) {
+	order, _, err := d.Load(orderID)
+	if err != nil {
+		return V2Attempt{}, errors.New("V2 journal unavailable")
+	}
+	state, err := v2ExecutionState(&order)
+	if err != nil {
+		return V2Attempt{}, errors.New("V2 execution state is unreadable")
+	}
+	attempt, ok := state.Attempts[attemptID]
+	if !ok {
+		return V2Attempt{}, errors.New("unknown V2 attempt")
+	}
+	return attempt, nil
+}
+
+// ── activity implementations ────────────────────────────────────────────────
+
+// V2FlowSnapshotActivity rereads the journal. It is the only source of truth
+// the workflow has.
+func (a *V2FlowActivities) V2FlowSnapshot(ctx context.Context, ref V2FlowRef) (V2FlowSnapshot, error) {
+	if a.Desk == nil {
+		return V2FlowSnapshot{}, errV2FlowUnavailable
+	}
+	return a.Desk.v2FlowSnapshotFor(ref.Order)
+}
+
+// V2FlowBegin commits the acknowledged start of a recorded dispatch. One
+// transition marks the request started and moves the order to Running; a retry
+// returns the recorded outcome instead of starting twice.
+func (a *V2FlowActivities) V2FlowBegin(ctx context.Context, req V2FlowBeginRequest) (V2FlowSnapshot, error) {
+	if a.Desk == nil {
+		return V2FlowSnapshot{}, errV2FlowUnavailable
+	}
+	order, _, err := a.Desk.Load(req.Order)
+	if err != nil {
+		return V2FlowSnapshot{}, errV2FlowUnavailable
+	}
+	if order.Stage != V2StageApproved {
+		return a.Desk.v2FlowSnapshotFor(req.Order)
+	}
+	if _, err = v2CurrentGrant(order, a.Desk.Now()); err != nil {
+		return a.Desk.v2FlowSnapshotFor(req.Order)
+	}
+	var decisionState V2DecisionState
+	_ = order.Unit(v2DecisionUnit, &decisionState)
+	decisionState.init()
+	dispatch, pending := v2FlowPendingStart(order, decisionState, a.Desk.Now())
+	if !pending {
+		return a.Desk.v2FlowSnapshotFor(req.Order)
+	}
+	at := req.At.UTC()
+	if at.IsZero() {
+		return V2FlowSnapshot{}, errV2FlowUnavailable
+	}
+	event, eventErr := NewV2Event("flow_start", "coordinator", a.Desk.Project(), at, map[string]string{"dispatch": dispatch.EventID})
+	if eventErr != nil {
+		return V2FlowSnapshot{}, errV2FlowUnavailable
+	}
+	if eventErr = event.WithEventID("flow-start-" + strings.TrimPrefix(digestOf(dispatch.EventID), "sha256:")[:32]); eventErr != nil {
+		return V2FlowSnapshot{}, errV2FlowUnavailable
+	}
+	_, err = a.Desk.Update(order.ID, event, func(current *V2Order) (string, error) {
+		if current.Stage != V2StageApproved {
+			return "already-started", nil
+		}
+		var state V2DecisionState
+		if err = current.Unit(v2DecisionUnit, &state); err != nil {
+			return "", err
+		}
+		state.init()
+		changed := false
+		for id, recorded := range state.Dispatch {
+			if recorded.EventID == dispatch.EventID && recorded.Status == "pending" {
+				recorded.Status = "started"
+				state.Dispatch[id] = recorded
+				changed = true
+			}
+		}
+		if !changed {
+			return "", errors.New("V2 start request is no longer pending")
+		}
+		if err = current.PutUnit(v2DecisionUnit, state); err != nil {
+			return "", err
+		}
+		return "started", current.Transition(V2StageRunning, "coordinator started", event)
+	})
+	if err != nil && !errors.Is(err, errV2Conflict) {
+		return V2FlowSnapshot{}, errors.New("V2 start is unavailable")
+	}
+	return a.Desk.v2FlowSnapshotFor(req.Order)
+}
+
+// V2FlowAdmit admits the next ready attempts and reserves their project
+// ceilings. An attempt whose ceiling cannot be reserved is cancelled before any
+// work starts, so the journal never carries an unfunded claim.
+func (a *V2FlowActivities) V2FlowAdmit(ctx context.Context, req V2FlowAdmitRequest) (V2FlowAdmission, error) {
+	var admission V2FlowAdmission
+	if a.Desk == nil {
+		return admission, errV2FlowUnavailable
+	}
+	at := req.At.UTC()
+	if at.IsZero() {
+		return admission, errV2FlowUnavailable
+	}
+	event, err := NewV2Event("admit", "coordinator", a.Desk.Project(), at, map[string]string{"seed": req.Seed})
+	if err != nil {
+		return admission, errV2FlowUnavailable
+	}
+	if err = event.WithEventID(v2FlowEventID("admit", req.Seed)); err != nil {
+		return admission, errV2FlowUnavailable
+	}
+	attempts, admitErr := a.Desk.V2AdmitAttempts(req.Order, event)
+	err = admitErr
+	if err != nil {
+		snapshot, snapErr := a.Desk.v2FlowSnapshotFor(req.Order)
+		if snapErr != nil {
+			return admission, errV2FlowUnavailable
+		}
+		admission.Snapshot = snapshot
+		admission.Reason = v2FlowAdmitReason(err)
+		return admission, nil
+	}
+	for _, attempt := range attempts {
+		if a.Budget == nil {
+			continue
+		}
+		ref := v2FlowAttemptRef(attempt)
+		if err = a.Budget.V2FundFlow(ctx, ref, req.Order); err != nil {
+			// Reservation failed: close the admitted attempt before it can
+			// start. It never ran, so no usage or cleanup is owed.
+			cancelEvent := a.Desk.v2InternalEvent("cancel", attempt.ID, map[string]string{"attempt": attempt.ID, "reason": v2FenceBudgetUnavailable})
+			_, _ = a.Desk.V2CancelAttempt(req.Order, cancelEvent, V2AttemptCancellation{
+				Attempt: attempt.ID, Cancel: attempt.Cancel, Reason: v2FenceBudgetUnavailable,
+				Usage: V2AttemptUsage{Micros: 0, Receipt: v2NoUsageReceipt}, Cleanup: true,
+			})
+			snapshot, snapErr := a.Desk.v2FlowSnapshotFor(req.Order)
+			if snapErr != nil {
+				return admission, errV2FlowUnavailable
+			}
+			admission.Snapshot = snapshot
+			admission.Reason = "budget"
+			return admission, nil
+		}
+	}
+	snapshot, err := a.Desk.v2FlowSnapshotFor(req.Order)
+	if err != nil {
+		return admission, errV2FlowUnavailable
+	}
+	admission.Snapshot = snapshot
+	for _, attempt := range attempts {
+		admission.Attempts = append(admission.Attempts, v2FlowAttemptRef(attempt))
+	}
+	return admission, nil
+}
+
+// v2FlowAdmitReason maps an admission refusal to a bounded reason. The journal's
+// own error text never reaches Temporal.
+func v2FlowAdmitReason(err error) string {
+	text := err.Error()
+	switch {
+	case strings.Contains(text, "no V2 task is ready"):
+		return "blocked"
+	case strings.Contains(text, "saturated"):
+		return "parallel"
+	case strings.Contains(text, "exhausted"), strings.Contains(text, "insufficient"):
+		return "limit"
+	case strings.Contains(text, "not admitting"):
+		return "blocked"
+	default:
+		return "unavailable"
+	}
+}
+
+// V2FlowRunAttempt runs or recovers exactly one admitted attempt. The runner is
+// idempotent by attempt identity; the activity wrapper never forwards a private
+// failure detail.
+func (a *V2FlowActivities) V2FlowRunAttempt(ctx context.Context, req V2FlowOutcomeRequest) (V2FlowOutcome, error) {
+	if a.Desk == nil || a.Attempts == nil {
+		return V2FlowOutcome{}, errV2FlowUnavailable
+	}
+	hang := v2FlowHeartbeat(ctx)
+	defer hang()
+	out, err := a.Attempts.V2RunFlowAttempt(ctx, req)
+	if err != nil {
+		return V2FlowOutcome{}, errV2FlowUnavailable
+	}
+	out.Schema = v2FlowOutcomeSchema
+	out.Order, out.Attempt = req.Order, req.Attempt
+	return out, nil
+}
+
+// v2FlowHeartbeat records a heartbeat while a long attempt runs so a live
+// worker keeps its claim and a dead one is detected.
+func v2FlowHeartbeat(ctx context.Context) func() {
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				activity.RecordHeartbeat(ctx)
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-stopped
+	}
+}
+
+// V2FlowHold records one bounded fence reason. A run that cannot authorize
+// further work leaves a visible, durable hold instead of a silent stop.
+func (a *V2FlowActivities) V2FlowHold(ctx context.Context, req V2FlowHoldRequest) error {
+	if a.Desk == nil {
+		return errV2FlowUnavailable
+	}
+	fence := v2FlowFenceCode(req.Fence)
+	at := req.At.UTC()
+	if at.IsZero() {
+		return errV2FlowUnavailable
+	}
+	event, err := NewV2Event("flow_hold", "coordinator", a.Desk.Project(), at, map[string]string{"fence": fence})
+	if err != nil {
+		return errV2FlowUnavailable
+	}
+	if err = event.WithEventID(v2FlowEventID("flow_hold", fence)); err != nil {
+		return errV2FlowUnavailable
+	}
+	_, err = a.Desk.Update(req.Order, event, func(order *V2Order) (string, error) {
+		if v2FlowTerminal(order.Stage) {
+			return "terminal", nil
+		}
+		if order.Hold == "" {
+			order.Hold = v2FlowHoldPrefix + fence
+		}
+		if order.Stage == V2StageHeld {
+			return "held", nil
+		}
+		return "held", order.Transition(V2StageHeld, v2FlowHoldPrefix+fence, event)
+	})
+	if err != nil {
+		return errV2FlowUnavailable
+	}
+	return nil
+}
+
+// v2FlowFenceCode keeps the journal hold on the closed reason set.
+func v2FlowFenceCode(fence string) string {
+	if slices.Contains(v2FlowFences, fence) {
+		return fence
+	}
+	return v2FenceReconciliation
+}
+
+// V2FlowRouteGate routes one open checkpoint decision to its eligible owner.
+// Routing only opens a decision; it grants no authority.
+func (a *V2FlowActivities) V2FlowRouteGate(ctx context.Context, req V2FlowGateRequest) (V2FlowGateResult, error) {
+	result := V2FlowGateResult{Order: req.Order, Checkpoint: req.Checkpoint}
+	if a.Desk == nil {
+		return result, errV2FlowUnavailable
+	}
+	subject, err := a.Desk.V2SampleSubject(req.Order, req.Checkpoint)
+	if err != nil {
+		result.Blocked = true
+		return result, nil
+	}
+	result.Subject = digestOf(subject)
+	at := req.At.UTC()
+	if at.IsZero() {
+		return result, errV2FlowUnavailable
+	}
+	event, err := NewV2Event(v2DecisionRoutes, "coordinator", a.Desk.Project(), at, subject)
+	if err != nil {
+		return result, errV2FlowUnavailable
+	}
+	if err = event.WithEventID(v2FlowEventID("route", digestOf(subject))); err != nil {
+		return result, errV2FlowUnavailable
+	}
+	route, err := a.Desk.V2Route(ctx, a.Gates, req.Order, event, V2DecisionTarget{Purpose: chat.V2DecisionCheckpoint, Checkpoint: subject})
+	switch {
+	case err == nil:
+	case errors.Is(err, errV2DecisionUnavailable):
+		return result, errV2FlowUnavailable
+	case errors.Is(err, errV2DecisionUnrouted):
+		result.Routed = true
+		result.Blocked = true
+		return result, nil
+	default:
+		return result, errV2FlowUnavailable
+	}
+	result.Routed = true
+	for _, delivery := range route.Deliveries {
+		if delivery.Retired != "" || !delivery.Acknowledged.IsZero() {
+			continue
+		}
+		if result.Deadline.IsZero() || delivery.Deadline.Before(result.Deadline) {
+			result.Deadline = delivery.Deadline
+		}
+	}
+	return result, nil
+}
+
+// V2FlowSeal requests one sealed candidate from the verification seam.
+func (a *V2FlowActivities) V2FlowSeal(ctx context.Context, req V2FlowSealRequest) (V2FlowSealResult, error) {
+	result := V2FlowSealResult{Order: req.Order}
+	if a.Qualify == nil {
+		return result, fmt.Errorf("%w: qualification seam is not configured", ErrV2LifecycleUnavailable)
+	}
+	sealed, err := a.Qualify.V2SealFlow(ctx, req)
+	if err != nil {
+		return result, errV2FlowUnavailable
+	}
+	sealed.Order = req.Order
+	return sealed, nil
+}
+
+// V2FlowTrial requests one candidate trial from the trial seam.
+func (a *V2FlowActivities) V2FlowTrial(ctx context.Context, req V2FlowTrialRequest) (V2FlowTrialResult, error) {
+	result := V2FlowTrialResult{Order: req.Order}
+	if a.Trial == nil {
+		return result, fmt.Errorf("%w: trial seam is not configured", ErrV2LifecycleUnavailable)
+	}
+	opened, err := a.Trial.V2OpenFlowTrial(ctx, req)
+	if err != nil {
+		return result, errV2FlowUnavailable
+	}
+	opened.Order = req.Order
+	return opened, nil
+}
+
+// V2FlowRecover probes claims, guests and usage. The default probe reads the
+// V2 health surface, which reports an unavailable source as an alert instead of
+// a clean result.
+func (a *V2FlowActivities) V2FlowRecover(ctx context.Context, ref V2FlowRef) (V2FlowRecovery, error) {
+	recovery := V2FlowRecovery{Order: ref.Order}
+	if a.Desk == nil {
+		return recovery, errV2FlowUnavailable
+	}
+	if a.Recover != nil {
+		probe, err := a.Recover.V2ProbeFlow(ctx, ref.Order)
+		if err != nil {
+			return recovery, errV2FlowUnavailable
+		}
+		probe.Order, probe.Configured = ref.Order, true
+		return probe, nil
+	}
+	health, err := a.Desk.HealthV2(ref.Order, V2HealthQuery{StaleAfter: v2FlowRecoveryStale})
+	if err != nil {
+		return recovery, errV2FlowUnavailable
+	}
+	recovery.Configured = true
+	recovery.Anchored = health.Anchored
+	recovery.OpenClaims = health.OpenClaims
+	recovery.OwnedGuests = health.OwnedGuests
+	recovery.OpenCharges = health.OpenReservations
+	recovery.AvailableMicros = health.AvailableMicros
+	recovery.Alerts = slices.Clone(health.Alerts)
+	recovery.Healthy = len(v2FlowCriticalAlerts(health.Alerts)) == 0
+	return recovery, nil
+}
+
+// v2FlowCriticalAlerts keeps only the alerts that make new work unsafe. An
+// unavailable measurement stays visible in the probe but does not by itself
+// prove an unsafe effect.
+func v2FlowCriticalAlerts(alerts []string) []string {
+	critical := map[string]bool{
+		V2AlertActivationInvalid: true,
+		V2AlertInventoryMismatch: true,
+		V2AlertBudgetUnavailable: true,
+		V2AlertBudgetUnbalanced:  true,
+		V2AlertBudgetExhausted:   true,
+		V2AlertChargesUnknown:    true,
+		V2AlertOrphanLease:       true,
+		V2AlertOrphanGuest:       true,
+		V2AlertGuestMissing:      true,
+		V2AlertDecisionStateBad:  true,
+		V2AlertDispatchMissing:   true,
+		V2AlertStaleDispatch:     true,
+		V2AlertOlderDecision:     true,
+		V2AlertOlderGrant:        true,
+		V2AlertAnchorMismatch:    true,
+		V2AlertBalanceMismatch:   true,
+	}
+	var found []string
+	for _, alert := range alerts {
+		if critical[alert] {
+			found = append(found, alert)
+		}
+	}
+	slices.Sort(found)
+	return found
+}
+
+// V2FlowReconcileClaims closes the journal-active attempts of a run that no
+// longer exists. An unconfirmed claim is never proof that a retry is safe.
+func (a *V2FlowActivities) V2FlowReconcileClaims(ctx context.Context, req V2FlowReconcileRequest) (V2FlowReconcileResult, error) {
+	result := V2FlowReconcileResult{Order: req.Order}
+	if a.Desk == nil {
+		return result, errV2FlowUnavailable
+	}
+	order, _, err := a.Desk.Load(req.Order)
+	if err != nil {
+		return result, errV2FlowUnavailable
+	}
+	state, err := v2ExecutionState(&order)
+	if err != nil {
+		return result, errV2FlowUnavailable
+	}
+	ids := make([]string, 0, len(state.Attempts))
+	for id, attempt := range state.Attempts {
+		if attempt.Status == V2AttemptAdmitted || attempt.Status == V2AttemptRunning {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		attempt := state.Attempts[id]
+		event := a.Desk.v2InternalEvent("cancel", attempt.ID, map[string]string{"attempt": attempt.ID, "reason": "orchestrator-restarted"})
+		settlement, cancelErr := a.Desk.V2CancelAttempt(req.Order, event, V2AttemptCancellation{
+			Attempt: attempt.ID, Cancel: attempt.Cancel, Reason: "orchestrator-restarted",
+			Usage: V2AttemptUsage{Micros: 0, Receipt: v2NoUsageReceipt}, Cleanup: false,
+		})
+		if cancelErr != nil || settlement.Status != V2AttemptCancelled {
+			continue
+		}
+		result.Reconciled++
+	}
+	return result, nil
+}
+
+// ── the event loop ──────────────────────────────────────────────────────────
+
+// v2FlowChild is one live child workflow with its own cancellation handle.
+type v2FlowChild struct {
+	future  workflow.ChildWorkflowFuture
+	cancel  workflow.CancelFunc
+	attempt string
+}
+
+// v2FlowWorkflowState is the loop-local state that never crosses a continue-as-
+// new boundary: live children and undrained outcomes.
+type v2FlowWorkflowState struct {
+	children map[string]*v2FlowChild
+	outcomes []V2FlowOutcome
+}
+
+// V2OrderWorkflow is the V2 coordinator. It is bound to one order through the
+// stable workflow id and derives every decision from the signed journal.
+func V2OrderWorkflow(ctx workflow.Context, in V2FlowInput) error {
+	info := workflow.GetInfo(ctx)
+	if !orderName.MatchString(in.Order) || !orderName.MatchString(in.ExecutionQueue) ||
+		info.WorkflowExecution.ID != V2OrderFlowID(in.Order) || in.ExecutionQueue == info.TaskQueueName {
+		return errors.New("invalid V2 coordinator identity")
+	}
+	commands := in.Commands
+	if commands <= 0 {
+		commands = v2FlowDefaultCommands
+	}
+	if commands > v2FlowMaxCommands {
+		commands = v2FlowMaxCommands
+	}
+	state := &v2FlowWorkflowState{children: map[string]*v2FlowChild{}}
+	wake := workflow.GetSignalChannel(ctx, V2FlowSignalName)
+
+	// Reconcile claims, guests and usage from the journal on entry. A restart
+	// never assumes that the previous process finished cleanly.
+	var recovery V2FlowRecovery
+	if err := v2FlowExecute(ctx, (*V2FlowActivities).V2FlowRecover, V2FlowRef{Order: in.Order}, &recovery); err != nil {
+		if v2FlowCancelled(ctx) {
+			return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+		}
+		return v2FlowFence(ctx, in, state, v2FenceReconciliation)
+	}
+	commands--
+	if recovery.Configured && !recovery.Healthy {
+		return v2FlowFence(ctx, in, state, v2FenceReconciliation)
+	}
+
+	for {
+		if v2FlowCancelled(ctx) {
+			return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+		}
+		at := workflow.Now(ctx).UTC()
+		if commands <= v2FlowFinishReserveFor(commands) || info.GetContinueAsNewSuggested() {
+			return v2FlowContinueAsNew(ctx, in, state, wake)
+		}
+		if drained := v2FlowDrain(ctx, state); drained > 0 {
+			commands -= drained
+		}
+		fence, stop := v2FlowOutcomeFence(state)
+		state.outcomes = nil
+		if stop {
+			return v2FlowFence(ctx, in, state, v2FenceUnreportedOutcome)
+		}
+		if fence != "" {
+			if err := v2FlowSettle(ctx, state); err != nil && v2FlowCancelled(ctx) {
+				return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+			}
+			return v2FlowFence(ctx, in, state, fence)
+		}
+
+		var snap V2FlowSnapshot
+		if err := v2FlowExecute(ctx, (*V2FlowActivities).V2FlowSnapshot, V2FlowRef{Order: in.Order}, &snap); err != nil {
+			if v2FlowCancelled(ctx) {
+				return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+			}
+			return v2FlowFence(ctx, in, state, v2FenceJournalUnavailable)
+		}
+		commands--
+
+		if snap.Terminal {
+			return nil
+		}
+		if snap.Renewal {
+			// The authority that admitted the work expired. Do not dispatch or
+			// cancel authorized work: settle what runs, then ask the operator
+			// for renewed authority.
+			if err := v2FlowSettle(ctx, state); err != nil && v2FlowCancelled(ctx) {
+				return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+			}
+			return v2FlowFence(ctx, in, state, v2FenceAuthorityExpired)
+		}
+		if snap.expiredGate() {
+			return v2FlowFence(ctx, in, state, v2FenceCheckpointExpired)
+		}
+		if len(snap.Uncertain) > 0 {
+			return v2FlowFence(ctx, in, state, v2FenceReconciliation)
+		}
+		if len(snap.Active) > 0 && len(state.children) == 0 {
+			// The journal claims an attempt but this run has no child for it.
+			// The previous execution closed without a terminal report; settle
+			// the claim as uncertain and require reconciliation.
+			var reconciled V2FlowReconcileResult
+			if err := v2FlowExecute(ctx, (*V2FlowActivities).V2FlowReconcileClaims, V2FlowReconcileRequest{Order: in.Order}, &reconciled); err != nil {
+				if v2FlowCancelled(ctx) {
+					return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+				}
+				return v2FlowFence(ctx, in, state, v2FenceReconciliation)
+			}
+			commands--
+			return v2FlowFence(ctx, in, state, v2FenceReconciliation)
+		}
+		if len(snap.Open) > 0 {
+			v2FlowCancelRecorded(ctx, state, snap)
+			routed := false
+			for _, gate := range snap.Open {
+				if gate.Routed {
+					continue
+				}
+				var route V2FlowGateResult
+				if err := v2FlowExecute(ctx, (*V2FlowActivities).V2FlowRouteGate, V2FlowGateRequest{Order: in.Order, Checkpoint: gate.Checkpoint, At: at}, &route); err != nil {
+					if v2FlowCancelled(ctx) {
+						return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+					}
+					return v2FlowFence(ctx, in, state, v2FenceGateUnavailable)
+				}
+				commands--
+				if route.Blocked {
+					return v2FlowFence(ctx, in, state, v2FenceGateUnroutable)
+				}
+				routed = true
+			}
+			if routed {
+				continue
+			}
+		}
+		if snap.Held {
+			if err := v2FlowWait(ctx, state, wake, snap.Wake); err != nil {
+				if v2FlowCancelled(ctx) {
+					return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+				}
+				return v2FlowFence(ctx, in, state, v2FenceJournalUnavailable)
+			}
+			commands--
+			continue
+		}
+		if v2FlowFinished(snap.Stage) {
+			// Verification, trial, review and rework are separate units. The
+			// execution loop stops once its work is complete.
+			return nil
+		}
+		if len(snap.Open) > 0 {
+			if err := v2FlowWait(ctx, state, wake, snap.Wake); err != nil {
+				if v2FlowCancelled(ctx) {
+					return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+				}
+				return v2FlowFence(ctx, in, state, v2FenceJournalUnavailable)
+			}
+			commands--
+			continue
+		}
+		if snap.Stage != V2StageRunning && snap.Stage != V2StageApproved {
+			// Planning and scope review are driven by their own units. Wait for
+			// the journal's scope decision; the timer is the lost-signal path.
+			if err := v2FlowWait(ctx, state, wake, time.Time{}); err != nil {
+				if v2FlowCancelled(ctx) {
+					return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+				}
+				return v2FlowFence(ctx, in, state, v2FenceJournalUnavailable)
+			}
+			commands--
+			continue
+		}
+		if snap.Stage == V2StageApproved {
+			var begun V2FlowSnapshot
+			if err := v2FlowExecute(ctx, (*V2FlowActivities).V2FlowBegin, V2FlowBeginRequest{Order: in.Order, At: at}, &begun); err != nil {
+				if v2FlowCancelled(ctx) {
+					return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+				}
+				return v2FlowFence(ctx, in, state, v2FenceStartUnavailable)
+			}
+			commands--
+			if begun.Stage != V2StageRunning {
+				return v2FlowFence(ctx, in, state, v2FenceStartUnavailable)
+			}
+			continue
+		}
+		v2FlowCancelRecorded(ctx, state, snap)
+		if snap.Ready > 0 && len(state.children) < snap.Parallel {
+			var admitted V2FlowAdmission
+			seed := v2FlowAdmitSeed(in.Order, snap.Generation, snap.Revision)
+			if err := v2FlowExecute(ctx, (*V2FlowActivities).V2FlowAdmit, V2FlowAdmitRequest{Order: in.Order, Seed: seed, At: at}, &admitted); err != nil {
+				if v2FlowCancelled(ctx) {
+					return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+				}
+				return v2FlowFence(ctx, in, state, v2FenceJournalUnavailable)
+			}
+			commands--
+			switch admitted.Reason {
+			case "":
+				for _, ref := range admitted.Attempts {
+					v2FlowStartChild(ctx, in, info.TaskQueueName, state, ref)
+				}
+				commands -= len(admitted.Attempts)
+				continue
+			case "limit":
+				return v2FlowFence(ctx, in, state, v2FenceAllowanceExhausted)
+			case "budget":
+				return v2FlowFence(ctx, in, state, v2FenceBudgetUnavailable)
+			case "parallel":
+				// The journal disagrees with the in-flight count for one
+				// iteration; reread after the next completion.
+			default:
+				// Nothing more can start now. Wait for a committed action.
+			}
+		}
+		if snap.Tasks > 0 && snap.Credited >= snap.Tasks && len(state.children) == 0 {
+			var sealed V2FlowSealResult
+			if err := v2FlowExecute(ctx, (*V2FlowActivities).V2FlowSeal, V2FlowSealRequest{Order: in.Order, Seed: v2FlowSealSeed(in.Order, snap.Generation, snap.Grant)}, &sealed); err != nil {
+				if v2FlowCancelled(ctx) {
+					return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+				}
+				return v2FlowFence(ctx, in, state, v2FenceVerification)
+			}
+			commands--
+			if !sealed.Configured {
+				return v2FlowFence(ctx, in, state, v2FenceVerification)
+			}
+			if !sealed.Ready {
+				return v2FlowFence(ctx, in, state, v2FenceVerificationBlocked)
+			}
+			var trial V2FlowTrialResult
+			if err := v2FlowExecute(ctx, (*V2FlowActivities).V2FlowTrial, V2FlowTrialRequest{Order: in.Order, Candidate: sealed.Candidate, Seed: v2FlowSealSeed(in.Order, snap.Generation, snap.Grant)}, &trial); err != nil {
+				if v2FlowCancelled(ctx) {
+					return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+				}
+				return v2FlowFence(ctx, in, state, v2FenceTrialUnavailable)
+			}
+			commands--
+			if !trial.Configured {
+				return v2FlowFence(ctx, in, state, v2FenceTrialUnavailable)
+			}
+			if !trial.Opened {
+				return v2FlowFence(ctx, in, state, v2FenceTrialBlocked)
+			}
+			return nil
+		}
+		if err := v2FlowWait(ctx, state, wake, snap.Wake); err != nil {
+			if v2FlowCancelled(ctx) {
+				return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+			}
+			return v2FlowFence(ctx, in, state, v2FenceJournalUnavailable)
+		}
+		commands--
+	}
+}
+
+// v2FlowFinishReserveFor keeps room to finish inside the operator's command
+// budget. A small budget shrinks the reserve so the run still does useful work
+// before it continues as new.
+func v2FlowFinishReserveFor(commands int) int {
+	reserve := commands / 4
+	if reserve > v2FlowFinishReserve {
+		reserve = v2FlowFinishReserve
+	}
+	if reserve < 2 {
+		reserve = 2
+	}
+	return reserve
+}
+
+// v2FlowExecute schedules one journal activity with the coordinator options.
+// Journal activities are safe to retry (they recover a recorded receipt), so a
+// transient store error does not fence the order.
+func v2FlowExecute(ctx workflow.Context, fn any, arg any, out any) error {
+	options := workflow.ActivityOptions{
+		ScheduleToCloseTimeout: v2FlowActivityTimeout,
+		WaitForCancellation:    true,
+		RetryPolicy:            &temporal.RetryPolicy{InitialInterval: time.Second, MaximumAttempts: 3},
+	}
+	return workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, options), fn, arg).Get(ctx, out)
+}
+
+// v2FlowStartChild starts one admitted attempt as its own child workflow on the
+// isolated execution queue.
+func v2FlowStartChild(ctx workflow.Context, in V2FlowInput, control string, state *v2FlowWorkflowState, ref V2FlowAttemptRef) {
+	if _, live := state.children[ref.ID]; live {
+		return
+	}
+	childCtx, cancel := workflow.WithCancel(ctx)
+	options := workflow.ChildWorkflowOptions{
+		WorkflowID: V2AttemptFlowID(ref.ID), TaskQueue: in.ExecutionQueue,
+		WaitForCancellation: true, WorkflowExecutionTimeout: v2FlowAttemptTimeout + time.Hour,
+	}
+	future := workflow.ExecuteChildWorkflow(workflow.WithChildOptions(childCtx, options), V2AttemptWorkflow, V2FlowAttemptJob{
+		Order: in.Order, Attempt: ref.ID, Cancel: ref.Cancel, ControlQueue: control,
+	})
+	state.children[ref.ID] = &v2FlowChild{future: future, cancel: cancel, attempt: ref.ID}
+}
+
+// v2FlowDrain consumes every completed child. The journal remains the record of
+// what the outcome was; the child result only says the report arrived.
+func v2FlowDrain(ctx workflow.Context, state *v2FlowWorkflowState) int {
+	ids := make([]string, 0, len(state.children))
+	for id := range state.children {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	drained := 0
+	for _, id := range ids {
+		child := state.children[id]
+		if !child.future.IsReady() {
+			continue
+		}
+		var outcome V2FlowOutcome
+		err := child.future.Get(ctx, &outcome)
+		child.cancel()
+		delete(state.children, id)
+		drained++
+		if err != nil || outcome.Attempt != id {
+			state.outcomes = append(state.outcomes, V2FlowOutcome{Status: V2FlowOutcomeUnknown, Attempt: id})
+			continue
+		}
+		state.outcomes = append(state.outcomes, outcome)
+	}
+	return drained
+}
+
+// v2FlowOutcomeFence turns the drained child outcomes into at most one fence.
+func v2FlowOutcomeFence(state *v2FlowWorkflowState) (string, bool) {
+	fence := ""
+	for _, outcome := range state.outcomes {
+		switch {
+		case outcome.Status == V2FlowOutcomeUnknown:
+			return "", true
+		case outcome.Uncertain:
+			fence = v2FenceReconciliation
+		case outcome.Held && fence == "":
+			fence = v2FenceRiskHold
+		}
+	}
+	return fence, false
+}
+
+// v2FlowCancelRecorded requests cancellation of the children whose journal
+// record was explicitly cancelled. A child that completed normally is left to
+// report; cancelling it would turn a recorded result into an unknown outcome.
+// Each child has its own cancel handle, so a sibling is unaffected.
+func v2FlowCancelRecorded(ctx workflow.Context, state *v2FlowWorkflowState, snap V2FlowSnapshot) {
+	if len(snap.Cancelled) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(state.children))
+	for id := range state.children {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		child := state.children[id]
+		if child.future.IsReady() || !slices.Contains(snap.Cancelled, id) {
+			continue
+		}
+		child.cancel()
+	}
+}
+
+// v2FlowWait blocks until a wake signal, a journal deadline or a child
+// completes. It grants nothing: every path only causes another journal reread.
+func v2FlowWait(ctx workflow.Context, state *v2FlowWorkflowState, wake workflow.ReceiveChannel, until time.Time) error {
+	selector := workflow.NewSelector(ctx)
+	if wake != nil {
+		selector.AddReceive(wake, func(channel workflow.ReceiveChannel, _ bool) {
+			var raw any
+			channel.Receive(ctx, &raw)
+		})
+	}
+	wait := v2FlowLongWake
+	if !until.IsZero() {
+		if remaining := until.Sub(workflow.Now(ctx)); remaining < wait {
+			wait = remaining
+		}
+	}
+	if wait <= 0 {
+		wait = time.Second
+	}
+	selector.AddFuture(workflow.NewTimer(ctx, wait), func(workflow.Future) {})
+	ids := make([]string, 0, len(state.children))
+	for id := range state.children {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		selector.AddFuture(state.children[id].future, func(workflow.Future) {})
+	}
+	selector.Select(ctx)
+	return nil
+}
+
+// v2FlowSettle waits for the in-flight children to report and drains their
+// outcomes. Cancellation is separate: this only lets authorized work finish.
+func v2FlowSettle(ctx workflow.Context, state *v2FlowWorkflowState) error {
+	for len(state.children) > 0 {
+		if v2FlowCancelled(ctx) {
+			return errors.New("cancelled")
+		}
+		if v2FlowDrain(ctx, state) > 0 {
+			continue
+		}
+		if err := v2FlowWait(ctx, state, nil, time.Time{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// v2FlowContinueAsNew bounds history: stop new dispatch, settle what runs,
+// drain wake hints and carry only the compact input.
+func v2FlowContinueAsNew(ctx workflow.Context, in V2FlowInput, state *v2FlowWorkflowState, wake workflow.ReceiveChannel) error {
+	if err := v2FlowSettle(ctx, state); err != nil {
+		return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+	}
+	if v2FlowCancelled(ctx) {
+		return v2FlowStopped(ctx, in, state, v2FenceOperatorStop)
+	}
+	// Drain hints: a reread after the new run starts supersedes all of them.
+	for {
+		var hint any
+		if !wake.ReceiveAsync(&hint) {
+			break
+		}
+	}
+	next := V2FlowInput{Schema: v2FlowInputSchema, Order: in.Order, ExecutionQueue: in.ExecutionQueue}
+	return workflow.NewContinueAsNewError(ctx, V2OrderWorkflowName, next)
+}
+
+// v2FlowFence stops new dispatch, settles outstanding children, records one
+// bounded hold and ends the run. The journal, not Temporal, carries the reason
+// an operator must reconcile.
+func v2FlowFence(ctx workflow.Context, in V2FlowInput, state *v2FlowWorkflowState, fence string) error {
+	fence = v2FlowFenceCode(fence)
+	cleanup, cancel := workflow.NewDisconnectedContext(ctx)
+	defer cancel()
+	if err := v2FlowSettle(cleanup, state); err != nil {
+		workflow.GetLogger(ctx).Warn("V2 order stopped before every child reported", "fence", fence)
+	}
+	if err := v2FlowExecute(cleanup, (*V2FlowActivities).V2FlowHold, V2FlowHoldRequest{Order: in.Order, Fence: fence, At: workflow.Now(ctx).UTC()}, nil); err != nil {
+		workflow.GetLogger(ctx).Warn("V2 order hold was not recorded", "fence", fence)
+		return errV2FlowFenced
+	}
+	workflow.GetLogger(ctx).Info("V2 order fenced", "fence", fence)
+	return errV2FlowFenced
+}
+
+// v2FlowStopped handles an operator stop: fence first, cancel each child with
+// its own handle, wait for the terminal reports, reconcile once and end the
+// execution as cancelled.
+func v2FlowStopped(ctx workflow.Context, in V2FlowInput, state *v2FlowWorkflowState, fence string) error {
+	cleanup, cancel := workflow.NewDisconnectedContext(ctx)
+	defer cancel()
+	// Fence before cancellation so a fenced order never admits new work.
+	holdErr := v2FlowExecute(cleanup, (*V2FlowActivities).V2FlowHold, V2FlowHoldRequest{Order: in.Order, Fence: v2FlowFenceCode(fence), At: workflow.Now(ctx).UTC()}, nil)
+	ids := make([]string, 0, len(state.children))
+	for id := range state.children {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		state.children[id].cancel()
+	}
+	// Wait for the terminal reports in the disconnected context so the
+	// cancellation itself cannot skip reconciliation.
+	reportCtx := cleanup
+	for len(state.children) > 0 {
+		if v2FlowDrain(reportCtx, state) > 0 {
+			continue
+		}
+		if err := v2FlowWait(reportCtx, state, nil, time.Time{}); err != nil {
+			break
+		}
+	}
+	var recovery V2FlowRecovery
+	_ = v2FlowExecute(cleanup, (*V2FlowActivities).V2FlowRecover, V2FlowRef{Order: in.Order}, &recovery)
+	if holdErr != nil {
+		workflow.GetLogger(ctx).Warn("V2 operator stop did not record its hold")
+	}
+	return temporal.NewCanceledError("V2 order stopped")
+}
+
+// v2FlowCancelled reports whether cancellation reached the workflow.
+func v2FlowCancelled(ctx workflow.Context) bool {
+	return ctx.Err() != nil
+}
+
+// v2FlowEventID derives a stable internal event id from an action and seed. It
+// stays inside the orderName grammar the journal accepts.
+func v2FlowEventID(action, seed string) string {
+	return "flow-" + strings.TrimPrefix(digestOf([]string{action, seed}), "sha256:")[:48]
+}
+
+// v2FlowAdmitSeed derives a deterministic admission identity from the journal
+// position: the same reread produces the same event id, so a retried activity
+// settles the same attempts.
+func v2FlowAdmitSeed(order string, generation, revision uint64) string {
+	return fmt.Sprintf("%s/%d/%d", order, generation, revision)
+}
+
+// v2FlowSealSeed derives the verification/trial identity for one authority.
+func v2FlowSealSeed(order string, generation uint64, grant string) string {
+	return fmt.Sprintf("%s/%d/%s", order, generation, grant)
+}
+
+// ── child workflow ──────────────────────────────────────────────────────────
+
+// V2FlowAttemptJob is the child workflow input. It names one attempt and the
+// isolation queues; it carries no task text, patch or expectation.
+type V2FlowAttemptJob struct {
+	Order   string `json:"order"`
+	Attempt string `json:"attempt"`
+	Cancel  string `json:"cancel"`
+	// ControlQueue runs the journal-writing attempt activity. The attempt
+	// workflow keeps the execution queue; protected work and settlement stay on
+	// the coordinator until the staging callout is split.
+	ControlQueue string `json:"control_queue"`
+}
+
+// V2AttemptWorkflow runs one admitted attempt in a child of its own. It returns
+// a compact outcome; an activity failure is reported as an unknown outcome and
+// the parent reconciles rather than retrying an unproven effect.
+func V2AttemptWorkflow(ctx workflow.Context, job V2FlowAttemptJob) (V2FlowOutcome, error) {
+	info := workflow.GetInfo(ctx)
+	if !orderName.MatchString(job.Order) || !orderName.MatchString(job.Attempt) ||
+		info.ParentWorkflowExecution == nil || info.ParentWorkflowExecution.ID != V2OrderFlowID(job.Order) ||
+		info.WorkflowExecution.ID != V2AttemptFlowID(job.Attempt) {
+		return V2FlowOutcome{}, errors.New("missing parent grant")
+	}
+	options := workflow.ActivityOptions{
+		TaskQueue:              job.ControlQueue,
+		ScheduleToCloseTimeout: v2FlowAttemptTimeout,
+		StartToCloseTimeout:    v2FlowAttemptTimeout,
+		HeartbeatTimeout:       v2FlowAttemptHeartbeat,
+		WaitForCancellation:    true,
+		// One retry is allowed because the runner recovers the recorded
+		// settlement by attempt identity before running anything again.
+		RetryPolicy: &temporal.RetryPolicy{InitialInterval: 15 * time.Second, MaximumAttempts: 2},
+	}
+	ctx = workflow.WithActivityOptions(ctx, options)
+	var outcome V2FlowOutcome
+	err := workflow.ExecuteActivity(ctx, (&V2FlowActivities{}).V2FlowRunAttempt, V2FlowOutcomeRequest{Order: job.Order, Attempt: job.Attempt}).Get(ctx, &outcome)
+	if err != nil {
+		return V2FlowOutcome{Schema: v2FlowOutcomeSchema, Order: job.Order, Attempt: job.Attempt, Status: V2FlowOutcomeUnknown}, nil
+	}
+	return outcome, nil
+}
+
+// ── coordinator runner (default execution seam) ─────────────────────────────
+
+// V2FlowRunner is the default attempt runner. It recovers a terminal journal
+// settlement before running, and it fences an attempt that was claimed but has
+// no terminal report instead of assuming a retry is safe.
+type V2FlowRunner struct {
+	Desk *V2Desk
+	// Environment is the production seam: one trusted environment creates the
+	// admitted guest, stages the approved projection and runs the pinned
+	// installed harness, then confirms teardown. Settlement stays here.
+	Environment V2AttemptEnvironmentFactory
+	// Stage and Execute are the split test seams. Production wiring uses
+	// Environment so the guest lifecycle is owned by one callout.
+	Stage   func(attempt V2Attempt) (V2Stager, error)
+	Execute func(attempt V2Attempt) (V2AttemptExecutor, error)
+}
+
+// V2RunFlowAttempt implements V2FlowAttemptRunner.
+func (r V2FlowRunner) V2RunFlowAttempt(ctx context.Context, req V2FlowOutcomeRequest) (out V2FlowOutcome, err error) {
+	out = V2FlowOutcome{Schema: v2FlowOutcomeSchema, Order: req.Order, Attempt: req.Attempt}
+	if r.Desk == nil || (r.Environment == nil && (r.Stage == nil || r.Execute == nil)) {
+		return out, errV2FlowUnavailable
+	}
+	attempt, err := r.Desk.v2FlowAttemptFor(req.Order, req.Attempt)
+	if err != nil {
+		return out, errV2FlowUnavailable
+	}
+	switch attempt.Status {
+	case V2AttemptSucceeded, V2AttemptFailed, V2AttemptBlocked, V2AttemptCancelled, V2AttemptHeld, V2AttemptResolved:
+		return v2FlowRecordedOutcome(attempt, true), nil
+	case V2AttemptRunning:
+		// A previous invocation held the claim but recorded no terminal report.
+		// An empty packet proves the harness never received work, but a guest
+		// may already have been created before packet binding, so cleanup is not
+		// confirmed until reconciliation. A bound packet may have run, so both
+		// crash states stay visibly uncertain.
+		if attempt.Packet == "" {
+			return r.v2FlowFailUnstarted(req)
+		}
+		return r.v2FlowFenceUnproven(req)
+	case V2AttemptAdmitted:
+	default:
+		return out, errV2FlowUnavailable
+	}
+	var stager V2Stager
+	var executor V2AttemptExecutor
+	if r.Environment != nil {
+		environment, openErr := r.Environment(ctx, attempt)
+		if openErr != nil || environment == nil {
+			return out, errV2FlowUnavailable
+		}
+		// The environment owns the guest even when staging or settlement fails
+		// before V2RunAttempt takes its cleanup path. A release failure is
+		// propagated instead of discarded so the activity boundary sees it.
+		defer func() {
+			if releaseErr := environment.V2Release(context.WithoutCancel(ctx)); releaseErr != nil {
+				wrapped := fmt.Errorf("%w: %v", errV2FlowUnavailable, releaseErr)
+				if err == nil {
+					err = wrapped
+				} else {
+					err = errors.Join(err, wrapped)
+				}
+			}
+		}()
+		stager, executor = environment, v2FlowBoundPacket{inner: environment}
+	} else {
+		var stageErr, executeErr error
+		stager, stageErr = r.Stage(attempt)
+		if stageErr != nil || stager == nil {
+			return out, errV2FlowUnavailable
+		}
+		executed, executeErr := r.Execute(attempt)
+		if executeErr != nil || executed == nil {
+			return out, errV2FlowUnavailable
+		}
+		executor = v2FlowBoundPacket{inner: executed}
+	}
+	settlement, err := r.Desk.V2RunAttempt(ctx, req.Order, req.Attempt, stager, executor)
+	if err != nil {
+		// The activity boundary replaces this detail with a bounded error; it
+		// stays available to the trusted runner for its own diagnostics.
+		return out, fmt.Errorf("%w: %v", errV2FlowUnavailable, err)
+	}
+	if settlement.Receipt.EventID == "" {
+		return out, errV2FlowUnavailable
+	}
+	out.Status, out.Credited, out.Held, out.Uncertain = settlement.Status, settlement.Credited, settlement.Hold != "", settlement.Uncertain
+	out.UsageMicros = settlement.Usage.Micros
+	out.Digest = settlement.Receipt.EventDigest
+	return out, nil
+}
+
+// v2FlowBoundPacket keeps the attempt's packet identity stable. v2BindPacket
+// records the packet during the trusted stage; V2RunAttempt then recomputes it
+// from the current remaining-limits state for the worker. A concurrent sibling
+// settlement can move those derived counters, which would make the settle
+// comparison reject a credited attempt. This wrapper accepts only the exact
+// packet the coordinator itself recomputed and maps it to the digest the
+// journal bound, so the settlement compares the recorded identity.
+//
+// FIXME: compute the packet once in v2BindPacket and hand that record to
+// the executor; this wrapper then disappears.
+type v2FlowBoundPacket struct {
+	inner V2AttemptExecutor
+}
+
+func (e v2FlowBoundPacket) V2Execute(ctx context.Context, req V2AttemptExecution) (V2AttemptResult, error) {
+	result, err := e.inner.V2Execute(ctx, req)
+	if err != nil {
+		return result, err
+	}
+	if req.Attempt.Packet != "" && result.Packet == req.Packet.Digest {
+		result.Packet = req.Attempt.Packet
+	}
+	return result, nil
+}
+
+// v2FlowFailUnstarted settles a claim whose packet was never bound. The harness
+// could not have run, but the claimant may have created a guest before binding
+// failed, so cleanup is unconfirmed and the failure stays uncertain until
+// reconciliation proves the guest is gone.
+func (r V2FlowRunner) v2FlowFailUnstarted(req V2FlowOutcomeRequest) (V2FlowOutcome, error) {
+	out := V2FlowOutcome{Schema: v2FlowOutcomeSchema, Order: req.Order, Attempt: req.Attempt}
+	event := r.Desk.v2InternalEvent("settle", req.Attempt, map[string]string{"attempt": req.Attempt})
+	settlement, err := r.Desk.V2SettleAttempt(req.Order, event, V2AttemptResult{
+		Attempt: req.Attempt, Outcome: V2OutcomeFailure, Failure: "stage-failed",
+		Observation: V2AttemptObservation{Receipt: digestOfBytes([]byte("attempt-failed")), Phases: []string{"agent"}, Cleanup: false},
+		Usage:       V2AttemptUsage{Micros: 0, Receipt: v2NoUsageReceipt},
+	})
+	if err != nil {
+		return out, errV2FlowUnavailable
+	}
+	out.Status, out.Credited, out.Uncertain = settlement.Status, false, settlement.Uncertain
+	return out, nil
+}
+
+// v2FlowFenceUnproven settles an unproven claim as uncertain without crediting
+// it and without a cleanup claim the journal cannot support.
+func (r V2FlowRunner) v2FlowFenceUnproven(req V2FlowOutcomeRequest) (V2FlowOutcome, error) {
+	out := V2FlowOutcome{Schema: v2FlowOutcomeSchema, Order: req.Order, Attempt: req.Attempt}
+	attempt, err := r.Desk.v2FlowAttemptFor(req.Order, req.Attempt)
+	if err != nil {
+		return out, errV2FlowUnavailable
+	}
+	event := r.Desk.v2InternalEvent("cancel", attempt.ID, map[string]string{"attempt": attempt.ID, "reason": v2FenceAttemptUnreported})
+	settlement, err := r.Desk.V2CancelAttempt(req.Order, event, V2AttemptCancellation{
+		Attempt: attempt.ID, Cancel: attempt.Cancel, Reason: v2FenceAttemptUnreported,
+		Usage: V2AttemptUsage{Micros: 0, Receipt: v2NoUsageReceipt}, Cleanup: false,
+	})
+	if err != nil {
+		return out, errV2FlowUnavailable
+	}
+	out.Status, out.Credited, out.Uncertain = settlement.Status, false, settlement.Uncertain
+	return out, nil
+}
+
+// v2FlowRecordedOutcome projects a terminal attempt for the workflow.
+func v2FlowRecordedOutcome(attempt V2Attempt, recovered bool) V2FlowOutcome {
+	return V2FlowOutcome{
+		Schema: v2FlowOutcomeSchema, Order: attempt.Order, Attempt: attempt.ID,
+		Status: attempt.Status, Credited: attempt.Status == V2AttemptSucceeded,
+		Held: attempt.Status == V2AttemptHeld, Uncertain: attempt.Uncertain, Recovered: recovered,
+		UsageMicros: attempt.Usage.Micros,
+	}
+}
+
+// ── project-ledger seam ─────────────────────────────────────────────────────
+
+// v2FlowDeskBudget reserves one attempt's phase ceiling in the committed
+// project ledger before any work starts. Closing the reservation needs the
+// observer's signed final measurement, which the meter integration supplies;
+// until then the ceiling stays outstanding rather than being booked twice.
+type v2FlowDeskBudget struct {
+	desk *V2Desk
+}
+
+// V2FundFlow reserves the attempt's ceiling in the project ledger.
+func (b v2FlowDeskBudget) V2FundFlow(_ context.Context, ref V2FlowAttemptRef, order string) error {
+	if b.desk == nil {
+		return errV2FlowUnavailable
+	}
+	policy, err := b.desk.BudgetPolicy()
+	if err != nil {
+		return err
+	}
+	attempt, err := b.desk.v2FlowAttemptFor(order, ref.ID)
+	if err != nil {
+		return err
+	}
+	if attempt.ReservedMicros <= 0 {
+		return errors.New("V2 attempt has no funded ceiling")
+	}
+	_, err = b.desk.Reserve(V2ReserveRequest{
+		Order: order, EffectID: attempt.ID, Phase: b.desk.v2FlowAttemptPhase(attempt),
+		Lease: attempt.Lease, Account: policy.Account, Principal: "coordinator",
+		Micros: attempt.ReservedMicros, At: b.desk.Now(),
+	})
+	return err
+}
+
+// ── library preview wiring ──────────────────────────────────────────────────
+
+// v2FlowAttemptRunner builds the attempt seam from explicit host dependencies.
+// The preview tests inject a fake provider and harness through this constructor;
+// no shipped worker entrypoint calls it in this build.
+func v2FlowAttemptRunner(deps V2AttemptHostDeps) (V2FlowRunner, error) {
+	factory, err := NewV2AttemptEnvironmentFactory(deps)
+	if err != nil {
+		return V2FlowRunner{}, err
+	}
+	return V2FlowRunner{Desk: deps.Desk, Environment: factory}, nil
+}
+
+// v2FlowFundSettlement books the observer's signed measurement in the project
+// ledger. The reservation stores the attempt lease token verbatim, so the token
+// is the canonical binding and the meter proves it.
+func v2FlowFundSettlement(desk *V2Desk) func(context.Context, string, V2Attempt, OrderUsage) error {
+	return func(_ context.Context, orderID string, attempt V2Attempt, usage OrderUsage) error {
+		_, err := desk.Settle(V2Settlement{
+			Order: orderID, EffectID: attempt.ID, Final: true,
+			Usage: &usage, LeaseToken: attempt.Lease, Model: desk.Policy().Runtime.Model,
+		})
+		return err
+	}
+}
+
+// v2FlowWorkerWiring assembles the coordinator activity set for the library
+// preview. Execution is wired only for protected mode, where the journal
+// admits guests; shadow/drain keep a nil attempt seam and therefore fail
+// closed with a visible fence instead of inventing a result. No shipped worker
+// entrypoint calls this in the current build; worker-level tests exercise it
+// with injected providers, harnesses and meters.
+func v2FlowWorkerWiring(cfg Config, desk *V2Desk, host V2AttemptHostDeps) (*V2FlowActivities, error) {
+	acts := &V2FlowActivities{Desk: desk, Budget: v2FlowDeskBudget{desk: desk}}
+	gate, err := v2FlowAuthority(cfg)
+	if err != nil {
+		return nil, err
+	}
+	acts.Gates = gate
+	if !desk.Protected() {
+		return acts, nil
+	}
+	host.Desk, host.Config = desk, cfg
+	runner, err := v2FlowAttemptRunner(host)
+	if err != nil {
+		return nil, err
+	}
+	acts.Attempts = runner
+	return acts, nil
+}
+
+// ── worker entrypoints ──────────────────────────────────────────────────────
+
+// RunV2OrderWorker is a V2 lifecycle entrypoint. This build ships V2 as a
+// library preview with no production worker wiring, so it fails fast before
+// opening a desk or starting any Temporal worker instead of registering roles
+// that would fence every order. V1 workers use RunOrderWorker.
+func RunV2OrderWorker(ctx context.Context, cfg Config, role string) error {
+	return ErrV2LifecycleUnavailable
+}
+
+// v2FlowAuthority builds the read-only permission surface checkpoint routing
+// needs. Without it the coordinator refuses to route rather than guessing an
+// eligible owner.
+func v2FlowAuthority(cfg Config) (OrderAuthority, error) {
+	if cfg.Orders.PermissionTokenFile == "" {
+		return nil, nil
+	}
+	github := cfg.ForgeConnector.GitHub
+	github.Enabled = true
+	github.TokenFile = cfg.Orders.PermissionTokenFile
+	return forge.NewGitHub(github)
+}
+
+// ── durable start and wake-up ───────────────────────────────────────────────
+
+// V2FlowStart names one order whose journal permits a coordinator run.
+type V2FlowStart struct {
+	Order  string `json:"order"`
+	Reason string `json:"reason"` // dispatch, running or decision
+}
+
+// V2FlowStartResult reports one start attempt.
+type V2FlowStartResult struct {
+	Order      string `json:"order"`
+	Started    bool   `json:"started,omitempty"`
+	Reconciled bool   `json:"reconciled,omitempty"`
+	Run        string `json:"run,omitempty"`
+}
+
+// V2FlowClient is the narrow Temporal client surface the coordinator needs. A
+// client.Client satisfies it; tests use a fake.
+type V2FlowClient interface {
+	ExecuteWorkflow(ctx context.Context, options client.StartWorkflowOptions, workflow any, args ...any) (client.WorkflowRun, error)
+	DescribeWorkflowExecution(ctx context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
+	CancelWorkflow(ctx context.Context, workflowID, runID string) error
+}
+
+// FlowStarts lists the orders whose journal permits a coordinator run. It reads
+// only the signed journal; a live execution is a separate question the starter
+// reconciles.
+func (d *V2Desk) FlowStarts() ([]V2FlowStart, error) {
+	entries, err := os.ReadDir(d.journal.root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	entries = slices.DeleteFunc(entries, func(entry os.DirEntry) bool { return !entry.IsDir() })
+	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	now := d.Now()
+	var starts []V2FlowStart
+	for _, entry := range entries {
+		var order V2Order
+		if _, err = d.journal.load(entry.Name(), &order); err != nil {
+			return nil, errors.New("V2 order journal is unreadable")
+		}
+		if order.Schema != V2Schema || order.ID != entry.Name() || order.Project != d.policy.Project {
+			return nil, errors.New("mismatched V2 order project")
+		}
+		if v2FlowTerminal(order.Stage) || v2FlowFinished(order.Stage) {
+			continue
+		}
+		var decisions V2DecisionState
+		_ = order.Unit(v2DecisionUnit, &decisions)
+		decisions.init()
+		switch order.Stage {
+		case V2StageApproved:
+			if _, pending := v2FlowPendingStart(order, decisions, now); pending {
+				starts = append(starts, V2FlowStart{Order: order.ID, Reason: "dispatch"})
+			}
+		case V2StageRunning:
+			starts = append(starts, V2FlowStart{Order: order.ID, Reason: "running"})
+		case V2StageHeld:
+			// A held order needs a run only while a current decision window is
+			// open; an expired one waits for a fresh route and must not spin.
+			if v2FlowCurrentDelivery(decisions, now) {
+				starts = append(starts, V2FlowStart{Order: order.ID, Reason: "decision"})
+			}
+		}
+	}
+	return starts, nil
+}
+
+// v2FlowCurrentDelivery reports an open, unexpired invitation.
+func v2FlowCurrentDelivery(state V2DecisionState, now time.Time) bool {
+	for _, delivery := range state.Deliveries {
+		if delivery.Retired != "" || !delivery.Acknowledged.IsZero() {
+			continue
+		}
+		if now.Before(delivery.Deadline) {
+			return true
+		}
+	}
+	return false
+}
+
+// v2FlowStartOrder starts one coordinator run under the stable workflow id. A
+// duplicate start reconciles against the recorded execution instead of failing
+// the scan: the recorded run already owns the order.
+func (d *V2Desk) v2FlowStartOrder(ctx context.Context, flow V2FlowClient, queue, order string) (V2FlowStartResult, error) {
+	result := V2FlowStartResult{Order: order}
+	queues, queueErr := d.cfg.V2Queues()
+	if flow == nil || queueErr != nil || !orderName.MatchString(queue) || queue != queues.Coordinator {
+		return result, errors.New("V2 coordinator start is unavailable")
+	}
+	run, err := flow.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: V2OrderFlowID(order), TaskQueue: queues.Coordinator,
+		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+	}, V2OrderWorkflowName, V2FlowInput{Schema: v2FlowInputSchema, Order: order, ExecutionQueue: queues.Execution})
+	if err == nil {
+		result.Started = true
+		if run != nil {
+			result.Run = run.GetRunID()
+		}
+		return result, nil
+	}
+	var started *serviceerror.WorkflowExecutionAlreadyStarted
+	if !errors.As(err, &started) {
+		return result, errors.New("V2 coordinator start failed")
+	}
+	// A duplicate start is evidence of the recorded execution, not of a second
+	// one. Confirm the recorded workflow is the V2 coordinator before treating
+	// the reply as reconciled.
+	info, describeErr := flow.DescribeWorkflowExecution(ctx, V2OrderFlowID(order), "")
+	if describeErr != nil {
+		var absent *serviceerror.NotFound
+		if errors.As(describeErr, &absent) {
+			// The previous run closed between the start and the describe. A new
+			// run needs a fresh committed start request; the next scan retries.
+			return result, errors.New("V2 coordinator execution was not observable")
+		}
+		return result, errors.New("V2 coordinator execution is unreadable")
+	}
+	execution := info.GetWorkflowExecutionInfo()
+	if execution == nil || execution.GetType().GetName() != V2OrderWorkflowName || execution.GetExecution().GetWorkflowId() != V2OrderFlowID(order) {
+		return result, errors.New("another workflow owns the V2 order id")
+	}
+	result.Reconciled = true
+	result.Run = execution.GetExecution().GetRunId()
+	return result, nil
+}
+
+// StartV2Flow starts or reconciles the coordinator for one order from the
+// journal's committed start request. This build ships V2 as a library preview
+// without production lifecycle wiring, so the entrypoint fails fast.
+func StartV2Flow(ctx context.Context, cfg Config, order string) (V2FlowStartResult, error) {
+	return V2FlowStartResult{}, ErrV2LifecycleUnavailable
+}
+
+// ScanV2FlowStarts starts every order whose journal permits a run. It returns
+// the per-order results so an operator command can show what happened. This
+// build ships V2 as a library preview without production lifecycle wiring, so
+// the entrypoint fails fast.
+func ScanV2FlowStarts(ctx context.Context, cfg Config) ([]V2FlowStartResult, error) {
+	return nil, ErrV2LifecycleUnavailable
+}
+
+// v2FlowScan starts the pending runs in stable order. A failure on one order is
+// reported, never silently dropped, and does not hide the other starts.
+func v2FlowScan(ctx context.Context, desk *V2Desk, flow V2FlowClient, queue string) ([]V2FlowStartResult, error) {
+	starts, err := desk.FlowStarts()
+	if err != nil {
+		return nil, err
+	}
+	results := make([]V2FlowStartResult, 0, len(starts))
+	var failures []string
+	for _, start := range starts {
+		result, err := desk.v2FlowStartOrder(ctx, flow, queue, start.Order)
+		if err != nil {
+			failures = append(failures, err.Error())
+			continue
+		}
+		results = append(results, result)
+	}
+	if len(failures) > 0 {
+		return results, fmt.Errorf("V2 coordinator scan: %d start(s) failed", len(failures))
+	}
+	return results, nil
+}
+
+// WakeV2Flow signals one coordinator to reread the journal. The signal grants
+// no authority: it only prompts the journal reread the timer would reach. This
+// build ships V2 as a library preview without production lifecycle wiring, so
+// the entrypoint fails fast.
+func WakeV2Flow(ctx context.Context, cfg Config, order string) error {
+	return ErrV2LifecycleUnavailable
+}
+
+// StopV2Flow fences the order before requesting cancellation, then waits for
+// the terminal reports. A lost cancellation reply cannot make the order
+// eligible for a later grant because the hold is already durable.
+func StopV2Flow(ctx context.Context, cfg Config, order string) error {
+	if err := validateV2Orders(cfg); err != nil {
+		return err
+	}
+	desk, err := OpenV2OrderDesk(cfg, true)
+	if err != nil {
+		return err
+	}
+	acts := &V2FlowActivities{Desk: desk}
+	if err = acts.V2FlowHold(ctx, V2FlowHoldRequest{Order: order, Fence: v2FenceOperatorStop}); err != nil {
+		return errors.New("V2 stop could not fence the order")
+	}
+	c, err := NewTemporalClient(cfg, nil)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	err = c.CancelWorkflow(ctx, V2OrderFlowID(order), "")
+	if err != nil {
+		var absent *serviceerror.NotFound
+		if !errors.As(err, &absent) {
+			return errors.New("V2 stop could not request cancellation")
+		}
+	}
+	return nil
+}

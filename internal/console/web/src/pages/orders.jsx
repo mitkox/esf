@@ -70,12 +70,15 @@ export function OrderList({ data, page, pager, error, onRetry }) {
         <span className="tabular text-xs text-muted-foreground" aria-live="polite">{orders.length} of {data.length} orders</span>
       </div>
       <ul className="divide-y divide-border">
-        {orders.map(({ id, stage, revision, generation, updated }) => (
+        {orders.map(({ id, stage, version, revision, generation, updated }) => (
           <li key={id}>
             <a href={hrefFor("order", id)} className="group flex items-center gap-3 px-4 py-3 hover:bg-muted/60">
               <div className="grid min-w-0 flex-1 items-center gap-2 text-xs text-muted-foreground sm:grid-cols-2 xl:grid-cols-4">
                 <span className="mono text-[13px] font-semibold text-foreground group-hover:text-primary">{id}</span>
-                <span><Badge variant="info" dot>{orderStage(stage)}</Badge></span>
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <Badge variant="info" dot>{orderStage(stage)}</Badge>
+                  {version === "v2" ? <Badge variant="primary">V2</Badge> : null}
+                </span>
                 <span>Revision {revision} · Generation {generation}</span>
                 <span>Updated {formatDateTime(updated)}</span>
               </div>

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,16 +23,32 @@ type Provider struct {
 	cfg    Config
 	client *cubesandbox.Client
 	log    *slog.Logger
+	guard  CreateGuard
 }
 
 // Option customizes a Provider.
 type Option func(*Provider)
+
+// CreateGuard authorizes one guest creation before the provider call. The V2
+// creation adapter installs it so a direct Create cannot bypass first-use
+// admission. It must complete before the provider call: a journal lock is never
+// held while the API request is in flight.
+type CreateGuard func(context.Context, sandbox.Spec) error
 
 // WithLogger sets the structured logger.
 func WithLogger(log *slog.Logger) Option {
 	return func(p *Provider) {
 		if log != nil {
 			p.log = log
+		}
+	}
+}
+
+// WithCreateGuard installs an admission check for every Create call.
+func WithCreateGuard(guard CreateGuard) Option {
+	return func(p *Provider) {
+		if guard != nil {
+			p.guard = guard
 		}
 	}
 }
@@ -262,6 +280,11 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Sandb
 	opts.Network.Rules = cubeNetworkRules(spec.Network.Rules)
 	opts = ApplyCreateCompatibility(opts)
 
+	if p.guard != nil {
+		if err := p.guard(ctx, spec); err != nil {
+			return nil, fmt.Errorf("guest creation refused: %w", err)
+		}
+	}
 	started := time.Now()
 	created, err := p.client.Create(ctx, opts)
 	if err != nil {
@@ -358,6 +381,29 @@ func (p *Provider) commandOutputLimit() int64 {
 		return p.cfg.CommandOutputBytes
 	}
 	return DefaultCommandOutputBytes
+}
+
+// RelayNetwork returns the egress policy for a disposable trial browser.
+//
+// A trial guest may reach exactly one allowlisted relay and no public
+// internet. Refusing ambiguous addresses keeps a caller from turning the
+// relay route into a wildcard, URL, path or additional destination. The
+// returned network is explicit: a nil AllowInternet would leave the
+// deployment default (public egress) in place.
+func RelayNetwork(relay string) (sandbox.Network, error) {
+	if relay == "" || strings.TrimSpace(relay) != relay || strings.Contains(relay, "://") {
+		return sandbox.Network{}, fmt.Errorf("%w: invalid relay address", ErrInvalidSpec)
+	}
+	host, port, err := net.SplitHostPort(relay)
+	if err != nil || host == "" || strings.ContainsAny(host, "*/@\\?#[]") {
+		return sandbox.Network{}, fmt.Errorf("%w: invalid relay address", ErrInvalidSpec)
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 1 || number > 65535 || net.JoinHostPort(host, strconv.Itoa(number)) != relay {
+		return sandbox.Network{}, fmt.Errorf("%w: invalid relay port", ErrInvalidSpec)
+	}
+	deny := false
+	return sandbox.Network{AllowInternet: &deny, AllowOut: []string{relay}}, nil
 }
 
 func (s *cubeSandbox) ID() string       { return s.id }

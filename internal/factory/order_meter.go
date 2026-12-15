@@ -49,6 +49,39 @@ type meterProof struct {
 	Signature []byte      `json:"signature"`
 }
 
+// V2 reconciliation lookup. A dropped reply must not require repeating the
+// effect: the observer hands back the signed final pair for the original lease
+// under a fresh challenge.
+const (
+	meterLookupVersion = "esf.order-meter.v2"
+	meterLookupMode    = "lookup"
+	meterLookupDomain  = "esf/order-meter/lookup/v2\x00"
+)
+
+type meterLookupRequest struct {
+	Version      string    `json:"version"`
+	Mode         string    `json:"mode"`
+	CubeID       string    `json:"cube_id"`
+	PolicyDigest string    `json:"policy_digest"`
+	TokenDigest  string    `json:"token_digest"`
+	ModelDigest  string    `json:"model_digest"`
+	LimitMicros  int64     `json:"limit_micros"`
+	Deadline     time.Time `json:"deadline"`
+	Nonce        string    `json:"nonce"`
+}
+
+type meterLookupReport struct {
+	Request meterLookupRequest `json:"request"`
+	At      time.Time          `json:"at"`
+	Found   bool               `json:"found"`
+	Usage   OrderUsage         `json:"usage,omitempty"`
+}
+
+type meterLookupProof struct {
+	Report    meterLookupReport `json:"report"`
+	Signature []byte            `json:"signature"`
+}
+
 // Require the same unambiguous representation on the socket and in the
 // private record. In particular, a missing spend must never decode as zero.
 func (p *meterProof) UnmarshalJSON(raw []byte) error {
@@ -137,6 +170,71 @@ func (r OrderRuntime) VerifyUsage(usage OrderUsage, cubeID, token, model string,
 		return err
 	}
 	return usage.Completion.verify(r.ObserverKey, req, first.At, first.ReservedMicros)
+}
+
+func (r OrderRuntime) meterLookupRequest(cubeID, token, model string, limit int64) (meterLookupRequest, error) {
+	if strings.TrimSpace(cubeID) == "" || len(cubeID) > 256 || strings.TrimSpace(token) == "" || strings.TrimSpace(model) == "" || limit <= 0 ||
+		!evidenceDigestShapePattern.MatchString(r.PolicyDigest) || len(r.ObserverKey) != ed25519.PublicKeySize ||
+		r.TimeoutSeconds <= 0 || r.TimeoutSeconds > 7200 {
+		return meterLookupRequest{}, errors.New("invalid work order meter lookup policy or invocation")
+	}
+	return meterLookupRequest{
+		Version: meterLookupVersion, Mode: meterLookupMode, CubeID: cubeID, PolicyDigest: r.PolicyDigest,
+		TokenDigest: digestOfBytes([]byte(token)), ModelDigest: digestOfBytes([]byte(model)), LimitMicros: limit,
+	}, nil
+}
+
+// LookupUsage asks the observer for the signed final measurement of one
+// original lease. It is the recovery path for a reply lost after charging.
+func (r OrderRuntime) LookupUsage(ctx context.Context, cubeID, token, model string, limit int64) (OrderUsage, error) {
+	var usage OrderUsage
+	request, err := r.meterLookupRequest(cubeID, token, model, limit)
+	if err != nil {
+		return usage, err
+	}
+	if !filepath.IsAbs(r.SocketPath) {
+		return usage, errors.New("work order meter lookup requires an observer socket")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(r.TimeoutSeconds)*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	request.Deadline = deadline.UTC()
+	request.Nonce = meterNonce()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", r.SocketPath)
+	if err != nil {
+		return usage, errors.Join(ctx.Err(), errors.New("work order meter lookup unavailable"))
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	start := time.Now()
+	if err = json.NewEncoder(conn).Encode(request); err != nil {
+		return usage, errors.Join(ctx.Err(), errors.New("work order meter lookup request failed"))
+	}
+	reader := bufio.NewReaderSize(conn, 16<<10)
+	line, err := reader.ReadSlice('\n')
+	if err != nil || len(line) > 16<<10 {
+		return usage, errors.Join(ctx.Err(), errors.New("missing or oversized work order meter lookup report"))
+	}
+	var proof meterLookupProof
+	if err = json.Unmarshal(line[:len(line)-1], &proof); err != nil {
+		return usage, errors.New("malformed work order meter lookup report")
+	}
+	reportRaw, err := json.Marshal(proof.Report)
+	if err != nil || !ed25519.Verify(r.ObserverKey, append([]byte(meterLookupDomain), reportRaw...), proof.Signature) {
+		return usage, errors.New("unauthenticated work order meter lookup report")
+	}
+	report := proof.Report
+	if report.Request != request || report.At.Before(start) || report.At.After(time.Now()) || report.At.After(request.Deadline) {
+		return usage, errors.New("stale or unrelated work order meter lookup report")
+	}
+	if !report.Found {
+		return usage, errors.New("work order meter has no final measurement for this lease")
+	}
+	if err = r.VerifyUsage(report.Usage, cubeID, token, model, limit); err != nil {
+		return usage, err
+	}
+	return report.Usage, nil
 }
 
 // Meter starts a capped observation window before invoking run. The trusted

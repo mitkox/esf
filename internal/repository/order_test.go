@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -284,4 +287,320 @@ func TestOrderCaptureBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+// projectionFixtureRepo creates one canonical repository with regular files,
+// an excluded directory, a submodule gitlink and a symlink entry.
+func projectionFixtureRepo(t *testing.T) (dir, sha string) {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	orderGit(t, dir, "init", "-q")
+	orderWrite(t, dir, "README.md", "# fixture\n")
+	orderWrite(t, dir, "src/app.go", "package app\n\nconst Site = \"selected\"\n")
+	orderWrite(t, dir, "src/nested/deep.go", "package nested\n")
+	orderWrite(t, dir, "src/.gitattributes", "*.go text\n")
+	orderWrite(t, dir, "src/private/token.go", "package private\n")
+	orderWrite(t, dir, "keys/secret.txt", "TOP-SECRET-MARKER\n")
+	orderWrite(t, dir, ".gitmodules", "[submodule \"vendor/mod\"]\n\tpath = vendor/mod\n")
+	orderGit(t, dir, "add", "-A")
+	orderGit(t, dir, "update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/mod")
+	blob := projectionGitInput(t, dir, "app.go", "hash-object", "-w", "--stdin")
+	orderGit(t, dir, "update-index", "--add", "--cacheinfo", "120000,"+blob+",web/link")
+	orderGit(t, dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@test", "commit", "-qm", "base")
+	return dir, orderGit(t, dir, "rev-parse", "HEAD")
+}
+
+func projectionGitInput(t *testing.T, dir, stdin string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Stdin = strings.NewReader(stdin)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func projectionGitHost(t *testing.T, args ...string) {
+	t.Helper()
+	if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+}
+
+func TestProjectionPinsRevisionAndEnrollment(t *testing.T) {
+	dir, sha := projectionFixtureRepo(t)
+	// A rejected request must not reach the source at all.
+	for _, revision := range []string{"", "HEAD", "main", "deadbeef", strings.ToUpper(sha), "-" + strings.Repeat("a", 40)} {
+		p := New(nil, WithLocalPaths([]string{dir}))
+		p.runProjectCommand = func(context.Context, string, ...string) (string, error) {
+			t.Fatalf("source read for rejected revision %q", revision)
+			return "", nil
+		}
+		if _, err := p.Project(t.Context(), ProjectionRequest{Kind: SourceLocal, LocalPath: dir, Revision: revision}); !errors.Is(err, ErrProjectionRejected) {
+			t.Fatalf("mutable revision %q: %v", revision, err)
+		}
+	}
+	// An unregistered local path, descendant or symlink alias is not a source.
+	child := filepath.Join(dir, "src")
+	for _, path := range []string{child, dir + "-sibling"} {
+		if _, err := New(nil, WithLocalPaths([]string{dir})).Project(t.Context(), ProjectionRequest{Kind: SourceLocal, LocalPath: path, Revision: sha}); !errors.Is(err, ErrRepositoryRejected) {
+			t.Fatalf("unregistered path %q: %v", path, err)
+		}
+	}
+	// An unregistered remote is rejected before any checkout or network use.
+	p := New(nil, WithLocalPaths([]string{dir}))
+	p.runProjectCommand = func(context.Context, string, ...string) (string, error) {
+		t.Fatal("source read for rejected remote")
+		return "", nil
+	}
+	if _, err := p.Project(t.Context(), ProjectionRequest{Kind: SourceRemote, URL: "https://github.com/acme/api", Revision: sha}); !errors.Is(err, ErrProjectionRejected) || !errors.Is(err, ErrRepositoryRejected) {
+		t.Fatalf("unregistered remote: %v", err)
+	}
+	// A registered remote also never clones: it must be staged into a mirror.
+	p = New([]string{"https://github.com/acme/"}, WithLocalPaths([]string{dir}))
+	p.runProjectCommand = func(context.Context, string, ...string) (string, error) {
+		t.Fatal("remote projection touched a source")
+		return "", nil
+	}
+	if _, err := p.Project(t.Context(), ProjectionRequest{Kind: SourceRemote, URL: "https://github.com/acme/api", Revision: sha}); !errors.Is(err, ErrProjectionRejected) {
+		t.Fatalf("remote projection: %v", err)
+	}
+}
+
+func TestProjectionKeepsExcludedEntriesAndHistoryOutside(t *testing.T) {
+	dir, sha := projectionFixtureRepo(t)
+	projection, err := New(nil, WithLocalPaths([]string{dir})).Project(t.Context(), ProjectionRequest{
+		Kind: SourceLocal, LocalPath: dir, Revision: sha,
+		Roots: []string{"src"}, Exclude: []string{"src/private"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer projection.Close()
+	if projection.Revision != sha {
+		t.Fatalf("projection revision = %q, want %q", projection.Revision, sha)
+	}
+	want := map[string]string{
+		"src/app.go":         "package app\n\nconst Site = \"selected\"\n",
+		"src/nested/deep.go": "package nested\n",
+	}
+	if len(projection.Files) != len(want) {
+		t.Fatalf("projection files = %+v, want %d", projection.Files, len(want))
+	}
+	for _, file := range projection.Files {
+		content, ok := want[file.Path]
+		if !ok {
+			t.Fatalf("unexpected projected file %q", file.Path)
+		}
+		data, err := projection.Read(file.Path)
+		if err != nil || string(data) != content {
+			t.Fatalf("read %q: %q %v", file.Path, data, err)
+		}
+		if file.Size != int64(len(content)) || file.Digest != digestOfProjectionContent(content) {
+			t.Fatalf("manifest mismatch for %q: %+v", file.Path, file)
+		}
+	}
+	for _, absent := range []string{"README.md", "keys/secret.txt", "src/private/token.go", "src/.gitattributes", ".gitmodules", "vendor/mod", "web/link", "src/../keys/secret.txt"} {
+		if _, err := projection.Read(absent); !errors.Is(err, ErrProjectionRejected) {
+			t.Fatalf("read %q: %v", absent, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(projection.Dir(), ".git")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("Git metadata leaked into the projection")
+	}
+	info, err := os.Stat(filepath.Join(projection.Dir(), "src", "app.go"))
+	if err != nil || info.Mode().Perm() != 0444 {
+		t.Fatalf("projected file is not read-only: %v %v", info, err)
+	}
+	omissions := strings.Join(projection.Omissions, "\n")
+	for _, reason := range []string{"submodule", "symlink", "excluded by operator policy", "submodule metadata"} {
+		if !strings.Contains(omissions, reason) {
+			t.Fatalf("omission %q missing from %q", reason, omissions)
+		}
+	}
+	// Nothing outside the manifest exists in the materialized tree.
+	if err := filepath.WalkDir(projection.Dir(), func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || entry.Name() == "app.go" || entry.Name() == "deep.go" {
+			return nil
+		}
+		return fmt.Errorf("unexpected projected entry %s", name)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A consumer never trusts the materialized bytes without the manifest.
+	tampered := filepath.Join(projection.Dir(), "src", "app.go")
+	if err := os.Chmod(tampered, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tampered, []byte("changed\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := projection.Read("src/app.go"); !errors.Is(err, ErrProjectionRejected) {
+		t.Fatalf("tampered projection was readable: %v", err)
+	}
+}
+
+func TestProjectionEnforcesBounds(t *testing.T) {
+	dir, sha := projectionFixtureRepo(t)
+	provider := New(nil, WithLocalPaths([]string{dir}))
+	projection, err := provider.Project(t.Context(), ProjectionRequest{
+		Kind: SourceLocal, LocalPath: dir, Revision: sha, Roots: []string{"src"}, MaxFiles: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(projection.Files) != 1 || !projection.Truncated || !strings.Contains(strings.Join(projection.Omissions, "\n"), "file bound") {
+		t.Fatalf("file bound not enforced: %+v", projection)
+	}
+	_ = projection.Close()
+
+	projection, err = provider.Project(t.Context(), ProjectionRequest{
+		Kind: SourceLocal, LocalPath: dir, Revision: sha, Roots: []string{"src"}, MaxFileBytes: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(projection.Files) != 0 || !projection.Truncated || !strings.Contains(strings.Join(projection.Omissions, "\n"), "per-file projection bound") {
+		t.Fatalf("per-file bound not enforced: %+v", projection)
+	}
+	_ = projection.Close()
+}
+
+func TestProjectionRejectsAlternateCheckoutRoutes(t *testing.T) {
+	dir, sha := projectionFixtureRepo(t)
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worktree := filepath.Join(parent, "linked")
+	orderGit(t, dir, "worktree", "add", "--detach", worktree, sha)
+	if _, err := New(nil, WithLocalPaths([]string{dir, worktree})).Project(t.Context(), ProjectionRequest{
+		Kind: SourceLocal, LocalPath: worktree, Revision: sha,
+	}); !errors.Is(err, ErrProjectionRejected) {
+		t.Fatalf("linked worktree accepted: %v", err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(nil, WithLocalPaths([]string{alias})).Project(t.Context(), ProjectionRequest{
+		Kind: SourceLocal, LocalPath: alias, Revision: sha,
+	}); !errors.Is(err, ErrRepositoryRejected) {
+		t.Fatalf("symlinked registered path accepted: %v", err)
+	}
+}
+
+func TestProjectionVerifiesStagingMirrorOrigin(t *testing.T) {
+	dir, sha := projectionFixtureRepo(t)
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirror := filepath.Join(parent, "staging.git")
+	projectionGitHost(t, "init", "-q", "--bare", mirror)
+	projectionGitHost(t, "--git-dir="+mirror, "config", "remote.origin.url", "https://github.com/acme/api")
+	projectionGitHost(t, "--git-dir="+mirror, "fetch", "-q", dir, sha+":refs/heads/pinned")
+	provider := New(nil, WithLocalPaths([]string{mirror}))
+	projection, err := provider.Project(t.Context(), ProjectionRequest{
+		Kind: SourceLocal, LocalPath: mirror, Revision: sha, ExpectOrigin: "https://github.com/acme/api",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(projection.Files) == 0 {
+		t.Fatal("staging mirror produced no files")
+	}
+	_ = projection.Close()
+	if _, err := provider.Project(t.Context(), ProjectionRequest{
+		Kind: SourceLocal, LocalPath: mirror, Revision: sha, ExpectOrigin: "https://github.com/other/api",
+	}); !errors.Is(err, ErrProjectionRejected) {
+		t.Fatalf("mismatched staging origin accepted: %v", err)
+	}
+}
+
+func digestOfProjectionContent(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// ApplyOrderPatch replays a worker-proposed patch in a scratch index against
+// the frozen staged base. Only its recaptured, in-scope effect earns proof.
+func TestOrderApplyPatchRecapturesOnlyProvenChanges(t *testing.T) {
+	src, base := orderSource(t)
+	sb := &orderSandbox{}
+	dir := orderClone(t, src)
+	staged, err := StageOrder(t.Context(), sb, dir, base, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := func(mutate func(dir string)) []byte {
+		t.Helper()
+		work := orderClone(t, src)
+		mutate(work)
+		cmd := exec.Command("git", "-C", work, "diff", "--binary", "--full-index", "HEAD")
+		out, err := cmd.Output()
+		if err != nil || len(out) == 0 {
+			t.Fatalf("build patch: %v", err)
+		}
+		return out
+	}
+	reject := func(name string, patch []byte, allowed []string, want OrderRejection) {
+		t.Helper()
+		_, err := ApplyOrderPatch(t.Context(), sb, dir, staged, patch, allowed)
+		var rejection OrderRejection
+		if !errors.As(err, &rejection) || rejection != want {
+			t.Fatalf("%s: got %v, want %v", name, err, want)
+		}
+	}
+	// An allowed write replays against the staged base and recaptures exactly
+	// the authorized path.
+	allowed := patch(func(work string) { orderWrite(t, work, "old/item", "changed\n") })
+	delta, err := ApplyOrderPatch(t.Context(), sb, dir, staged, allowed, []string{"old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta.InputTree != staged.OutputTree || !slices.Equal(delta.Paths, []string{"old/item"}) ||
+		!slices.Equal(delta.AllowedPaths, []string{"old"}) ||
+		delta.PatchSHA256 != orderHash(delta.Patch) {
+		t.Fatalf("recaptured delta disagrees with the staged inputs: %+v", delta)
+	}
+	// A second replay from a fresh scratch index is deterministic.
+	again, err := ApplyOrderPatch(t.Context(), sb, dir, staged, allowed, []string{"old"})
+	if err != nil || again.PatchSHA256 != delta.PatchSHA256 || again.OutputTree != delta.OutputTree {
+		t.Fatalf("replay is not deterministic: %+v %v", again, err)
+	}
+	reject("empty", nil, []string{"old"}, OrderRejectEmpty)
+	reject("unreadable", allowed[:len(allowed)/2], []string{"old"}, OrderRejectMalformed)
+	reject("outside scope", patch(func(work string) { orderWrite(t, work, ".gitignore", "hidden\nalso-hidden\n") }), []string{"old/item"}, OrderRejectScope)
+	reject("repository control file", patch(func(work string) {
+		orderWrite(t, work, ".gitmodules", "[submodule \"x\"]\n\tpath = old\n")
+		orderGit(t, work, "add", "-N", ".gitmodules")
+	}), []string{"old", ".gitmodules"}, OrderRejectScope)
+	// A rename is recaptured as both the deletion and the addition, so path
+	// risk sees both sides.
+	renamed := patch(func(work string) {
+		if err := os.MkdirAll(filepath.Join(work, "new"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		orderGit(t, work, "mv", "old/item", "new/item")
+	})
+	rename, err := ApplyOrderPatch(t.Context(), sb, dir, staged, renamed, []string{"old", "new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(rename.Paths, "old/item") || !slices.Contains(rename.Paths, "new/item") {
+		t.Fatalf("rename capture dropped a side: %+v", rename.Paths)
+	}
+}
+
+func digestOfPatch(patch []byte) string {
+	sum := sha256.Sum256(patch)
+	return fmt.Sprintf("%x", sum)
 }

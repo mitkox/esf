@@ -10,6 +10,15 @@ require separate deployment evidence.
 
 Use the private Unix stream socket and Ed25519 public key configured in
 `OrderRuntime.SocketPath` and `ObserverKey` for [order isolation](order-isolation.md).
+In the shipped chart, a protected V1 installation (`orders.v2Mode: disabled`)
+runs the V1 execution worker as the attempt host, so that worker mounts its own
+`orders.execution.observerClaim` read-only at `/run/esf-observer`; the V1
+coordinator mounts no observer socket. The chart refuses every non-disabled
+`orders.v2Mode`, so no V2 worker is deployed and no V2 coordinator or execution
+pod mounts the observer socket. V2 attempt-host observer and meter wiring is a
+library preview exercised by library tests with injected providers, harnesses
+and meters; it is not deployed in this build. Keep the observer signing key
+outside every worker pod.
 Dispatch by protocol version on each fresh connection. Restrict access to
 authorized workers. Keep signing keys, metering credentials and observation
 data outside the guest. Synchronize worker and observer clocks.
@@ -93,3 +102,209 @@ Before enrollment, exercise a capped invocation, a denied overrun and a
 cancelled invocation against the real service. Reconcile each charge with
 provider records. Withhold each required observation in turn and verify
 that ESF refuses the result.
+
+## V2 project budget and first-use admission
+
+V2 work orders do not use the V1 three-way reservation. The operator approves a
+project ceiling and named phase shares. [order_budget.go](../internal/factory/order_budget.go)
+keeps one visible balance for the whole project and
+[order_admission.go](../internal/factory/order_admission.go) gates each billable
+first use.
+
+### Approved envelope
+
+Put a JSON object under `options.v2_budget` in the order policy file. Unspecified
+fields inherit the policy's existing `limits`, `planning_micros` and `max_plans`
+values, so an activated project never falls back to an unbounded budget.
+
+```json
+{
+  "schema": "esf/order/budget/policy/v2",
+  "ceiling_micros": 5000000,
+  "order_ceiling_micros": 1000000,
+  "phases": {
+    "planning": 500000,
+    "attempt": 3000000,
+    "verification": 1000000,
+    "repair": 300000,
+    "trial": 200000
+  },
+  "account": "team-feature-delivery",
+  "max_plans": 4,
+  "max_attempts": 12,
+  "max_repairs": 3,
+  "max_trials": 2,
+  "v1_allowance_micros": 500000
+}
+```
+
+All amounts are positive integer micro-USD. Phase ceilings apply to the project
+as a whole and are enforced together with the project, order and grant ceilings.
+Planning, attempt and repair counts live on the order and are not reset by a new
+revision or grant. `max_trials: 0` means no trial count limit.
+
+### Balance
+
+Reservations are appended to the owning order under a project lock, after every
+signed order balance has been read and the inventory anchor has been checked.
+Available funds are:
+
+```
+ceiling
+  - reconciled opening balance
+  - settled V2 charges
+  - open V2 reservations (including unresolved and failed effects)
+  - V1 charges settled after the cutover
+  - uncertain V1 ceilings for open pre-cutover orders
+  - the disjoint future V1 allowance
+```
+
+An unreadable V2 balance, an unreadable V1 balance, a broken inventory anchor or
+an unreconciled account blocks admission. It never reads as zero.
+
+### Opening balance
+
+Before V2 spends on an existing billable account, bind one reconciled opening
+balance. The evidence is signed by the observer key over the
+`esf/order/budget/cutover/v2` schema and includes the project, account, cutover
+time, opening amount, the V1 order balances at that time and any prior charges
+V1 did not book, such as a failed planning call or an older grant.
+
+The coordinator stores the evidence once under
+`<audit_root>/v2/<project>/cutover.json`. Identical evidence is recovered;
+different bytes for the same project and account are refused. Do not edit the
+file to reapply a cutover. Missing evidence blocks admission whenever the policy
+names an account or a V1 order exists. Evidence is stale when it omits a V1
+order last written before the cutover point or when a snapshot is ahead of the
+V1 ledger.
+
+As a V1 grant settles after the cutover, its uncertain ceiling converts into
+settled spend at the same accounted total, so a settlement is never credited
+twice. V1 orders created after the cutover draw on the disjoint future
+allowance; crossing it blocks admission until the operator reconciles the share.
+
+#### Operator commands
+
+The observer service produces the signed file; the coordinator binds and reads
+it. ESF never signs cutover evidence and the CLI has no signing-key option.
+The commands need a local library-preview operator configuration with a
+non-disabled `[orders].v2_mode` and explicit V2 queues; the chart intentionally
+refuses every non-disabled `orders.v2Mode`. `status` opens the desk read-only
+and does not need `key_file`; `bind` opens a writer desk and also needs
+`key_file` set to the coordinator journal signing key. See [Monitor V2
+orders](order-deployment.md#monitor-v2-orders) for the configuration
+requirements and example.
+
+```sh
+# Bind one observer-signed opening balance. Repeating the exact same bytes is
+# a successful replay; different bytes for the same project and account fail.
+factory --config /etc/esf/v2-writer.toml order v2 cutover bind cutover.json
+
+# Read-only view of the bound evidence and whether admission would accept it.
+factory --config /etc/esf/v2-reader.toml order v2 cutover status
+```
+
+`bind` reads one regular, non-symlinked, owner-only file of at most 1 MiB. The
+file must be the exact compact JSON encoding of the `V2Cutover` struct: no
+pretty printing, no unknown fields, no duplicate keys and no trailing data. The
+command verifies the observer signature, the policy account and the V1
+reconciliation through the same budget path admission uses before it writes.
+It then calls `BindCutover` once. Nothing is written when verification or
+reconciliation fails.
+
+`status` reports `state: "missing"`, `"invalid"`, `"mismatched"`, `"stale"` or
+`"bound"`, plus `valid` (admission accepts the bound evidence now) and the
+opening amount, prior charges and reserved V1 share. A project that names an
+account but has no bound evidence reports `missing`.
+
+Exit classes match the other V2 commands: `0` success, `2` refused (missing,
+invalid, mismatched, changed bytes or a bad file), `3` stale (evidence older
+than the V1 ledger, incomplete or understated) and `5` unavailable (configuration
+or coordinator storage cannot be opened). A refusal never prints private key
+material or the rejected opening amount.
+
+#### Evidence file
+
+The observer service signs the compact JSON bytes of every field except
+`signature`, prefixed with `esf/order/budget/cutover/v2\x00`, using Ed25519. The
+public key must be the `runtime.observer_key` in the order policy. The signature
+is standard padded base64. Field order in the file is the struct order below.
+The signature value in the example is a placeholder.
+
+```json
+{"schema":"esf/order/budget/cutover/v2","project":"power","account":"acct-team","at":"2026-12-14T08:00:00Z","opening_micros":1250000,"v1_orders":{"v1-abc":400000},"prior":[{"effect_id":"failed-plan","phase":"planning","micros":5000}],"signature":"BASE64_ED25519_SIGNATURE"}
+```
+
+- `schema` is `esf/order/budget/cutover/v2`.
+- `project` is the enrolled project name.
+- `account` is the exact billable account in the policy's `v2_budget` option.
+- `at` is the RFC 3339 UTC cutover point, after the last V1 write it reconciled.
+- `opening_micros` is the reconciled amount already charged on the account. It
+  must cover every `v1_orders` snapshot plus every `prior` charge.
+- `v1_orders` maps each V1 order that existed at the cutover point to its spent
+  micro-USD. An order last written before `at` and missing here blocks binding.
+- `prior` lists V1 charges the ledger never booked, such as a failed planning
+  call or an older grant. `phase` is `planning`, `attempt`, `verification`,
+  `repair` or `trial`.
+- `signature` covers the compact encoding with the signature field omitted.
+
+Signing is a separate observer/site gate: a qualified operator must run the
+real observer service with its protected key and reconcile the opening amount
+against provider records. Fixture tests prove the file format and refusal
+behavior, not a live signature.
+
+### First-use rights
+
+A funded effect has two separate single-use rights. The trusted creation adapter
+claims and begins the `creation` right immediately before asking Cube for a
+guest. The observer claims and begins the `metering` right immediately before
+metering. Both rights bind the effect ID, phase, lease, Cube (once known) and
+billable account.
+
+- A claim retry returns the recorded status. It never mints a second right.
+- `BeginFirstUse` is the boundary. A hold that committed first denies the right
+  here, before cancellation reaches the worker. A right that began first counts
+  as in flight: keep its ceiling until reconciliation.
+- A creation reply lost after the guest exists is reconciled from a scoped
+  inventory filtered by the order and effect metadata. Exactly one owned guest
+  binds the reservation. No guest or several guests keep the ceiling until a
+  signed no-start or an operator resolves it.
+- A signed no-start irrevocably closes the named right and releases the unused
+  ceiling. It cannot contradict a recorded guest start. A closed right refuses a
+  delayed start.
+- A signed final measurement releases only the difference between the reserved
+  and spent amounts. Duplicate deliveries return the recorded settlement.
+
+The creation adapter installs a create guard on the Cube provider. A direct
+`Create` call without an unused claim token is refused before the API request.
+The adapter completes the journal transition first and then calls Cube, so no
+journal lock is held over a provider call.
+
+### Reconciling a lost V2 reply
+
+`OrderRuntime.LookupUsage` asks the observer for the signed final pair of an
+original lease under a fresh 128-bit challenge. Use it after a dropped reply
+instead of repeating the effect. The observer answers with
+`esf.order-meter.v2` and mode `lookup`:
+
+| Field | Value |
+| --- | --- |
+| `version` | `esf.order-meter.v2` |
+| `mode` | `lookup` |
+| `cube_id` | Identity of the isolated Cube |
+| `policy_digest` | Digest of the expected effective policy |
+| `token_digest`, `model_digest` | Separate SHA-256 digests of the raw lease token and model identifier |
+| `limit_micros` | The original positive ceiling |
+| `deadline` | Earlier of the caller's deadline and the runtime timeout |
+| `nonce` | Fresh random 128-bit challenge in lowercase hex |
+
+Sign a report containing `request`, `at`, `found` and `usage` in that order with
+Ed25519 over the compact JSON of the report prefixed with
+`esf/order-meter/lookup/v2\x00`, and return `report` followed by `signature`.
+Set `found: false` when no final pair exists. When found, `usage` must be the
+stored reservation and completion envelopes. ESF verifies the signature, the
+fresh nonce, the deadline and both envelopes before booking the charge.
+
+Withhold a final measurement and verify that admission keeps the ceiling.
+Reconcile it by the original effect ID, deliver the same bill twice and check
+that exactly one charge is booked.

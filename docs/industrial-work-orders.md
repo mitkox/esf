@@ -261,6 +261,82 @@ A fresh final decision must bind the replacement. After attestation,
 [verify the export offline](order-cli.md#verify-the-reviewed-bytes-offline)
 and compare the subject with an independently retained checkpoint.
 
+## Settle V2 attempts
+
+V2 settles each independent task on its own. One order can run several tasks in
+parallel, but every attempt has a unique attempt ID, a lease bound to the
+authorized order and task generation, the pinned repository base, the task's
+allowed paths and its own cancellation handle. A retried admission recovers the
+same attempt IDs instead of starting duplicate work.
+
+`StageOrder` and `CaptureOrder` stay inside trusted staging. The worker receives
+only the approved read-only projection and a bounded packet: objective,
+approved reads and writes, public examples and their public expectations,
+resolved choices, prior corrections and sanitized failures. Private expected
+results, fixtures, tool
+digests, trial inputs and proof credentials never enter the packet, an error or
+a progress record. The worker proposes a change; the factory replays it against
+the staged base, recaptures the delta and credits only a nonempty change inside
+the allowed paths.
+
+Credit also needs the bound packet digest, the verified observation and
+confirmed cleanup. An empty patch is not work. A patch outside the allowed
+paths, an unreadable or truncated result, a wrong packet, a missing observation
+or unconfirmed cleanup is refused and recorded as a sanitized failure class.
+
+A named blocker settles the attempt's usage, keeps every dependent waiting and
+opens exactly one question. The answer returns as bounded guidance to a fresh
+attempt. A sanitized failure also feeds the next attempt so it can choose
+another tactic, and it never carries private expectations or fixtures.
+
+Risk is decided on the cumulative captured paths before credit and again on the
+combined change at assembly, including both sides of a rename. The decision
+ignores product checks: a failing check cannot skip it and a passing check
+cannot widen it. When the tier or required votes exceed the frozen grant, or the
+policy cannot be determined, the attempt is held and earns no credit; the order
+stops admitting work until the authorization is resolved. There is no automatic
+repair from a risk hold.
+
+A sample checkpoint is a typed observation effect, not a patch. It is produced
+from confirmed prerequisite outputs through the operator-pinned probe and bound
+to the producer tree, the approved fixture and the exact prerequisite digests.
+Changing a producer retires the sample and the decision that approved it, so the
+integration task waits for a fresh sample and a fresh owner response. V1 work
+orders keep their existing execution and join behavior.
+
+### V2 library preview wiring
+
+V2 attempt execution wiring exists as a library preview seam, not a shipped
+worker. The coordinator-oriented library wiring in `order_workflow_v2.go`
+builds an attempt runner with an injected provider, harness registry, local Git
+mirror projection source and observer meter; the library tests exercise it with
+fake providers and meters. In that design the attempt host runs in the
+coordinator role: one `V2FlowRunAttempt` activity claims the journal attempt,
+binds the packet, stages, executes and settles it, so claim, bind and settlement
+remain journal transitions under the coordinator's signing key. The execution
+role is a journal-free attempt-workflow host; its compromise cannot sign a
+transition, create a guest or read approved sources.
+
+The shipped chart does not render V2 workers. `RunV2OrderWorker`,
+`RunOrderWorkerGroup` with a non-disabled V2 mode, `StartV2Flow`,
+`ScanV2FlowStarts` and `WakeV2Flow` fail fast with `V2 lifecycle wiring is not
+available in this build; V2 is a library preview`. Nothing in the shipped
+binary registers the V2 coordinator or execution workflows, and there is no
+production verification role, qualification caller or trial launcher. V2
+discovery, planning, qualification, trial, package review and feedback are
+library-only; the internal exported APIs are library seams without production
+callers.
+
+Projection in the library wiring requires a registered local staging mirror
+for each enrolled repository: an enrollment whose source is a remote URL fails
+closed until the operator registers a mirror path in
+`[repositories].local_paths`. Read-only and capture task kinds also have no
+production executor yet. Dependency deltas replay against the full repository
+tree recorded at capture time, so a projection that intentionally omits
+unrelated files fences the dependent attempt instead of crediting an unproven
+patch; widening capture to projection-relative proofs is a follow-up. An empty
+attempt seam in the library wiring means "not configured", never "best effort".
+
 ## Monitor and roll back
 
 [Poll for problems](order-cli.md#poll-for-problems) on each open order.
@@ -277,3 +353,73 @@ attempts, stop the workers and snapshot both volumes. Set `mode = "disabled"`
 while preserving the registry everywhere. Restore only compatible binaries
 and verify checkpoints before reopening. Never start an older delivery
 worker that ignores enrollment.
+
+## Operate V2 preview records, health and restore
+
+V2 is a library preview in this release. `[orders].v2_mode` defaults to
+`disabled`. The activation rows (`shadow`, `protected`, `drain`) and three V2
+queue names remain in configuration validation as library seams for the V2
+library tests, but the chart refuses any non-disabled `orders.v2Mode` with the
+explicit lifecycle message and no shipped worker consumes them. The independent
+verification role is not part of this build: configuration validation, the
+chart, values and operator commands no longer advertise or accept it.
+
+With a non-disabled `[orders].v2_mode`, `order worker`
+(`RunOrderWorkerGroup`) and the hidden `order v2 worker` entrypoint
+(`RunV2OrderWorker`) fail fast with `V2 lifecycle wiring is not available in
+this build; V2 is a library preview`. The hidden `order v2 dispatch`, `scan`
+and `wake` commands call the fail-fast flow entrypoints and return the same
+error. The retained and advertised V2 operator commands are intake and
+inspection (`order v2 serve`, `submit`, `contribute`, `inspect`,
+`team-import`), `cutover`, `health`, `restore` and offline `verify`. The
+lifecycle-only V2 package review, export, stop and worker commands stay hidden
+and are not part of the shipped operator flow.
+
+The `order v2 health`, `restore` and `cutover` commands open the local V2
+journal, so their `--config` file must be a local library-preview reader
+configuration with a non-disabled `[orders].v2_mode` and explicit V2 queues; the
+chart intentionally refuses every non-disabled `orders.v2Mode`. Commands with an
+empty or `disabled` `v2_mode` fail with `V2 work orders disabled`. See the
+[example reader configuration](order-deployment.md#monitor-v2-orders).
+
+Run the health probe from a trusted scheduler with a read-only configuration:
+
+```sh
+factory --config /etc/esf/v2-reader.toml order v2 health ORDER 45m --authority-window 2h
+factory --config /etc/esf/v2-reader.toml order v2 health ORDER 45m --guests guests.json
+```
+
+The JSON contains the stage, mode, timestamps, counts and alert codes only; it
+never carries prompts, people, account names, leases, guest identities or raw
+evidence. The `--guests` inventory must be a regular, non-symlinked, owner-only
+file (`chmod 600`). It exits nonzero whenever an alert remains. These alerts
+describe V2 journal records produced by the library seams; the chart deploys no
+V2 worker to act on them. Route `stale_dispatch`, `notification_dropped` and
+`observer_stalled` separately: a stale start request needs workflow recovery,
+an unacknowledged invitation needs redelivery, and a stalled observer needs the
+signed final bill. Block admission on
+`inventory_mismatch`, `budget_unavailable`, `budget_unbalanced`,
+`charges_unknown`, `orphan_lease` or any guest alert, and keep the order held
+until the private record is reconciled. A healthy probe grants no authority.
+
+Before restoring V2 library records, quiesce any library process that writes
+the journal, reconcile the Cube inventory and snapshot both order volumes
+together with Temporal state and the keys. V2 is not deployed by the chart in
+this release, so restore operations apply to V2 journal data produced by the
+library and tests. Capture the baseline from the fenced state and keep it
+outside the snapshots:
+
+```sh
+umask 077
+factory --config /etc/esf/v2-reader.toml order v2 restore baseline > order-baseline.json
+chmod 600 order-baseline.json
+factory --config /etc/esf/v2-reader.toml order v2 restore check order-baseline.json --guests guests.json
+```
+
+Both commands use a read-only desk. The baseline and the `--guests` inventory
+must be regular, non-symlinked, owner-only files (`chmod 600`). `restore check`
+compares order anchors, balances, grants and owned guests. It reports a missing
+order separately from an older decision or grant, and exits nonzero unless
+everything matches or advanced beyond the baseline. Reconcile every mismatch
+and revalidate current human authority before reopening admission. Restore and
+replay alone never recreate an expired authorization.

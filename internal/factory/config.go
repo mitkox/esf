@@ -1156,6 +1156,13 @@ func (c Config) Validate() error {
 	if err := c.validateOrders(); err != nil {
 		return fmt.Errorf("orders: %w", err)
 	}
+	// V2 activation is independent of the V1 order switch: a V2-only
+	// installation has orders.mode disabled and still needs enrollment, three
+	// distinct queues and independent trust roots. validateOrders returns early
+	// for V1, so the V2 matrix is checked here as well as at worker startup.
+	if err := c.ValidateV2Activation(); err != nil {
+		return fmt.Errorf("orders: %w", err)
+	}
 	if err := c.Cube.Validate(); err != nil {
 		return err
 	}

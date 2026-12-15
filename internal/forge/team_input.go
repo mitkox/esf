@@ -159,3 +159,45 @@ func (in TeamInput) validateContent() error {
 	}
 	return nil
 }
+
+// MaxTeamIntakeText bounds one rendered team statement so it fits the V2
+// journal's per-contribution limit.
+const MaxTeamIntakeText = 1 << 20
+
+// TeamPrincipal is the non-person principal that authored a signed team
+// statement. It proves team origin only, so it can never satisfy a personal
+// action or decision.
+func (in TeamInput) TeamPrincipal() (string, error) {
+	if !operationIDPattern.MatchString(in.Team) {
+		return "", errors.New("invalid team export origin")
+	}
+	return "team:" + in.Team, nil
+}
+
+// IntakeText preserves the signed statement text as one bounded contribution
+// body, in signed order. The caller records the team as author; no individual
+// author is invented for an imported statement.
+func (in TeamInput) IntakeText() (string, error) {
+	if !operationIDPattern.MatchString(in.Team) {
+		return "", errors.New("invalid team export origin")
+	}
+	if len(in.Statements) == 0 {
+		return "", errors.New("team export has no statements")
+	}
+	var b strings.Builder
+	for _, s := range in.Statements {
+		if strings.TrimSpace(s.Text) == "" {
+			return "", errors.New("team export has an empty statement")
+		}
+		if b.Len() > 0 {
+			if b.Len()+2+len(s.Text) > MaxTeamIntakeText {
+				return "", errors.New("team statement text exceeds the intake limit")
+			}
+			b.WriteString("\n\n")
+		} else if len(s.Text) > MaxTeamIntakeText {
+			return "", errors.New("team statement text exceeds the intake limit")
+		}
+		b.WriteString(s.Text)
+	}
+	return b.String(), nil
+}
