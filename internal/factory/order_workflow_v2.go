@@ -899,11 +899,15 @@ func (a *V2FlowActivities) V2FlowRunAttempt(ctx context.Context, req V2FlowOutco
 // v2FlowHeartbeat records a heartbeat while a long attempt runs so a live
 // worker keeps its claim and a dead one is detected.
 func v2FlowHeartbeat(ctx context.Context) func() {
+	return v2FlowHeartbeatEvery(ctx, 10*time.Second)
+}
+
+func v2FlowHeartbeatEvery(ctx context.Context, every time.Duration) func() {
 	done := make(chan struct{})
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		ticker := time.NewTicker(10 * time.Second)
+		ticker := time.NewTicker(every)
 		defer ticker.Stop()
 		for {
 			select {
@@ -912,7 +916,9 @@ func v2FlowHeartbeat(ctx context.Context) func() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				activity.RecordHeartbeat(ctx)
+				if activity.IsActivity(ctx) {
+					activity.RecordHeartbeat(ctx)
+				}
 			}
 		}
 	}()
