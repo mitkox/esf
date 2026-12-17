@@ -779,6 +779,12 @@ func (p OrderV2Profile) validateEgressSplit() error {
 			return fmt.Errorf("profile %s allowlist: %w", name, err)
 		}
 	}
+	if len(planning) != 1 {
+		return errors.New("profile planning allowlist must contain exactly one model gateway destination")
+	}
+	if strings.Contains(planning[0], "/") {
+		return errors.New("profile planning allowlist must name a single model gateway host, not a CIDR range")
+	}
 	trialHosts, err := cube.AllowOutHosts(t.AllowOut)
 	if err != nil {
 		return fmt.Errorf("profile trial allowlist: %w", err)
@@ -881,6 +887,12 @@ func (e OrderV2ProfileEnvironment) validate() error {
 			return fmt.Errorf("profile environment manifest: %w", err)
 		}
 	}
+	seenDigest := map[string]string{}
+	seenPath := map[string]string{}
+	if !e.Manifest.isZero() {
+		seenDigest[e.Manifest.Digest] = ""
+		seenPath[V2EnvironmentManifestPath] = ""
+	}
 	for name, pin := range e.Manifests {
 		if !orderName.MatchString(name) || len(name) > 64 {
 			return fmt.Errorf("profile environment manifest %q has an invalid slice name", name)
@@ -888,6 +900,15 @@ func (e OrderV2ProfileEnvironment) validate() error {
 		if err := pin.pinnedFile(); err != nil {
 			return fmt.Errorf("profile environment manifest %q: %w", name, err)
 		}
+		guestPath := v2EnvironmentManifestDir + "/" + name + ".json"
+		if prior, ok := seenDigest[pin.Digest]; ok {
+			return fmt.Errorf("profile environment manifest %q repeats the digest pinned by %q", name, prior)
+		}
+		if prior, ok := seenPath[guestPath]; ok {
+			return fmt.Errorf("profile environment manifest %q repeats the guest path pinned by %q", name, prior)
+		}
+		seenDigest[pin.Digest] = name
+		seenPath[guestPath] = name
 	}
 	return e.Attempt.validate()
 }
@@ -901,7 +922,7 @@ func (a OrderV2ProfileAttemptEnvironment) validate() error {
 		if prefix == "" {
 			continue
 		}
-		if len(prefix) > 32 || !orderName.MatchString(prefix) {
+		if len(prefix) > 32 || !v2AttemptPrefixPattern.MatchString(prefix) {
 			return fmt.Errorf("profile attempt %s prefix is invalid", name)
 		}
 	}

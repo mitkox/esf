@@ -265,6 +265,31 @@ func v2ProfileQualifyPins(profile OrderV2Profile) (OrderV2QualifyPins, error) {
 		Verifier: programs.Verifier.program(), Observer: programs.Observer.program(),
 		Sanitizer: programs.Sanitizer.program(),
 	}
+	if profile.Trial.egressSplitConfigured() {
+		fixtureHosts, err := cube.AllowOutHosts(profile.Trial.FixtureAllowOut)
+		if err != nil {
+			return OrderV2QualifyPins{}, fmt.Errorf("profile fixture allowlist: %w", err)
+		}
+		fixtureSet := map[string]bool{}
+		for _, host := range fixtureHosts {
+			fixtureSet[host] = true
+		}
+		baseAllowOut := make([]string, 0, len(pins.AllowOut))
+		for _, entry := range pins.AllowOut {
+			host, err := cube.AllowOutHost(entry)
+			if err != nil {
+				return OrderV2QualifyPins{}, fmt.Errorf("profile qualification allowlist: %w", err)
+			}
+			if fixtureSet[host] {
+				continue
+			}
+			baseAllowOut = append(baseAllowOut, entry)
+		}
+		if len(baseAllowOut) == 0 {
+			return OrderV2QualifyPins{}, errors.New("profile qualification allowlist has no non-fixture destination for builder and target guests")
+		}
+		pins.BaseAllowOut = baseAllowOut
+	}
 	if err := pins.validate(); err != nil {
 		return OrderV2QualifyPins{}, err
 	}

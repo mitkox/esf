@@ -164,10 +164,14 @@ func (w *V2TrialWorker) RunTrialJob(ctx context.Context) (V2TrialWorkerOutput, e
 	if err != nil || providerGuard != w.Guard {
 		return output, errors.New("trial worker provider is not guarded by this worker")
 	}
-	spec, err := (OrderRuntime{
+	specRuntime := OrderRuntime{
 		Template: w.Job.Pins.Template, TimeoutSeconds: w.Job.Pins.TimeoutSeconds,
-		AllowOut: slices.Clone(w.Job.Pins.AllowOut),
-	}).V2TrialGuestSpec(w.Job.Relay, w.Job.Order, w.Job.Effect)
+		TrialSplitEgress: w.Job.Pins.SplitEgress,
+	}
+	if w.Job.Pins.SplitEgress {
+		specRuntime.AllowOut = slices.Clone(w.Job.Pins.AllowOut)
+	}
+	spec, err := specRuntime.V2TrialGuestSpec(w.Job.Relay, w.Job.Order, w.Job.Effect)
 	if err != nil {
 		return output, err
 	}
@@ -202,36 +206,51 @@ func (w *V2TrialWorker) RunTrialJob(ctx context.Context) (V2TrialWorkerOutput, e
 		defer cancelTeardown()
 		return cleanup.Teardown(teardownCtx, w.Job.Session, []string{guestID})
 	}
+	// A pre-run refusal must still surface an unconfirmed teardown instead of
+	// discarding the observed cleanup record and error.
+	failAfterCreate := func(cause error) error {
+		record, teardownErr := teardownGuest()
+		if teardownErr == nil && record.Confirmed {
+			return cause
+		}
+		detail := record.Uncertainty
+		if detail == "" {
+			if teardownErr != nil {
+				detail = teardownErr.Error()
+			} else {
+				detail = "trial guest teardown was not confirmed"
+			}
+		}
+		cleanupErr := fmt.Errorf("trial guest cleanup is unconfirmed: %s", detail)
+		if teardownErr != nil {
+			return errors.Join(cause, cleanupErr, teardownErr)
+		}
+		return errors.Join(cause, cleanupErr)
+	}
 
 	// Verify the profile-pinned guest-side browser/client and template
 	// contract inside the template before installing anything.
 	if err := VerifyV2TrialGuestPins(ctx, guest, w.Pins); err != nil {
-		_, _ = teardownGuest()
-		return output, err
+		return output, failAfterCreate(err)
 	}
 	if err := installV2TrialCandidate(ctx, guest, w.Package, w.Instructions, w.Job.PackageDigest, w.Job.InstructionsDigest); err != nil {
-		_, _ = teardownGuest()
-		return output, err
+		return output, failAfterCreate(err)
 	}
 	if err := installV2TrialEnvironment(ctx, guest, w.Job.Pins.Environment, w.Environment); err != nil {
-		_, _ = teardownGuest()
-		return output, err
+		return output, failAfterCreate(err)
 	}
 	if w.Job.IdentityDigest != "" {
 		if err := installV2TrialIdentity(ctx, guest, w.Identity, w.Job.IdentityDigest); err != nil {
-			_, _ = teardownGuest()
-			return output, err
+			return output, failAfterCreate(err)
 		}
 	}
 	manifest := v2TrialGuestManifestFor(w.Job, guestID)
 	if _, err := writeV2TrialGuestManifest(ctx, guest, manifest); err != nil {
-		_, _ = teardownGuest()
-		return output, err
+		return output, failAfterCreate(err)
 	}
 
 	if err := w.Meter.validateMeter(w.Job, guestID); err != nil {
-		_, _ = teardownGuest()
-		return output, err
+		return output, failAfterCreate(err)
 	}
 	defer w.heartbeat(ctx)
 	meterCtx, cancelMeter := context.WithCancel(ctx)
@@ -262,16 +281,13 @@ func (w *V2TrialWorker) RunTrialJob(ctx context.Context) (V2TrialWorkerOutput, e
 	}
 	claim, err := w.Admission.ClaimMetering(ctx, w.Job.Order, meterRequest)
 	if err != nil {
-		_, _ = teardownGuest()
-		return output, fmt.Errorf("trial session metering claim refused: %w", err)
+		return output, failAfterCreate(fmt.Errorf("trial session metering claim refused: %w", err))
 	}
 	if claim.Generation != w.Job.Generation || claim.Status != V2FirstUseClaimed {
-		_, _ = teardownGuest()
-		return output, fmt.Errorf("trial session metering claim is %s", claim.Status)
+		return output, failAfterCreate(fmt.Errorf("trial session metering claim is %s", claim.Status))
 	}
 	if _, err = w.Admission.BeginMetering(ctx, w.Job.Order, meterRequest); err != nil {
-		_, _ = teardownGuest()
-		return output, fmt.Errorf("trial session metering boundary refused: %w", err)
+		return output, failAfterCreate(fmt.Errorf("trial session metering boundary refused: %w", err))
 	}
 	usage, meterErr := w.Meter.Meter(ctx, guestID, w.Job.Session, w.Job.Meter.Model, w.Job.ReserveMicros, func(runCtx context.Context) error {
 		opened := w.now()
@@ -303,16 +319,13 @@ func (w *V2TrialWorker) RunTrialJob(ctx context.Context) (V2TrialWorkerOutput, e
 		return nil
 	})
 	if meterErr != nil {
-		_, _ = teardownGuest()
-		return output, fmt.Errorf("trial session metering failed: %w", meterErr)
+		return output, failAfterCreate(fmt.Errorf("trial session metering failed: %w", meterErr))
 	}
 	if len(usage.Reservation.Signature) == 0 || len(usage.Completion.Signature) == 0 {
-		_, _ = teardownGuest()
-		return output, errors.New("trial session meter returned no signed final measurement")
+		return output, failAfterCreate(errors.New("trial session meter returned no signed final measurement"))
 	}
 	if err = w.Meter.VerifyUsage(usage, guestID, w.Job.Session, w.Job.Meter.Model, w.Job.ReserveMicros); err != nil {
-		_, _ = teardownGuest()
-		return output, fmt.Errorf("trial session signed usage does not verify: %v", err)
+		return output, failAfterCreate(fmt.Errorf("trial session signed usage does not verify: %v", err))
 	}
 	// Teardown is a separate effect and is never a measurement.
 	teardown, teardownErr := teardownGuest()

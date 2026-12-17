@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -2531,75 +2533,166 @@ type V2AttemptEnvironmentDatabase struct {
 // database view and lab CA, never the verbatim source manifests or unrelated
 // manifest secrets, and never enters the model worker packet.
 type V2AttemptEnvironmentView struct {
-	Schema              string                                  `json:"schema"`
-	Order               string                                  `json:"order"`
-	Attempt             string                                  `json:"attempt"`
-	Task                string                                  `json:"task,omitempty"`
-	OrderGeneration     uint64                                  `json:"order_generation,omitempty"`
-	IssuedAt            time.Time                               `json:"issued_at"`
+	Schema          string    `json:"schema"`
+	Order           string    `json:"order"`
+	Attempt         string    `json:"attempt"`
+	Task            string    `json:"task,omitempty"`
+	OrderGeneration uint64    `json:"order_generation,omitempty"`
+	IssuedAt        time.Time `json:"issued_at"`
+	// CredentialExpiresAt is metadata until the lab provisions the attempt
+	// database role and enforces the lifetime; ESF derives only the attempt
+	// identifier and credential template.
 	CredentialExpiresAt time.Time                               `json:"credential_expires_at,omitzero"`
 	Database            *V2AttemptEnvironmentDatabase           `json:"database,omitempty"`
 	Databases           map[string]V2AttemptEnvironmentDatabase `json:"databases,omitempty"`
 }
 
-func v2AttemptSlug(attemptID string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(attemptID) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('_')
-		}
+var (
+	// v2AttemptIDPattern admits only lowercase attempt IDs whose full slug can
+	// be preserved inside a PostgreSQL identifier.
+	v2AttemptIDPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
+	// v2AttemptIdentifierPattern is a lowercase unquoted PostgreSQL identifier
+	// of at most 63 bytes.
+	v2AttemptIdentifierPattern = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+	// v2AttemptPrefixPattern is a safe shared identifier prefix. It is never
+	// normalized; malformed, padded or uppercase prefixes fail closed.
+	v2AttemptPrefixPattern = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+)
+
+// v2AttemptSlug derives the attempt-unique suffix. Attempt IDs are validated
+// strictly and hyphens become underscores; distinct valid IDs cannot collide
+// because underscores are not admitted in raw attempt IDs.
+func v2AttemptSlug(attemptID string) (string, error) {
+	if !v2AttemptIDPattern.MatchString(attemptID) {
+		return "", fmt.Errorf("attempt identifier %q is malformed or exceeds the database identifier bound", attemptID)
 	}
-	slug := strings.Trim(b.String(), "_")
-	if slug == "" {
-		slug = "attempt"
-	}
-	if len(slug) > 40 {
-		slug = slug[len(slug)-40:]
-	}
-	return slug
+	return strings.ReplaceAll(attemptID, "-", "_"), nil
 }
 
-// v2AttemptBoundIdentifier returns a bounded attempt-specific identifier. An
-// explicit manifest name is kept only when it is bound to this attempt; a
-// shared name is treated as a prefix so two attempts can never share a
-// database, schema or role identity.
-func v2AttemptBoundIdentifier(explicit, prefix, fallback, slug string) string {
-	var value string
-	switch {
-	case strings.Contains(explicit, "{{attempt}}"):
-		value = strings.ReplaceAll(explicit, "{{attempt}}", slug)
-	case explicit != "" && strings.Contains(strings.ToLower(explicit), strings.ToLower(slug)):
-		value = explicit
-	default:
-		if prefix == "" {
-			prefix = fallback
+// v2AttemptBoundIdentifier returns a strictly validated, attempt-bound
+// identifier of at most 63 bytes. Explicit names are rejected unless they are
+// already malformed-free lowercase identifiers bound to this attempt through
+// {{attempt}} or the complete attempt slug; explicit names are never rewritten
+// or truncated. A shared prefix is validated and, when necessary, truncated so
+// the complete attempt-unique suffix survives.
+func v2AttemptBoundIdentifier(explicit, prefix, fallback, slug string) (string, error) {
+	if len(slug) == 0 || len(slug) > 63 || !v2AttemptIdentifierPattern.MatchString(slug) {
+		return "", fmt.Errorf("attempt slug %q is malformed", slug)
+	}
+	if strings.Contains(explicit, "{{attempt}}") {
+		candidate := strings.ReplaceAll(explicit, "{{attempt}}", slug)
+		if len(candidate) > 63 || !v2AttemptIdentifierPattern.MatchString(candidate) || !strings.Contains(candidate, slug) {
+			return "", fmt.Errorf("explicit attempt identifier template is malformed, unbound or exceeds 63 characters")
 		}
-		if prefix != "" && !strings.HasSuffix(prefix, "_") {
-			prefix += "_"
+		return candidate, nil
+	}
+	if explicit != "" {
+		if len(explicit) > 63 || !v2AttemptIdentifierPattern.MatchString(explicit) {
+			return "", fmt.Errorf("explicit attempt identifier %q is malformed or exceeds 63 characters", explicit)
 		}
-		value = prefix + slug
+		if !strings.Contains(explicit, slug) {
+			return "", fmt.Errorf("explicit attempt identifier %q is not bound to attempt %q", explicit, slug)
+		}
+		return explicit, nil
 	}
-	value = strings.ToLower(value)
-	var b strings.Builder
-	for _, r := range value {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('_')
+	if prefix == "" {
+		prefix = fallback
+	}
+	if prefix != "" && (len(prefix) > 63 || !v2AttemptPrefixPattern.MatchString(prefix)) {
+		return "", fmt.Errorf("attempt identifier prefix %q is malformed or too long", prefix)
+	}
+	if len(prefix)+len(slug) > 63 {
+		keep := 63 - len(slug)
+		if keep == 0 {
+			prefix = ""
+		} else {
+			if keep < len(prefix) {
+				prefix = prefix[:keep]
+			}
 		}
 	}
-	out := strings.Trim(b.String(), "_")
-	if out == "" {
-		out = "attempt_" + slug
+	value := prefix + slug
+	if len(value) == 0 || len(value) > 63 || !v2AttemptIdentifierPattern.MatchString(value) {
+		return "", fmt.Errorf("attempt identifier derived from prefix %q is invalid", prefix)
 	}
-	if len(out) > 63 {
-		out = out[:63]
+	return value, nil
+}
+
+// v2AttemptBoundPassword substitutes {{attempt}} in a non-empty database
+// password template and refuses a static password that is not bound to the
+// attempt. Empty passwords remain absent.
+func v2AttemptBoundPassword(raw, slug string) (string, error) {
+	if raw == "" {
+		return "", nil
 	}
-	return out
+	if len(raw) > 512 || strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, "\x00\r\n") {
+		return "", errors.New("attempt database password is malformed or oversized")
+	}
+	if !strings.Contains(raw, "{{attempt}}") && !strings.Contains(raw, slug) {
+		return "", errors.New("attempt database password is not bound to the attempt; use {{attempt}}")
+	}
+	value := strings.ReplaceAll(raw, "{{attempt}}", slug)
+	if len(value) == 0 || len(value) > 512 || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\x00\r\n") {
+		return "", errors.New("attempt database password template is malformed or oversized")
+	}
+	return value, nil
+}
+
+// v2ValidateExecutionAllowOut verifies a split-profile execution attempt's
+// allowlist against the database endpoint hosts derived from the pinned
+// environment manifests. Only those database hosts may overlap the trial
+// allowlist, every derived database host must be reachable, and a split
+// profile without a pinned database endpoint fails closed. Legacy profiles
+// keep their runtime-derived execution allowlist behavior.
+func v2ValidateExecutionAllowOut(profile OrderV2Profile, allowOut []string, view V2AttemptEnvironmentView) error {
+	if !profile.Trial.egressSplitConfigured() {
+		return nil
+	}
+	endpoints := map[string]bool{}
+	if view.Database != nil && view.Database.Endpoint != "" {
+		endpoints[view.Database.Endpoint] = true
+	}
+	for _, name := range slices.Sorted(maps.Keys(view.Databases)) {
+		if endpoint := view.Databases[name].Endpoint; endpoint != "" {
+			endpoints[endpoint] = true
+		}
+	}
+	if len(endpoints) == 0 {
+		return errors.New("split execution egress requires a pinned database endpoint")
+	}
+	dbHosts := map[string]bool{}
+	for endpoint := range endpoints {
+		host, err := cube.AllowOutHost(endpoint)
+		if err != nil {
+			return fmt.Errorf("V2 attempt database endpoint %q is invalid: %w", endpoint, err)
+		}
+		dbHosts[host] = true
+	}
+	trialHosts, err := cube.AllowOutHosts(profile.Trial.AllowOut)
+	if err != nil {
+		return fmt.Errorf("profile trial allowlist: %w", err)
+	}
+	trialSet := map[string]bool{}
+	for _, host := range trialHosts {
+		trialSet[host] = true
+	}
+	execHosts, err := cube.AllowOutHosts(allowOut)
+	if err != nil {
+		return fmt.Errorf("profile execution allowlist: %w", err)
+	}
+	execSet := map[string]bool{}
+	for _, host := range execHosts {
+		execSet[host] = true
+		if trialSet[host] && !dbHosts[host] {
+			return fmt.Errorf("execution allowlist host %s overlaps the trial guest allowlist but is not a pinned database endpoint", host)
+		}
+	}
+	for _, host := range slices.Sorted(maps.Keys(dbHosts)) {
+		if !execSet[host] {
+			return fmt.Errorf("execution allowlist must include pinned database endpoint host %s", host)
+		}
+	}
+	return nil
 }
 
 func v2StringField(object map[string]json.RawMessage, keys ...string) string {
@@ -2663,7 +2756,7 @@ func v2BuildAttemptEnvironmentView(attempt V2Attempt, files []V2EnvironmentManif
 			}
 		}
 		credObject := map[string]json.RawMessage{}
-		for _, key := range []string{"attempt_credentials", "credentials"} {
+		for _, key := range []string{"attempt_credentials"} {
 			if raw, ok := object[key]; ok {
 				if json.Unmarshal(raw, &credObject) == nil {
 					break
@@ -2671,30 +2764,33 @@ func v2BuildAttemptEnvironmentView(attempt V2Attempt, files []V2EnvironmentManif
 				credObject = map[string]json.RawMessage{}
 			}
 		}
-		slug := v2AttemptSlug(attempt.ID)
+		slug, err := v2AttemptSlug(attempt.ID)
+		if err != nil {
+			return view, nil, err
+		}
 		databasePrefix := cfg.DatabasePrefix
 		if databasePrefix == "" {
-			databasePrefix = v2StringField(dbObject, "attempt_database_prefix", "attempt_database", "database_prefix")
+			databasePrefix = v2StringField(dbObject, "attempt_database_prefix", "database_prefix")
 		}
 		if databasePrefix == "" {
-			databasePrefix = v2StringField(attemptObject, "database_prefix", "database")
+			databasePrefix = v2StringField(attemptObject, "database_prefix")
 		}
 		schemaPrefix := cfg.SchemaPrefix
 		if schemaPrefix == "" {
-			schemaPrefix = v2StringField(dbObject, "attempt_schema_prefix", "attempt_schema", "schema_prefix")
+			schemaPrefix = v2StringField(dbObject, "attempt_schema_prefix", "schema_prefix")
 		}
 		if schemaPrefix == "" {
-			schemaPrefix = v2StringField(attemptObject, "schema_prefix", "schema")
+			schemaPrefix = v2StringField(attemptObject, "schema_prefix")
 		}
 		usernamePrefix := cfg.UsernamePrefix
 		if usernamePrefix == "" {
-			usernamePrefix = v2StringField(dbObject, "attempt_username_prefix", "attempt_username", "username_prefix")
+			usernamePrefix = v2StringField(dbObject, "attempt_username_prefix", "username_prefix")
 		}
 		if usernamePrefix == "" {
-			usernamePrefix = v2StringField(attemptObject, "username_prefix", "username")
+			usernamePrefix = v2StringField(attemptObject, "username_prefix")
 		}
-		// Explicit per-attempt names are honoured only when they are actually
-		// bound to this attempt (contain its slug or the {{attempt}} template).
+		// Explicit per-attempt names must be valid lowercase identifiers bound
+		// to this attempt (contain its full slug or the {{attempt}} template).
 		explicitDatabase := v2StringField(dbObject, "attempt_database")
 		if explicitDatabase == "" {
 			explicitDatabase = v2StringField(attemptObject, "database")
@@ -2703,17 +2799,32 @@ func v2BuildAttemptEnvironmentView(attempt V2Attempt, files []V2EnvironmentManif
 		if explicitSchema == "" {
 			explicitSchema = v2StringField(attemptObject, "schema")
 		}
-		explicitUsername := v2StringField(dbObject, "attempt_username")
+		explicitUsername := v2StringField(dbObject, "attempt_username", "username")
 		if explicitUsername == "" {
 			explicitUsername = v2StringField(credObject, "attempt_username", "username")
 		}
 		if explicitUsername == "" {
 			explicitUsername = v2StringField(attemptObject, "username")
 		}
+		if explicitUsername == "" {
+			explicitUsername = v2StringField(object, "attempt_username")
+		}
+		databaseName, err := v2AttemptBoundIdentifier(explicitDatabase, databasePrefix, "esf_attempt_", slug)
+		if err != nil {
+			return view, nil, fmt.Errorf("attempt database identifier: %w", err)
+		}
+		schemaName, err := v2AttemptBoundIdentifier(explicitSchema, schemaPrefix, "esf_attempt_", slug)
+		if err != nil {
+			return view, nil, fmt.Errorf("attempt schema identifier: %w", err)
+		}
+		username, err := v2AttemptBoundIdentifier(explicitUsername, usernamePrefix, "esf_attempt_", slug)
+		if err != nil {
+			return view, nil, fmt.Errorf("attempt username identifier: %w", err)
+		}
 		database := V2AttemptEnvironmentDatabase{
-			Database: v2AttemptBoundIdentifier(explicitDatabase, databasePrefix, "esf_attempt_", slug),
-			Schema:   v2AttemptBoundIdentifier(explicitSchema, schemaPrefix, "esf_attempt_", slug),
-			Username: v2AttemptBoundIdentifier(explicitUsername, usernamePrefix, "esf_attempt_", slug),
+			Database: databaseName,
+			Schema:   schemaName,
+			Username: username,
 			CA:       v2StringField(object, "ca_pem", "ca", "lab_ca", "ca_bundle", "ca_bundle_pem", "lab_ca_pem", "certificate_pem", "tls_ca_pem"),
 		}
 		database.Endpoint = v2StringField(dbObject, "endpoint")
@@ -2734,19 +2845,22 @@ func v2BuildAttemptEnvironmentView(attempt V2Attempt, files []V2EnvironmentManif
 		if database.CA == "" {
 			database.CA = v2StringField(attemptObject, "ca_pem", "ca", "lab_ca")
 		}
-		// The attempt gets its own database/schema/username. A manifest may
-		// supply an explicit attempt credential template; otherwise the
-		// manifest's database credential is the bounded attempt credential.
-		database.Password = v2StringField(credObject, "attempt_password", "role_password", "password", "secret")
-		if database.Password == "" {
-			database.Password = v2StringField(dbObject, "attempt_password", "role_password", "password", "secret")
+		// The attempt gets its own database/schema/username and an attempt-bound
+		// credential template. A generic top-level credentials object is never
+		// read: only database/attempt_credentials containers and the explicit
+		// top-level attempt_password/database_password fields are accepted.
+		passwordRaw := v2StringField(credObject, "attempt_password", "role_password", "password", "secret")
+		if passwordRaw == "" {
+			passwordRaw = v2StringField(dbObject, "attempt_password", "role_password", "password", "secret")
 		}
-		if database.Password == "" {
-			database.Password = v2StringField(attemptObject, "attempt_password", "role_password", "password")
+		if passwordRaw == "" {
+			passwordRaw = v2StringField(object, "attempt_password", "database_password")
 		}
-		if database.Password == "" {
-			database.Password = v2StringField(object, "attempt_password", "role_password", "database_password")
+		password, err := v2AttemptBoundPassword(passwordRaw, slug)
+		if err != nil {
+			return view, nil, err
 		}
+		database.Password = password
 		if file.Name != "" {
 			if view.Databases == nil {
 				view.Databases = map[string]V2AttemptEnvironmentDatabase{}
@@ -2825,8 +2939,11 @@ func openV2AttemptHost(ctx context.Context, deps V2AttemptHostDeps, meter V2Atte
 	allowOut := slices.Clone(rt.AllowOut)
 	var envFiles []V2EnvironmentManifestFile
 	var envCfg OrderV2ProfileAttemptEnvironment
-	if deps.Desk.hasV2Profile() {
-		profile, profileErr := deps.Desk.V2Profile()
+	var profile OrderV2Profile
+	hasProfile := deps.Desk.hasV2Profile()
+	if hasProfile {
+		var profileErr error
+		profile, profileErr = deps.Desk.V2Profile()
 		if profileErr != nil {
 			return nil, profileErr
 		}
@@ -2843,12 +2960,18 @@ func openV2AttemptHost(ctx context.Context, deps V2AttemptHostDeps, meter V2Atte
 	}
 	var envRaw []byte
 	envDigest := ""
+	var envView V2AttemptEnvironmentView
 	if len(envFiles) > 0 {
-		_, envRaw, err = v2BuildAttemptEnvironmentView(attempt, envFiles, envCfg, now())
+		envView, envRaw, err = v2BuildAttemptEnvironmentView(attempt, envFiles, envCfg, now())
 		if err != nil {
 			return nil, err
 		}
 		envDigest = digestOfBytes(envRaw)
+	}
+	if hasProfile {
+		if err := v2ValidateExecutionAllowOut(profile, allowOut, envView); err != nil {
+			return nil, err
+		}
 	}
 	timeout := time.Duration(rt.TimeoutSeconds) * time.Second
 	adapter := V2CreationAdapter{Provider: deps.Provider, Authority: deps.Desk, Guard: deps.Guard, Account: budget.Account, Now: now}
@@ -2866,16 +2989,26 @@ func openV2AttemptHost(ctx context.Context, deps V2AttemptHostDeps, meter V2Atte
 		harness: harness, agent: agent, guest: guest, dest: "/workspace/repo",
 	}
 	if guest.Template() != rt.Template {
-		_ = host.V2Release(ctx)
-		return nil, errors.New("V2 attempt guest came from the wrong template")
+		return nil, host.releaseWithError(ctx, errors.New("V2 attempt guest came from the wrong template"))
 	}
 	if len(envRaw) > 0 {
 		if writeErr := writeV2AttemptEnvironment(ctx, guest, envRaw, envDigest); writeErr != nil {
-			_ = host.V2Release(ctx)
-			return nil, writeErr
+			return nil, host.releaseWithError(ctx, writeErr)
 		}
 	}
 	return host, nil
+}
+
+// releaseWithError releases the attempt guest and joins an unconfirmed
+// cleanup failure into the refusal that triggered the release.
+func (h *v2AttemptHost) releaseWithError(ctx context.Context, cause error) error {
+	if cause == nil {
+		cause = errors.New("V2 attempt guest was refused")
+	}
+	if err := h.V2Release(ctx); err != nil {
+		return errors.Join(cause, err)
+	}
+	return cause
 }
 
 // V2Stage materializes the approved projection and stages the dependency

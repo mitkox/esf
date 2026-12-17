@@ -48,9 +48,13 @@ type V2TrialEnvironmentFile struct {
 // V2TrialGuestPins is the profile-derived guest template contract and the pins
 // of the immutable guest-side trial browser/client runtime.
 type V2TrialGuestPins struct {
-	Template       string                          `json:"template"`
-	TimeoutSeconds int                             `json:"timeout_seconds"`
-	AllowOut       []string                        `json:"allow_out"`
+	Template       string   `json:"template"`
+	TimeoutSeconds int      `json:"timeout_seconds"`
+	AllowOut       []string `json:"allow_out"`
+	// SplitEgress is true only when the profile configured the four split
+	// guest-class allowlists. Legacy profiles keep relay-only trial egress even
+	// when trial.allow_out carries broader destinations.
+	SplitEgress    bool                            `json:"split_egress,omitempty"`
 	Origin         string                          `json:"origin"`
 	IdleSeconds    int                             `json:"idle_seconds"`
 	MaxMinutes     int                             `json:"max_minutes"`
@@ -157,7 +161,8 @@ func v2TrialPinsFromProfile(profile OrderV2Profile) (V2TrialGuestPins, []byte, e
 	t := profile.Trial
 	pins := V2TrialGuestPins{
 		Template: t.Template, TimeoutSeconds: t.TimeoutSeconds, AllowOut: slices.Clone(t.AllowOut),
-		Origin: t.Origin, IdleSeconds: t.IdleSeconds, MaxMinutes: t.MaxMinutes,
+		SplitEgress: t.egressSplitConfigured(),
+		Origin:      t.Origin, IdleSeconds: t.IdleSeconds, MaxMinutes: t.MaxMinutes,
 		AllowedInputs: slices.Clone(t.AllowedInputs), Fixtures: slices.Clone(t.Fixtures),
 		Client: profile.Programs.TrialClient, Browser: profile.Programs.TrialBrowser,
 		Immutable: slices.Clone(t.Immutable), Verification: t.Verification,

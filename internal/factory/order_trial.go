@@ -717,6 +717,8 @@ func (d *V2Desk) orderV2TrialPrepare(ctx context.Context, provider sandbox.Provi
 	session := v2TrialSessionID(order.ID, assignment.ID, in.CandidateSeal.Digest, in.EventID)
 	effect := v2TrialEffectID(session)
 	trialRuntime := d.policy.Runtime
+	trialRuntime.AllowOut = nil
+	trialRuntime.TrialSplitEgress = false
 	if d.profile != nil {
 		pins, _, pinErr := d.v2TrialPins()
 		if pinErr != nil {
@@ -724,7 +726,10 @@ func (d *V2Desk) orderV2TrialPrepare(ctx context.Context, provider sandbox.Provi
 		}
 		trialRuntime.Template = pins.Template
 		trialRuntime.TimeoutSeconds = pins.TimeoutSeconds
-		trialRuntime.AllowOut = slices.Clone(pins.AllowOut)
+		trialRuntime.TrialSplitEgress = pins.SplitEgress
+		if pins.SplitEgress {
+			trialRuntime.AllowOut = slices.Clone(pins.AllowOut)
+		}
 	}
 	guestSpec, err := trialRuntime.V2TrialGuestSpec(relay, order.ID, effect)
 	if err != nil {
@@ -1241,7 +1246,10 @@ func (p *orderV2TrialPlan) checkLaunchRequest(request V2TrialLaunchRequest, gues
 // installOrderV2Trial writes the exact candidate bytes and trial instructions
 // and proves the guest received them unchanged.
 func (d *V2Desk) installOrderV2Trial(ctx context.Context, sb sandbox.Sandbox, plan *orderV2TrialPlan) error {
-	if sb == nil || sb.Template() != d.policy.Runtime.Template {
+	if sb == nil || plan == nil || plan.guestSpec.Template == "" {
+		return errors.New("trial guest plan has no approved template")
+	}
+	if sb.Template() != plan.guestSpec.Template {
 		return errors.New("trial guest template differs from the approved runtime")
 	}
 	if err := sb.WriteFile(ctx, v2TrialPackagePath, plan.packageBytes); err != nil {

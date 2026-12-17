@@ -17,6 +17,7 @@ import (
 
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/sandbox"
+	"github.com/mitkox/esf/internal/sandbox/cube"
 )
 
 func TestV2PlanningGrantBindsOrderStageAndRequest(t *testing.T) {
@@ -118,7 +119,7 @@ func TestV2PlanningGrantBindsOrderStageAndRequest(t *testing.T) {
 }
 
 func TestV2AttemptEnvironmentViewIsGuestLocalAndSecretBound(t *testing.T) {
-	envBytes := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"host":"db.lab.example","port":5432,"password":"attempt-secret-value","attempt_database":"indos_attempt","attempt_schema":"indos_attempt","attempt_username":"indos_attempt"},"ca_pem":"lab-ca-pem","keycloak_client_secret":"unrelated-keycloak-secret","fixture_token":"unrelated-fixture-token"}`)
+	envBytes := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"host":"db.lab.example","port":5432,"password":"attempt-secret-{{attempt}}","attempt_database":"indos_db_{{attempt}}","attempt_schema":"indos_schema_{{attempt}}","attempt_username":"indos_user_{{attempt}}"},"ca_pem":"lab-ca-pem","keycloak_client_secret":"unrelated-keycloak-secret","fixture_token":"unrelated-fixture-token"}`)
 	envDigest := digestOfBytes(envBytes)
 	files := []V2EnvironmentManifestFile{{
 		GuestPath: V2EnvironmentManifestPath, Digest: envDigest, Data: envBytes,
@@ -130,12 +131,12 @@ func TestV2AttemptEnvironmentViewIsGuestLocalAndSecretBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("attempt environment view: %v", err)
 	}
-	if view.Database == nil || view.Database.Database != "db_attempt_env_1" || view.Database.Schema != "schema_attempt_env_1" ||
-		view.Database.Username != "user_attempt_env_1" || view.Database.Password != "attempt-secret-value" ||
+	if view.Database == nil || view.Database.Database != "indos_db_attempt_env_1" || view.Database.Schema != "indos_schema_attempt_env_1" ||
+		view.Database.Username != "indos_user_attempt_env_1" || view.Database.Password != "attempt-secret-attempt_env_1" ||
 		view.Database.CA != "lab-ca-pem" || view.Database.Endpoint != "db.lab.example:5432" {
 		t.Fatalf("attempt database view = %+v", view.Database)
 	}
-	if view.CredentialExpiresAt.IsZero() || !strings.Contains(string(raw), "attempt-secret-value") ||
+	if view.CredentialExpiresAt.IsZero() || !strings.Contains(string(raw), "attempt-secret-attempt_env_1") ||
 		!strings.Contains(string(raw), "db.lab.example:5432") || !strings.Contains(string(raw), "lab-ca-pem") {
 		t.Fatalf("attempt environment view = %s", raw)
 	}
@@ -182,18 +183,18 @@ func TestV2AttemptEnvironmentViewIsGuestLocalAndSecretBound(t *testing.T) {
 		t.Fatal("tampered attempt environment manifest accepted")
 	}
 	// An explicit attempt-bound credential/identifier in the manifest is kept.
-	explicit := []byte(`{"schema":"esf/order/environment/v2","database":{"endpoint":"db2:5432","attempt_database":"db_x","attempt_schema":"schema_x","attempt_username":"user_x","attempt_password":"pw-x"},"lab_ca":"ca-x"}`)
+	explicit := []byte(`{"schema":"esf/order/environment/v2","database":{"endpoint":"db2:5432","attempt_database":"db_{{attempt}}","attempt_schema":"schema_{{attempt}}","attempt_username":"user_{{attempt}}","attempt_password":"pw-{{attempt}}"},"lab_ca":"ca-x"}`)
 	files = []V2EnvironmentManifestFile{{GuestPath: V2EnvironmentManifestPath, Digest: digestOfBytes(explicit), Data: explicit}}
 	view, _, err = v2BuildAttemptEnvironmentView(attempt, files, OrderV2ProfileAttemptEnvironment{}, time.Now().UTC())
-	if err != nil || view.Database == nil || view.Database.Database != "db_x_attempt_env_1" || view.Database.Schema != "schema_x_attempt_env_1" ||
-		view.Database.Username != "user_x_attempt_env_1" || view.Database.Password != "pw-x" || view.Database.CA != "ca-x" ||
+	if err != nil || view.Database == nil || view.Database.Database != "db_attempt_env_1" || view.Database.Schema != "schema_attempt_env_1" ||
+		view.Database.Username != "user_attempt_env_1" || view.Database.Password != "pw-attempt_env_1" || view.Database.CA != "ca-x" ||
 		view.Database.Endpoint != "db2:5432" {
 		t.Fatalf("explicit attempt environment view = %+v %v", view.Database, err)
 	}
 }
 
 func TestV2AttemptEnvironmentViewIsolatesAttemptIdentifiers(t *testing.T) {
-	manifest := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432","password":"attempt-password"},"ca_pem":"lab-ca"}`)
+	manifest := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432","password":"attempt-password-{{attempt}}"},"ca_pem":"lab-ca"}`)
 	files := []V2EnvironmentManifestFile{{GuestPath: V2EnvironmentManifestPath, Digest: digestOfBytes(manifest), Data: manifest}}
 	cfg := OrderV2ProfileAttemptEnvironment{DatabasePrefix: "db_", SchemaPrefix: "schema_", UsernamePrefix: "user_"}
 	first, _, err := v2BuildAttemptEnvironmentView(V2Attempt{Order: "v2-order-iso", ID: "attempt-one", Task: "task-1"}, files, cfg, time.Now().UTC())
@@ -213,9 +214,10 @@ func TestV2AttemptEnvironmentViewIsolatesAttemptIdentifiers(t *testing.T) {
 			t.Fatalf("attempt-specific %s identifiers collide: %q vs %q", name, pair[0], pair[1])
 		}
 	}
-	if first.Database.Endpoint != second.Database.Endpoint || first.Database.Password != second.Database.Password ||
+	if first.Database.Endpoint != second.Database.Endpoint || first.Database.Password == second.Database.Password ||
+		first.Database.Password == "" || second.Database.Password == "" ||
 		first.Database.CA != second.Database.CA {
-		t.Fatalf("attempt views differ on shared manifest endpoint/credential/CA: %+v %+v", first.Database, second.Database)
+		t.Fatalf("attempt views do not isolate per-attempt passwords or differ on shared endpoint/CA: %+v %+v", first.Database, second.Database)
 	}
 }
 
@@ -285,6 +287,52 @@ func TestV2TrialVerificationInputIdentityAndEnvironmentRoundTrip(t *testing.T) {
 	environment, err := v2LoadTrialEnvironment(inputDir, loaded)
 	if err != nil || !bytes.Equal(environment[envDigest], envBytes) || len(environment) != 1 {
 		t.Fatalf("load trial environment = %v %v", environment, err)
+	}
+	// Credential-bearing blobs refuse group/other-readable and symlinked
+	// materializations before any bytes are returned.
+	identityBlob := filepath.Join(inputDir, orderV2VerificationBlobDir, strings.TrimPrefix(identityDigest, "sha256:"))
+	envBlob := filepath.Join(inputDir, orderV2VerificationBlobDir, strings.TrimPrefix(envDigest, "sha256:"))
+	if err := os.Chmod(identityBlob, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2LoadTrialIdentity(inputDir, loaded); err == nil {
+		t.Fatal("group-readable trial identity blob accepted")
+	}
+	if err := os.Chmod(identityBlob, 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(envBlob, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v2LoadTrialEnvironment(inputDir, loaded); err == nil {
+		t.Fatal("group-readable trial environment blob accepted")
+	}
+	if err := os.Chmod(envBlob, 0400); err != nil {
+		t.Fatal(err)
+	}
+	for name, blob := range map[string]string{"identity": identityBlob, "environment": envBlob} {
+		backup := blob + ".backup"
+		if err := os.Rename(blob, backup); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(backup, blob); err != nil {
+			t.Fatal(err)
+		}
+		if name == "identity" {
+			if _, err := v2LoadTrialIdentity(inputDir, loaded); err == nil {
+				t.Fatal("symlinked trial identity blob accepted")
+			}
+		} else {
+			if _, err := v2LoadTrialEnvironment(inputDir, loaded); err == nil {
+				t.Fatal("symlinked trial environment blob accepted")
+			}
+		}
+		if err := os.Remove(blob); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(backup, blob); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// A missing pinned identity or environment blob fails before any guest.
 	missing := loaded
@@ -482,6 +530,303 @@ func TestV2QualificationDeliversEnvironmentToTargetVerifierAndCapture(t *testing
 		if !saw[phase] {
 			t.Fatalf("qualification did not record a %s guest", phase)
 		}
+	}
+}
+
+func TestV2TrialGuestSpecKeepsLegacyRelayOnlyUnlessSplitConfigured(t *testing.T) {
+	relay := "relay.lab.example:7443"
+	effect := "a2-0123456789abcdef01234567"
+	legacyRuntime := OrderRuntime{
+		Template: "trial-template", TimeoutSeconds: 60,
+		AllowOut: []string{relay, "candidate.lab.example:8443", "fixture.lab.example:8080"},
+	}
+	legacySpec, err := legacyRuntime.V2TrialGuestSpec(relay, "v2-order-egress", effect)
+	if err != nil {
+		t.Fatalf("legacy trial spec: %v", err)
+	}
+	relayNetwork, err := cube.RelayNetwork(relay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(legacySpec.Network, relayNetwork) || legacySpec.Network.AllowsInternet() {
+		t.Fatalf("legacy trial guest network = %+v, want relay-only %+v", legacySpec.Network, relayNetwork)
+	}
+
+	trialRoot := t.TempDir()
+	trialFile := filepath.Join(trialRoot, "trial.md")
+	if err := os.WriteFile(trialFile, []byte(v2ProfileTrialText), 0600); err != nil {
+		t.Fatal(err)
+	}
+	legacy := v2ProfileDocument(t, trialFile, map[string]string{"api": strings.Repeat("a", 40)})
+	legacy.Trial.AllowOut = slices.Clone(legacyRuntime.AllowOut)
+	if err := legacy.Validate(); err != nil {
+		t.Fatalf("legacy profile refused: %v", err)
+	}
+	legacyPins, _, err := v2TrialPinsFromProfile(legacy)
+	if err != nil || legacyPins.SplitEgress {
+		t.Fatalf("legacy trial pins split flag = %v, err=%v", legacyPins.SplitEgress, err)
+	}
+	legacyFromPins, err := (OrderRuntime{
+		Template: legacyPins.Template, TimeoutSeconds: legacyPins.TimeoutSeconds,
+		AllowOut: legacyPins.AllowOut, TrialSplitEgress: legacyPins.SplitEgress,
+	}).V2TrialGuestSpec(relay, "v2-order-egress", effect)
+	if err != nil || !reflect.DeepEqual(legacyFromPins.Network, relayNetwork) {
+		t.Fatalf("legacy profile trial guest network = %+v, err=%v", legacyFromPins.Network, err)
+	}
+
+	split := v2SplitEgressProfile(t)
+	splitTrialFile := filepath.Join(t.TempDir(), "trial.md")
+	if err := os.WriteFile(splitTrialFile, []byte(v2ProfileTrialText), 0600); err != nil {
+		t.Fatal(err)
+	}
+	split.Trial.Instructions = OrderV2ProgramPin{Path: splitTrialFile, Digest: digestOfBytes([]byte(v2ProfileTrialText))}
+	if err := split.Validate(); err != nil {
+		t.Fatalf("split profile refused: %v", err)
+	}
+	splitPins, _, err := v2TrialPinsFromProfile(split)
+	if err != nil || !splitPins.SplitEgress {
+		t.Fatalf("split trial pins split flag = %v, err=%v", splitPins.SplitEgress, err)
+	}
+	splitSpec, err := (OrderRuntime{
+		Template: splitPins.Template, TimeoutSeconds: splitPins.TimeoutSeconds,
+		AllowOut: splitPins.AllowOut, TrialSplitEgress: splitPins.SplitEgress,
+	}).V2TrialGuestSpec(relay, "v2-order-egress", effect)
+	if err != nil {
+		t.Fatalf("split trial spec: %v", err)
+	}
+	if splitSpec.Network.AllowsInternet() || !slices.Equal(splitSpec.Network.AllowOut, split.Trial.AllowOut) {
+		t.Fatalf("split trial guest network = %+v", splitSpec.Network)
+	}
+	if _, err := (OrderRuntime{Template: "trial-template", TimeoutSeconds: 30, TrialSplitEgress: true}).V2TrialGuestSpec(relay, "v2-order-egress", effect); err == nil {
+		t.Fatal("split trial spec without an allowlist accepted")
+	}
+}
+
+func TestV2QualificationPinsKeepFixturesOutOfBuilderAndTarget(t *testing.T) {
+	split := v2SplitEgressProfile(t)
+	pins, err := v2ProfileQualifyPins(split)
+	if err != nil {
+		t.Fatalf("split qualification pins: %v", err)
+	}
+	fixtureHost, err := cube.AllowOutHost("fixture.lab.example:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pins.BaseAllowOut) == 0 || len(pins.BaseAllowOut) >= len(pins.AllowOut) {
+		t.Fatalf("base qualification allowlist = %v, full = %v", pins.BaseAllowOut, pins.AllowOut)
+	}
+	for _, entry := range pins.BaseAllowOut {
+		host, err := cube.AllowOutHost(entry)
+		if err != nil || host == fixtureHost {
+			t.Fatalf("base qualification allowlist contains fixture host: %v (%v)", pins.BaseAllowOut, err)
+		}
+	}
+	plan := &orderV2QualifPlan{orderID: "v2-order-qual", pins: pins}
+	for _, phase := range []string{evidence.OrderV2PhaseBuilder, evidence.OrderV2PhaseTarget, evidence.OrderV2PhaseVerifier, evidence.OrderV2PhaseCapture} {
+		spec := orderV2QualifGuestSpec(plan, phase, v2QualifPhaseFunding{EffectID: "a2-0123456789abcdef01234567"})
+		hasFixture := false
+		for _, entry := range spec.Network.AllowOut {
+			host, err := cube.AllowOutHost(entry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if host == fixtureHost {
+				hasFixture = true
+			}
+		}
+		wantFixture := phase == evidence.OrderV2PhaseVerifier || phase == evidence.OrderV2PhaseCapture
+		if hasFixture != wantFixture {
+			t.Fatalf("%s allowlist contains fixture=%v, want %v: %v", phase, hasFixture, wantFixture, spec.Network.AllowOut)
+		}
+	}
+	legacy := v2ProfileDocument(t, filepath.Join(t.TempDir(), "trial.md"), map[string]string{"api": strings.Repeat("a", 40)})
+	legacyPins, err := v2ProfileQualifyPins(legacy)
+	if err != nil {
+		t.Fatalf("legacy qualification pins: %v", err)
+	}
+	if len(legacyPins.BaseAllowOut) != 0 {
+		t.Fatalf("legacy qualification pins unexpectedly set a base allowlist: %v", legacyPins.BaseAllowOut)
+	}
+	legacySpec := orderV2QualifGuestSpec(&orderV2QualifPlan{orderID: "v2-order-qual", pins: legacyPins}, evidence.OrderV2PhaseBuilder, v2QualifPhaseFunding{EffectID: "a2-0123456789abcdef01234567"})
+	if !slices.Equal(legacySpec.Network.AllowOut, legacyPins.AllowOut) {
+		t.Fatalf("legacy builder allowlist = %v, want shared %v", legacySpec.Network.AllowOut, legacyPins.AllowOut)
+	}
+}
+
+func TestV2ValidateExecutionAllowOutRequiresPinnedDatabaseEndpoints(t *testing.T) {
+	split := v2SplitEgressProfile(t)
+	view := V2AttemptEnvironmentView{Database: &V2AttemptEnvironmentDatabase{Endpoint: "db.lab.example:5432"}}
+	if err := v2ValidateExecutionAllowOut(split, split.Trial.AllowOutExecution, view); err != nil {
+		t.Fatalf("valid split execution allowlist refused: %v", err)
+	}
+	for _, tc := range []struct {
+		name    string
+		allow   []string
+		view    V2AttemptEnvironmentView
+		wantErr string
+	}{
+		{"candidate overlap", []string{"gateway.lab.example:8000", "db.lab.example:5432", "candidate.lab.example:8443"}, view, "not a pinned database endpoint"},
+		{"keycloak overlap", []string{"gateway.lab.example:8000", "db.lab.example:5432", "keycloak.lab.example:443"}, view, "not a pinned database endpoint"},
+		{"relay overlap", []string{"gateway.lab.example:8000", "db.lab.example:5432", "relay.lab.example:7443"}, view, "not a pinned database endpoint"},
+		{"missing database host", []string{"gateway.lab.example:8000"}, view, "must include pinned database endpoint"},
+		{"missing database endpoint", split.Trial.AllowOutExecution, V2AttemptEnvironmentView{}, "requires a pinned database endpoint"},
+		{"per-slice database omitted", []string{"gateway.lab.example:8000", "db.lab.example:5432"},
+			V2AttemptEnvironmentView{Database: &V2AttemptEnvironmentDatabase{Endpoint: "db.lab.example:5432"}, Databases: map[string]V2AttemptEnvironmentDatabase{"telemetry": {Endpoint: "db2.lab.example:5432"}}},
+			"must include pinned database endpoint host db2.lab.example"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := v2ValidateExecutionAllowOut(split, tc.allow, tc.view)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("execution allowlist refusal = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+	legacy := v2ProfileDocument(t, filepath.Join(t.TempDir(), "trial.md"), map[string]string{"api": strings.Repeat("a", 40)})
+	if err := v2ValidateExecutionAllowOut(legacy, []string{"legacy.test:443"}, V2AttemptEnvironmentView{}); err != nil {
+		t.Fatalf("legacy execution allowlist refused: %v", err)
+	}
+}
+
+func TestV2AttemptIdentifiersAreStrictAndAttemptUnique(t *testing.T) {
+	slugOne, err := v2AttemptSlug("attempt-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slugTwo, err := v2AttemptSlug("attempt-two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"Upper", " attempt-one", "attempt-one ", "attempt_one", "attempt.one", strings.Repeat("a", 64)} {
+		if _, err := v2AttemptSlug(bad); err == nil {
+			t.Fatalf("malformed attempt id %q accepted", bad)
+		}
+	}
+	for _, bad := range []string{" DB_{{attempt}}", "db_{{attempt}} ", "DB_{{attempt}}", "db-x", "static_db", strings.Repeat("a", 64)} {
+		if _, err := v2AttemptBoundIdentifier(bad, "", "esf_attempt_", slugOne); err == nil {
+			t.Fatalf("malformed or unbound explicit identifier %q accepted", bad)
+		}
+	}
+	exactPrefix := "p_" + strings.Repeat("x", 63-len(slugOne)-2)
+	exact, err := v2AttemptBoundIdentifier(exactPrefix+"{{attempt}}", "", "esf_attempt_", slugOne)
+	if err != nil || len(exact) != 63 || !strings.HasSuffix(exact, slugOne) {
+		t.Fatalf("63-character attempt template = %q len=%d err=%v", exact, len(exact), err)
+	}
+	if _, err := v2AttemptBoundIdentifier(exactPrefix+"x{{attempt}}", "", "esf_attempt_", slugOne); err == nil {
+		t.Fatal("64-character attempt template accepted")
+	}
+	longPrefix := strings.Repeat("p", 59) + "_"
+	first, err := v2AttemptBoundIdentifier("", longPrefix, "esf_attempt_", slugOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := v2AttemptBoundIdentifier("", longPrefix, "esf_attempt_", slugTwo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second || len(first) > 63 || len(second) > 63 || !strings.HasSuffix(first, slugOne) || !strings.HasSuffix(second, slugTwo) {
+		t.Fatalf("long shared prefix identifiers = %q, %q", first, second)
+	}
+	for _, template := range []string{"shared_" + strings.Repeat("t", 30) + "_{{attempt}}", "template_" + strings.Repeat("q", 35) + "_{{attempt}}"} {
+		a, err := v2AttemptBoundIdentifier(template, "", "esf_attempt_", slugOne)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := v2AttemptBoundIdentifier(template, "", "esf_attempt_", slugTwo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a == b || len(a) > 63 || len(b) > 63 || !strings.HasSuffix(a, slugOne) || !strings.HasSuffix(b, slugTwo) {
+			t.Fatalf("shared template identifiers = %q, %q", a, b)
+		}
+	}
+	if _, err := v2AttemptBoundIdentifier(longPrefix+"{{attempt}}", "", "esf_attempt_", slugOne); err == nil {
+		t.Fatal("over-long shared explicit template accepted instead of failing closed")
+	}
+	// An exact attempt ID must contain the complete attempt slug.
+	if _, err := v2AttemptBoundIdentifier("db_fixed", "", "esf_attempt_", slugOne); err == nil {
+		t.Fatal("explicit identifier without the attempt slug accepted")
+	}
+}
+
+func TestV2AttemptCredentialIsAttemptBoundAndGenericCredentialsIgnored(t *testing.T) {
+	build := func(raw string) (V2AttemptEnvironmentView, []byte, error) {
+		files := []V2EnvironmentManifestFile{{GuestPath: V2EnvironmentManifestPath, Digest: digestOfBytes([]byte(raw)), Data: []byte(raw)}}
+		view, viewRaw, err := v2BuildAttemptEnvironmentView(
+			V2Attempt{Order: "v2-order-cred", ID: "attempt-one", Task: "task-1"},
+			files, OrderV2ProfileAttemptEnvironment{DatabasePrefix: "db_", SchemaPrefix: "schema_", UsernamePrefix: "user_"}, time.Now().UTC(),
+		)
+		return view, viewRaw, err
+	}
+	view, raw, err := build(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432","password":"db-{{attempt}}"},"credentials":{"password":"shadow-secret","secret":"shadow-secret","username":"shadow-user","attempt_password":"shadow-attempt"},"ca_pem":"lab-ca"}`)
+	if err != nil || view.Database == nil {
+		t.Fatalf("credential scoped view: %+v %v", view.Database, err)
+	}
+	if view.Database.Password != "db-attempt_one" || strings.Contains(string(raw), "shadow-") {
+		t.Fatalf("generic credentials influenced attempt view: %+v %s", view.Database, raw)
+	}
+	view, raw, err = build(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432"},"credentials":{"password":"shadow-secret","secret":"shadow-secret"},"ca_pem":"lab-ca"}`)
+	if err != nil || view.Database == nil || view.Database.Password != "" || strings.Contains(string(raw), "shadow-") {
+		t.Fatalf("generic credentials supplied a DB password: %+v %s err=%v", view.Database, raw, err)
+	}
+	for name, manifest := range map[string]string{
+		"attempt_credentials":         `{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432"},"attempt_credentials":{"password":"ac-{{attempt}}"},"ca_pem":"lab-ca"}`,
+		"top-level attempt_password":  `{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432"},"attempt_password":"ap-{{attempt}}","ca_pem":"lab-ca"}`,
+		"top-level database_password": `{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432"},"database_password":"dp-{{attempt}}","ca_pem":"lab-ca"}`,
+	} {
+		view, _, err := build(manifest)
+		if err != nil || view.Database == nil || !strings.Contains(view.Database.Password, "attempt_one") {
+			t.Fatalf("%s password view = %+v %v", name, view.Database, err)
+		}
+	}
+	if _, _, err := build(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432","password":"shared-static"},"ca_pem":"lab-ca"}`); err == nil || !strings.Contains(err.Error(), "not bound") {
+		t.Fatalf("static database password accepted: %v", err)
+	}
+}
+
+func TestV2SyncTrialInstallAcceptsProfileTemplateDifferentFromRuntime(t *testing.T) {
+	desk := &V2Desk{policy: OrderPolicy{Runtime: OrderRuntime{Template: "policy-runtime-template"}}}
+	guest, err := sandbox.NewFake().Create(t.Context(), sandbox.Spec{Template: "profile-trial-template"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, instructions := []byte("candidate package"), []byte("trial instructions")
+	plan := &orderV2TrialPlan{
+		packageBytes: pkg, instructions: instructions,
+		candidate: evidence.OrderV2Candidate{
+			PackageDigest: digestOfBytes(pkg), TrialInstructions: digestOfBytes(instructions),
+		},
+		guestSpec: sandbox.Spec{Template: "profile-trial-template"},
+	}
+	if err := desk.installOrderV2Trial(t.Context(), guest, plan); err != nil {
+		t.Fatalf("profile trial template rejected against policy runtime template: %v", err)
+	}
+	wrong := *plan
+	wrong.guestSpec.Template = "other-template"
+	if err := desk.installOrderV2Trial(t.Context(), guest, &wrong); err == nil {
+		t.Fatal("trial guest from an unplanned template accepted")
+	}
+}
+
+type v2FailingDestroyProvider struct{ *sandbox.Fake }
+
+func (p v2FailingDestroyProvider) Destroy(context.Context, string) error {
+	return errors.New("fake attempt destroy failed")
+}
+
+func TestV2AttemptReleaseJoinsCleanupError(t *testing.T) {
+	fake := sandbox.NewFake()
+	guest, err := fake.Create(t.Context(), sandbox.Spec{Template: "attempt-template"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := &v2AttemptHost{
+		deps:  V2AttemptHostDeps{Provider: v2FailingDestroyProvider{Fake: fake}},
+		guest: guest,
+	}
+	err = host.releaseWithError(t.Context(), errors.New("attempt environment write failed"))
+	if err == nil || !strings.Contains(err.Error(), "attempt environment write failed") ||
+		!strings.Contains(err.Error(), "cleanup") && !errors.Is(err, errV2AttemptCleanupUnconfirmed) {
+		t.Fatalf("attempt release error = %v", err)
 	}
 }
 

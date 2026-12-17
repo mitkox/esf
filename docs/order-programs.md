@@ -17,10 +17,12 @@ verifier standard output must each contain one JSON object with the exact
 field names below. Repeated and unknown fields are invalid.
 
 The shared template applies to all three Cubes. V2 profiles may split the
-outbound allowlist by guest class (trial, qualification/capture, planning and
-execution-attempt); legacy profiles without the split keep the shared
-`trial.allow_out` for trial, qualification and planning guests and the policy
-runtime allowlist for execution attempts.
+outbound allowlist by guest class (trial, qualification, planning and
+execution-attempt); qualification builder/target guests exclude fixture
+destinations while verifier and capture guests include them. Legacy profiles
+without the split keep relay-only trial egress, the shared `trial.allow_out`
+for qualification and planning guests, and the policy runtime allowlist for
+execution attempts.
 Keep private fixtures, expected outputs and observer credentials out of the
 template. Provide an authenticated fixture service that admits only the
 verifier for this attempt. Route observation traffic through an approved
@@ -373,8 +375,13 @@ view at `/run/esf/attempt/environment.json` with the per-attempt database/
 schema/username, attempt-scoped database credential and lab CA (plus a
 per-slice `databases` map when several manifests are pinned); unrelated
 manifest fields such as Keycloak/fixture secrets or tokens are never copied
-into it. That view is written after guest creation and before the pinned
-harness runs and never enters the model worker packet.
+into it. Attempt identifiers and credential templates are strictly validated
+and attempt-bound (`{{attempt}}`); a static non-empty database password fails
+closed and generic top-level `credentials` objects are ignored. ESF derives
+the identifier/password template only; DB role provisioning and actual
+credential lifetime enforcement remain lab-side, and `credential_expires_at`
+is metadata until provisioned. That view is written after guest creation and
+before the pinned harness runs and never enters the model worker packet.
 
 ### Asynchronous reviewer trial worker
 
@@ -493,13 +500,15 @@ program runs in a fresh guarded planning guest; its bounded JSON output is
 untrusted and must pass the existing discovery/compiler validation. Signed
 observer measurements settle the planning spend with the recorded result, and
 an unmeasured, failed or uncleaned-planning run fails closed and keeps its
-visible hold. Before the planning or feedback program starts, the coordinator
-writes the coordinator-signed grant for the current order, stage
-(`discover`, `draft`, `propose` or `feedback`) and active request digest to
-`/run/esf/planning/grant.json` (schema `esf/order/planning/grant/v2`, Ed25519
-domain `esf.order.planning.grant.v2`, lifetime at most 15 minutes) and names
-its path and digest in the program request (`grant_path`, `grant_digest`). The
-host model gateway verifies the grant with the coordinator public key and
-issues a planning/feedback capability bound to that order, stage and request
-digest; a missing, tampered, expired or cross-stage grant is refused. No
-provider credential or capability secret enters the planning guest.
+visible hold. Before a planning program starts, the coordinator writes the
+coordinator-signed grant for the current order, stage (`discover`, `draft` or
+`propose`) and active request digest to `/run/esf/planning/grant.json` (schema
+`esf/order/planning/grant/v2`, Ed25519 domain `esf.order.planning.grant.v2`,
+lifetime at most 15 minutes) and names its path and digest in the program
+request (`grant_path`, `grant_digest`). The host model gateway verifies the
+grant with the coordinator public key and issues a planning capability bound
+to that order, stage and request digest; a missing, tampered, expired or
+cross-stage grant is refused. No provider credential or capability secret
+enters the planning guest. `feedback` remains a reserved stage value in the
+grant schema; no feedback grant producer or feedback guest/path exists yet, so
+feedback issuance runs only once that guest/path is added.

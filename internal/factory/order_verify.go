@@ -393,11 +393,15 @@ type OrderV2QualifyPins struct {
 	Template       string
 	TimeoutSeconds int
 	AllowOut       []string
-	Builder        OrderProgram
-	Installer      OrderProgram
-	Verifier       OrderProgram
-	Observer       OrderProgram
-	Sanitizer      OrderProgram
+	// BaseAllowOut is the split-profile builder/target allowlist: the full
+	// qualification list with fixture destinations removed. Empty for legacy
+	// profiles, where AllowOut remains the shared list for every phase.
+	BaseAllowOut []string
+	Builder      OrderProgram
+	Installer    OrderProgram
+	Verifier     OrderProgram
+	Observer     OrderProgram
+	Sanitizer    OrderProgram
 }
 
 // validate checks a complete profile-derived qualification pin set.
@@ -414,6 +418,14 @@ func (p OrderV2QualifyPins) validate() error {
 	}
 	if err := cube.ValidateAllowOut(p.AllowOut); err != nil {
 		return fmt.Errorf("qualification allowlist pin is invalid: %w", err)
+	}
+	if len(p.BaseAllowOut) > 0 {
+		if len(p.BaseAllowOut) > 64 {
+			return errors.New("qualification base allowlist pin is oversized")
+		}
+		if err := cube.ValidateAllowOut(p.BaseAllowOut); err != nil {
+			return fmt.Errorf("qualification base allowlist pin is invalid: %w", err)
+		}
 	}
 	for name, program := range map[string]OrderProgram{
 		"builder": p.Builder, "installer": p.Installer, "verifier": p.Verifier,
@@ -1572,6 +1584,10 @@ func (p *orderV2QualifPlan) phaseFundingFor(phase string) v2QualifPhaseFunding {
 
 func orderV2QualifGuestSpec(plan *orderV2QualifPlan, phase string, funding v2QualifPhaseFunding) sandbox.Spec {
 	internet := false
+	allowOut := plan.pins.AllowOut
+	if (phase == evidence.OrderV2PhaseBuilder || phase == evidence.OrderV2PhaseTarget) && len(plan.pins.BaseAllowOut) > 0 {
+		allowOut = plan.pins.BaseAllowOut
+	}
 	return sandbox.Spec{
 		Template:    plan.pins.Template,
 		IdleTimeout: time.Duration(plan.pins.TimeoutSeconds) * time.Second,
@@ -1581,7 +1597,7 @@ func orderV2QualifGuestSpec(plan *orderV2QualifPlan, phase string, funding v2Qua
 			v2MetadataEffect:  funding.EffectID,
 			v2MetadataPurpose: "qualification-" + phase,
 		},
-		Network: sandbox.Network{AllowInternet: &internet, AllowOut: slices.Clone(plan.pins.AllowOut)},
+		Network: sandbox.Network{AllowInternet: &internet, AllowOut: slices.Clone(allowOut)},
 	}
 }
 

@@ -821,6 +821,11 @@ func TestV2ProfileGuestClassEgressSplit(t *testing.T) {
 		{"partial split", func(p *OrderV2Profile) { p.Trial.AllowOutPlanning = nil }, "together"},
 		{"planning includes trial host", func(p *OrderV2Profile) { p.Trial.AllowOutPlanning = []string{"candidate.lab.example:8443"} },
 			"only the model gateway"},
+		{"planning extra host", func(p *OrderV2Profile) {
+			p.Trial.AllowOutPlanning = []string{"gateway.lab.example:8000", "other.lab.example:443"}
+		}, "exactly one model gateway"},
+		{"planning cidr range", func(p *OrderV2Profile) { p.Trial.AllowOutPlanning = []string{"10.0.0.0/24"} },
+			"CIDR range"},
 		{"qualification misses fixture", func(p *OrderV2Profile) { p.Trial.AllowOutQualification = slices.Clone(p.Trial.AllowOut) },
 			"does not include required host"},
 		{"qualification misses trial host", func(p *OrderV2Profile) {
@@ -860,7 +865,7 @@ func TestV2ProfileGuestClassEgressSplit(t *testing.T) {
 func TestV2ProfileEnvironmentManifestBinding(t *testing.T) {
 	root := t.TempDir()
 	manifestFile := filepath.Join(root, "environment.json")
-	manifest := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"host":"db.lab.example","port":5432,"username":"app","password":"attempt-password","attempt_database":"indos_attempt","attempt_schema":"indos_attempt","attempt_username":"indos_attempt"},"ca_pem":"lab-ca","keycloak_client_secret":"unrelated-keycloak-secret","fixture_token":"unrelated-fixture-token"}`)
+	manifest := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"host":"db.lab.example","port":5432,"password":"attempt-password-{{attempt}}"},"ca_pem":"lab-ca","keycloak_client_secret":"unrelated-keycloak-secret","fixture_token":"unrelated-fixture-token"}`)
 	if err := os.WriteFile(manifestFile, manifest, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -884,11 +889,11 @@ func TestV2ProfileEnvironmentManifestBinding(t *testing.T) {
 	}
 	if view.Database == nil || view.Database.Database != "attempt_db_attempt_abc123" ||
 		view.Database.Schema != "attempt_schema_attempt_abc123" || view.Database.Username != "attempt_user_attempt_abc123" ||
-		view.Database.Password != "attempt-password" || view.Database.CA != "lab-ca" ||
+		view.Database.Password != "attempt-password-attempt_abc123" || view.Database.CA != "lab-ca" ||
 		view.Database.Endpoint != "db.lab.example:5432" {
 		t.Fatalf("attempt environment database = %+v", view.Database)
 	}
-	if !bytes.Contains(raw, []byte("attempt-password")) || !bytes.Contains(raw, []byte("db.lab.example:5432")) ||
+	if !bytes.Contains(raw, []byte("attempt-password-attempt_abc123")) || !bytes.Contains(raw, []byte("db.lab.example:5432")) ||
 		bytes.Contains(raw, []byte("unrelated-keycloak-secret")) || bytes.Contains(raw, []byte("unrelated-fixture-token")) {
 		t.Fatalf("attempt environment view overexposes or drops database fields: %s", raw)
 	}
@@ -952,6 +957,142 @@ func TestV2ProfileEnvironmentManifestReaderRefusesUnsafeFiles(t *testing.T) {
 	emptyProfile.Environment.Manifest = OrderV2ProgramPin{Path: empty, Digest: digestOfBytes(nil)}
 	if _, err := emptyProfile.EnvironmentManifests(); err == nil || !strings.Contains(err.Error(), "empty") {
 		t.Fatalf("empty environment manifest accepted: %v", err)
+	}
+}
+
+func TestV2ProfileMultiSliceEnvironmentManifests(t *testing.T) {
+	root := t.TempDir()
+	writeManifest := func(name string, raw []byte) OrderV2ProgramPin {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return OrderV2ProgramPin{Path: path, Digest: digestOfBytes(raw)}
+	}
+	appRaw := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db-app.lab.example:5432","password":"pw-app-{{attempt}}"},"ca_pem":"ca-app"}`)
+	telemetryRaw := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db-telemetry.lab.example:5432","password":"pw-telemetry-{{attempt}}"},"ca_pem":"ca-telemetry"}`)
+	trialFile := filepath.Join(root, "trial.md")
+	if err := os.WriteFile(trialFile, []byte(v2ProfileTrialText), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := v2ProfileDocument(t, trialFile, map[string]string{"api": strings.Repeat("a", 40)})
+	p.Environment.Manifests = map[string]OrderV2ProgramPin{
+		"telemetry":   writeManifest("telemetry.json", telemetryRaw),
+		"app-manager": writeManifest("app-manager.json", appRaw),
+	}
+	p.Environment.Attempt = OrderV2ProfileAttemptEnvironment{DatabasePrefix: "db_", SchemaPrefix: "schema_", UsernamePrefix: "user_", CredentialTTLSeconds: 120}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("multi-slice profile refused: %v", err)
+	}
+	files, err := p.EnvironmentManifests()
+	if err != nil || len(files) != 2 {
+		t.Fatalf("multi-slice environment manifests = %+v %v", files, err)
+	}
+	wantNames := []string{"app-manager", "telemetry"}
+	wantPaths := []string{"/workspace/environments/app-manager.json", "/workspace/environments/telemetry.json"}
+	wantDigests := []string{digestOfBytes(appRaw), digestOfBytes(telemetryRaw)}
+	for i, file := range files {
+		if file.Name != wantNames[i] || file.GuestPath != wantPaths[i] || file.Digest != wantDigests[i] {
+			t.Fatalf("sorted environment manifest %d = %+v", i, file)
+		}
+	}
+	pins, err := p.environmentPins()
+	if err != nil || len(pins) != 2 {
+		t.Fatalf("environment pins = %+v %v", pins, err)
+	}
+	for i, pin := range pins {
+		if pin.Name != wantNames[i] || pin.Path != wantPaths[i] || pin.Digest != wantDigests[i] {
+			t.Fatalf("environment pin %d = %+v", i, pin)
+		}
+	}
+	if err := v2VerifyEnvironmentPins(files, pins); err != nil {
+		t.Fatalf("multi-slice environment pin match refused: %v", err)
+	}
+	trialPins, _, err := v2TrialPinsFromProfile(p)
+	if err != nil || len(trialPins.Environment) != 2 {
+		t.Fatalf("multi-slice trial pins = %+v %v", trialPins.Environment, err)
+	}
+	for i, pin := range trialPins.Environment {
+		if pin.Name != wantNames[i] || pin.Path != wantPaths[i] || pin.Digest != wantDigests[i] {
+			t.Fatalf("trial environment pin %d = %+v", i, pin)
+		}
+	}
+	if err := v2VerifyEnvironmentPins(files, trialPins.Environment); err != nil {
+		t.Fatalf("multi-slice trial environment pins refused: %v", err)
+	}
+	// The attempt view exposes per-slice databases keyed by slice name and
+	// derives attempt-bound credentials for each slice.
+	view, _, err := v2BuildAttemptEnvironmentView(
+		V2Attempt{Order: "v2-order-multi", ID: "attempt-one", Task: "task-1"},
+		files, p.Environment.Attempt, time.Now().UTC(),
+	)
+	if err != nil {
+		t.Fatalf("multi-slice attempt view: %v", err)
+	}
+	if len(view.Databases) != 2 {
+		t.Fatalf("multi-slice attempt databases = %+v", view.Databases)
+	}
+	for _, name := range wantNames {
+		entry, ok := view.Databases[name]
+		wantPassword := map[string]string{"app-manager": "pw-app-attempt_one", "telemetry": "pw-telemetry-attempt_one"}[name]
+		if !ok || entry.Database != "db_attempt_one" || entry.Schema != "schema_attempt_one" ||
+			entry.Username != "user_attempt_one" || entry.Password != wantPassword {
+			t.Fatalf("multi-slice attempt database %q = %+v", name, entry)
+		}
+	}
+	if view.Database == nil || view.Database.Endpoint != "db-app.lab.example:5432" {
+		t.Fatalf("multi-slice primary database = %+v", view.Database)
+	}
+
+	// Invalid slice names, ambiguous manifest forms and duplicate digests are
+	// refused by profile validation, including through LoadOrderV2Profile.
+	bad := p
+	bad.Environment.Manifests = map[string]OrderV2ProgramPin{"Bad/Name": writeManifest("bad.json", appRaw)}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "invalid slice name") {
+		t.Fatalf("invalid slice name accepted: %v", err)
+	}
+	bad = p
+	bad.Environment.Manifest = writeManifest("single-again.json", appRaw)
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "either manifest or manifests") {
+		t.Fatalf("manifest plus manifests accepted: %v", err)
+	}
+	bad = p
+	duplicate := writeManifest("duplicate.json", appRaw)
+	bad.Environment.Manifests = map[string]OrderV2ProgramPin{"app-manager": duplicate, "telemetry": duplicate}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "repeats the digest") {
+		t.Fatalf("duplicate environment digest accepted: %v", err)
+	}
+	rawProfile, err := json.Marshal(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileFile := filepath.Join(root, "duplicate-profile.json")
+	if err := os.WriteFile(profileFile, rawProfile, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrderV2Profile(profileFile); err == nil || !strings.Contains(err.Error(), "repeats the digest") {
+		t.Fatalf("LoadOrderV2Profile accepted duplicate environment digest: %v", err)
+	}
+	missingPlatform := []byte(`{"schema":"esf/order/environment/v2","database":{"endpoint":"db-a:5432"},"ca_pem":"ca"}`)
+	missingCA := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db-b:5432"}}`)
+	for name, tc := range map[string]struct {
+		raw  []byte
+		want string
+	}{
+		"missing platform version": {missingPlatform, "no pinned platform contract version"},
+		"missing ca":               {missingCA, "no pinned lab CA"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := p
+			bad.Environment.Manifests = map[string]OrderV2ProgramPin{"app-manager": writeManifest("valid-"+strings.ReplaceAll(name, " ", "-")+".json", appRaw), "bad-slice": writeManifest("bad-"+strings.ReplaceAll(name, " ", "-")+".json", tc.raw)}
+			if err := bad.Validate(); err != nil {
+				t.Fatalf("profile validation should defer manifest content checks: %v", err)
+			}
+			if _, err := bad.EnvironmentManifests(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("invalid slice manifest accepted: %v, want %q", err, tc.want)
+			}
+		})
 	}
 }
 

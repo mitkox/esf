@@ -208,10 +208,14 @@ must supply owner-only files with only the authority each role needs:
   `trial.fixture_allow_out` are all-or-nothing and validated at Cube host
   granularity: wildcard, URL, path or malformed entries fail closed, trial
   guests keep only the candidate, Keycloak, slice database and relay
-  destinations, qualification/capture guests additionally reach the fixture
-  service, planning guests reach only the model gateway, execution attempts
-  reach the model gateway and their own slice database, and a fixture host that
-  overlaps a trial, planning or execution host fails profile validation. The
+  destinations, qualification builder/target guests exclude the fixture
+  service while verifier/capture guests include it, planning guests reach only
+  one validated single-host model gateway destination, execution attempts
+  reach the model gateway and the database endpoint hosts derived from the
+  pinned manifests (attempt-open rejects candidate/Keycloak/relay overlap and
+  fails closed without a database endpoint), and a fixture host that overlaps
+  a trial, planning or execution host fails profile validation. Legacy
+  profiles keep relay-only trial egress. The
   optional `trial.identity` object (`username`, `password`, `role`, optional
   `realm`/`client_id`, `ttl_seconds`) pins the short-lived trial-scoped test
   identity delivered to the trial guest before the browser harness runs; its
@@ -421,13 +425,16 @@ using owner-only `/etc/esf/v2` configuration and the shared
   `identity_path`/`identity_digest`/`identity_expires_at` plus
   `environment_path`/`environment_digest`/`environment_files` in the manifest.
   The manifest never contains the test identity password, reviewer grant,
-  coordinator journal key or gateway credential. Planning/feedback guests get
-  only the coordinator-signed grant at `/run/esf/planning/grant.json` (schema
+  coordinator journal key or gateway credential. Planning guests get only the
+  coordinator-signed grant at `/run/esf/planning/grant.json` (schema
   `esf/order/planning/grant/v2`, bound to order, stage and active request
-  digest) for the host gateway to issue a capability, and execution-attempt
-  guests get the derived attempt-specific database environment view at
-  `/run/esf/attempt/environment.json` (no verbatim source manifest or
-  unrelated service secrets) separately from the model worker packet.
+  digest) for the host gateway to issue a capability; `feedback` remains a
+  reserved stage value until a feedback guest/path and grant producer exist.
+  Execution-attempt guests get the derived attempt-specific database
+  environment view at `/run/esf/attempt/environment.json` (attempt-bound
+  identifier/password template; no static shared password, no verbatim source
+  manifest or unrelated service secrets) separately from the model worker
+  packet.
   The guest speaks framed display/input/export data only over its outbound
   relay channel with no direct ingress and no gateway/journal/model secret.
   Revocation, expiry, worker loss or candidate replacement tears down and

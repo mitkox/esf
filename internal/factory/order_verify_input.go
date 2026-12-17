@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mitkox/esf/internal/evidence"
@@ -1218,14 +1219,15 @@ func v2ReadInputBlob(root, digest string, max int64) ([]byte, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > max {
 		return nil, errors.New("V2 verification input blob is missing or unsafe")
 	}
-	f, err := os.OpenFile(target, os.O_RDONLY, 0)
+	f, err := os.OpenFile(target, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("V2 verification input blob is missing or unsafe: %w", err)
 	}
 	defer f.Close()
 	stat, err := f.Stat()
-	if err != nil || !os.SameFile(info, stat) || !stat.Mode().IsRegular() {
-		return nil, errors.New("V2 verification input blob changed while opening")
+	if err != nil || !os.SameFile(info, stat) || !stat.Mode().IsRegular() ||
+		stat.Mode().Perm()&0o077 != 0 || stat.Size() <= 0 || stat.Size() > max {
+		return nil, errors.New("V2 verification input blob is missing or unsafe")
 	}
 	data, err := io.ReadAll(io.LimitReader(f, max+1))
 	if err != nil || len(data) == 0 || int64(len(data)) > max || digestOfBytes(data) != digest {

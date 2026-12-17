@@ -92,15 +92,17 @@ func beginVerifiedTrial(t *testing.T, f *v2VerificationFixture, eventID string) 
 // can verify pins, install candidate bytes and write the owner-only manifest.
 type trialWorkerProvider struct {
 	*sandbox.Fake
-	mu        sync.Mutex
-	guard     *V2CreateGuard
-	template  string
-	programs  map[string][]byte
-	roots     map[string]string
-	failDests map[string]error
-	allErr    error
-	t         *testing.T
-	manifests []V2TrialGuestManifest
+	mu            sync.Mutex
+	guard         *V2CreateGuard
+	template      string
+	programs      map[string][]byte
+	roots         map[string]string
+	failDests     map[string]error
+	allErr        error
+	failWritePath string
+	failWriteErr  error
+	t             *testing.T
+	manifests     []V2TrialGuestManifest
 }
 
 func newTrialWorkerProvider(t *testing.T, profile OrderV2Profile) *trialWorkerProvider {
@@ -141,8 +143,12 @@ func (p *trialWorkerProvider) Create(ctx context.Context, spec sandbox.Spec) (sa
 	for path, data := range p.programs {
 		programs[path] = bytes.Clone(data)
 	}
+	failWritePath, failWriteErr := p.failWritePath, p.failWriteErr
 	p.mu.Unlock()
-	return &trialWorkerGuest{Sandbox: sb, root: root, template: p.template, programs: programs}, nil
+	return &trialWorkerGuest{
+		Sandbox: sb, root: root, template: p.template, programs: programs,
+		failWritePath: failWritePath, failWriteErr: failWriteErr,
+	}, nil
 }
 
 func (p *trialWorkerProvider) Destroy(ctx context.Context, id string) error {
@@ -174,9 +180,11 @@ func (p *trialWorkerProvider) clearDestroyFailures() {
 
 type trialWorkerGuest struct {
 	sandbox.Sandbox
-	root     string
-	template string
-	programs map[string][]byte
+	root          string
+	template      string
+	programs      map[string][]byte
+	failWritePath string
+	failWriteErr  error
 }
 
 func (g *trialWorkerGuest) Template() string { return g.template }
@@ -196,6 +204,9 @@ func (g *trialWorkerGuest) ReadFile(ctx context.Context, path string) ([]byte, e
 }
 
 func (g *trialWorkerGuest) WriteFile(ctx context.Context, path string, data []byte) error {
+	if g.failWritePath != "" && path == g.failWritePath && g.failWriteErr != nil {
+		return g.failWriteErr
+	}
 	full := filepath.Join(g.root, path)
 	if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
 		return err
@@ -482,6 +493,51 @@ func TestV2TrialWorkerRefusesUnpinnedGuestTemplate(t *testing.T) {
 			}
 			if reservation, _ := f.desk.Reservation(f.order.ID, v2TrialEffectID(begin.Session)); reservation.Status == V2ReservationSettled {
 				t.Fatal("refused pinned guest settled its reservation")
+			}
+		})
+	}
+}
+
+func TestV2TrialWorkerJoinsUnconfirmedCleanupOnInstallFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		path   string
+		mutate func(*testing.T, *OrderV2Profile)
+	}{
+		{"environment", V2EnvironmentManifestPath, func(t *testing.T, p *OrderV2Profile) {
+			raw := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432","password":"pw-{{attempt}}"},"ca_pem":"lab-ca"}`)
+			path := filepath.Join(t.TempDir(), "environment.json")
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			p.Environment.Manifest = OrderV2ProgramPin{Path: path, Digest: digestOfBytes(raw)}
+		}},
+		{"identity", V2TrialIdentityPath, func(t *testing.T, p *OrderV2Profile) {
+			p.Trial.Identity = OrderV2ProfileTrialIdentity{
+				Username: "trial-viewer-1", Password: "trial-scoped-pass-1", Role: "viewer",
+				Realm: "indos", ClientID: "indos-trial", TTLSeconds: 300,
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newVerifiedTrialFixtureWithProfile(t, func(p *OrderV2Profile) { tc.mutate(t, p) })
+			begin := beginVerifiedTrial(t, f, "begin-install-fail-1")
+			acts, provider := attachTrialWorker(t, f)
+			provider.mu.Lock()
+			provider.failWritePath = tc.path
+			provider.failWriteErr = errors.New("fake " + tc.name + " write failed")
+			provider.allErr = errors.New("fake destroy failed")
+			provider.mu.Unlock()
+			_, err := acts.V2VerificationTrial(t.Context(), V2VerificationTrialRequest{
+				Schema: OrderV2VerificationTrialRequestSchema, Order: f.order.ID, JobID: begin.JobID,
+				Session: begin.Session, ManifestDigest: begin.ManifestDigest,
+			})
+			if err == nil || !strings.Contains(err.Error(), "fake "+tc.name+" write failed") ||
+				!strings.Contains(err.Error(), "cleanup is unconfirmed") {
+				t.Fatalf("install failure did not propagate teardown failure: %v", err)
+			}
+			if len(provider.Live()) != 1 {
+				t.Fatalf("failed destroy was not reflected as a live guest: %v", provider.Live())
 			}
 		})
 	}

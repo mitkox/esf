@@ -111,24 +111,31 @@ four additive fields for the indOS lane:
 
 - `trial.allow_out` — trial guests: the candidate, Keycloak and slice database
   endpoints plus the relay. The configured `v2_trial_relay` must appear in it.
-- `trial.allow_out_qualification` — qualification/capture guests. It must
-  include every `trial.allow_out` destination and every `fixture_allow_out`
-  destination; extra operator-approved endpoints (for example the lab proxy)
-  are allowed.
-- `trial.allow_out_planning` — planning guests: only the model gateway host.
-  It must not overlap the trial or fixture hosts.
+- `trial.allow_out_qualification` — qualification guests. It must include every
+  `trial.allow_out` destination and every `fixture_allow_out` destination;
+  extra operator-approved endpoints (for example the lab proxy) are allowed.
+  Builder and target guests receive this list with the fixture destinations
+  removed, while verifier and capture guests receive the full list.
+- `trial.allow_out_planning` — planning guests: exactly one validated
+  single-host model gateway destination. Extra entries, CIDR ranges and
+  overlap with the trial or fixture hosts are refused.
 - `trial.allow_out_execution` — execution-attempt guests: the model gateway and
-  that attempt's own slice database endpoint. It must not overlap the fixture
-  hosts.
+  the database endpoint hosts derived from the pinned slice manifests. At
+  attempt-open time ESF rejects any overlap with the trial allowlist that is
+  not a derived database host (including candidate, Keycloak and relay hosts),
+  requires every derived database endpoint host to be present, and fails
+  closed for a split profile with no database endpoint. It must not overlap
+  the fixture hosts.
 - `trial.fixture_allow_out` — the fixture service destinations. Cube normalizes
   `host:port` entries to host granularity, so no fixture host may overlap a
   trial, planning or execution-attempt destination; a shared-host topology
   fails profile validation instead of silently exposing the fixture service.
 
 An old profile with none of the split fields keeps the legacy shared behavior:
-`trial.allow_out` is copied to qualification and planning guests, and execution
-attempts keep the policy `runtime.allow_out`. A partial split (any split field
-without all four) fails validation. `cube.GuestNetwork` and
+trial guests remain relay-only (even when `trial.allow_out` carries broader
+hosts), `trial.allow_out` is copied to qualification and planning guests, and
+execution attempts keep the policy `runtime.allow_out`. A partial split (any
+split field without all four) fails validation. `cube.GuestNetwork` and
 `OrderRuntime.V2TrialGuestSpec` explicitly deny public internet, reject
 wildcard, URL, path, scoped-protocol or malformed entries, and never add
 inbound access. `trial.origin` remains the viewer origin; the candidate app
@@ -163,6 +170,16 @@ guest class:
   fields or secrets such as Keycloak, fixture or other-service tokens. The view
   is written after guest creation and before the harness runs; it never enters
   the model worker packet or coordinator logs.
+  Attempt identifiers are strictly validated; explicit names/templates must be
+  lowercase PostgreSQL identifiers bound to the attempt, and the complete
+  attempt-unique suffix is preserved within the 63-character limit. Database
+  credentials must be bound to the attempt through `{{attempt}}` (or the full
+  attempt slug); a non-empty static password fails closed, generic top-level
+  `credentials` objects are ignored, and two attempts derive different
+  passwords. ESF derives the identifier and password template only; database
+  role provisioning and actual credential lifetime enforcement remain
+  lab-side, and `credential_expires_at` is metadata until the role is
+  provisioned.
 - **Trial identity.** When `trial.identity` is pinned, the trial job carries
   only its digest and expiry, the verification input mount carries the
   canonical identity bytes as a content-addressed blob, and the worker writes
@@ -170,21 +187,22 @@ guest class:
   runs. The launch manifest carries only `identity_path`, `identity_digest` and
   `identity_expires_at`; it never contains the test password or any reviewer,
   coordinator or gateway secret.
-- **Planning grant.** Planning and feedback guests receive the
-  coordinator-signed grant at `/run/esf/planning/grant.json` (schema
-  `esf/order/planning/grant/v2`) before the planning program runs. The grant
-  binds the project, order, stage (`discover`, `draft`, `propose` or
-  `feedback`), active request digest, model, issue time and a lifetime of at
-  most 15 minutes, signed with the coordinator journal key (Ed25519 domain
-  `esf.order.planning.grant.v2`). The program presents the grant to the host
-  model gateway, which verifies it with the coordinator public key and issues
-  the short-lived planning/feedback capability bound to that order, stage and
-  request digest. A missing, tampered, expired or cross-stage grant is refused.
-  The request digest is the active request's sealed digest: the discovery
-  input digest for `discover`, the sealed discovery digest for `draft`, and
-  the planner-context digest for `propose` (and the feedback request digest
-  for `feedback`). The program request JSON names the grant at `grant_path`
-  and `grant_digest`.
+- **Planning grant.** Planning guests receive the coordinator-signed grant at
+  `/run/esf/planning/grant.json` (schema `esf/order/planning/grant/v2`) before
+  the planning program runs. The grant binds the project, order, stage
+  (`discover`, `draft` or `propose`), active request digest, model, issue time
+  and a lifetime of at most 15 minutes, signed with the coordinator journal
+  key (Ed25519 domain `esf.order.planning.grant.v2`). The program presents the
+  grant to the host model gateway, which verifies it with the coordinator
+  public key and issues the short-lived planning capability bound to that
+  order, stage and request digest. A missing, tampered, expired or cross-stage
+  grant is refused. The request digest is the active request's sealed digest:
+  the discovery input digest for `discover`, the sealed discovery digest for
+  `draft`, and the planner-context digest for `propose`. The program request
+  JSON names the grant at `grant_path` and `grant_digest`. The `feedback`
+  stage value remains reserved in the grant schema, but no feedback grant
+  producer exists yet; feedback issuance runs only once a feedback guest/path
+  is added.
 
   ```json
   {
