@@ -1,0 +1,58 @@
+[Unit]
+# ESF V2 local operator gateway for the dedicated single-node lab host.
+#
+# Serves the group-owned per-operator socket (0660, operator_gid = 2000 /
+# esf-operators) and the TLS loopback browser listener/viewer. Human operators
+# use their own OS accounts (distinct UIDs) in esf-operators; the esf-v2
+# service account is only the host service identity and is admitted to
+# esf-operators to create the socket group ownership. Gateway keys, bearer,
+# registry, coordinator public key, trial relay CA bundle and TLS material are
+# owner-only files under /etc/esf/v2 (0600 files, 0700 directories).
+# gateway.json names coordinator_socket, optional trial_socket,
+# coordinator_public_key_file and trial_relay_ca_file. The gateway connects to
+# the coordinator only through the private command socket under
+# /run/esf-v2/command and the private trial socket under /run/esf-v2/trial;
+# human operators never connect to either coordinator socket. `serve` also
+# hosts the reviewer trial viewer and same-origin bridge routes
+# /gateway/trial/viewer, viewer.js, viewer.css, session, stream, input and end
+# over the gateway session.
+Description=ESF V2 local operator gateway
+Wants=network-online.target
+After=network-online.target esf-v2-console.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=esf-v2
+Group=esf-v2
+SupplementaryGroups=esf-operators
+WorkingDirectory=/
+ExecStart=/usr/local/bin/factory order gateway serve /etc/esf/v2/gateway.json
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+KillSignal=SIGTERM
+UMask=0077
+LimitCORE=0
+MemoryMax=512M
+TasksMax=512
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadOnlyPaths=/etc/esf/v2 /run/esf-v2/command /run/esf-v2/trial
+ReadWritePaths=/run/esf-v2/operator
+
+[Install]
+WantedBy=multi-user.target

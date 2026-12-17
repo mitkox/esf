@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -28,12 +29,56 @@ type OrderApprovals struct {
 	// DecisionKey is the optional gateway public key pinned for the V2 decision
 	// purpose. When unset, V2 falls back to GatewayKey. The gateway's private
 	// keys never enter ESF.
-	DecisionKey                      []byte
+	DecisionKey []byte
+	// ProofKey is the dedicated local proof service public key. New and lab V2
+	// configurations require it with ProofKeyMode "dedicated"; the proof
+	// service's private key never enters ESF.
+	ProofKey []byte `json:"proof_key,omitempty"`
+	// ProofKeyMode explicitly selects the proof verification key. "dedicated"
+	// verifies acknowledgements with ProofKey; "legacy-read" is the explicit
+	// compatibility path for old Teams-gateway deployments and falls back to
+	// ReadPublicKey. An unset or invalid mode fails closed at proof time.
+	ProofKeyMode                     string `json:"proof_key_mode,omitempty"`
 	ProofSocket                      string
 	Tenant, Conversation, ReviewPath string
 	People                           map[string]OrderPerson
 	Start, Final                     map[string]int
 }
+
+// UnmarshalJSON accepts both the documented snake_case names for the proof
+// settings and the Go field names older JSON policy fixtures use. Unknown
+// fields are still refused so a misspelled proof setting cannot silently fall
+// back to the legacy read key.
+func (a *OrderApprovals) UnmarshalJSON(raw []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for _, pair := range [][2]string{{"ProofKey", "proof_key"}, {"ProofKeyMode", "proof_key_mode"}} {
+		camel, snake := pair[0], pair[1]
+		if value, ok := fields[camel]; ok {
+			if _, duplicate := fields[snake]; duplicate {
+				return errors.New("duplicate order approval proof field")
+			}
+			fields[snake] = value
+			delete(fields, camel)
+		}
+	}
+	normalized, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	type plain OrderApprovals
+	var decoded plain
+	decoder := json.NewDecoder(bytes.NewReader(normalized))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	*a = OrderApprovals(decoded)
+	return nil
+}
+
 type OrderPerson struct {
 	Teams, GitHub string
 	Roles         []string
@@ -928,13 +973,19 @@ func (d *V2Desk) V2RoutePackage(ctx context.Context, a OrderAuthority, id string
 					ID: assignmentID, Route: ev.ID, Purpose: chat.V2DecisionPackage, Role: plan.Role,
 					ScopeRevision: packet.ScopeRevision, Generation: packet.Generation,
 					ScopeDigest: packet.ScopeDigest, SubjectDigest: subject, DetailDigest: packet.Digest,
-					PolicyDigest: packet.PolicyDigest, Requires: plan.Requires, Manual: plan.Manual,
+					OrderV2ScopeSeal: packet.OrderV2ScopeSeal, OrderV2ScopeBlob: packet.OrderV2ScopeBlob,
+					TrialInstructionsDigest: packet.TrialInstructionsDigest,
+					PolicyDigest:            packet.PolicyDigest, Requires: plan.Requires, Manual: plan.Manual,
 					Owner: plan.Owner, Alternates: plan.Alternates,
 					Created: now, Updated: now,
 				}
 			}
 			if assignment.Resolved || assignment.Retired != "" {
 				return "", errors.New("V2 package assignment is already closed")
+			}
+			if assignment.OrderV2ScopeSeal != packet.OrderV2ScopeSeal || assignment.OrderV2ScopeBlob != packet.OrderV2ScopeBlob ||
+				assignment.TrialInstructionsDigest != packet.TrialInstructionsDigest {
+				return "", errV2DecisionStale
 			}
 			assignment.Blocked = plan.Blocked
 			if plan.Blocked != "" {
@@ -1034,6 +1085,18 @@ func (d *V2Desk) V2IssuePackage(ctx context.Context, a OrderAuthority, id string
 	if _, err = d.v2Authority(ctx, a, mem.order, proposal.Frozen, proposal.Envelope, person, assignment.Role, assignment.SubjectDigest); err != nil {
 		return empty, receipt, err
 	}
+	if d.hasV2Profile() || d.cfg.Orders.V2ProfileFile != "" {
+		record, scopeErr := d.CurrentOrderV2Scope(id)
+		if scopeErr != nil || record.Seal.Digest != assignment.OrderV2ScopeSeal ||
+			record.Blob != assignment.OrderV2ScopeBlob ||
+			record.TrialInstructionsDigest != assignment.TrialInstructionsDigest {
+			return empty, receipt, errV2DecisionStale
+		}
+		grant, grantErr := v2GrantForScopeSeal(mem.order, d.Now(), assignment.OrderV2ScopeSeal)
+		if grantErr != nil || grant.ScopeDigest != assignment.ScopeDigest {
+			return empty, receipt, errV2DecisionStale
+		}
+	}
 	request, ok, err := mem.order.Request()
 	if err != nil || !ok {
 		return empty, receipt, errors.New("V2 order has no attributed request")
@@ -1116,17 +1179,18 @@ type V2PackageOutcome struct {
 // sealed scope, the return history and the signed corrections. The offline
 // path derives the same set from the exported bundle.
 type V2PackageStatus struct {
-	Order       string   `json:"order"`
-	Stage       string   `json:"stage"`
-	Candidate   string   `json:"candidate,omitempty"`
-	Generation  uint64   `json:"generation,omitempty"`
-	Revision    uint64   `json:"revision,omitempty"`
-	Outcome     string   `json:"outcome,omitempty"`
-	Pending     []string `json:"pending,omitempty"`
-	Counted     int      `json:"counted,omitempty"`
-	Corrections []string `json:"corrections,omitempty"`
-	Trials      []string `json:"trial_blockers,omitempty"`
-	Hold        string   `json:"hold,omitempty"`
+	Order         string   `json:"order"`
+	Stage         string   `json:"stage"`
+	Candidate     string   `json:"candidate,omitempty"`
+	Generation    uint64   `json:"generation,omitempty"`
+	Revision      uint64   `json:"revision,omitempty"`
+	Outcome       string   `json:"outcome,omitempty"`
+	Pending       []string `json:"pending,omitempty"`
+	Counted       int      `json:"counted,omitempty"`
+	Corrections   []string `json:"corrections,omitempty"`
+	Trials        []string `json:"trial_blockers,omitempty"`
+	PendingTriage []string `json:"pending_triage,omitempty"`
+	Hold          string   `json:"hold,omitempty"`
 }
 
 // V2PackageStatusFor reports what still keeps the current candidate open. It
@@ -1152,7 +1216,7 @@ func (d *V2Desk) V2PackageStatusFor(id string) (V2PackageStatus, error) {
 					out.Corrections = v2PackageActiveCorrections(order, scope)
 				}
 			}
-			if acceptance, trialErr := d.v2PackageTrials(order, record); trialErr == nil {
+			if acceptance, trialErr := d.v2PackageTrials(order, record); trialErr == nil || len(acceptance.Blockers) > 0 {
 				out.Trials = acceptance.Blockers
 			}
 		}
@@ -1184,6 +1248,9 @@ func (d *V2Desk) V2PackageStatusFor(id string) (V2PackageStatus, error) {
 	}
 	slices.Sort(out.Pending)
 	out.Counted = len(principals)
+	if impact, impactErr := v2ImpactStateFor(&order); impactErr == nil {
+		out.PendingTriage = v2PendingFeedbackContributions(order, impact)
+	}
 	return out, nil
 }
 
@@ -1293,6 +1360,15 @@ func (d *V2Desk) v2DisposeOnce(ctx context.Context, a OrderAuthority, id string,
 	}
 	if candidate.Generation != assignment.Generation {
 		return out, false, errV2DecisionStale
+	}
+	if !slices.Contains([]string{V2StageVerified, V2StageTrial, V2StageReview}, mem.order.Stage) {
+		return out, false, fmt.Errorf("%w: the order is not awaiting package review: %s", errV2PackageClosed, mem.order.Stage)
+	}
+	if mem.order.Hold != "" {
+		return out, false, fmt.Errorf("%w: the order is held: %s", errV2PackageEvidence, mem.order.Hold)
+	}
+	if err = d.v2PackageRequireCurrent(mem.order, record); err != nil {
+		return out, false, err
 	}
 	eligible, err := d.v2Authority(ctx, a, mem.order, proposal.Frozen, proposal.Envelope, b.Reviewer, assignment.Role, assignment.SubjectDigest)
 	if err != nil {
@@ -1605,6 +1681,11 @@ func (d *V2Desk) v2PackageHistory(closure v2ClosureState, record V2CandidateEvid
 		if entry.Generation >= record.Generation {
 			break
 		}
+		if entry.Outcome == "" && entry.Disposition == "" {
+			// A superseded or trial-defect-withdrawn candidate was never
+			// disposed and carries no return receipt.
+			continue
+		}
 		if entry.Outcome != evidence.OrderV2OutcomeReturned || entry.Disposition == "" {
 			return nil, errors.New("V2 return chain has a candidate without a returned disposition")
 		}
@@ -1778,12 +1859,32 @@ func (d *V2Desk) v2PackageAcceptGate(order V2Order, state *V2DecisionState, subj
 			return fmt.Errorf("%w: unresolved impact keeps readiness withheld", errV2PackageEvidence)
 		}
 	}
+	if pending := v2PendingFeedbackContributions(order, impact); len(pending) > 0 {
+		return fmt.Errorf("%w: feedback triage is pending for %s", errV2PackageEvidence, strings.Join(pending, ", "))
+	}
+	missing, missingErr := d.v2CandidateMissingCorrections(order, record)
+	if missingErr != nil {
+		return fmt.Errorf("%w: candidate corrections are unreadable: %v", errV2PackageEvidence, missingErr)
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: acceptance is missing active corrections %s", errV2PackageEvidence, strings.Join(missing, ", "))
+	}
 	required, err := d.v2ApprovalFloor(frozen)
 	if err != nil {
 		return err
 	}
 	if counted < required {
 		return fmt.Errorf("%w: acceptance needs %d distinct eligible principals", errV2PackageEvidence, required)
+	}
+	seats := 0
+	for _, sibling := range state.Assignments {
+		if sibling.SubjectDigest == subject && sibling.Purpose == chat.V2DecisionPackage &&
+			sibling.Retired == "" && sibling.Blocked == "" {
+			seats++
+		}
+	}
+	if seats > required && counted < seats {
+		return fmt.Errorf("%w: acceptance needs %d distinct linked principals for %d seats", errV2PackageEvidence, seats, seats)
 	}
 	acceptance, err := d.v2PackageTrials(order, record)
 	if err != nil {
@@ -1958,7 +2059,57 @@ func (d *V2Desk) v2PackageImpactGate(order V2Order, state *V2DecisionState, subj
 			return fmt.Errorf("%w: unresolved impact keeps readiness withheld", errV2PackageEvidence)
 		}
 	}
+	if pending := v2PendingFeedbackContributions(order, impact); len(pending) > 0 {
+		return fmt.Errorf("%w: feedback triage is pending for %s", errV2PackageEvidence, strings.Join(pending, ", "))
+	}
 	return nil
+}
+
+// v2PackageRequireCurrent verifies that a profile-backed package subject still
+// binds the current signed scope seal and current grant generation.
+func (d *V2Desk) v2PackageRequireCurrent(order V2Order, record V2CandidateEvidence) error {
+	if !d.hasV2Profile() && d.cfg.Orders.V2ProfileFile == "" {
+		return nil
+	}
+	current, err := d.CurrentOrderV2Scope(order.ID)
+	if err != nil || current.Seal.Digest != record.ScopeDigest {
+		return fmt.Errorf("%w: the sealed scope is no longer current", errV2DecisionStale)
+	}
+	grant, err := v2GrantForScopeSeal(order, d.Now(), current.Seal.Digest)
+	if err != nil || grant.ScopeDigest == "" || grant.OrderV2ScopeSeal != current.Seal.Digest {
+		return fmt.Errorf("%w: the grant is no longer current", errV2DecisionStale)
+	}
+	return nil
+}
+
+// v2GrantForScopeSeal returns the one unexpired grant bound to the exact
+// sealed scope subject. A replacement scope seals a new subject and retires
+// prior grants; the initial qualification generation may lead the authorization
+// generation by one, so the scope seal (not a mutable order counter) is the
+// binding checked here.
+func v2GrantForScopeSeal(order V2Order, now time.Time, scopeSeal string) (V2Grant, error) {
+	if scopeSeal == "" {
+		return V2Grant{}, errors.New("current grant needs a sealed scope")
+	}
+	var decisions V2DecisionState
+	if err := order.Unit(v2DecisionUnit, &decisions); err != nil {
+		return V2Grant{}, errors.New("V2 order has no decision state")
+	}
+	decisions.init()
+	var grants []V2Grant
+	for _, grant := range decisions.Grants {
+		if grant.Order != order.ID || grant.OrderV2ScopeSeal != scopeSeal {
+			continue
+		}
+		grants = append(grants, grant)
+	}
+	if len(grants) != 1 {
+		return V2Grant{}, errors.New("V2 order needs exactly one current grant for its sealed scope")
+	}
+	if !now.Before(grants[0].Expires) {
+		return V2Grant{}, errors.New("V2 grant expired")
+	}
+	return grants[0], nil
 }
 
 // v2PackagePendingVote commits one counted acceptance vote that does not yet

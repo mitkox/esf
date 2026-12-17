@@ -49,6 +49,14 @@ const (
 	V2ReservationOpen    = "open"
 	V2ReservationSettled = "settled"
 
+	// Settlement outcome statuses. Only a signed final measurement or signed
+	// no-start evidence closes a reservation. A confirmed teardown leaves the
+	// reservation open and reports "held" until a signed measurement arrives.
+	V2SettlementSettled    = "settled"
+	V2SettlementReleased   = "released"
+	V2SettlementUnresolved = "unresolved"
+	V2SettlementHeld       = "held"
+
 	V2EvidenceFinal   = "final"
 	V2EvidenceNoStart = "no_start"
 
@@ -228,11 +236,12 @@ type V2AdmissionEvidence struct {
 	Signature      []byte    `json:"signature,omitempty"`
 }
 
-// V2ConfirmedTeardown attests that the disposable guest of an unmetered trial
-// or qualification effect was destroyed and is absent from the inventory. The
-// coordinator signs the journal transition that carries it. Because those
-// phases have no lower metered measurement in this build, the closed
-// reservation books its full bounded ceiling.
+// V2ConfirmedTeardown attests that the disposable guest of a trial or
+// qualification effect was destroyed and is absent from the inventory. It is
+// cleanup evidence, not a measurement: a confirmed teardown alone never books
+// spend or releases the reservation. The ceiling stays held until a signed
+// final measurement settles the actual amount (or signed no-start evidence
+// proves nothing ran).
 type V2ConfirmedTeardown struct {
 	Session   string    `json:"session,omitempty"`
 	GuestID   string    `json:"guest_id"`
@@ -240,9 +249,11 @@ type V2ConfirmedTeardown struct {
 	At        time.Time `json:"at"`
 }
 
-// V2Settlement closes one reserved effect. Exactly one of evidence, usage or a
-// confirmed teardown is required; a call with none is reported as unresolved
-// and changes nothing.
+// V2Settlement closes one reserved effect. A signed final measurement
+// (Evidence or Usage) settles actual spend; signed no-start evidence releases
+// the unused ceiling with no spend. A confirmed teardown only verifies the
+// cleanup binding and reports the reservation as held. A call with none of
+// them is reported as unresolved and changes nothing.
 type V2Settlement struct {
 	Order      string               `json:"order"`
 	EffectID   string               `json:"effect_id"`
@@ -261,6 +272,9 @@ type V2SettlementResult struct {
 	Status      string        `json:"status"`
 	Reservation V2Reservation `json:"reservation"`
 	Replayed    bool          `json:"replayed,omitempty"`
+	// Held reports that the ceiling and first-use claims remain open pending
+	// signed measurement or reconciliation.
+	Held bool `json:"held,omitempty"`
 }
 
 type v2BudgetOrderRow struct {
@@ -1152,7 +1166,7 @@ func (d *V2Desk) Reserve(request V2ReserveRequest) (V2Admission, error) {
 			}
 			return V2Admission{Reservation: prior, Status: status, Replayed: true}, nil
 		}
-		if err = v2CheckReserve(policy, status, row, request); err != nil {
+		if err = d.v2CheckReserve(policy, status, row, request); err != nil {
 			return admission, err
 		}
 		event, err := NewV2Event("reserve", request.Principal, d.policy.Project, request.At, request)
@@ -1164,8 +1178,8 @@ func (d *V2Desk) Reserve(request V2ReserveRequest) (V2Admission, error) {
 		}
 		var reservation V2Reservation
 		_, err = d.Update(request.Order, event, func(order *V2Order) (string, error) {
-			if order.Hold != "" || !v2BudgetSpendableStage(order.Stage) {
-				return "", errors.New("V2 order is held or not authorized for spend")
+			if err = d.checkReservationBoundary(order, request.Phase); err != nil {
+				return "", err
 			}
 			budget, err := v2OrderBudget(order)
 			if err != nil {
@@ -1204,13 +1218,84 @@ func (d *V2Desk) Reserve(request V2ReserveRequest) (V2Admission, error) {
 	return admission, errV2Stale
 }
 
-func v2BudgetSpendableStage(stage string) bool {
+// v2PhaseCapability maps a budget phase to the activation capability that must
+// permit new spend in that phase. Planning is permitted in shadow and
+// protected; protected work only in protected; drain permits none of them.
+func v2PhaseCapability(phase string) V2ActivationCapability {
+	switch phase {
+	case V2PhasePlanning:
+		return V2CapabilityPlanning
+	case V2PhaseAttempt, V2PhaseRepair:
+		return V2CapabilityProtectedAttempt
+	case V2PhaseVerification:
+		return V2CapabilityQualification
+	case V2PhaseTrial:
+		return V2CapabilityTrial
+	default:
+		return ""
+	}
+}
+
+// v2BudgetSpendableStage reports whether a phase may reserve or claim work in
+// this order stage. Pre-grant planning is legal only in the planning window;
+// every protected phase requires a granted stage. A planning reservation
+// therefore never authorizes protected dispatch or attempts.
+func v2BudgetSpendableStage(stage, phase string) bool {
+	if phase == V2PhasePlanning {
+		return oneOf(stage, V2StageIntake, V2StageDraft, V2StageScopeReview)
+	}
 	return oneOf(stage, V2StageApproved, V2StageRunning, V2StageVerified, V2StageTrial)
 }
 
-func v2CheckReserve(policy V2BudgetPolicy, status V2BudgetStatus, row v2BudgetOrderRow, request V2ReserveRequest) error {
-	if row.Order.Hold != "" || !v2BudgetSpendableStage(row.Order.Stage) {
+// requirePlanningCutover verifies that planning spend is gated by one
+// reconciled opening balance. Every planning reservation and first-use
+// boundary consults it, including shadow planning.
+func (d *V2Desk) requirePlanningCutover() error {
+	policy, err := d.BudgetPolicy()
+	if err != nil {
+		return err
+	}
+	cutover, err := d.readCutover()
+	if err != nil {
+		return err
+	}
+	if cutover == nil {
+		return fmt.Errorf("%w: planning requires a reconciled opening balance", errV2Cutover)
+	}
+	status, err := d.cutoverStatusFor(policy, *cutover, V2CutoverStatus{Project: d.policy.Project})
+	if err != nil {
+		return err
+	}
+	if !status.Valid {
+		return fmt.Errorf("%w: planning opening balance is not reconciled", errV2Cutover)
+	}
+	return nil
+}
+
+// checkReservationBoundary is the mode-, stage- and cutover-aware check shared
+// by reservation and first-use boundaries. It never authorizes protected work
+// from a planning reservation: the stage/phase matrix and the activation
+// capability both have to agree.
+func (d *V2Desk) checkReservationBoundary(order *V2Order, phase string) error {
+	if order.Hold != "" || !v2BudgetSpendableStage(order.Stage, phase) {
 		return errors.New("V2 order is held or not authorized for spend")
+	}
+	caps, err := d.ActivationCapabilities()
+	if err != nil {
+		return err
+	}
+	if err = caps.Require(v2PhaseCapability(phase)); err != nil {
+		return err
+	}
+	if phase == V2PhasePlanning {
+		return d.requirePlanningCutover()
+	}
+	return nil
+}
+
+func (d *V2Desk) v2CheckReserve(policy V2BudgetPolicy, status V2BudgetStatus, row v2BudgetOrderRow, request V2ReserveRequest) error {
+	if err := d.checkReservationBoundary(&row.Order, request.Phase); err != nil {
+		return err
 	}
 	if status.AvailableMicros < request.Micros {
 		return errors.New("V2 project available funds are insufficient")
@@ -1296,9 +1381,51 @@ func (d *V2Desk) Reservation(orderID, effectID string) (V2Reservation, error) {
 	return reservation, nil
 }
 
-// Settle books a signed final measurement once, or closes an unused right with
-// signed no-start evidence, or closes a confirmed trial/qualification teardown.
-// A dropped reply leaves the ceiling outstanding.
+// ReservePlanning funds one pre-grant planning effect in the planning window.
+// The effect/lease binds the discovery or proposal attempt; it never authorizes
+// protected dispatch or an attempt without a current grant.
+func (d *V2Desk) ReservePlanning(request V2ReserveRequest) (V2Admission, error) {
+	if request.Phase != V2PhasePlanning {
+		return V2Admission{}, errors.New("V2 planning reservation requires the planning phase")
+	}
+	return d.Reserve(request)
+}
+
+// SettlePlanningUsage records a signed final planning measurement against a
+// planning reservation. The settled usage receipt is part of the signed settle
+// transition the discovery or proposal caller records with its result.
+func (d *V2Desk) SettlePlanningUsage(orderID, effectID, leaseToken, model string, usage OrderUsage) (V2SettlementResult, error) {
+	reservation, err := d.Reservation(orderID, effectID)
+	if err != nil {
+		return V2SettlementResult{}, err
+	}
+	if reservation.Phase != V2PhasePlanning {
+		return V2SettlementResult{}, errors.New("V2 planning usage names a non-planning effect")
+	}
+	return d.Settle(V2Settlement{
+		Order: orderID, EffectID: effectID, Final: true,
+		Usage: &usage, LeaseToken: leaseToken, Model: model,
+	})
+}
+
+// SettlePlanningNoStart closes a planning reservation with signed no-start
+// evidence and books no spend.
+func (d *V2Desk) SettlePlanningNoStart(orderID, effectID string, evidence *V2AdmissionEvidence) (V2SettlementResult, error) {
+	reservation, err := d.Reservation(orderID, effectID)
+	if err != nil {
+		return V2SettlementResult{}, err
+	}
+	if reservation.Phase != V2PhasePlanning {
+		return V2SettlementResult{}, errors.New("V2 planning no-start names a non-planning effect")
+	}
+	return d.Settle(V2Settlement{Order: orderID, EffectID: effectID, NoStart: true, Evidence: evidence})
+}
+
+// Settle records signed-measurement settlement. A signed final measurement
+// books the actual amount once; signed no-start evidence releases an unused
+// right with no spend; a confirmed teardown only verifies the guest binding and
+// reports the reservation as held. Teardown confirmation alone, missing usage
+// or unconfirmed cleanup never releases the ceiling.
 func (d *V2Desk) Settle(settlement V2Settlement) (V2SettlementResult, error) {
 	var result V2SettlementResult
 	if len(d.journal.key) == 0 {
@@ -1320,7 +1447,7 @@ func (d *V2Desk) Settle(settlement V2Settlement) (V2SettlementResult, error) {
 		if reservation.Status != V2ReservationOpen {
 			return result, errors.New("V2 effect is not open")
 		}
-		return V2SettlementResult{Status: "unresolved", Reservation: reservation}, nil
+		return V2SettlementResult{Status: V2SettlementUnresolved, Reservation: reservation}, nil
 	}
 	unlock, err := d.budgetLock()
 	if err != nil {
@@ -1343,6 +1470,19 @@ func (d *V2Desk) Settle(settlement V2Settlement) (V2SettlementResult, error) {
 		if settlement.Teardown != nil {
 			if err = d.verifyTeardownSettlement(order, reservation, *settlement.Teardown); err != nil {
 				return result, err
+			}
+			switch reservation.Status {
+			case V2ReservationSettled:
+				// The effect already settled by signed measurement; replay the
+				// recorded outcome without booking the teardown a second time.
+				return V2SettlementResult{Status: V2SettlementSettled, Reservation: reservation, Replayed: true}, nil
+			case V2ReservationOpen:
+				// Confirmed teardown alone is not a measurement. Keep the
+				// ceiling and every first-use claim held until a signed final
+				// measurement or signed no-start evidence settles it.
+				return V2SettlementResult{Status: V2SettlementHeld, Reservation: reservation, Held: true}, nil
+			default:
+				return result, errors.New("V2 effect is not open")
 			}
 		}
 		actual, at, err := d.settlementAmount(settlement, reservation)
@@ -1440,9 +1580,9 @@ func (d *V2Desk) Settle(settlement V2Settlement) (V2SettlementResult, error) {
 
 func v2SettledStatus(settlement V2Settlement) string {
 	if settlement.NoStart {
-		return "released"
+		return V2SettlementReleased
 	}
-	return "settled"
+	return V2SettlementSettled
 }
 
 // verifyTeardownSettlement binds a confirmed teardown to the reserved guest
@@ -1477,14 +1617,12 @@ func (d *V2Desk) verifyTeardownSettlement(order V2Order, reservation V2Reservati
 	return nil
 }
 
-// settlementAmount verifies the evidence and returns the booked amount and the
-// signed timestamp. Verification does not trust a caller-supplied zero.
+// settlementAmount verifies signed measurement evidence and returns the booked
+// amount and the signed timestamp. Teardown confirmation is explicitly not a
+// measurement, and stale or tampered evidence is refused before booking.
 func (d *V2Desk) settlementAmount(settlement V2Settlement, reservation V2Reservation) (int64, time.Time, error) {
 	if settlement.Teardown != nil {
-		if settlement.Teardown.GuestID == "" || reservation.CubeID == "" || reservation.CubeID != settlement.Teardown.GuestID {
-			return 0, time.Time{}, errors.New("V2 teardown settlement does not bind the reserved guest")
-		}
-		return reservation.Micros, settlement.Teardown.At.UTC(), nil
+		return 0, time.Time{}, errors.New("V2 teardown confirmation does not settle spend")
 	}
 	if settlement.NoStart {
 		if settlement.Evidence == nil {
@@ -1499,7 +1637,11 @@ func (d *V2Desk) settlementAmount(settlement V2Settlement, reservation V2Reserva
 		if err := v2EvidenceBindsReservation(*settlement.Evidence, settlement.Order, reservation); err != nil {
 			return 0, time.Time{}, err
 		}
-		return 0, settlement.Evidence.At.UTC(), nil
+		at := settlement.Evidence.At.UTC()
+		if at.Before(reservation.At.UTC()) {
+			return 0, time.Time{}, errors.New("V2 no-start evidence predates the reservation")
+		}
+		return 0, at, nil
 	}
 	if settlement.Evidence != nil {
 		if err := d.verifyAdmissionEvidence(*settlement.Evidence); err != nil {
@@ -1517,7 +1659,11 @@ func (d *V2Desk) settlementAmount(settlement V2Settlement, reservation V2Reserva
 		if settlement.Evidence.SpentMicros < 0 || settlement.Evidence.SpentMicros > reservation.Micros {
 			return 0, time.Time{}, errors.New("V2 final measurement is outside the reservation")
 		}
-		return settlement.Evidence.SpentMicros, settlement.Evidence.At.UTC(), nil
+		at := settlement.Evidence.At.UTC()
+		if at.Before(reservation.At.UTC()) {
+			return 0, time.Time{}, errors.New("V2 final measurement predates the reservation")
+		}
+		return settlement.Evidence.SpentMicros, at, nil
 	}
 	if settlement.Usage != nil {
 		// reservation.Lease is the canonical lease binding. Production stores
@@ -1537,7 +1683,11 @@ func (d *V2Desk) settlementAmount(settlement V2Settlement, reservation V2Reserva
 		if actual < 0 || actual > reservation.Micros {
 			return 0, time.Time{}, errors.New("V2 meter spend is outside the reservation")
 		}
-		return actual, settlement.Usage.Completion.Report.At.UTC(), nil
+		at := settlement.Usage.Completion.Report.At.UTC()
+		if at.Before(reservation.At.UTC()) {
+			return 0, time.Time{}, errors.New("V2 meter measurement predates the reservation")
+		}
+		return actual, at, nil
 	}
 	return 0, time.Time{}, errors.New("V2 settlement requires a signed final measurement")
 }

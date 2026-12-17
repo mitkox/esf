@@ -392,9 +392,13 @@ func v2ConsoleFixture(t *testing.T, now time.Time) v2ConsoleSetup {
 	if err != nil {
 		t.Fatal(err)
 	}
+	proofPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	policy := factory.OrderPolicy{
 		Project: "power", ReadPublicKey: readPub,
-		Approvals: factory.OrderApprovals{People: map[string]factory.OrderPerson{
+		Approvals: factory.OrderApprovals{ProofKey: proofPub, ProofKeyMode: factory.ProofKeyModeDedicated, People: map[string]factory.OrderPerson{
 			"dev":      {Teams: "dev-teams", GitHub: "dev-gh", Roles: []string{"contributor"}},
 			"reviewer": {Teams: "review-teams", GitHub: "review-gh", Roles: []string{"reviewer"}},
 			"trialist": {Teams: "trial-teams", GitHub: "trial-gh", Roles: []string{"trial"}},
@@ -537,7 +541,7 @@ func v2ConsoleFixture(t *testing.T, now time.Time) v2ConsoleSetup {
 	if order, _, err = desk.Load(order.ID); err != nil {
 		t.Fatal(err)
 	}
-	scope := evidence.OrderV2Scope{OrderID: order.ID, Revision: order.Revision, Generation: 1}
+	scope := evidence.OrderV2Scope{OrderID: order.ID, Revision: order.Revision, Generation: 1, TrialInstructionsDigest: trial}
 	scopeSeal, err := evidence.SealOrder(evidence.OrderKindScopeV2, scope, key)
 	if err != nil {
 		t.Fatal(err)

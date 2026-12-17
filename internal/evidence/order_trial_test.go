@@ -30,16 +30,17 @@ func newOrderV2TrialFixture(t *testing.T) *orderV2TrialFixture {
 	input := digestOfBytes([]byte("approved-trial-input"))
 	scope := OrderV2Scope{
 		OrderID: "v2-trial-order", Revision: 3, Generation: 2,
-		PolicyDigest: digestOfBytes([]byte("policy")),
-		Repositories: map[string]OrderV2Repository{"api": {Base: "0123456789abcdef0123456789abcdef01234567"}},
-		Checks:       map[string]OrderV2Check{"rows": {Family: OrderV2FamilyProgrammatic, Expected: "A,B", Unit: "rows", Mandatory: true}},
-		Obligations:  []OrderV2Obligation{{ID: "rows", Check: "rows", Task: "export"}},
-		Programs:     OrderV2Programs{Builder: digestOfBytes([]byte("builder")), Installer: digestOfBytes([]byte("installer")), Verifier: digestOfBytes([]byte("verifier"))},
-		Limits:       OrderV2Limits{AttachmentBytes: 1 << 20, AttachmentFiles: 8, SpendMicros: 1000, TrialMinutes: 30},
-		Phases:       []string{OrderV2PhaseBuilder, OrderV2PhaseTarget, OrderV2PhaseVerifier},
-		Files:        []string{"package.bin", "trial.md"},
-		Tasks:        []OrderV2Task{{ID: "export", Repository: "api", Owner: "ana", WritePaths: []string{"src/export"}}},
-		Trials:       []OrderV2TrialAssignment{{ID: "trial-ana", Reviewer: "ana", Role: "reviewer"}},
+		PolicyDigest:            digestOfBytes([]byte("policy")),
+		Repositories:            map[string]OrderV2Repository{"api": {Base: "0123456789abcdef0123456789abcdef01234567"}},
+		Checks:                  map[string]OrderV2Check{"rows": {Family: OrderV2FamilyProgrammatic, Expected: "A,B", Unit: "rows", Mandatory: true}},
+		Obligations:             []OrderV2Obligation{{ID: "rows", Check: "rows", Task: "export"}},
+		Programs:                OrderV2Programs{Builder: digestOfBytes([]byte("builder")), Installer: digestOfBytes([]byte("installer")), Verifier: digestOfBytes([]byte("verifier"))},
+		Limits:                  OrderV2Limits{AttachmentBytes: 1 << 20, AttachmentFiles: 8, SpendMicros: 1000, TrialMinutes: 30},
+		Phases:                  []string{OrderV2PhaseBuilder, OrderV2PhaseTarget, OrderV2PhaseVerifier},
+		Files:                   []string{"package.bin", "trial.md"},
+		Tasks:                   []OrderV2Task{{ID: "export", Repository: "api", Owner: "ana", WritePaths: []string{"src/export"}}},
+		Trials:                  []OrderV2TrialAssignment{{ID: "trial-ana", Reviewer: "ana", Role: "reviewer"}},
+		TrialInstructionsDigest: digestOfBytes(instructions),
 	}
 	scopeSeal, err := SealOrder(OrderKindScopeV2, scope, priv)
 	if err != nil {

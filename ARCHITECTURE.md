@@ -96,27 +96,52 @@ reserves work after human authorization. Child workflows use a separate
 execution queue. The coordinator seals measured results for a second human
 decision. Attestation ends the order without a provider write.
 
-V2 work orders are a library preview in this release. The library keeps its
-own storage root, signature domain, workflow names and three logical queues
-(coordination, execution and verification), and a versioned reference selects
-every read, recovery and export path; a V2 order is never routed through a V1
-reader. Activation is an explicit matrix (`disabled`, `shadow`, `protected`,
-`drain`); the default installation stays inactive, and the chart refuses any
-non-disabled `v2Mode` with the explicit lifecycle preview message. Project
-spend is admitted and settled once under a project lock, and each human action
-is authorized against its own subject through the private coordinator sockets.
-V2 health reports stale dispatch, unfilled decisions, remaining authority,
-unknown charges, orphan leases, dropped notifications and a stalled observer as
-distinct codes without private content. Operators restore both order volumes
-together and compare order anchors, balances, grants and owned guests with an
-independently retained baseline before admission resumes; a missing order and
-an older decision are detected separately. The `order v2 health` and
-`order v2 restore` commands expose those read-only operator surfaces without
-granting delivery authority. V2 discovery, planning, qualification, trial,
-package review and feedback are library-only, and the exported worker and flow
-entrypoints fail fast with `V2 lifecycle wiring is not available in this build;
-V2 is a library preview` rather than starting workers or workflows. No
-independent verification worker is deployed in this build.
+V2 work orders are opt-in through a validated `orders.v2Mode` activation row
+(`disabled` by default, or `shadow`, `protected` and `drain`). Under a
+non-disabled row the Helm chart deploys three distinct roles on isolated
+Temporal queues: a **coordinator** that owns the signed journal, policy/trust
+roots, profile, protected attempt host, observer meter, admission/command/trial
+sockets and operation start scan; a journal-free **execution** worker that
+registers only the attempt workflow; and a journal-free, credential-free
+**verification** worker that validates its dedicated role config plus the
+shared read-only profile/pins, reads a digest-addressed read-only qualification
+input, writes a separate output staging claim and runs qualification/trial
+phases in disposable guarded guests through the admission and observer sockets.
+The coordinator derives the complete qualification input, verifies returned
+digests and signed measurements, seals and publishes candidates, and never
+grants merge, deployment or release authority.
+
+The profile is the sole source of pin truth for planning/feedback, builder,
+installer, verifier, observer, sanitizer and the guest-side `trial_client` and
+`trial_browser` runtime, together with the approved `trial.md` binding and
+template contract. The host-side **local operator gateway** authenticates
+distinct local OS principals, issues short-lived browser sessions, signs
+purpose-bound operator actions, proxies read-only console assertions and hosts
+the reviewer viewer; a separate **proof service** holds a dedicated proof key
+and reads the journal/audit read-only; the read-only **console** and allowlisted
+TLS **trial relay** (coordinator `Check`/control RPC) complete the trial path.
+Pre-grant planning and protected attempts reserve and settle project spend
+only from signed final measurements; first-use claims, cutover evidence,
+recovery probes, authenticated provider guest inventory, cleanup and restore
+bind the anchors. `order v2 health`, `order v2 restore`, `order v2 cutover`,
+inventory/reconciliation, package review/feedback/rework, asynchronous trials
+and offline `order v2 verify` expose the operator surfaces.
+
+Tests cover the production builders, worker registrations, local gateway,
+viewer/relay, offline evidence and a tagged real-Temporal V2 registration and
+routing exercise (`TestV2OrderTemporal`, which reports an explicit skip gate
+when Temporal is unreachable). Chart rendering and fixture tests do not prove
+the mandatory real-path lab gates: real Temporal/Cube/program/isolation/gateway/
+GitHub/trial/backup-restore behavior and measured cost/effort must pass in a
+retained dedicated-host batch verified by
+`scripts/esf-v2-lab-qualification.sh --record` and recorded with the
+[v2-lab-qualification.md](docs/v2-lab-qualification.md) template. Missing,
+failed or unproven mandatory gates keep lab qualification **not passed** and
+protected admission closed. Legitimate deferrals (full ESF 1.0 release
+qualification, HA/multi-node, IEC audit/certification, Teams/enterprise IdP,
+indOS product implementation/acceptance and V2 merge/deploy/release automation)
+are listed separately and never claimed as covered; a lab pass is not full ESF
+1.0 release qualification.
 
 The console stays a read-only projection. It shows the shared goal, current
 decision, work, spend and evidence and never mutates an order or carries a

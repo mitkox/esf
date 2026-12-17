@@ -6,8 +6,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/mitkox/esf/internal/sandbox"
 )
 
 // Budget tests use a real V2 desk, real signed journal transitions and signed
@@ -127,6 +130,62 @@ func v2MustReserve(t *testing.T, desk *V2Desk, orderID, effect, phase string, mi
 	admission, err := desk.Reserve(v2ReserveRequest(t, desk, orderID, effect, phase, micros))
 	if err != nil {
 		t.Fatalf("reserve %s: %v", effect, err)
+	}
+	return admission
+}
+
+func v2PlanningOrder(t *testing.T, desk *V2Desk, name, stage string) V2Order {
+	t.Helper()
+	created, _, err := desk.Create(v2CreateEvent(t, "create", "alice", "proj", "req-"+name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stage == "" || stage == V2StageIntake {
+		return created
+	}
+	event := mustV2Event(t, "stage", "coordinator", "proj", "stage-"+name)
+	if _, err = desk.Update(created.ID, event, func(order *V2Order) (string, error) {
+		order.Stage = stage
+		return "staged", nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	order, _, err := desk.Load(created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return order
+}
+
+func v2BindTestCutover(t *testing.T, desk *V2Desk, fixture *v2BudgetFixture) {
+	t.Helper()
+	policy, err := desk.BudgetPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutover := v2CutoverEvidence(t, fixture, policy.Account, v2TestClock.Add(time.Hour), 0, nil, nil)
+	if _, err := desk.BindCutover(cutover); err != nil {
+		t.Fatalf("bind planning cutover: %v", err)
+	}
+}
+
+func v2PlanningReserveRequest(t *testing.T, desk *V2Desk, orderID, effect string, micros int64) V2ReserveRequest {
+	t.Helper()
+	policy, err := desk.BudgetPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return V2ReserveRequest{
+		Order: orderID, EffectID: effect, Phase: V2PhasePlanning, Lease: "lease-" + effect,
+		Account: policy.Account, Principal: "coordinator", Micros: micros, At: desk.Now(),
+	}
+}
+
+func v2MustReservePlanning(t *testing.T, desk *V2Desk, orderID, effect string, micros int64) V2Admission {
+	t.Helper()
+	admission, err := desk.ReservePlanning(v2PlanningReserveRequest(t, desk, orderID, effect, micros))
+	if err != nil {
+		t.Fatalf("reserve planning %s: %v", effect, err)
 	}
 	return admission
 }
@@ -320,7 +379,7 @@ func TestV2BudgetPhaseCeilings(t *testing.T) {
 		p.Phases[V2PhaseAttempt] = 100
 		p.Phases[V2PhasePlanning] = 30
 	})
-	desk, _ := v2BudgetDesk(t, policy)
+	desk, fixture := v2BudgetDesk(t, policy)
 	order := v2ApprovedOrder(t, desk, "phases")
 
 	v2MustReserve(t, desk, order.ID, "attempt-1", V2PhaseAttempt, 80)
@@ -328,13 +387,18 @@ func TestV2BudgetPhaseCeilings(t *testing.T) {
 		t.Fatal("attempt phase ceiling was exceeded")
 	}
 	v2MustReserve(t, desk, order.ID, "attempt-2", V2PhaseAttempt, 20)
-	v2MustReserve(t, desk, order.ID, "plan-1", V2PhasePlanning, 30)
-	if _, err := desk.Reserve(v2ReserveRequest(t, desk, order.ID, "plan-2", V2PhasePlanning, 1)); err == nil {
+	v2BindTestCutover(t, desk, fixture)
+	planning := v2PlanningOrder(t, desk, "phases-plan", V2StageDraft)
+	v2MustReservePlanning(t, desk, planning.ID, "plan-1", 30)
+	if _, err := desk.ReservePlanning(v2PlanningReserveRequest(t, desk, planning.ID, "plan-2", 1)); err == nil {
 		t.Fatal("planning phase ceiling was exceeded")
 	}
 	status := v2MustBudget(t, desk)
 	if status.Phases[V2PhaseAttempt].OpenMicros != 100 || status.Phases[V2PhaseAttempt].AvailableMicros != 0 {
 		t.Fatalf("phase totals are wrong: %+v", status.Phases[V2PhaseAttempt])
+	}
+	if status.Phases[V2PhasePlanning].OpenMicros != 30 || status.Phases[V2PhasePlanning].AvailableMicros != 0 {
+		t.Fatalf("planning phase totals are wrong: %+v", status.Phases[V2PhasePlanning])
 	}
 }
 
@@ -365,12 +429,14 @@ func TestV2BudgetCountsAcrossRevisionsAndGrants(t *testing.T) {
 	policy := v2Policy(func(p *V2BudgetPolicy) {
 		p.MaxPlans, p.MaxAttempts, p.MaxRepairs = 1, 1, 1
 	})
-	desk, _ := v2BudgetDesk(t, policy)
-	order := v2ApprovedOrder(t, desk, "counts")
-	v2MustReserve(t, desk, order.ID, "plan-1", V2PhasePlanning, 10)
-	if _, err := desk.Reserve(v2ReserveRequest(t, desk, order.ID, "plan-2", V2PhasePlanning, 10)); err == nil {
+	desk, fixture := v2BudgetDesk(t, policy)
+	v2BindTestCutover(t, desk, fixture)
+	planning := v2PlanningOrder(t, desk, "counts-plan", V2StageDraft)
+	v2MustReservePlanning(t, desk, planning.ID, "plan-1", 10)
+	if _, err := desk.ReservePlanning(v2PlanningReserveRequest(t, desk, planning.ID, "plan-2", 10)); err == nil {
 		t.Fatal("planning count was not enforced")
 	}
+	order := v2ApprovedOrder(t, desk, "counts")
 	v2MustReserve(t, desk, order.ID, "attempt-1", V2PhaseAttempt, 10)
 
 	// A new revision and a new grant digest must not reset the counters.
@@ -388,6 +454,17 @@ func TestV2BudgetCountsAcrossRevisionsAndGrants(t *testing.T) {
 	v2MustReserve(t, desk, order.ID, "repair-1", V2PhaseRepair, 10)
 	if _, err := desk.Reserve(v2ReserveRequest(t, desk, order.ID, "repair-2", V2PhaseRepair, 10)); err == nil {
 		t.Fatal("repair count was not enforced")
+	}
+	revisePlan := mustV2Event(t, "revise", "owner", "proj", "revise-plan-counts")
+	if _, err := desk.Update(planning.ID, revisePlan, func(current *V2Order) (string, error) {
+		current.Generation++
+		current.PolicyDigest = digestOfBytes([]byte("plan-grant-renewed"))
+		return "revised", nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := desk.ReservePlanning(v2PlanningReserveRequest(t, desk, planning.ID, "plan-2", 10)); err == nil {
+		t.Fatal("planning count reset across a revision or grant")
 	}
 }
 
@@ -670,9 +747,19 @@ func TestV2CutoverStatusAndVerify(t *testing.T) {
 }
 
 func TestV2BudgetConfirmedTeardownSettlement(t *testing.T) {
-	desk, _ := v2BudgetDesk(t, v2Policy(nil))
+	desk, fixture := v2BudgetDesk(t, v2Policy(nil))
 	order := v2ApprovedOrder(t, desk, "teardown")
 	admitted := v2MustReserve(t, desk, order.ID, "qualify-1", V2PhaseVerification, 40)
+	creation := V2FirstUseRequest{
+		EffectID: "qualify-1", Kind: V2ClaimCreation, Phase: V2PhaseVerification,
+		Lease: admitted.Reservation.Lease, CubeID: admitted.Reservation.CubeID, At: v2TestClock,
+	}
+	if _, err := desk.ClaimFirstUse(order.ID, creation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := desk.BeginFirstUse(order.ID, creation); err != nil {
+		t.Fatal(err)
+	}
 
 	wrong := V2ConfirmedTeardown{GuestID: "other-guest", Confirmed: true, At: v2TestClock.Add(time.Minute)}
 	if _, err := desk.Settle(V2Settlement{Order: order.ID, EffectID: "qualify-1", Teardown: &wrong}); err == nil {
@@ -683,15 +770,189 @@ func TestV2BudgetConfirmedTeardownSettlement(t *testing.T) {
 	}
 	confirmed := V2ConfirmedTeardown{GuestID: admitted.Reservation.CubeID, Confirmed: true, At: v2TestClock.Add(time.Minute)}
 	result, err := desk.Settle(V2Settlement{Order: order.ID, EffectID: "qualify-1", Teardown: &confirmed})
-	if err != nil || result.Status != "settled" || result.Reservation.SettledMicros != 40 {
-		t.Fatalf("confirmed teardown did not settle the reservation: %v %+v", err, result)
+	if err != nil || result.Status != V2SettlementHeld || !result.Held || result.Reservation.Status != V2ReservationOpen || result.Reservation.SettledMicros != 0 {
+		t.Fatalf("confirmed teardown must leave the reservation held: %v %+v", err, result)
 	}
 	replayed, err := desk.Settle(V2Settlement{Order: order.ID, EffectID: "qualify-1", Teardown: &confirmed})
-	if err != nil || !replayed.Replayed {
-		t.Fatalf("repeated teardown settlement was not idempotent: %v %+v", err, replayed)
+	if err != nil || replayed.Status != V2SettlementHeld || !replayed.Held || replayed.Replayed {
+		t.Fatalf("repeated teardown did not remain held: %v %+v", err, replayed)
+	}
+	// Unconfirmed cleanup is refused and still keeps the ceiling held.
+	unconfirmed := confirmed
+	unconfirmed.Confirmed = false
+	if _, err = desk.Settle(V2Settlement{Order: order.ID, EffectID: "qualify-1", Teardown: &unconfirmed}); err == nil {
+		t.Fatal("unconfirmed teardown was accepted")
+	}
+	restarted := fixture.reopen(t)
+	if status := v2MustBudget(t, restarted); status.OpenMicros != 40 || status.SettledMicros != 0 {
+		t.Fatalf("unconfirmed cleanup released the ceiling across restart: %+v", status)
+	}
+	if restartedReservation, rerr := restarted.Reservation(order.ID, "qualify-1"); rerr != nil || restartedReservation.Status != V2ReservationOpen {
+		t.Fatalf("unconfirmed cleanup changed the reservation across restart: %v %+v", rerr, restartedReservation)
+	}
+	// Stale and tampered final measurements never book spend.
+	stale := v2FinalEvidence(t, fixture, order.ID, admitted.Reservation, 20)
+	stale.At = admitted.Reservation.At.Add(-time.Minute)
+	if err = stale.Sign(fixture.key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.Settle(V2Settlement{Order: order.ID, EffectID: "qualify-1", Final: true, Evidence: stale}); err == nil {
+		t.Fatal("stale final measurement was accepted")
+	}
+	tampered := v2FinalEvidence(t, fixture, order.ID, admitted.Reservation, 20)
+	tampered.SpentMicros = 21
+	if _, err = desk.Settle(V2Settlement{Order: order.ID, EffectID: "qualify-1", Final: true, Evidence: tampered}); err == nil {
+		t.Fatal("tampered final measurement was accepted")
 	}
 	status := v2MustBudget(t, desk)
-	if status.OpenMicros != 0 || status.SettledMicros != 40 || status.Phases[V2PhaseVerification].SettledMicros != 40 {
-		t.Fatalf("teardown settlement did not book the bounded ceiling once: %+v", status)
+	if status.OpenMicros != 40 || status.SettledMicros != 0 {
+		t.Fatalf("held teardown or refused measurement changed the ledger: %+v", status)
+	}
+	claim, err := desk.FirstUseStatus(order.ID, V2ClaimCreation, "qualify-1")
+	if err != nil || claim.Status == V2FirstUseClosed {
+		t.Fatalf("teardown-only closed a first-use claim: %v %+v", err, claim)
+	}
+	// A signed final measurement settles the actual amount exactly once.
+	final := v2FinalEvidence(t, fixture, order.ID, admitted.Reservation, 15)
+	result, err = desk.Settle(V2Settlement{Order: order.ID, EffectID: "qualify-1", Final: true, Evidence: final})
+	if err != nil || result.Status != V2SettlementSettled || result.Reservation.SettledMicros != 15 {
+		t.Fatalf("signed final measurement did not settle actual spend: %v %+v", err, result)
+	}
+	replayed, err = desk.Settle(V2Settlement{Order: order.ID, EffectID: "qualify-1", Final: true, Evidence: final})
+	if err != nil || !replayed.Replayed || replayed.Reservation.SettledMicros != 15 {
+		t.Fatalf("duplicate final measurement was not idempotent: %v %+v", err, replayed)
+	}
+	after, err := desk.Settle(V2Settlement{Order: order.ID, EffectID: "qualify-1", Teardown: &confirmed})
+	if err != nil || after.Status != V2SettlementSettled || !after.Replayed || after.Reservation.SettledMicros != 15 {
+		t.Fatalf("teardown replay after settlement did not report the recorded outcome: %v %+v", err, after)
+	}
+	claim, err = desk.FirstUseStatus(order.ID, V2ClaimCreation, "qualify-1")
+	if err != nil || claim.Status != V2FirstUseClosed || claim.ClosedAt.IsZero() {
+		t.Fatalf("signed final measurement did not close the first-use claim: %v %+v", err, claim)
+	}
+	status = v2MustBudget(t, desk)
+	if status.OpenMicros != 0 || status.SettledMicros != 15 || status.Phases[V2PhaseVerification].SettledMicros != 15 {
+		t.Fatalf("signed final measurement did not release the difference once: %+v", status)
+	}
+}
+
+func TestV2BudgetPlanningWindow(t *testing.T) {
+	policy := v2Policy(func(p *V2BudgetPolicy) {
+		p.Phases[V2PhasePlanning] = 60
+		p.MaxPlans = 2
+	})
+	desk, fixture := v2BudgetDesk(t, policy)
+	v2BindTestCutover(t, desk, fixture)
+	for i, stage := range []string{V2StageIntake, V2StageDraft, V2StageScopeReview} {
+		order := v2PlanningOrder(t, desk, "window-"+stage, stage)
+		admission := v2MustReservePlanning(t, desk, order.ID, "plan-window-"+string(rune('a'+i)), 10)
+		if admission.Reservation.Phase != V2PhasePlanning || admission.Reservation.Status != V2ReservationOpen {
+			t.Fatalf("planning reservation in %s = %+v", stage, admission.Reservation)
+		}
+	}
+
+	// A planning reservation without a reconciled opening balance is refused.
+	noCutover, _ := v2BudgetDesk(t, policy)
+	rawOrder := v2PlanningOrder(t, noCutover, "no-cutover", V2StageDraft)
+	if _, err := noCutover.ReservePlanning(v2PlanningReserveRequest(t, noCutover, rawOrder.ID, "plan-nocut", 10)); !errors.Is(err, errV2Cutover) {
+		t.Fatalf("planning without cutover = %v, want cutover refusal", err)
+	}
+	// A hold refuses planning reservations.
+	held := v2PlanningOrder(t, desk, "held-plan", V2StageDraft)
+	v2HoldOrder(t, desk, held.ID, "hold-plan-event", "operator paused")
+	if _, err := desk.ReservePlanning(v2PlanningReserveRequest(t, desk, held.ID, "plan-held", 10)); err == nil {
+		t.Fatal("planning reservation during a hold was accepted")
+	}
+	// MaxPlans bounds the planning count on one order.
+	exhausted := v2PlanningOrder(t, desk, "exhaust-plan", V2StageDraft)
+	v2MustReservePlanning(t, desk, exhausted.ID, "plan-a", 5)
+	v2MustReservePlanning(t, desk, exhausted.ID, "plan-b", 5)
+	if _, err := desk.ReservePlanning(v2PlanningReserveRequest(t, desk, exhausted.ID, "plan-c", 5)); err == nil {
+		t.Fatal("plan exhaustion was not enforced")
+	}
+	// A planning reservation is never legal after a grant, and a protected
+	// phase is never legal in the planning window.
+	approved := v2ApprovedOrder(t, desk, "window-approved")
+	if _, err := desk.ReservePlanning(v2PlanningReserveRequest(t, desk, approved.ID, "plan-past-grant", 5)); err == nil {
+		t.Fatal("planning reservation after a grant was accepted")
+	}
+	draftOnly := v2PlanningOrder(t, desk, "draft-only", V2StageDraft)
+	if _, err := desk.Reserve(v2ReserveRequest(t, desk, draftOnly.ID, "attempt-draft", V2PhaseAttempt, 5)); err == nil {
+		t.Fatal("protected attempt reservation in the planning window was accepted")
+	}
+
+	// Shadow permits planning spend but refuses protected attempts; drain
+	// refuses planning spend as a new admission effect.
+	shadowCfg := desk.cfg
+	shadowCfg.Orders.V2Mode = V2Shadow
+	shadow, err := OpenV2OrderDesk(shadowCfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.apply(t, shadow)
+	shadowOrder := v2PlanningOrder(t, shadow, "shadow-plan", V2StageDraft)
+	if _, err = shadow.ReservePlanning(v2PlanningReserveRequest(t, shadow, shadowOrder.ID, "plan-shadow", 5)); err != nil {
+		t.Fatalf("shadow planning reservation: %v", err)
+	}
+	shadowApproved := v2ApprovedOrder(t, shadow, "shadow-approved")
+	if _, err = shadow.Reserve(v2ReserveRequest(t, shadow, shadowApproved.ID, "attempt-shadow", V2PhaseAttempt, 5)); !errors.Is(err, ErrV2ActivationRefused) {
+		t.Fatalf("shadow protected attempt reservation = %v, want activation refusal", err)
+	}
+
+	drainCfg := desk.cfg
+	drainCfg.Orders.V2Mode = V2Drain
+	drain, err := OpenV2OrderDesk(drainCfg, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.apply(t, drain)
+	if _, err = drain.ReservePlanning(v2PlanningReserveRequest(t, drain, draftOnly.ID, "plan-drain", 5)); !errors.Is(err, ErrV2ActivationRefused) {
+		t.Fatalf("drain planning reservation = %v, want activation refusal", err)
+	}
+	if _, err = drain.ReservePlanning(v2PlanningReserveRequest(t, drain, shadowOrder.ID, "plan-drain-2", 5)); !errors.Is(err, ErrV2ActivationRefused) && !errors.Is(err, errV2Cutover) {
+		t.Fatalf("drain planning reservation (shared audit) = %v, want activation refusal", err)
+	}
+}
+
+func TestV2BudgetCutoverMismatchBlocksSpendAndRestore(t *testing.T) {
+	policy := v2Policy(func(p *V2BudgetPolicy) {
+		p.Account = "acct-1"
+		p.CeilingMicros, p.OrderCeilingMicros = 300, 100
+		p.Phases[V2PhaseAttempt] = 200
+		p.Phases[V2PhasePlanning] = 100
+	})
+	desk, fixture := v2BudgetDesk(t, policy)
+	valid := v2CutoverEvidence(t, fixture, "acct-1", v2TestClock.Add(time.Hour), 25, nil, nil)
+	if _, err := desk.BindCutover(valid); err != nil {
+		t.Fatal(err)
+	}
+	order := v2ApprovedOrder(t, desk, "mismatch")
+	v2MustReserve(t, desk, order.ID, "attempt-before-mismatch", V2PhaseAttempt, 20)
+	baseline, err := desk.RestoreBaseline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace the bound statement with valid observer-signed bytes for another
+	// account. Admission and restore must both refuse it.
+	changed := v2CutoverEvidence(t, fixture, "acct-2", v2TestClock.Add(time.Hour), 25, nil, nil)
+	if err = writeV2File(desk.journal.audit, "cutover.json", orderJSON(changed)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.Budget(); !errors.Is(err, errV2Account) {
+		t.Fatalf("mismatched cutover did not block the balance: %v", err)
+	}
+	if _, err = desk.Reserve(v2ReserveRequest(t, desk, order.ID, "attempt-mismatch", V2PhaseAttempt, 5)); err == nil {
+		t.Fatal("spend was admitted with a mismatched opening balance")
+	}
+	planning := v2PlanningOrder(t, desk, "mismatch-plan", V2StageDraft)
+	if _, err = desk.ReservePlanning(v2PlanningReserveRequest(t, desk, planning.ID, "plan-mismatch", 5)); err == nil {
+		t.Fatal("planning spend was admitted with a mismatched opening balance")
+	}
+	report, err := desk.CheckRestore(baseline, func() ([]sandbox.Info, error) { return nil, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Safe() || !report.BalanceMismatch || !slices.Contains(report.Alerts, V2AlertBalanceMismatch) {
+		t.Fatalf("restore did not detect the cutover mismatch: %+v", report)
 	}
 }

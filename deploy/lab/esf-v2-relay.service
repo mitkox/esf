@@ -1,0 +1,52 @@
+[Unit]
+# ESF V2 lab trial relay for the dedicated single-node lab host.
+#
+# The relay serves allowlisted TLS guest/viewer channels and connects to the
+# coordinator's private trial socket under /run/esf-v2/trial (configured as
+# `coordinator_trial_socket`). It verifies coordinator-signed grants, viewer
+# assertions and control frames with the owner-only
+# `coordinator_public_key_file`, calls the private Check/Attach RPC at
+# authorization, attachment, renewal and every forwarded frame, and reads no
+# journal or gateway key. The strict config and TLS material under /etc/esf/v2
+# are owner-only regular esf-v2 files (0600 files, 0700 directories). Every
+# non-loopback listen_address requires TLS; plaintext remote channels and
+# unrestricted origins are refused. U11 exercises the real viewer/guest
+# session against the pinned template.
+Description=ESF V2 lab trial relay
+Wants=network-online.target
+After=network-online.target esf-v2-gateway.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=esf-v2
+Group=esf-v2
+WorkingDirectory=/
+ExecStart=/usr/local/bin/factory order gateway trial relay /etc/esf/v2/relay.json
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+KillSignal=SIGTERM
+UMask=0077
+LimitCORE=0
+MemoryMax=768M
+TasksMax=512
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadOnlyPaths=/etc/esf/v2 /run/esf-v2/trial
+
+[Install]
+WantedBy=multi-user.target

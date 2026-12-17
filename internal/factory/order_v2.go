@@ -543,11 +543,12 @@ type V2Desk struct {
 	policy  OrderPolicy
 	cfg     Config
 	now     func() time.Time
+	profile *OrderV2Profile
 }
 
 func OpenV2OrderDesk(cfg Config, writer bool) (*V2Desk, error) {
 	o := cfg.Orders
-	if err := validateV2Orders(cfg); err != nil {
+	if err := validateV2OrdersFor(cfg, writer); err != nil {
 		return nil, err
 	}
 	raw, err := secretfile.Read(o.PolicyFile, 2<<20)
@@ -561,16 +562,15 @@ func OpenV2OrderDesk(cfg Config, writer bool) (*V2Desk, error) {
 	if !orderName.MatchString(policy.Project) || len(policy.Teams) == 0 {
 		return nil, errors.New("missing project or planning team registry")
 	}
+	if err = policy.ValidateDedicatedProofPolicy(); err != nil {
+		return nil, fmt.Errorf("V2 order policy proof: %w", err)
+	}
 	keys, err := evidence.LoadPublicKeys(o.PublicKey)
 	if err != nil || len(keys) != 1 {
 		return nil, errors.New("need exactly one trusted order public key")
 	}
-	for _, dir := range []string{o.Root, o.AuditRoot} {
-		real, err := filepath.EvalSymlinks(dir)
-		st, statErr := os.Stat(dir)
-		if err != nil || real != dir || statErr != nil || !st.IsDir() || st.Mode().Perm()&0077 != 0 {
-			return nil, errors.New("V2 order storage requires private canonical directories")
-		}
+	if err = validateV2OrderRoots(cfg); err != nil {
+		return nil, err
 	}
 	j := v2Journal{
 		root:  filepath.Join(o.Root, "v2", policy.Project, "journal"),
@@ -588,10 +588,28 @@ func OpenV2OrderDesk(cfg Config, writer bool) (*V2Desk, error) {
 			}
 		}
 	}
-	return &V2Desk{journal: j, policy: policy, cfg: cfg, now: time.Now}, nil
+	desk := &V2Desk{journal: j, policy: policy, cfg: cfg, now: time.Now}
+	if o.V2ProfileFile != "" {
+		profile, loadErr := LoadOrderV2Profile(o.V2ProfileFile)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if loadErr = profile.ValidateAgainstPolicy(policy, cfg); loadErr != nil {
+			return nil, fmt.Errorf("V2 profile: %w", loadErr)
+		}
+		desk.profile = &profile
+	}
+	return desk, nil
 }
 
 func validateV2Orders(cfg Config) error {
+	return validateV2OrdersFor(cfg, true)
+}
+
+// validateV2OrdersFor validates the activation row, enrollment, trust roots and
+// queues. A protected writer still needs the journal signing key; a read-only
+// worker desk (execution/verification) does not carry it.
+func validateV2OrdersFor(cfg Config, requireKey bool) error {
 	o := cfg.Orders
 	switch o.V2Mode {
 	case V2Shadow, V2Protected, V2Drain:
@@ -608,8 +626,20 @@ func validateV2Orders(cfg Config) error {
 	if _, err := cfg.V2Queues(); err != nil {
 		return err
 	}
-	if o.V2Mode == V2Protected && o.KeyFile == "" {
+	if requireKey && o.V2Mode == V2Protected && o.KeyFile == "" {
 		return errors.New("protected V2 orders need a signing key")
+	}
+	return nil
+}
+
+// validateV2OrderRoots requires existing canonical private storage directories.
+func validateV2OrderRoots(cfg Config) error {
+	for _, dir := range []string{cfg.Orders.Root, cfg.Orders.AuditRoot} {
+		real, err := filepath.EvalSymlinks(dir)
+		st, statErr := os.Stat(dir)
+		if err != nil || real != dir || statErr != nil || !st.IsDir() || st.Mode().Perm()&0077 != 0 {
+			return errors.New("V2 order storage requires private canonical directories")
+		}
 	}
 	return nil
 }
@@ -656,6 +686,13 @@ func (d *V2Desk) Create(ev V2Event) (V2Order, V2Receipt, error) {
 		}
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return empty, receipt, err
+		}
+		caps, capErr := d.ActivationCapabilities()
+		if capErr != nil {
+			return empty, receipt, capErr
+		}
+		if capErr = caps.Require(V2CapabilityNewOrder); capErr != nil {
+			return empty, receipt, capErr
 		}
 		order = newV2Order(id, d.policy.Project, ev)
 		receipt = V2Receipt{

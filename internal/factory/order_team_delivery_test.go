@@ -17,7 +17,9 @@ package factory
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -780,6 +782,7 @@ type cleanDeliveryFixture struct {
 	access    *testAccess
 	transport *V2TrialTransport
 	provider  *trialTestProvider
+	observer  ed25519.PrivateKey
 }
 
 func newCleanDeliveryFixture(t *testing.T) *cleanDeliveryFixture {
@@ -881,7 +884,15 @@ func newCleanDeliveryFixture(t *testing.T) *cleanDeliveryFixture {
 	if _, err = desk.V2RecordCandidate(order.ID, qual.Bundle.Scope, qual.Bundle.Candidate); err != nil {
 		t.Fatalf("record the clean candidate evidence: %v", err)
 	}
-	desk.policy.Runtime = OrderRuntime{Template: "trial-template", TimeoutSeconds: 600, AllowOut: []string{trialV2Relay}}
+	observerPub, observerKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.observer = observerKey
+	desk.policy.Runtime = OrderRuntime{
+		Template: "trial-template", TimeoutSeconds: 600, AllowOut: []string{trialV2Relay},
+		ObserverKey: observerPub, PolicyDigest: digestOfBytes([]byte("clean trial meter policy")), Model: "trial-model",
+	}
 	f.transport = &V2TrialTransport{
 		RelayAddress: trialV2Relay, AllowedRelays: []string{trialV2Relay},
 		Limits: v2TrialTestLimits(), Now: func() time.Time { return base },
@@ -974,7 +985,43 @@ func (f *cleanDeliveryFixture) runner() V2TrialRunner {
 		if err != nil || digestOfBytes(instructions) != session.InstructionsDigest {
 			return V2TrialUse{}, errors.New("the guest did not receive the exact trial instructions")
 		}
-		return V2TrialUse{Access: f.accessRecord(session), Inputs: slices.Clone(session.AllowedInputs)}, nil
+		runtime := f.desk.policy.Runtime
+		limit := session.ReserveMicros
+		if limit <= 0 {
+			limit = 1
+		}
+		spent := min(int64(limit), int64(1))
+		req, reqErr := runtime.meterRequest(session.Guest, session.Session, runtime.Model, limit)
+		if reqErr != nil {
+			return V2TrialUse{}, reqErr
+		}
+		now := time.Now().UTC()
+		req.Deadline = now.Add(time.Duration(runtime.TimeoutSeconds) * time.Second)
+		req.Nonce = meterNonce()
+		reservationReport := meterReport{
+			Request: req, At: now, ReservedMicros: limit, Cost: "reserved", Integrity: "armed", Behavior: "armed",
+		}
+		reservationRaw, err := json.Marshal(reservationReport)
+		if err != nil {
+			return V2TrialUse{}, err
+		}
+		reservation := meterProof{Report: reservationReport, Signature: ed25519.Sign(f.observer, reservationRaw)}
+		if err = req.finish(reservation, meterNonce()); err != nil {
+			return V2TrialUse{}, err
+		}
+		completionReport := meterReport{
+			Request: req, At: time.Now().UTC(), ReservedMicros: limit, SpentMicros: spent,
+			Cost: "reconciled", Integrity: "pass", Behavior: "pass",
+		}
+		completionRaw, err := json.Marshal(completionReport)
+		if err != nil {
+			return V2TrialUse{}, err
+		}
+		completion := meterProof{Report: completionReport, Signature: ed25519.Sign(f.observer, completionRaw)}
+		return V2TrialUse{
+			Access: f.accessRecord(session), Inputs: slices.Clone(session.AllowedInputs),
+			Usage: &OrderUsage{Reservation: reservation, Completion: completion},
+		}, nil
 	}
 }
 

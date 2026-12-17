@@ -781,3 +781,248 @@ func TestV2GatewayDrainServesRecordedRequestRetry(t *testing.T) {
 		t.Fatalf("drain changed the order set: %d, %v", total, err)
 	}
 }
+
+// ── U2 coordinator private command socket ───────────────────────────────────
+
+func v2CommandSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "esf-cmd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(real, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return real
+}
+
+func TestV2CommandSocketConfigValidation(t *testing.T) {
+	cfg, _ := v2WorkerStartupFixture(t)
+	dir := v2CommandSocketDir(t)
+	cfg.Orders.V2CommandSocket = filepath.Join(dir, "command.sock")
+	if err := cfg.ValidateV2Activation(); err != nil {
+		t.Fatalf("valid V2 command socket rejected by activation: %v", err)
+	}
+	if err := cfg.ValidateV2Worker(V2RoleCoordinator); err != nil {
+		t.Fatalf("valid V2 command socket rejected by worker validation: %v", err)
+	}
+	// Empty keeps the existing coordinator startup behavior.
+	empty := cfg
+	empty.Orders.V2CommandSocket = ""
+	if err := empty.ValidateV2Worker(V2RoleCoordinator); err != nil {
+		t.Fatalf("empty command socket rejected: %v", err)
+	}
+	publicDir := v2CommandSocketDir(t)
+	if err := os.Chmod(publicDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	linkRoot := v2CommandSocketDir(t)
+	linkDir := filepath.Join(linkRoot, "link")
+	if err := os.Symlink(dir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	existingDir := v2CommandSocketDir(t)
+	existing := filepath.Join(existingDir, "command.sock")
+	if err := os.WriteFile(existing, []byte("stale"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for name, socket := range map[string]string{
+		"relative":       "relative/command.sock",
+		"non-canonical":  dir + "/./command.sock",
+		"public dir":     filepath.Join(publicDir, "command.sock"),
+		"symlink dir":    filepath.Join(linkDir, "command.sock"),
+		"missing dir":    filepath.Join(dir, "missing", "command.sock"),
+		"existing path":  existing,
+		"trailing slash": filepath.Join(dir, "command.sock") + "/",
+	} {
+		bad := cfg
+		bad.Orders.V2CommandSocket = socket
+		if err := bad.ValidateV2Activation(); err == nil || !strings.Contains(err.Error(), "V2 command socket") {
+			t.Fatalf("%s: command socket validation = %v", name, err)
+		}
+		if err := bad.ValidateV2Worker(V2RoleCoordinator); err == nil || !strings.Contains(err.Error(), "V2 command socket") {
+			t.Fatalf("%s: worker validation = %v", name, err)
+		}
+	}
+}
+
+func TestV2CoordinatorCommandSocketValidationFailsBeforePoller(t *testing.T) {
+	cfg, _ := v2WorkerStartupFixture(t)
+	cfg.Orders.V2CommandSocket = "/relative/command.sock"
+	service := &workerService{}
+	cfg.Temporal.HostPort = service.listen(t)
+	err := RunV2OrderWorker(t.Context(), cfg, V2RoleCoordinator)
+	if err == nil || !strings.Contains(err.Error(), "V2 command socket") {
+		t.Fatalf("RunV2OrderWorker with invalid command socket = %v", err)
+	}
+	select {
+	case poll := <-service.polls:
+		t.Fatalf("poller registered before command socket validation: %s", poll)
+	default:
+	}
+}
+
+func TestV2CoordinatorWorkerServesCommandSocket(t *testing.T) {
+	cfg, _ := v2WorkerStartupFixture(t)
+	desk, err := OpenV2OrderDesk(cfg, true)
+	if err != nil {
+		t.Fatalf("open V2 desk: %v", err)
+	}
+	project := desk.Project()
+	requestPub, requestKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contributePub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readPub, readKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := desk.Policy()
+	policy.Approvals = OrderApprovals{
+		Tenant: gatewayTenant, ProofKey: proofPub, ProofKeyMode: ProofKeyModeDedicated,
+		People: map[string]OrderPerson{
+			"owner":     {Teams: "teams-owner", GitHub: "owner-gh", Roles: []string{"owner"}},
+			"requester": {Teams: "teams-requester", GitHub: "requester-gh", Roles: []string{"requester"}},
+			"sponsor":   {Teams: "teams-sponsor", GitHub: "sponsor-gh", Roles: []string{"sponsor"}},
+		},
+	}
+	policy.V2IntakeKeys = map[string][]byte{
+		string(chat.OrderPurposeRequest):    requestPub,
+		string(chat.OrderPurposeContribute): contributePub,
+		string(chat.OrderPurposeInspect):    readPub,
+	}
+	if err = os.WriteFile(cfg.Orders.PolicyFile, orderJSON(policy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dir := v2CommandSocketDir(t)
+	socket := filepath.Join(dir, "command.sock")
+	cfg.Orders.V2CommandSocket = socket
+	service := &workerService{}
+	cfg.Temporal.HostPort = service.listen(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- RunV2OrderWorker(ctx, cfg, V2RoleCoordinator) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, statErr := os.Stat(socket); statErr == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("coordinator stopped before command socket: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("gateway socket was not created")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	pollDeadline := time.After(5 * time.Second)
+	polled := false
+	for !polled {
+		select {
+		case poll := <-service.polls:
+			if strings.Contains(poll, "orders-v2-execution") || strings.Contains(poll, "orders-v2-verification") {
+				t.Fatalf("coordinator polled another role queue: %s", poll)
+			}
+			if strings.HasSuffix(poll, "/orders-v2") {
+				polled = true
+			}
+		case err := <-done:
+			t.Fatalf("coordinator stopped before polling: %v", err)
+		case <-pollDeadline:
+			cancel()
+			t.Fatal("coordinator did not register a poller")
+		}
+	}
+
+	now := time.Now().UTC()
+	intake := chat.OrderIntake{
+		Version: chat.OrderIntakeVersion, Purpose: chat.OrderPurposeRequest, Project: project,
+		TenantID: gatewayTenant, Person: "requester", TeamsUserID: "teams-requester",
+		AccountType: chat.AccountTypeUser, ConversationID: "conv", Team: "core", Sponsor: "sponsor",
+		RequestID: "req-command-socket", MessageID: "msg-command-socket",
+		Text: "Add a CSV export of readings for the selected site and date range.", IssuedAt: now,
+	}
+	if err = chat.SignOrderIntake(&intake, requestKey); err != nil {
+		t.Fatal(err)
+	}
+	result, err := SubmitV2Gateway(ctx, socket, intake)
+	if err != nil {
+		t.Fatalf("command socket submit: %v", err)
+	}
+	if result.Order == "" || result.Stage != V2StageIntake || result.Outcome != "created" {
+		t.Fatalf("command socket submit result = %+v", result)
+	}
+	order, _, err := desk.Load(result.Order)
+	if err != nil {
+		t.Fatalf("command socket order not recorded: %v", err)
+	}
+	_, head, err := desk.journal.head(result.Order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertion := chat.OrderReadAssertion{
+		Version: chat.OrderReadVersion, Purpose: chat.OrderPurposeInspect, Project: project,
+		TenantID: gatewayTenant, Person: "requester", TeamsUserID: "teams-requester",
+		ConversationID: "conv", Team: "core", Role: "reader", Order: result.Order,
+		Revision: order.Revision, Generation: order.Generation, Head: head,
+		IssuedAt: now, ExpiresAt: now.Add(5 * time.Minute),
+	}
+	if err = chat.SignOrderReadAssertion(&assertion, readKey); err != nil {
+		t.Fatal(err)
+	}
+	view, err := InspectV2Gateway(ctx, socket, assertion)
+	if err != nil {
+		t.Fatalf("command socket inspect: %v", err)
+	}
+	if view.Order != result.Order || view.Head != head || view.Person != "requester" || view.Role != "reader" {
+		t.Fatalf("command socket inspect view = %+v", view)
+	}
+
+	// A peer outside the service credential check is refused before any frame.
+	restore := setOrderGatewayPeerCheck(func(net.Conn) error { return errV2GatewayPeer })
+	denied := intake
+	denied.RequestID = "req-denied-peer"
+	denied.MessageID = "msg-denied-peer"
+	if err = chat.SignOrderIntake(&denied, requestKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = SubmitV2Gateway(ctx, socket, denied); err == nil {
+		t.Fatal("unrelated peer was accepted by the coordinator command socket")
+	}
+	restore()
+	// An unsigned assertion is refused: the command socket authenticates
+	// gateway signatures, never human sessions.
+	unsigned := assertion
+	unsigned.Signature = ""
+	response, err := CallV2Gateway(ctx, socket, V2GatewayRequest{
+		Version: V2GatewayVersion, Operation: V2GatewayInspect, Read: &unsigned,
+	})
+	if err != nil || response.OK || response.Error == "" {
+		t.Fatalf("unsigned command socket inspect = %+v, %v", response, err)
+	}
+	if _, total, listErr := desk.List(0, 10); listErr != nil || total != 1 {
+		t.Fatalf("command socket created an extra order: total=%d err=%v", total, listErr)
+	}
+
+	// Shutdown removes the socket and drains the worker.
+	service.checkStopped(t, cancel, done)
+	if _, err = os.Stat(socket); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("command socket was not removed on shutdown: %v", err)
+	}
+}

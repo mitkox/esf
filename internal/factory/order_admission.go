@@ -135,9 +135,6 @@ func (d *V2Desk) ClaimFirstUse(orderID string, request V2FirstUseRequest) (V2Fir
 			return claim, err
 		}
 		_, err = d.Update(orderID, event, func(order *V2Order) (string, error) {
-			if order.Hold != "" || !v2BudgetSpendableStage(order.Stage) {
-				return "", errors.New("V2 order hold denies first use")
-			}
 			if err = v2ResolveGeneration(order, &request); err != nil {
 				return "", err
 			}
@@ -152,7 +149,7 @@ func (d *V2Desk) ClaimFirstUse(orderID string, request V2FirstUseRequest) (V2Fir
 				claim = prior
 				return prior.Status, nil
 			}
-			if err = v2ClaimReservation(budget, request); err != nil {
+			if err = d.checkFirstUseBoundary(order, budget, request); err != nil {
 				return "", err
 			}
 			claim = V2FirstUseClaim{
@@ -227,9 +224,6 @@ func (d *V2Desk) BeginFirstUse(orderID string, request V2FirstUseRequest) (V2Fir
 			return claim, err
 		}
 		_, err = d.Update(orderID, event, func(order *V2Order) (string, error) {
-			if order.Hold != "" || !v2BudgetSpendableStage(order.Stage) {
-				return "", errors.New("V2 order hold denies first use")
-			}
 			if err = v2ResolveGeneration(order, &request); err != nil {
 				return "", err
 			}
@@ -251,7 +245,7 @@ func (d *V2Desk) BeginFirstUse(orderID string, request V2FirstUseRequest) (V2Fir
 			case V2FirstUseClosed:
 				return "", errors.New("V2 first-use right is closed")
 			}
-			if err = v2ClaimReservation(budget, request); err != nil {
+			if err = d.checkFirstUseBoundary(order, budget, request); err != nil {
 				return "", err
 			}
 			current.Status = V2FirstUseInFlight
@@ -447,6 +441,20 @@ func v2ClaimReservation(budget V2OrderBudget, request V2FirstUseRequest) error {
 	return nil
 }
 
+// checkFirstUseBoundary enforces the funded reservation binding together with
+// the order-stage window, activation capability and planning cutover. A
+// planning right therefore never authorizes a protected attempt or dispatch.
+func (d *V2Desk) checkFirstUseBoundary(order *V2Order, budget V2OrderBudget, request V2FirstUseRequest) error {
+	reservation, ok := budget.Reservations[request.EffectID]
+	if !ok {
+		return errors.New("V2 first use requires a funded effect")
+	}
+	if err := v2ClaimReservation(budget, request); err != nil {
+		return err
+	}
+	return d.checkReservationBoundary(order, reservation.Phase)
+}
+
 func v2ClaimBinding(claim V2FirstUseClaim, request V2FirstUseRequest) error {
 	if claim.Generation != request.Generation {
 		return errors.New("V2 first-use right belongs to a stale order generation")
@@ -461,11 +469,59 @@ func v2ClaimBinding(claim V2FirstUseClaim, request V2FirstUseRequest) error {
 	return nil
 }
 
+// OpenPlanningGuest creates one pre-grant planning guest through the guarded
+// provider and the admitted creation boundary. The caller reserves the planning
+// effect first, meters it through the admitted observer boundary and records
+// signed usage with the discovery or proposal result. A provider that does not
+// prove provider-side guard wiring is refused before any call.
+func (d *V2Desk) OpenPlanningGuest(ctx context.Context, adapter V2CreationAdapter, orderID, effectID, lease string, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	if d == nil || ctx == nil || !orderName.MatchString(orderID) || !v2EffectIDShape.MatchString(effectID) ||
+		strings.TrimSpace(lease) == "" || strings.TrimSpace(lease) != lease || len(lease) > 256 {
+		return nil, errors.New("invalid V2 planning guest request")
+	}
+	authority, ok := adapter.Authority.(*V2Desk)
+	if !ok || authority != d {
+		return nil, errors.New("V2 planning guest requires the coordinator desk authority")
+	}
+	guard, err := v2CreateGuardFor(adapter.Provider)
+	if err != nil {
+		return nil, err
+	}
+	if adapter.Guard == nil || adapter.Guard != guard {
+		return nil, errors.New("V2 planning guest requires the provider's admission guard")
+	}
+	order, _, err := d.Load(orderID)
+	if err != nil {
+		return nil, err
+	}
+	if err = d.checkReservationBoundary(&order, V2PhasePlanning); err != nil {
+		return nil, err
+	}
+	if spec.Metadata == nil {
+		spec.Metadata = map[string]string{}
+	}
+	if spec.Metadata[v2MetadataPurpose] == "" {
+		spec.Metadata[v2MetadataPurpose] = V2PhasePlanning
+	}
+	return adapter.Create(ctx, orderID, effectID, V2PhasePlanning, lease, spec)
+}
+
 // ReconcileCreation resolves a creation whose reply was lost. It uses only a
 // scoped inventory: exactly one owned guest binds; ambiguity keeps the hold; no
 // guest releases only with a signed no-start.
 func (d *V2Desk) ReconcileCreation(orderID, effectID string, inventory []sandbox.Info, evidence *V2AdmissionEvidence) (V2FirstUseClaim, error) {
-	claim, err := d.FirstUseStatus(orderID, V2ClaimCreation, effectID)
+	var claim V2FirstUseClaim
+	if d == nil {
+		return claim, errors.New("V2 desk is unavailable")
+	}
+	caps, err := d.ActivationCapabilities()
+	if err != nil {
+		return claim, err
+	}
+	if err = caps.Require(V2CapabilityReconciliation); err != nil {
+		return claim, err
+	}
+	claim, err = d.FirstUseStatus(orderID, V2ClaimCreation, effectID)
 	if err != nil {
 		return claim, err
 	}
@@ -694,8 +750,28 @@ func (r OrderRuntime) MeterAdmitted(ctx context.Context, desk *V2Desk, orderID, 
 	if reservation.Status != V2ReservationOpen {
 		return usage, errors.New("V2 effect is already settled or released")
 	}
-	if digestOfBytes([]byte(leaseToken)) != reservation.Lease {
+	// reservation.Lease is the canonical lease binding. Production reserves
+	// with the verbatim attempt token; older reservations stored its digest.
+	if reservation.Lease == "" ||
+		reservation.Lease != leaseToken && digestOfBytes([]byte(leaseToken)) != reservation.Lease {
 		return usage, errors.New("V2 metered work lease does not match the reservation")
+	}
+	// Reconcile the budget, cutover and inventory anchors before claiming the
+	// metering right, so a held or mismatched ledger never reaches the observer.
+	status, err := desk.Budget()
+	if err != nil {
+		return usage, err
+	}
+	if !status.Balanced() || status.AvailableMicros < 0 {
+		return usage, errors.New("V2 project budget is unbalanced or exhausted")
+	}
+	if phase, ok := status.Phases[reservation.Phase]; ok && phase.AvailableMicros < 0 {
+		return usage, errors.New("V2 phase ceiling is exhausted")
+	}
+	if reservation.Phase == V2PhasePlanning {
+		if err = desk.requirePlanningCutover(); err != nil {
+			return usage, err
+		}
 	}
 	request := V2FirstUseRequest{
 		EffectID: effectID, Kind: V2ClaimMetering, Phase: reservation.Phase, Lease: reservation.Lease,
@@ -716,6 +792,10 @@ func (r OrderRuntime) MeterAdmitted(ctx context.Context, desk *V2Desk, orderID, 
 		}); settleErr != nil {
 			return usage, errors.Join(err, settleErr)
 		}
+		return usage, err
+	}
+	if err == nil {
+		err = errors.New("V2 meter returned no signed final measurement")
 	}
 	return usage, err
 }

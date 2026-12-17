@@ -175,27 +175,30 @@ func (a V2DecisionAnswer) AnswerIDs() []string {
 // V2Assignment maps one subject and role to a primary owner and eligible
 // alternates. The subject never changes when an owner is replaced.
 type V2Assignment struct {
-	ID            string                 `json:"id"`
-	Route         string                 `json:"route"`
-	Purpose       chat.V2DecisionPurpose `json:"purpose"`
-	Role          string                 `json:"role"`
-	ScopeRevision uint64                 `json:"scope_revision"`
-	Generation    uint64                 `json:"generation"`
-	ScopeDigest   string                 `json:"scope_digest"`
-	SubjectDigest string                 `json:"subject_digest"`
-	DetailDigest  string                 `json:"detail_digest"`
-	PolicyDigest  string                 `json:"policy_digest"`
-	Requires      int                    `json:"requires"`
-	Manual        []string               `json:"manual,omitempty"`
-	Owner         string                 `json:"owner"`
-	Alternates    []string               `json:"alternates,omitempty"`
-	Delivery      string                 `json:"delivery"`
-	Attempt       int                    `json:"attempt"`
-	Resolved      bool                   `json:"resolved,omitempty"`
-	Retired       string                 `json:"retired,omitempty"`
-	Blocked       string                 `json:"blocked,omitempty"`
-	Created       time.Time              `json:"created"`
-	Updated       time.Time              `json:"updated"`
+	ID                      string                 `json:"id"`
+	Route                   string                 `json:"route"`
+	Purpose                 chat.V2DecisionPurpose `json:"purpose"`
+	Role                    string                 `json:"role"`
+	ScopeRevision           uint64                 `json:"scope_revision"`
+	Generation              uint64                 `json:"generation"`
+	ScopeDigest             string                 `json:"scope_digest"`
+	OrderV2ScopeSeal        string                 `json:"order_v2_scope_seal,omitempty"`
+	OrderV2ScopeBlob        string                 `json:"order_v2_scope_blob,omitempty"`
+	TrialInstructionsDigest string                 `json:"trial_instructions_digest,omitempty"`
+	SubjectDigest           string                 `json:"subject_digest"`
+	DetailDigest            string                 `json:"detail_digest"`
+	PolicyDigest            string                 `json:"policy_digest"`
+	Requires                int                    `json:"requires"`
+	Manual                  []string               `json:"manual,omitempty"`
+	Owner                   string                 `json:"owner"`
+	Alternates              []string               `json:"alternates,omitempty"`
+	Delivery                string                 `json:"delivery"`
+	Attempt                 int                    `json:"attempt"`
+	Resolved                bool                   `json:"resolved,omitempty"`
+	Retired                 string                 `json:"retired,omitempty"`
+	Blocked                 string                 `json:"blocked,omitempty"`
+	Created                 time.Time              `json:"created"`
+	Updated                 time.Time              `json:"updated"`
 }
 
 // V2Delivery is one durable invitation. Redelivery keeps the same ID; a
@@ -244,16 +247,19 @@ type V2PresentedSource struct {
 // requested and proposed behavior, exclusions, interfaces, risks, limits, cost,
 // checkpoints and links to full supporting detail.
 type V2DecisionPresentation struct {
-	Schema        string                 `json:"schema"`
-	Project       string                 `json:"project"`
-	Order         string                 `json:"order"`
-	Purpose       chat.V2DecisionPurpose `json:"purpose"`
-	Role          string                 `json:"role"`
-	ScopeRevision uint64                 `json:"scope_revision"`
-	Generation    uint64                 `json:"generation"`
-	PolicyDigest  string                 `json:"policy_digest"`
-	ScopeDigest   string                 `json:"scope_digest"`
-	SubjectDigest string                 `json:"subject_digest"`
+	Schema                  string                 `json:"schema"`
+	Project                 string                 `json:"project"`
+	Order                   string                 `json:"order"`
+	Purpose                 chat.V2DecisionPurpose `json:"purpose"`
+	Role                    string                 `json:"role"`
+	ScopeRevision           uint64                 `json:"scope_revision"`
+	Generation              uint64                 `json:"generation"`
+	PolicyDigest            string                 `json:"policy_digest"`
+	ScopeDigest             string                 `json:"scope_digest"`
+	OrderV2ScopeSeal        string                 `json:"order_v2_scope_seal,omitempty"`
+	OrderV2ScopeBlob        string                 `json:"order_v2_scope_blob,omitempty"`
+	TrialInstructionsDigest string                 `json:"trial_instructions_digest,omitempty"`
+	SubjectDigest           string                 `json:"subject_digest"`
 
 	Requested     string               `json:"requested"`
 	Contributions []V2PresentedSource  `json:"contributions,omitempty"`
@@ -307,19 +313,23 @@ type V2SampleCorrection struct {
 // V2Grant is the one authorization a clean scope approval produces. A retry
 // recovers this record; it is never issued twice for one scope revision.
 type V2Grant struct {
-	Schema        string    `json:"schema"`
-	ID            string    `json:"id"`
-	Order         string    `json:"order"`
-	ScopeDigest   string    `json:"scope_digest"`
-	PolicyDigest  string    `json:"policy_digest"`
-	SubjectDigest string    `json:"subject_digest"`
-	Decision      string    `json:"decision"`
-	ScopeRevision uint64    `json:"scope_revision"`
-	Generation    uint64    `json:"generation"`
-	Principals    []string  `json:"principals"`
-	ApprovedAt    time.Time `json:"approved_at"`
-	Expires       time.Time `json:"expires"`
-	Start         string    `json:"start_request"`
+	Schema                  string    `json:"schema"`
+	ID                      string    `json:"id"`
+	Order                   string    `json:"order"`
+	ScopeDigest             string    `json:"scope_digest"`
+	OrderV2ScopeSeal        string    `json:"order_v2_scope_seal,omitempty"`
+	OrderV2ScopeBlob        string    `json:"order_v2_scope_blob,omitempty"`
+	TrialInstructionsDigest string    `json:"trial_instructions_digest,omitempty"`
+	ProfileDigest           string    `json:"profile_digest,omitempty"`
+	PolicyDigest            string    `json:"policy_digest"`
+	SubjectDigest           string    `json:"subject_digest"`
+	Decision                string    `json:"decision"`
+	ScopeRevision           uint64    `json:"scope_revision"`
+	Generation              uint64    `json:"generation"`
+	Principals              []string  `json:"principals"`
+	ApprovedAt              time.Time `json:"approved_at"`
+	Expires                 time.Time `json:"expires"`
+	Start                   string    `json:"start_request"`
 }
 
 // V2Dispatch records the recoverable start request for a committed grant.
@@ -349,6 +359,7 @@ type V2HandledDecision struct {
 	SubjectDigest string          `json:"subject_digest"`
 	Verdict       string          `json:"verdict"`
 	Stage         string          `json:"stage"`
+	Counted       int             `json:"counted,omitempty"`
 	Complete      bool            `json:"complete"`
 	Pending       []string        `json:"pending,omitempty"`
 	Retired       []V2RetiredVote `json:"retired,omitempty"`
@@ -372,6 +383,7 @@ type V2DecisionState struct {
 	Opens         map[string]V2OpenDecision           `json:"opens,omitempty"`
 	Handled       map[string]V2HandledDecision        `json:"handled,omitempty"`
 	Retired       []V2RetiredVote                     `json:"retired,omitempty"`
+	RetiredGrants []V2Grant                           `json:"retired_grants,omitempty"`
 	Resume        string                              `json:"resume,omitempty"`
 	// ScopeRevisions numbers each frozen scope digest for the lifetime of the
 	// order. A checkpoint or dispute decision binds the revision it belongs to.
@@ -661,7 +673,11 @@ func (d *V2Desk) v2ProofAccess(ctx context.Context, a OrderAuthority, order V2Or
 	}
 	gateway, ok := a.(orderProofAuthority)
 	if !ok {
-		gateway = orderProofGateway{d.policy.Approvals.ProofSocket, ed25519.PublicKey(d.policy.ReadPublicKey)}
+		resolved, err := d.policy.Approvals.proofGateway(d.policy.ReadPublicKey)
+		if err != nil {
+			return "", err
+		}
+		gateway = resolved
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -670,7 +686,7 @@ func (d *V2Desk) v2ProofAccess(ctx context.Context, a OrderAuthority, order V2Or
 	_, _ = rand.Read(nonce[:])
 	registered := d.policy.Approvals.People[person]
 	return gateway.confirmProof(ctx, orderProofRequest{
-		Version: "esf.order-proof.v1", Nonce: hex.EncodeToString(nonce[:]), Deadline: deadline.UTC(),
+		Version: OrderProofVersion, Nonce: hex.EncodeToString(nonce[:]), Deadline: deadline.UTC(),
 		Project: order.Project, Order: order.ID, Subject: subject, User: person, Role: role,
 		Tenant: d.policy.Approvals.Tenant, Teams: registered.Teams, GitHub: registered.GitHub, Evidence: attachments,
 	})
@@ -815,6 +831,29 @@ func (d *V2Desk) v2BuildPresentation(order V2Order, proposal V2ProposalState, pu
 	}
 	for _, task := range frozen.Tasks {
 		packet.Tasks = append(packet.Tasks, V2PresentedTask{ID: task.ID, Kind: task.Kind, Owner: task.Owner, Repository: task.Repository, Summary: task.Summary, Risk: task.Risk})
+	}
+	if d.hasV2Profile() || d.cfg.Orders.V2ProfileFile != "" {
+		record, scopeErr := d.CurrentOrderV2Scope(order.ID)
+		if scopeErr != nil {
+			return V2DecisionPresentation{}, scopeErr
+		}
+		if record.FrozenDigest != frozen.Digest || record.EnvelopeDigest != env.Digest {
+			return V2DecisionPresentation{}, errors.New("V2 decision subject does not match the sealed evidence scope")
+		}
+		packet.OrderV2ScopeSeal = record.Seal.Digest
+		packet.OrderV2ScopeBlob = record.Blob
+		packet.TrialInstructionsDigest = record.TrialInstructionsDigest
+		packet.Detail["profile"] = record.ProfileDigest
+		packet.Detail["order_v2_scope_seal"] = record.Seal.Digest
+		packet.Detail["order_v2_scope_blob"] = record.Blob
+		packet.Detail["trial_instructions_digest"] = record.TrialInstructionsDigest
+	} else if record, scopeErr := d.CurrentOrderV2Scope(order.ID); scopeErr == nil &&
+		record.FrozenDigest == frozen.Digest && record.EnvelopeDigest == env.Digest {
+		packet.OrderV2ScopeSeal = record.Seal.Digest
+		packet.OrderV2ScopeBlob = record.Blob
+		packet.TrialInstructionsDigest = record.TrialInstructionsDigest
+		packet.Detail["order_v2_scope_seal"] = record.Seal.Digest
+		packet.Detail["trial_instructions_digest"] = record.TrialInstructionsDigest
 	}
 	packet.SubjectDigest = subjectFn(&packet)
 	packet.seal()
@@ -1156,13 +1195,19 @@ func (d *V2Desk) V2Route(ctx context.Context, a OrderAuthority, id string, ev V2
 					ID: assignmentID, Route: ev.ID, Purpose: target.Purpose, Role: plan.Role,
 					ScopeRevision: packet.ScopeRevision, Generation: packet.Generation,
 					ScopeDigest: packet.ScopeDigest, SubjectDigest: subject, DetailDigest: packet.Digest,
-					PolicyDigest: packet.PolicyDigest, Requires: plan.Requires, Manual: plan.Manual,
+					OrderV2ScopeSeal: packet.OrderV2ScopeSeal, OrderV2ScopeBlob: packet.OrderV2ScopeBlob,
+					TrialInstructionsDigest: packet.TrialInstructionsDigest,
+					PolicyDigest:            packet.PolicyDigest, Requires: plan.Requires, Manual: plan.Manual,
 					Owner: plan.Owner, Alternates: plan.Alternates,
 					Created: now, Updated: now,
 				}
 			}
 			if assignment.Resolved || assignment.Retired != "" {
 				return "", errors.New("V2 decision assignment is already closed")
+			}
+			if assignment.OrderV2ScopeSeal != packet.OrderV2ScopeSeal || assignment.OrderV2ScopeBlob != packet.OrderV2ScopeBlob ||
+				assignment.TrialInstructionsDigest != packet.TrialInstructionsDigest {
+				return "", errV2DecisionStale
 			}
 			assignment.Blocked = plan.Blocked
 			if plan.Blocked == "" {
@@ -1632,6 +1677,7 @@ type V2DecisionStatus struct {
 	Deliveries         []V2Delivery
 	Corrections        []V2SampleCorrection
 	Grants             []V2Grant
+	RetiredGrants      []V2Grant
 	Dispatch           []V2Dispatch
 	Counts             map[string]int
 	Retired            []V2RetiredVote
@@ -1661,7 +1707,9 @@ func (d *V2Desk) V2DecisionStatusFor(id string) (V2DecisionStatus, error) {
 	for _, grant := range mem.state.Grants {
 		status.Grants = append(status.Grants, grant)
 	}
+	status.Grants = append(status.Grants, mem.state.RetiredGrants...)
 	slices.SortFunc(status.Grants, func(a, b V2Grant) int { return strings.Compare(a.SubjectDigest, b.SubjectDigest) })
+	status.RetiredGrants = slices.Clone(mem.state.RetiredGrants)
 	for _, dispatch := range mem.state.Dispatch {
 		status.Dispatch = append(status.Dispatch, dispatch)
 	}
@@ -1883,6 +1931,9 @@ func (d *V2Desk) v2DecideOnce(ctx context.Context, a OrderAuthority, id string, 
 		if proposal.Frozen.Digest == "" || !proposal.Frozen.Sealed() {
 			return out, errV2DecisionStale
 		}
+		if err = d.v2RequireDecisionScope(mem.order, proposal, prior); err != nil {
+			return out, err
+		}
 		if _, authorityErr := d.v2Authority(ctx, a, mem.order, proposal.Frozen, proposal.Envelope, res.Event.Challenge.Binding.Reviewer, prior.Role, prior.SubjectDigest); authorityErr != nil {
 			return out, authorityErr
 		}
@@ -1938,6 +1989,9 @@ func (d *V2Desk) v2DecideOnce(ctx context.Context, a OrderAuthority, id string, 
 	}
 	if proposal.Frozen.Digest != assignment.ScopeDigest {
 		return out, errV2DecisionStale
+	}
+	if err = d.v2RequireDecisionScope(mem.order, proposal, assignment); err != nil {
+		return out, err
 	}
 	if assignment.Purpose == chat.V2DecisionScope && res.Answer.Verdict == "authorize" && !d.Protected() {
 		return out, errors.New("only protected V2 mode can authorize a scope")
@@ -2161,7 +2215,7 @@ func (d *V2Desk) v2DecideOnce(ctx context.Context, a OrderAuthority, id string, 
 		state.Handled[res.Event.Challenge.Nonce] = V2HandledDecision{
 			Nonce: res.Event.Challenge.Nonce, EventDigest: digestOf(res.Event), EventID: eventID,
 			Assignment: assignment.ID, SubjectDigest: assignment.SubjectDigest, Verdict: res.Answer.Verdict,
-			Stage: o.Stage, Complete: complete, Pending: pending,
+			Stage: o.Stage, Counted: len(principals), Complete: complete, Pending: pending,
 			Retired: retiredVotes, Correction: correctionID(correction), Resolution: resolution, At: writeNow,
 		}
 		stage = o.Stage
@@ -2321,6 +2375,19 @@ func (d *V2Desk) v2FinalizeScope(o *V2Order, state *V2DecisionState, subject, ev
 	if !ok || packet.Digest == "" {
 		return nil, nil, "", errors.New("scope decision has no sealed presentation")
 	}
+	if d.hasV2Profile() || d.cfg.Orders.V2ProfileFile != "" {
+		if packet.OrderV2ScopeSeal == "" || packet.TrialInstructionsDigest == "" || packet.OrderV2ScopeBlob == "" {
+			return nil, nil, "", errors.New("scope decision has no linked sealed evidence scope")
+		}
+		record, scopeErr := d.CurrentOrderV2Scope(o.ID)
+		if scopeErr != nil {
+			return nil, nil, "", scopeErr
+		}
+		if record.Seal.Digest != packet.OrderV2ScopeSeal || record.Blob != packet.OrderV2ScopeBlob ||
+			record.TrialInstructionsDigest != packet.TrialInstructionsDigest || record.FrozenDigest != packet.ScopeDigest {
+			return nil, nil, "", errors.New("scope decision no longer binds the current sealed evidence scope")
+		}
+	}
 	decision := digestOf(struct {
 		Subject string
 		Votes   []string
@@ -2329,11 +2396,30 @@ func (d *V2Desk) v2FinalizeScope(o *V2Order, state *V2DecisionState, subject, ev
 	grant := V2Grant{
 		Schema: "esf/order/decision/grant/v2", ID: grantID, Order: o.ID,
 		ScopeDigest: packet.ScopeDigest, PolicyDigest: digestOf(d.policy),
-		SubjectDigest: subject, Decision: decision, ScopeRevision: packet.ScopeRevision,
+		OrderV2ScopeSeal: packet.OrderV2ScopeSeal, OrderV2ScopeBlob: packet.OrderV2ScopeBlob,
+		TrialInstructionsDigest: packet.TrialInstructionsDigest,
+		SubjectDigest:           subject, Decision: decision, ScopeRevision: packet.ScopeRevision,
 		Generation: packet.Generation, Principals: names,
 		ApprovedAt: now, Expires: expires,
 	}
+	if d.hasV2Profile() {
+		grant.ProfileDigest = d.profile.Digest()
+	}
 	grant.Start = v2DecisionIDs("s2-", strings.Join([]string{"esf/order/decision/start", o.ID, grantID}, "\x00"))
+	var retired []V2Grant
+	for priorSubject, prior := range state.Grants {
+		if prior.Order == o.ID && (prior.ScopeDigest != grant.ScopeDigest || prior.OrderV2ScopeSeal != grant.OrderV2ScopeSeal) {
+			retired = append(retired, prior)
+			delete(state.Grants, priorSubject)
+		}
+	}
+	if len(retired) > 0 {
+		slices.SortFunc(retired, func(a, b V2Grant) int { return strings.Compare(a.ID, b.ID) })
+		state.RetiredGrants = append(state.RetiredGrants, retired...)
+		if len(state.RetiredGrants) > 64 {
+			state.RetiredGrants = state.RetiredGrants[len(state.RetiredGrants)-64:]
+		}
+	}
 	state.Grants[subject] = grant
 	dispatch := V2Dispatch{EventID: eventID, Grant: grant.ID, Start: grant.Start, Status: "pending", At: now}
 	state.Dispatch[eventID] = dispatch
@@ -2351,7 +2437,7 @@ func (d *V2Desk) v2FinalizeScope(o *V2Order, state *V2DecisionState, subject, ev
 func (d *V2Desk) v2HandledOutcome(mem v2DecisionMem, handled V2HandledDecision) (V2DecisionOutcome, error) {
 	out := V2DecisionOutcome{
 		Order: mem.order.ID, Assignment: handled.Assignment, Verdict: handled.Verdict,
-		Stage: handled.Stage, Resolution: handled.Resolution, Complete: handled.Complete,
+		Stage: handled.Stage, Resolution: handled.Resolution, Counted: handled.Counted, Complete: handled.Complete,
 		Pending: slices.Clone(handled.Pending), Retired: slices.Clone(handled.Retired),
 	}
 	if assignment, ok := mem.state.Assignments[handled.Assignment]; ok {

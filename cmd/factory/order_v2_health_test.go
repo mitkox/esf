@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,18 +30,18 @@ func TestOrderV2OperationsWired(t *testing.T) {
 	if err != nil || v2 == nil || v2.Name() != "v2" {
 		t.Fatalf("order v2 command missing: %v", err)
 	}
-	for _, name := range []string{"worker", "health", "restore"} {
+	for _, name := range []string{"worker", "health", "restore", "inventory", "reconcile-creation", "reconcile-trial", "cleanup-guests"} {
 		command, _, findErr := v2.Find([]string{name})
 		if findErr != nil || command == nil || command.Name() != name {
 			t.Fatalf("order v2 %s command missing: %v", name, findErr)
 		}
 	}
 	worker, _, _ := v2.Find([]string{"worker"})
-	if !worker.Hidden {
-		t.Fatal("V2 worker command must stay hidden in the library preview")
+	if worker.Hidden {
+		t.Fatal("V2 worker command must be visible for the production worker roles")
 	}
-	if len(worker.ValidArgs) != 2 || worker.ValidArgs[0] != factory.V2RoleCoordinator || worker.ValidArgs[1] != factory.V2RoleExecution {
-		t.Fatalf("V2 worker roles = %v, want coordinator and execution only", worker.ValidArgs)
+	if len(worker.ValidArgs) != 3 || worker.ValidArgs[0] != factory.V2RoleCoordinator || worker.ValidArgs[1] != factory.V2RoleExecution || worker.ValidArgs[2] != factory.V2RoleVerification {
+		t.Fatalf("V2 worker roles = %v, want coordinator, execution and verification", worker.ValidArgs)
 	}
 	health, _, _ := v2.Find([]string{"health"})
 	if health.Flags().Lookup("guests") == nil || health.Flags().Lookup("authority-window") == nil {
@@ -55,6 +57,26 @@ func TestOrderV2OperationsWired(t *testing.T) {
 	check, _, _ := restore.Find([]string{"check"})
 	if check.Flags().Lookup("guests") == nil {
 		t.Fatal("V2 restore check guest file flag is not wired")
+	}
+	inventory, _, _ := v2.Find([]string{"inventory"})
+	if inventory.Hidden || inventory.Args(inventory, []string{"a", "b"}) == nil || inventory.Args(inventory, nil) != nil {
+		t.Fatal("V2 inventory command must accept an optional output file and stay advertised")
+	}
+	reconcileCreation, _, _ := v2.Find([]string{"reconcile-creation"})
+	if reconcileCreation.Hidden || reconcileCreation.Flags().Lookup("guests") == nil ||
+		reconcileCreation.Flags().Lookup("evidence") == nil ||
+		reconcileCreation.Args(reconcileCreation, []string{"order"}) == nil ||
+		reconcileCreation.Args(reconcileCreation, []string{"order", "effect"}) != nil {
+		t.Fatal("V2 reconcile-creation command surface is not wired")
+	}
+	reconcileTrial, _, _ := v2.Find([]string{"reconcile-trial"})
+	if reconcileTrial.Hidden || reconcileTrial.Args(reconcileTrial, nil) == nil ||
+		reconcileTrial.Args(reconcileTrial, []string{"order"}) != nil {
+		t.Fatal("V2 reconcile-trial command surface is not wired")
+	}
+	cleanup, _, _ := v2.Find([]string{"cleanup-guests"})
+	if cleanup.Hidden || cleanup.Args(cleanup, []string{"a", "b"}) == nil || cleanup.Args(cleanup, nil) != nil {
+		t.Fatal("V2 cleanup-guests command surface is not wired")
 	}
 }
 
@@ -168,8 +190,15 @@ func v2CLIFixture(t *testing.T) (configPath, orderID string) {
 	if err = os.MkdirAll(repo, 0700); err != nil {
 		t.Fatal(err)
 	}
+	proofPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	policy := factory.OrderPolicy{
 		Project: "proj",
+		Approvals: factory.OrderApprovals{
+			ProofKey: proofPub, ProofKeyMode: factory.ProofKeyModeDedicated,
+		},
 		Limits: factory.OrderLimits{
 			LifetimeSeconds: 3600, Parallel: 2, Repairs: 2, MaxAttempts: 3,
 			MaxCostMicros: 1_000_000, AttemptMicros: 100_000, VerificationMicros: 100_000,
@@ -324,5 +353,154 @@ func TestOrderV2HealthAndRestoreCommands(t *testing.T) {
 	}
 	if _, err = runV2Command(t, []string{"health"}, "--config", configPath, "--guests", dir, orderID, "30m"); err == nil {
 		t.Fatal("health accepted a non-regular guest inventory")
+	}
+}
+
+func TestOrderV2InventoryAndReconcileCommandsValidate(t *testing.T) {
+	configPath, orderID := v2CLIFixture(t)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "guests.json")
+
+	for name, args := range map[string][]string{
+		"relative inventory target": {"inventory", "relative.json"},
+		"invalid order":             {"cleanup-guests", "../escape"},
+		"invalid reconcile order":   {"reconcile-creation", "../escape", "effect"},
+		"invalid reconcile effect":  {"reconcile-creation", orderID, "../escape"},
+		"invalid trial order":       {"reconcile-trial", "../escape"},
+	} {
+		if _, err = runV2Command(t, args, "--config", configPath); err == nil {
+			t.Fatalf("%s: invalid operator inventory/reconcile argument was accepted", name)
+		}
+	}
+
+	publicDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(publicDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runV2Command(t, []string{"inventory", filepath.Join(publicDir, "guests.json")}, "--config", configPath); err == nil {
+		t.Fatal("inventory accepted a public output directory")
+	}
+	if err = os.WriteFile(target, []byte("[]"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runV2Command(t, []string{"inventory", target}, "--config", configPath); err == nil {
+		t.Fatal("inventory accepted an existing public target file")
+	}
+	if err = os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	// A valid target still fails closed when the authenticated Cube provider
+	// is not configured, and no partial file is written.
+	if _, err = runV2Command(t, []string{"inventory", target}, "--config", configPath); err == nil {
+		t.Fatal("inventory succeeded without an authenticated Cube provider")
+	}
+	if _, err = os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("failed inventory wrote a file: %v", err)
+	}
+	// Cleanup and reconciliation fail closed without provider credentials.
+	if _, err = runV2Command(t, []string{"cleanup-guests", orderID}, "--config", configPath); err == nil {
+		t.Fatal("cleanup succeeded without an authenticated provider")
+	}
+	if _, err = runV2Command(t, []string{"reconcile-creation", orderID, "effect-1"}, "--config", configPath); err == nil {
+		t.Fatal("creation reconciliation succeeded without an authenticated provider")
+	}
+	if _, err = runV2Command(t, []string{"reconcile-trial", orderID}, "--config", configPath); err == nil {
+		t.Fatal("trial reconciliation succeeded without an authenticated provider")
+	}
+	// Health and restore accept the owner-only inventory format written by the
+	// factory inventory writer.
+	if err = factory.WriteV2GuestInventory(target, []factory.V2GuestRecord{}); err != nil {
+		t.Fatalf("write operator inventory: %v", err)
+	}
+	if info, statErr := os.Lstat(target); statErr != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("inventory writer mode = %v %v", info, statErr)
+	}
+	if out, err := runV2Command(t, []string{"health"}, "--config", configPath, "--guests", target, orderID, "30m"); err != nil ||
+		!strings.Contains(out, `"anchored":true`) {
+		t.Fatalf("health with exported inventory = %v %s", err, out)
+	}
+	// An invalid evidence file is refused before provider access.
+	evidence := filepath.Join(dir, "evidence.json")
+	if err = os.WriteFile(evidence, []byte(`{"unknown":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runV2Command(t, []string{"reconcile-creation", orderID, "effect-1", "--guests", target, "--evidence", evidence}, "--config", configPath); err == nil {
+		t.Fatal("reconcile-creation accepted malformed evidence")
+	}
+}
+
+func TestOrderV2InventoryCommandExportsOwnerOnlyProviderInventory(t *testing.T) {
+	configPath, orderID := v2CLIFixture(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "inventory command must not mutate the provider", http.StatusMethodNotAllowed)
+			return
+		}
+		_, _ = w.Write([]byte(`[{"sandboxID":"guest-cli","templateID":"tpl","state":"running","metadata":{"origin":"v2","order_id":"` + orderID + `","effect_id":"effect-1","purpose":"attempt"}}]`))
+	}))
+	defer server.Close()
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = append(raw, []byte("\n[cube]\napi_url = \""+server.URL+"\"\ntemplate_id = \"tpl\"\nproxy_node_ip = \"127.0.0.1\"\nproxy_port_http = 80\n")...)
+	if err = os.WriteFile(configPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "guests.json")
+	out, err := runV2Command(t, []string{"inventory", target}, "--config", configPath)
+	if err != nil || !strings.Contains(out, `"guests":1`) {
+		t.Fatalf("inventory command = %v %s", err, out)
+	}
+	info, err := os.Lstat(target)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		t.Fatalf("inventory output mode = %v %v", info, err)
+	}
+	guests, err := v2OpsGuests(target)
+	if err != nil {
+		t.Fatalf("inventory output not compatible with --guests: %v", err)
+	}
+	infos, err := guests()
+	if err != nil || len(infos) != 1 || infos[0].ID != "guest-cli" || infos[0].Metadata["order_id"] != orderID {
+		t.Fatalf("inventory output = %+v %v", infos, err)
+	}
+	// stdout mode emits the same JSON array.
+	out, err = runV2Command(t, []string{"inventory"}, "--config", configPath)
+	if err != nil || !strings.Contains(out, `"guest-cli"`) || !strings.Contains(out, `"order_id":"`+orderID+`"`) {
+		t.Fatalf("inventory stdout = %v %s", err, out)
+	}
+}
+
+func TestOrderV2HealthAlertExitAndPrivacy(t *testing.T) {
+	configPath, orderID := v2CLIFixture(t)
+	// A 1ns threshold leaves the just-created order stale, so the health
+	// command must report the code, keep private content out and exit nonzero.
+	out, err := runV2Command(t, []string{"health"}, "--config", configPath, orderID, "1ns")
+	if err == nil {
+		t.Fatalf("health with a stale alert exited zero: %s", out)
+	}
+	if !strings.Contains(out, `"stale"`) || !strings.Contains(out, `"alerts"`) {
+		t.Fatalf("health output did not carry the alert code and count fields: %s", out)
+	}
+	for _, secret := range []string{orderID, "alice", "Add CSV export of readings", "proj"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("health output leaked %q: %s", secret, out)
+		}
 	}
 }

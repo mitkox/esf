@@ -93,9 +93,36 @@ approvals' policy deadlines. Repairs share that deadline.
 
 The operator must provide a private Unix stream socket at the absolute
 path in `Approvals.ProofSocket`. Restrict it to the coordinator and the
-[console gateway](order-access.md). The gateway holds the Ed25519 key
-corresponding to `ReadPublicKey`. Keep that private key separate from
-the Teams event and factory signing keys.
+proof service (or the legacy [console gateway](order-access.md) when the
+explicit legacy marker is selected). Keep every proof private key separate
+from the Teams event, factory and read signing keys.
+
+The proof verification key is selected explicitly by
+`Approvals.ProofKeyMode`:
+
+- `dedicated` verifies acknowledgements with `Approvals.ProofKey`, the
+  dedicated proof service's public key. The proof key must be a 32-byte Ed25519
+  key and must differ from `ReadPublicKey`; read-key reuse is refused even when
+  a read key is configured. New and lab V2 configurations must select
+  `dedicated` and configure a distinct proof key.
+- `legacy-read` is the explicit compatibility marker for existing
+  Teams-gateway deployments whose proof service signs with the read key. It
+  falls back to `ReadPublicKey`, is refused by the dedicated proof service and
+  must not also pin `Approvals.ProofKey`.
+- An unset or invalid mode, a dedicated mode without a valid proof key, or a
+  contradictory policy fails closed. A policy with no proof fields remains
+  decodable for compatibility, but no proof request is accepted until the
+  operator selects a mode explicitly.
+
+The order policy decoder accepts both the documented snake_case JSON names
+(`proof_key`, `proof_key_mode`) and the Go field names, refuses unknown or
+duplicate fields, and rejects contradictory proof settings when a policy is
+loaded. Proof private keys never enter the coordinator, the operator gateway,
+the CLI or child processes.
+
+[Console read assertions](../internal/operator/gateway.go) continue to verify
+only with the gateway's `ReadPublicKey`/read key. A proof acknowledgement is
+never a console read credential.
 
 The coordinator opens a fresh connection before issuing each challenge,
 when accepting a decision and for every retained vote counted toward quorum.
@@ -118,11 +145,60 @@ inconclusive check by closing the connection. Synchronize clocks.
 
 On success sign the ASCII prefix `esf.order-proof.allow.v1`, one LF and
 the exact received JSON bytes excluding the final LF. Write the 64 raw
-Ed25519 signature bytes and close the connection. The coordinator rejects
-an unavailable service, a missing or invalid signature and late replies.
-It records the signature's SHA-256 digest in the vote's `ProofAccess` field
-for comparison with gateway records. This exchange cannot authorize a
-console download. Use a separate signed assertion for each private read.
+Ed25519 signature bytes and close the connection with no signature on denial.
+The coordinator verifies the acknowledgement with the mode-selected proof key
+(dedicated proof key or the explicit legacy read-key fallback), rejects an
+unavailable service, a missing or invalid signature and late replies, and
+records the signature's SHA-256 digest in the vote's `ProofAccess` field for
+comparison with gateway records. This exchange cannot authorize a console
+download. Use a separate signed assertion for each private read.
+
+### Local proof service
+
+`factory order gateway proof serve CONFIG` runs the separate local proof
+service. Its owner-only JSON config names `project`, `policy_file`,
+`public_key_file` (the trusted order journal verification key),
+`journal_root` and `audit_root` (read-only canonical private V2 journal and
+anchor directories), `proof_key_file` (owner-only PKCS#8 Ed25519 proof private
+key) and `socket` (an absolute socket path in an owner-only directory). The
+policy must select `ProofKeyMode: dedicated`, its `ProofKey` must match the
+loaded proof key file, and any configured `ReadPublicKey` must be a distinct key.
+Missing, malformed, world-readable, symlinked or mismatched config, policy,
+key or root paths fail before a listener opens.
+
+The service loads the policy and journal read-only for every request, so a
+revoked person, role, key or unavailable journal takes effect on the next
+request without a restart. It accepts only the coordinator's same-user Unix
+peer credentials on its `0600` owner-only socket and never opens a writer
+desk, creates directories or writes the journal. An unrelated peer or an
+owner-insecure socket is refused.
+
+Each request must be one bounded canonical UTF-8 JSON line ending in LF; the
+service re-encodes the parsed request and requires the exact received bytes.
+It validates the version (`esf.order-proof.v1`), a fresh 32-hex-character
+nonce (single-use while its deadline can hold), a UTC deadline no more than
+five seconds ahead and still in the future, the project and order, and the
+evidence digest map. It then independently rechecks the current read-only V2
+order state:
+
+- the request, frozen scope and current candidate evidence digests must match
+  the exact current attachments (`request.json`, `scope.json` and, when a
+  current candidate exists, `candidate.json`), with no missing or extra
+  entries;
+- the person must be currently registered and linked with both Teams and
+  GitHub identities, excluded as a requester or sponsor alias, holding the
+  requested role in both the live policy and the frozen envelope, and matching
+  the request tenant and identity fields;
+- the subject must be one the current sealed proposal and journal state
+  permits (scope, package, current checkpoint sample or dispute, or a still
+  open subject whose sealed presentation binds the current scope digest,
+  generation and policy digest); a held order denies scope and package proof,
+  and mismatched or stale candidate/scope subjects are denied.
+
+Unknown, revoked, stale, held or mismatched requests receive no signature and
+the connection closes. The service logs only stable refusal classes, never
+request bytes, people, evidence names, digests or key material (startup logs
+only its bound socket path).
 
 Before enabling a project, demonstrate a real human confirmation, a refused
 wrong recipient, expired and replayed actions, and live permission readback.
@@ -244,14 +320,60 @@ Each connection carries exactly one request and one response, with no bearer
 token, URL, reusable session or credential:
 
 1. A 4-byte big-endian body length, then a canonical JSON body of at most
-   2 MiB. Larger or empty frames are refused before content is read.
+   2 MiB. Larger or empty frames are refused before content is read. Response
+   frames carry the same length prefix and are bounded at 384 MiB for
+   authenticated export bundles; other responses remain small and bounded.
 2. Request fields: `version` (`esf/order/gateway/v2`), `operation`
-   (`submit`, `contribute`, `inspect` or `team-import`), and exactly the
-   matching payload: `intake` envelope, `read` assertion, or `order` plus
-   a base64 `team_input`.
+   (`submit`, `contribute`, `inspect`, `team-import`, `action-inspect`,
+   `inbox`, `ack`, `pickup`, `confirm`, `package-route`, `package-status`,
+   `feedback`, `feedback-ask`, `resolve` or `export`), and exactly the
+   matching payload: `intake` envelope, `read` assertion, `order` plus a
+   base64 `team_input`, or a signed `action`.
 3. Response fields: `version`, `ok`, an optional stable `error` class and the
-   `result` or `view`. Error classes never contain text, identity, keys or a
-   probe result.
+   matching outcome: `result`, `view`, `inbox`, `delivery`, `receipt`,
+   `pickup`, `confirmation`, `package_route`, `package_status`,
+   `decision_route`, `feedback_outcome` or `bundle`. Error classes never
+   contain text, identity, keys or a probe result.
+
+### Signed gateway actions
+
+Local operator-gateway actions use a separate signed envelope,
+`esf/order/gateway-action/v2`. Its signing bytes are the ASCII prefix
+`esf.order.gateway.action.v2`, one NUL byte, then the `sha256:` content digest
+of the action fields in order:
+
+`Version, Purpose, Project, TenantID, ConversationID, Person, TeamsUserID,
+Role, Team, Sponsor, Order, RequestID, IssuedAt, ExpiresAt, Delivery,
+Assignment, Decision, Package, Claim, Advice, Report, Resolution,
+CandidateDigest, Event, Digest`
+
+The operator gateway derives `Person`, `TeamsUserID`, `Role`, `Project` and
+`Team` from kernel peer credentials, its owner-only registry and config; the
+client request cannot supply or override them. Read-only purposes (`inspect`,
+`inbox`, `package-status`, `export`) are signed with the inspect/read key.
+Command and decision purposes (`ack`, `pickup`, `confirm`, `package-route`,
+`feedback`, `feedback-ask`, `resolve`) are signed with the decision key; the
+`confirm` action also carries the gateway-signed decision event over the exact
+factory challenge and verdict. The coordinator verifies each action against
+the purpose-bound public key pinned in policy, the current tenant, project,
+replay window, enrolled actor and live view authority before executing it.
+
+`submit` and `contribute` instead send the gateway-signed intake envelopes
+described above. Their stable request IDs have coordinator-side semantic
+replay: identical content returns the recorded outcome and changed content is
+refused. For gateway actions, the local gateway reuses the exact signed bytes
+for a repeated request ID and identical content, so the coordinator returns
+its recorded outcome; changed content under the same request ID is refused as
+a conflict before reaching the coordinator. The journal remains the durable
+authority across gateway restarts.
+
+Pickup returns the exact presentation and a fresh factory-signed challenge
+without recording a vote. Confirmation is a separate explicit request: the
+`--confirm-verdict` flag and answer file must match, and no verdict is
+preselected or defaulted. Package `accept`, `return` and `reject` follow the
+same pickup/confirm discipline. The coordinator enforces quorum, distinct
+linked principals, reviewer eligibility, proof access, policy freshness,
+assigned manual judgments, required trial receipts and unresolved holds.
 
 ### CLI
 
@@ -264,15 +386,35 @@ factory order v2 serve      SOCKET
 factory order v2 verify     BUNDLE PUBLIC_KEYS [--head DIGEST --generation N --as-of RFC3339]
 ```
 
-V2 package review, export, dispatch, scan and wake are library-only in this
-release; the package and export CLI commands are hidden and not part of the
-shipped operator flow. The exported library seams remain the tested boundary.
-
 Without `--socket` the command drives the local coordinator desk; `serve`
 exposes the private socket. The CLI only reads signed files: it never signs an
 envelope and never handles a gateway private key. The [gateway tests](../internal/factory/order_gateway_test.go)
 cover the refusals, retries and socket exchange with synthetic keys; a real
 gateway, tenant and enrolled person remain a site qualification step.
+
+Production operators use the authenticated local gateway commands instead of
+holding gateway keys:
+
+```sh
+factory order gateway submit --socket PATH --request-id REQ "Add a CSV export…"
+factory order gateway inspect --socket PATH ORDER
+factory order gateway inbox --socket PATH ORDER
+factory order gateway pickup --socket PATH ORDER ASSIGNMENT answer.json > pickup.json
+factory order gateway confirm --socket PATH ORDER pickup.json --confirm-verdict authorize
+factory order gateway package route --socket PATH ORDER
+factory order gateway package accept --socket PATH ORDER ASSIGNMENT answer.json --confirm accept
+factory order gateway package status --socket PATH ORDER
+factory order gateway feedback --socket PATH ORDER claim.json [advice.json]
+factory order gateway resolve --socket PATH ORDER REPORT --verdict change --reason "…"
+factory order gateway export --socket PATH ORDER > package.json
+```
+
+`order gateway package return|reject` use the same explicit `--confirm`
+contract. `order gateway ask-owner` routes a competing-interpretation report to
+its mapped owner. V2 package review, export, dispatch, scan and wake are part
+of the shipped CLI surface; the direct `order v2 package …` and
+`order v2 export` commands remain compatibility/local-desk commands, while the
+local gateway is the production authenticated action path.
 
 ## V2 decisions: scope, checkpoints, disputes and package review
 
@@ -424,11 +566,51 @@ retained corrections, not the order's journal counter.
    a returned package remains verifiable after the active candidate has cleared.
 
 The operator CLI's shipped V2 offline command is `order v2 verify` (see
-[operator commands](order-cli.md)). Package routing, package decisions and
-export are library-only in this release; their CLI commands are hidden for
-compatibility and are not part of the shipped operator flow. The CLI never
-signs a gateway action, and a decision without a trusted current or newer
-checkpoint is refused rather than guessed.
+[operator commands](order-cli.md)); export through the authenticated
+`order gateway export` and verify offline against trusted keys and an external
+head. Package routing and decisions are available through `order gateway
+package route|status|accept|return|reject` and the local-desk `order v2 package`
+commands. The CLI never signs a gateway action, and a decision without a
+trusted current or newer checkpoint is refused rather than guessed.
+
+### Deployed decision lifecycle
+
+The coordinator workflow continues past qualification. For a profile-backed
+order it routes package review for the exact sealed scope revision and current
+candidate generation, opens the required reviewer trials, and moves into
+`review` only after every required trial receipt is complete, cleanup is
+confirmed and the candidate still carries every active correction. Package
+acceptance rechecks the current sealed scope, a current unexpired grant bound
+to that scope seal, distinct eligible principals for every seat, complete
+machine evidence, manual judgments and no pending triage, unresolved impact,
+sample correction or hold. A missing trial receipt, failed check, stale scope,
+revoked voter, wrong principal or incomplete quorum leaves the review open.
+Duplicate and racing dispositions still commit one winner under the journal
+write; late actions see the recorded state and cannot accept a superseded
+candidate.
+
+A returned candidate retains its correction and is replaced under a fresh
+scope authorization. The replacement reopens only affected tasks and their
+dependents, carries already confirmed unaffected outputs through signed reuse
+records without charging them again, retains the correction on the new
+candidate, and must pass qualification and every required check again before
+package review. The export keeps the returned disposition, correction chain
+and sealed trial instructions digest verifiable against the independent head.
+A covered trial defect withdraws readiness, records the contributing eligible
+reviewer's return of the exact candidate, and follows the same replacement
+path; resolving an owner dispute with `uphold` resumes the recorded stage
+without a new charge, while `change` returns to planning and requires fresh
+scope authorization.
+
+Recorded feedback is classified once per contribution set under a
+deterministic event identity. Duplicate reports retain both authors on one
+correction; a competing interpretation routes one packet to the mapped owner
+or an eligible alternate; an unmapped impact remains visibly held; and a
+closed order or candidate reports its recorded status without reopening.
+Without a configured triage producer, new contributions remain in a visible
+pending-triage hold until the explicit gateway or owner feedback action
+reconciles them. These transitions grant no merge, deployment or release
+authority.
 
 ### Packets and outcomes
 
@@ -463,3 +645,12 @@ change beyond the existing grant needs fresh scope authorization. A dispute
 The operator CLI forwards these coordinator operations; it never signs a
 gateway private key. Live Teams, GitHub, proof and risk services remain site
 checks.
+
+These decision, package-review, feedback and rework paths are covered by
+deterministic tests with fixture identities and keys; live GitHub permission
+facts, proof service behavior, gateway identity and human decisions remain
+mandatory real-path lab gates recorded with
+[v2-lab-qualification.md](v2-lab-qualification.md). Missing, failed or
+unproven mandatory gates keep lab qualification **not passed** and protected
+admission closed; package acceptance grants no merge, deployment or release
+authority.

@@ -224,6 +224,15 @@ type V2ProposalState struct {
 	Draft           spec.V2Draft        `json:"draft"`
 	Frozen          spec.V2Frozen       `json:"frozen"`
 	Discards        []V2ProposalDiscard `json:"discards,omitempty"`
+	// OrderV2ScopeSeal and OrderV2ScopeBlob link the frozen proposal to the
+	// coordinator-sealed evidence.OrderV2Scope that scope review authorized.
+	OrderV2ScopeSeal string            `json:"order_v2_scope_seal,omitempty"`
+	OrderV2ScopeBlob string            `json:"order_v2_scope_blob,omitempty"`
+	Usage            []V2PlanningUsage `json:"usage,omitempty"`
+	// OrderRevision is the order revision immediately before the proposal
+	// compilation transition that stored this state. A restart can recover the
+	// stored proposal without invoking the planning program a second time.
+	OrderRevision uint64 `json:"order_revision,omitempty"`
 }
 
 // V2PlannerSource is the public attribution of one recorded source.
@@ -399,7 +408,7 @@ func (d *V2Desk) CompileProposal(ctx context.Context, id string, ev V2Event, env
 		if stored.Result.Digest != state.Result.Digest {
 			return "", ErrV2DiscoverySuperseded
 		}
-		current, inputErr := d.discoveryInputFor(o, stored.Envelope)
+		current, inputErr := d.v2DiscoveryInputForStored(o, stored.Envelope, stored.Result.InputDigest)
 		if inputErr != nil {
 			return "", inputErr
 		}
@@ -426,6 +435,7 @@ func (d *V2Desk) CompileProposal(ctx context.Context, id string, ev V2Event, env
 		storedProposal.Envelope = env
 		storedProposal.Proposal = proposal
 		storedProposal.Draft = draft
+		storedProposal.OrderRevision = o.Revision
 		if putErr := o.PutUnit(v2ProposalUnit, storedProposal); putErr != nil {
 			return "", putErr
 		}
@@ -521,7 +531,7 @@ func (d *V2Desk) FreezeProposal(ctx context.Context, id string, ev V2Event, choi
 		if unitErr := o.Unit(v2DiscoveryUnit, &discoveryState); unitErr != nil {
 			return "", errors.New("V2 order has no discovery evidence")
 		}
-		current, inputErr := d.discoveryInputFor(o, discoveryState.Envelope)
+		current, inputErr := d.v2DiscoveryInputForStored(o, discoveryState.Envelope, stored.InputDigest)
 		if inputErr != nil {
 			return "", inputErr
 		}
@@ -548,28 +558,101 @@ func (d *V2Desk) FreezeProposal(ctx context.Context, id string, ev V2Event, choi
 // v2CurrentDiscovery returns the sealed discovery state only while it still
 // matches the order's current inputs.
 func (d *V2Desk) v2CurrentDiscovery(order V2Order) (V2DiscoveryState, spec.V2Evidence, error) {
+	state, evidence, _, err := d.v2CurrentDiscoveryForInputs(order)
+	return state, evidence, err
+}
+
+// v2CurrentDiscoveryForInputs is the U8 post-authorization feedback hook. An
+// order contribution recorded after the sealed discovery result is feedback
+// for a future replan, not a change to the inputs the authorized scope was
+// discovered from. When the current scope record names the exact contribution
+// membership its discovery evidence covered, that membership is rechecked
+// byte-for-byte; any other input change still reports discovery as superseded.
+func (d *V2Desk) v2CurrentDiscoveryForInputs(order V2Order) (V2DiscoveryState, spec.V2Evidence, []string, error) {
 	var state V2DiscoveryState
 	if err := order.Unit(v2DiscoveryUnit, &state); err != nil {
-		return state, spec.V2Evidence{}, errors.New("V2 order has no discovery evidence")
+		return state, spec.V2Evidence{}, nil, errors.New("V2 order has no discovery evidence")
 	}
 	if state.Pending != "" {
-		return state, spec.V2Evidence{}, ErrV2DiscoveryBusy
+		return state, spec.V2Evidence{}, nil, ErrV2DiscoveryBusy
 	}
 	if !state.Envelope.Sealed() || !state.Result.Sealed() {
-		return state, spec.V2Evidence{}, fmt.Errorf("%w: stored discovery evidence changed", ErrV2DiscoveryEvidence)
+		return state, spec.V2Evidence{}, nil, fmt.Errorf("%w: stored discovery evidence changed", ErrV2DiscoveryEvidence)
 	}
 	request, err := v2OrderRequest(order)
 	if err != nil {
-		return state, spec.V2Evidence{}, err
+		return state, spec.V2Evidence{}, nil, err
 	}
 	current, err := d.discoveryInput(order, state.Envelope, request)
 	if err != nil {
-		return state, spec.V2Evidence{}, err
+		return state, spec.V2Evidence{}, nil, err
 	}
-	if current.Digest != state.Result.InputDigest {
-		return state, spec.V2Evidence{}, ErrV2DiscoverySuperseded
+	if current.Digest == state.Result.InputDigest {
+		return state, v2ProposalEvidence(state), sortedV2InputIDs(order.Inputs), nil
 	}
-	return state, v2ProposalEvidence(state), nil
+	var scopes V2OrderV2ScopeState
+	if scopeErr := order.Unit(v2OrderScopeUnit, &scopes); scopeErr == nil &&
+		scopes.Current.Seal.Digest != "" && scopes.Current.DiscoveryInputsBound {
+		members := scopes.Current.DiscoveryInputs
+		filtered := order
+		filtered.Inputs = make(map[string]V2Contribution, len(members))
+		for _, id := range members {
+			if contribution, ok := order.Inputs[id]; ok {
+				filtered.Inputs[id] = contribution
+			}
+		}
+		filteredRequest, requestErr := v2OrderRequest(filtered)
+		if requestErr != nil {
+			return state, spec.V2Evidence{}, nil, requestErr
+		}
+		current, err = d.discoveryInput(filtered, state.Envelope, filteredRequest)
+		if err == nil && current.Digest == state.Result.InputDigest {
+			return state, v2ProposalEvidence(state), slices.Clone(members), nil
+		}
+	}
+	return state, spec.V2Evidence{}, nil, ErrV2DiscoverySuperseded
+}
+
+func sortedV2InputIDs(inputs map[string]V2Contribution) []string {
+	ids := make([]string, 0, len(inputs))
+	for id := range inputs {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// v2DiscoveryInputForStored rechecks the stored discovery input inside a
+// conditional transition. Contributions added after the authorized scope's
+// discovery result are excluded using the recorded membership; without a
+// bounded membership the full current input must match exactly.
+func (d *V2Desk) v2DiscoveryInputForStored(order *V2Order, env V2DiscoveryEnvelope, expected string) (v2DiscoveryInput, error) {
+	current, err := d.discoveryInputFor(order, env)
+	if err == nil && current.Digest == expected {
+		return current, nil
+	}
+	var scopes V2OrderV2ScopeState
+	if scopeErr := order.Unit(v2OrderScopeUnit, &scopes); scopeErr == nil &&
+		scopes.Current.Seal.Digest != "" && scopes.Current.DiscoveryInputsBound {
+		filtered := *order
+		filtered.Inputs = make(map[string]V2Contribution, len(scopes.Current.DiscoveryInputs))
+		for _, id := range scopes.Current.DiscoveryInputs {
+			if contribution, ok := order.Inputs[id]; ok {
+				filtered.Inputs[id] = contribution
+			}
+		}
+		request, requestErr := v2OrderRequest(filtered)
+		if requestErr == nil {
+			filteredInput, inputErr := d.discoveryInput(filtered, env, request)
+			if inputErr == nil && filteredInput.Digest == expected {
+				return filteredInput, nil
+			}
+		}
+	}
+	if err != nil {
+		return current, err
+	}
+	return current, ErrV2DiscoverySuperseded
 }
 
 func v2ProposalSources(order V2Order) (map[string]spec.V2Source, error) {

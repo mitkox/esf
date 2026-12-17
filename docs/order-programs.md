@@ -133,18 +133,32 @@ using the profile for a product decision.
 
 ## V2 qualification (work order evidence v2)
 
-V2 qualification is a library preview in this release. The exported
-qualification seam below is exercised by the committed library tests; no
-shipped worker, workflow or CLI command calls it, and the chart deploys no V2
-verification worker. V2 discovery, planning, qualification, trial, package
-review and feedback are library-only, and the internal exported APIs are
-library seams without production callers.
+V2 qualification uses the production coordinator/verification worker split,
+with the library `QualifyOrderV2` seam kept below for tests and legacy callers.
+The coordinator derives the complete `OrderV2QualifyInput` (sealed scope,
+trial instructions, attempts/projections, reuse, corrections, supporting
+documents and profile pins) and runs prepare/record activities; the
+journal-free verification worker registers `V2VerificationQualify` and
+`V2VerificationTrial` on its isolated queue and runs the disposable
+build/install/observe/capture phases and the pinned guest-side trial runtime
+without a journal desk, policy file, signing key or model secret. Reviewer
+trials use the same split: the coordinator prepares the bounded trial job and
+the verification worker creates, serves and tears down the disposable trial
+guest through the gateway viewer and allowlisted relay. Package review and
+feedback are coordinator lifecycle callers exposed through the operator
+gateway.
 
 V2 keeps the V1 split between build, install and observe, then adds an
-independent capture step for visible criteria. The profile pins five
-executables: `builder`, `installer`, `verifier`, `observer` and `sanitizer`.
-Every digest must equal the authorized V2 scope. A changed mandatory program
-invalidates the generation before any Cube is created.
+independent capture step for visible criteria. The credential-free profile pins
+the lifecycle/trial programs as well as the five qualification executables:
+`planning`, `feedback`, `builder`, `installer`, `verifier`, `observer`,
+`sanitizer`, and the guest-side `trial_client` and `trial_browser`, plus the
+approved `trial.md` bindings and trial template contract. Every digest must
+equal the authorized V2 scope and profile. The runtime pin fields are not an
+independent source: a profile pin is never satisfied by a runtime pin, and a
+changed mandatory program invalidates the generation before any Cube is
+created. Real pinned programs and template contract remain mandatory lab
+gates (see [order-qualification.md](order-qualification.md)).
 
 The factory runs four disposable guests in the order fixed by the signed
 scope:
@@ -277,12 +291,117 @@ before any guest is created.
 
 The seam validates the approved `BudgetPolicy`, then for each qualification
 phase reserves a bounded verification-phase journal entry through `V2Desk` and
-settles it once teardown is confirmed. Every guest is created through
-`V2CreationAdapter` with `v2CreateGuardFor`, which claims and begins first use
-before the provider call; an unconfirmed teardown invalidates the
-qualification. The seam writes only those per-phase budget reservations and
-settlements through `V2Desk`; it commits no candidate journal transition and
-starts no repair. The caller still commits the sealed candidate result.
+settles only its signed final measurement after the guest is confirmed gone.
+Every guest is created through `V2CreationAdapter` with `v2CreateGuardFor`,
+which claims and begins first use before the provider call; an unconfirmed
+teardown or a missing signature invalidates the qualification. The library
+seam writes only those per-phase budget reservations and settlements through
+`V2Desk`; it commits no candidate journal transition and starts no repair. The
+caller still commits the sealed candidate result.
+
+### Split verification worker
+
+The production coordinator workflow uses three journal activities and one
+isolated verification queue:
+
+1. `V2FlowQualifPrepare` (coordinator) derives the complete
+   `OrderV2QualifyInput` from the signed journal, content-addressed blobs and
+   the validated profile: authorized scope seal, generation, trial
+   instructions bytes, every captured attempt and its materialized repository
+   projection, reused attempt links, history, retained corrections, supporting
+   documents and risk authorization. It reserves the verification ceiling and
+   each phase's first-use budget through `V2Desk`, then materializes
+   digest-bound immutable input blobs and a sealed job manifest into the
+   configured `orders.v2_verification_input_dir` and records the deterministic
+   job in the journal. Missing or tampered evidence fails before any job is
+   recorded.
+2. `V2VerificationQualify` (verification worker, dispatched with the
+   verification queue as its Temporal `TaskQueue`) runs the same phase core in
+   fresh guarded Cube guests. Its payload contains only opaque order/job IDs,
+   manifest digest, per-blob digests, limits and public program pins; no source
+   bytes, private prompts, credentials or journal state cross the queue.
+3. `V2FlowQualifRecord` (coordinator) re-derives the manifest, verifies the
+   sealed job manifest, worker output, pins, challenge, phase receipts,
+   artifacts, confirmed cleanups and every signed observer measurement. It
+   imports the artifacts into immutable V2 blobs, seals the candidate with the
+   coordinator key, settles only verified signed measurements, publishes the
+   candidate, records candidate evidence and commits the transition to
+   `Verified`. A failed verifier, missing/tampered observation, wrong pin or
+   generation, unmeasured or teardown-only report, tampered signature or
+   unconfirmed cleanup returns without publishing a candidate or booking
+   spend; reservations and claims stay held for reconciliation.
+
+The verification worker uses its own owner-only role config at
+`orders.v2_verification_config_file` (schema
+`esf/order/verification/config/v2`, version 1) together with the shared
+read-only `orders.v2_profile_file` (or the role config's `profile_file`, which
+must agree when both are set). The role config carries the project, the
+dedicated verification queue, the approved template/timeout/outbound
+allowlist, the observer and admission sockets, the input and output mount
+paths and its own Cube endpoint credential. It carries no policy file, journal
+signing key, permission token, proof key, journal root, model/harness
+registry, gateway/forge socket, lifecycle/evidence authority or deploy/intake
+authority; `ValidateV2Worker("verification")` and
+`Config.LoadV2VerificationRole` reject those before a poller starts, and the
+role config/profile/pins are reloaded and compared on every run. The worker
+opens no journal desk, reads only its read-only input mount, writes only its
+separate digest-addressed output staging directory, claims creation and
+metering rights through the narrow admission socket, and meters each phase
+through the observer socket. A recorded result marker makes a restart return
+the same result without creating a second guest or charging twice; a held
+order, refused first-use claim or lost admission reply fails before guest
+creation.
+
+### Asynchronous reviewer trial worker
+
+After a candidate is published, the coordinator's workflow dispatches a
+bounded trial job (schema `esf/order/verification/trial/v2`) to the same
+journal-free verification queue. The gateway's `factory order gateway trial
+begin` records a durable `artifact_ready` lease and budget reservation before
+signing the reviewer-bound grant and viewer assertion; it sends the relay a
+signed open control frame. The Temporal payload contains only the opaque job
+and digest references plus public pins, the observer public key/metering
+policy and the one-time guest ticket; no reviewer grant, journal state or
+gateway credential crosses the queue.
+
+`V2VerificationTrial` reloads the credential-free verification role config,
+the shared profile and the digest-bound input job, verifies the profile pins
+and guest template contract, then runs `V2TrialWorker`:
+
+1. Claim the trial creation right through the narrow admission socket and
+   create one guarded disposable guest from the profile template with only the
+   relay egress allowed and no environment secrets. The guest-side
+   `trial_client` and `trial_browser` pins, their digest checks and the
+   template contract are verified inside the template before any candidate
+   bytes are installed.
+2. Install the exact candidate package and trial instructions by digest, then
+   write the bounded owner-only launch manifest. The manifest binds session and
+   guest IDs, relay address/TLS expectation, one-time ticket, fixture, origin,
+   candidate/scope/instructions/evidence digests, allowed inputs and limits;
+   it contains no gateway, journal, reviewer grant or model secret.
+3. Claim and begin the metering right, run the pinned guest-side client/browser
+   through the worker's production runner under the grant expiry and absolute
+   deadline while recording Temporal heartbeats, and verify the signed
+   observer reservation/completion. The relay enforces the idle timer and grant
+   expiry on every channel; revocation and reviewer end close the relay channel
+   and stop the guest client.
+4. Tear down the owned guest as a separate effect. Confirmed teardown plus
+   verified signed usage in the digest-bound output marker is imported by the
+   coordinator through `V2FlowTrial`/`RecordOrderV2TrialWorkerResult`, which
+   revalidates the current candidate, sealed scope and reviewer role before
+   sealing a trial receipt and settling only the signed measurement. Missing,
+   tampered or stale usage, unconfirmed cleanup or a replaced candidate leaves
+   the reservation held, records the visible failure and blocks acceptance;
+   `ReconcileOrderV2Trial` recovers owned trial guests by marker. A replay of a
+   completed activity returns the recorded output marker without creating a
+   second guest or charging twice.
+
+The guest viewer is hosted by the local gateway (`/gateway/trial/viewer`,
+`/gateway/trial/stream`, `/gateway/trial/input`, `/gateway/trial/end`) with
+embedded assets and no external URLs; the relay and viewer contract are
+documented in [order-access.md](order-access.md) and the boundary in
+[order-isolation.md](order-isolation.md). The synchronous `LaunchOrderV2Trial`
+path remains a library/test seam and is not the production workflow caller.
 
 ### What remains a site gate
 
@@ -293,3 +412,40 @@ real programs. A known-bad and a known-good installation must still qualify
 the actual observer, media sanitizer, fixture service, proxy mapping,
 installation records and Cube isolation at the site before the profile is used
 for a product decision.
+
+## V2 operator profile and trial instructions
+
+The V2 lifecycle runs from the owner-only, credential-free operator profile at
+`orders.v2_profile_file`. The profile is versioned
+(`schema = "esf/order/profile/v2"`, `version = 1`), read with a bounded size
+and strict unknown-field refusal, and its exact file digest is bound into the
+planning scope context. It supplies the pinned repositories and safe read/write
+roots, approved interfaces and check families, people and role seats,
+capability owner, order limits, budget, risk ladder/maximum, and the pinned
+`/opt/` programs for planning/feedback, builder, installer, verifier, observer,
+sanitizer and the guest-side `trial_client`/`trial_browser`. A legacy
+`OrderPolicy.Runtime` builder, installer or verifier pin is accepted only as an
+exact path-and-digest mirror of the profile pin; the profile is the sole source
+of V2 program pins.
+
+The coordinator builds and seals the `spec.V2Envelope` from the profile and
+policy, validates it before discovery, and revalidates it against the sealed
+discovery evidence before compiling a proposal. The profile also defines the
+trial guest template contract (template, timeout, outbound allowlist,
+immutable `/opt/` program pins including the trial client and browser, origin,
+idle/session limits, allowed input and fixture digests, reviewer assignments
+and verification settings) and the operator-approved `trial.md` path and
+digest. The exact `trial.md` bytes (bounded to 1 MiB) are read and hashed when
+the coordinator builds the sealed `evidence.OrderV2Scope`. A missing, changed
+or oversized document blocks scope building and approval; changing it requires
+a new profile/scope revision and fresh authorization. The sealed scope carries
+the authorized trial-instructions digest, and manifests, candidates and trial
+receipts must bind the same digest.
+
+Planning reservations are spent only in the pre-grant planning window under
+the approved cutover, planning ceiling and plan count. The pinned lifecycle
+program runs in a fresh guarded planning guest; its bounded JSON output is
+untrusted and must pass the existing discovery/compiler validation. Signed
+observer measurements settle the planning spend with the recorded result, and
+an unmeasured, failed or uncleaned-planning run fails closed and keeps its
+visible hold.

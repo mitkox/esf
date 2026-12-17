@@ -269,13 +269,16 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Sandb
 	// Network is only applied when the caller explicitly asked for something.
 	// A zero-value Network leaves the deployment default untouched.
 	if len(spec.Network.AllowOut) > 0 {
-		opts.Network.AllowOut = spec.Network.AllowOut
+		opts.Network.AllowOut = normalizeCubeAllowOut(spec.Network.AllowOut)
 	}
 	if len(spec.Network.DenyOut) > 0 {
 		opts.Network.DenyOut = spec.Network.DenyOut
 	}
 	if spec.Network.AllowInternet != nil {
 		opts.AllowInternetAccess = spec.Network.AllowInternet
+		if !*spec.Network.AllowInternet && len(opts.Network.DenyOut) == 0 {
+			opts.Network.DenyOut = []string{"0.0.0.0/0"}
+		}
 	}
 	opts.Network.Rules = cubeNetworkRules(spec.Network.Rules)
 	opts = ApplyCreateCompatibility(opts)
@@ -411,11 +414,15 @@ func (s *cubeSandbox) Template() string { return s.template }
 
 // UpdateNetwork atomically replaces the live sandbox's egress policy.
 func (s *cubeSandbox) UpdateNetwork(ctx context.Context, network sandbox.Network) error {
+	denyOut := network.DenyOut
+	if network.AllowInternet != nil && !*network.AllowInternet && len(denyOut) == 0 {
+		denyOut = []string{"0.0.0.0/0"}
+	}
 	err := s.sb.UpdateNetwork(ctx, cubesandbox.UpdateNetworkOptions{
 		AllowInternetAccess: network.AllowInternet,
 		NetworkOptions: cubesandbox.NetworkOptions{
-			AllowOut: network.AllowOut,
-			DenyOut:  network.DenyOut,
+			AllowOut: normalizeCubeAllowOut(network.AllowOut),
+			DenyOut:  denyOut,
 			Rules:    cubeNetworkRules(network.Rules),
 		},
 	})
@@ -423,6 +430,47 @@ func (s *cubeSandbox) UpdateNetwork(ctx context.Context, network sandbox.Network
 		return fmt.Errorf("update network for sandbox %s: %w", s.id, classify(err))
 	}
 	return nil
+}
+
+// normalizeCubeAllowOut maps operator endpoint entries to Cube's network
+// allowlist syntax. ESF profiles name outbound endpoints as host:port (for
+// example an allowlisted trial relay) and may also carry plain IPs or
+// port-scoped host:port:tcp entries; Cube 0.8 accepts IP/CIDR and domain
+// targets without ports. A bare IPv4 endpoint becomes /32 and a host:port
+// endpoint keeps its host. Entries already in Cube form pass through.
+func normalizeCubeAllowOut(entries []string) []string {
+	out := make([]string, 0, len(entries))
+	seen := map[string]bool{}
+	for _, raw := range entries {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil {
+				entry = ip4.String() + "/32"
+			}
+		} else if strings.HasSuffix(entry, ":tcp") || strings.HasSuffix(entry, ":udp") {
+			parts := strings.Split(entry, ":")
+			if len(parts) == 3 && parts[0] != "" && parts[1] != "" {
+				entry = parts[0]
+				if ip := net.ParseIP(entry); ip != nil && ip.To4() != nil {
+					entry = ip.To4().String() + "/32"
+				}
+			}
+		} else if host, _, err := net.SplitHostPort(entry); err == nil && host != "" {
+			entry = host
+			if ip := net.ParseIP(entry); ip != nil && ip.To4() != nil {
+				entry = ip.To4().String() + "/32"
+			}
+		}
+		if entry == "" || seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		out = append(out, entry)
+	}
+	return out
 }
 
 func cubeNetworkRules(rules []sandbox.NetworkRule) []cubesandbox.Rule {

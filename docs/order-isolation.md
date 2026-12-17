@@ -100,16 +100,70 @@ gateway credential.
 explicitly denied and the relay host and port is the only allowed destination.
 `OrderRuntime.V2TrialGuestSpec` applies that policy with no environment
 variables. The transport refuses a non-loopback plaintext relay because the
-guest channel ticket is a bearer credential; production wiring must supply a
-TLS configuration. Production trial launch is not wired in this build: the
-trial launch path is a library seam with no production caller, and
-`V2TrialTransport.Launch` refuses before any Cube or dial call. No shipped
-worker or CLI command launches a reviewer trial.
+guest channel ticket is a bearer credential; the relay service requires TLS
+for every non-loopback listener and the gateway uses the configured relay CA
+bundle when dialing it.
+
+Production reviewer trials are asynchronous. `factory order gateway trial
+begin ORDER --socket ... --assignment ...` authenticates the local reviewer
+through the gateway, signs a gateway action with the decision key and asks the
+coordinator's private trial socket for one bounded session. The coordinator
+validates the current signed scope, candidate, assignment, reviewer role,
+`trial.md` digest and profile pins, reserves the ceiling from budget, records
+an `artifact_ready` lease and returns a coordinator-signed grant and
+viewer-bound assertion. The gateway prints a one-time viewer URL. The
+workflow dispatches only the opaque digest-bound job to the verification
+queue; `V2VerificationTrial` creates the disposable guest through the admitted
+provider, verifies the profile-pinned guest-side `trial_client`/`trial_browser`
+and template contract, installs the exact candidate and trial instructions,
+writes an owner-only bounded launch manifest and runs the pinned guest
+client/browser. The manifest carries the session/guest IDs, one-time relay
+ticket, fixture, origin, relay address/TLS expectation, package/instruction/
+evidence digests, allowed inputs and limits. It carries no gateway credential,
+reviewer grant, journal key, model secret or private prompt, and the guest has
+no inbound ingress.
+
+The gateway hosts the reviewer viewer at `/gateway/trial/viewer?ticket=...`
+with embedded `/gateway/trial/viewer.js` and `/gateway/trial/viewer.css`
+assets, a self-only Content-Security-Policy and no CDN or external resource.
+Every page, session, stream, input and end request requires the authenticated
+gateway session bound to the exact reviewer, project, role class, session,
+assignment and candidate; forged identity headers, other reviewers, expired
+grants and cross-session input are refused. The browser never receives the
+grant, assertion, relay address or signing material: the gateway bridges its
+same-origin SSE display/export stream and key/pointer input POSTs to the
+viewer channel of the relay.
+
+`factory order gateway trial relay CONFIG` runs the lab relay from an
+owner-only JSON configuration (`project`, `listen_address`, optional owner-only
+`tls_cert_file`/`tls_key_file`, bounded `allowed_relays` and `allowed_origins`,
+`coordinator_trial_socket`, owner-only `coordinator_public_key_file`, optional
+`limits` and `check_timeout_seconds`). The config rejects unknown fields,
+plaintext non-loopback listeners, invalid allowlists, loose key/certificate
+files and public socket directories before any listener opens. The relay holds
+no journal key, gateway key or console bearer; it verifies every forwarded
+grant/assertion and signed control frame with the pinned coordinator public
+key.
 
 The relay enforces the rest of the boundary:
 
-- Viewer origin, session, package, instructions, evidence and permitted fixture
-  are checked at launch, at reconnect and on every forwarded frame.
+- Viewer origin, session, reviewer/assignment, package, instructions,
+  evidence and permitted fixture are checked at authorization, attachment,
+  reconnect and on every forwarded frame through the coordinator's private
+  `Check` RPC. On guest attachment the relay records the ticket-authenticated
+  disposable guest's actual identity on the lease through the coordinator's
+  `Attach` RPC, then `Check` revalidates the live grant, role, assignment,
+  candidate, sealed scope and lease; a coordinator outage or timeout refuses
+  frames.
+- Signed coordinator control frames open, close or revoke sessions. The trial
+  service signs open on first begin and close on reviewer end, and exposes
+  signed revoke broadcasts for revocation/reconciliation (`BroadcastRevoke`,
+  `RevokeTrial`); forge, wrong-key or unsigned controls are refused, and the
+  relay also closes a session when its `Check` no longer authorizes it.
+  Revocation, candidate replacement, reviewer loss, idle deadline, grant
+  expiry, loss of the relay channel and loss of the coordinator connection
+  close affected streams, and a stale reconnect for a closed session is
+  refused.
 - Only bounded display, export, keyboard and pointer frames cross the display
   path. Clipboard, local-file, host-download, control and decision frames are
   refused there; session controls stay on the private coordinator connection.
@@ -120,16 +174,33 @@ The relay enforces the rest of the boundary:
   text. Quotes, field order and line endings are preserved and formula-like
   cells stay text; no spreadsheet engine reads the export.
 - Renewal extends an existing session only after fresh permission and lease
-  checks and a new signed grant for the same binding. Revocation, grant expiry,
-  loss of the relay channel and loss of the coordinator connection close every
-  affected stream. A stale reconnect for a closed session is refused.
+  checks and a new signed grant for the same binding. The relay's per-channel
+  read deadline enforces the idle timer and grant expiry; the verification
+  worker bounds the guest client by the grant expiry and absolute deadline and
+  records heartbeat while the session is active.
 
-The relay access record and the Cube teardown record are separate trial
-receipts, not candidate evidence. Teardown requires a successful destroy and an
-empty inventory lookup for the owned guests. A timeout or ambiguous reply is
-recorded as uncertain, stays visible, and blocks readiness.
+The visitor access record and the Cube teardown record remain separate trial
+receipts, not candidate evidence. The coordinator seals a trial receipt only
+after the worker returns the digest-bound output with confirmed teardown and
+verified signed usage, while the lease still binds the current candidate,
+scope and reviewer role. Teardown requires a successful destroy and an empty
+inventory lookup for the owned guests. A timeout, ambiguous reply or missing/
+tampered/stale signed measurement keeps the reservation held, records a
+launch failure and blocks acceptance; the ceiling is settled only from a
+verified signed final measurement. `ReconcileOrderV2Trial` recovers owned trial
+guests by their V2 ownership marker. Drain mode refuses new trial guest
+creation and session launch but still permits retirement, reconciliation,
+cleanup and signed-usage settlement of in-flight sessions.
 
 `OrderIsolation.MeasureTrial` measures this boundary on a clean Cube by using
 the relay as the single allowed destination and requiring signed denials for
 the public canary and metadata endpoint. Use it in place of `Measure` for the
 trial guest; the ordinary V1 measurement is unchanged.
+
+The isolation probes, guest template contract, observer meter and trial relay
+behavior described here are mandatory real-path lab gates when claimed for a
+deployment; synthetic fixture tests do not qualify the lab. Record the retained
+dedicated-host evidence with [v2-lab-qualification.md](v2-lab-qualification.md)
+and evaluate it with `scripts/esf-v2-lab-qualification.sh --record`; any
+missing, failed or unproven mandatory gate is **not passed** and keeps
+protected admission closed.

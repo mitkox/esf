@@ -358,6 +358,10 @@ func v2FlowActivitiesFor(f *v2FlowFixture, runner V2FlowAttemptRunner, seals *in
 		Desk:     f.desk,
 		Attempts: runner,
 		Gates:    f.access,
+		// Workflow fixtures simulate an authenticated provider inventory that
+		// reports no live guests. A missing inventory source is intentionally
+		// recovery-blocking in production.
+		Guests: func(context.Context) ([]sandbox.Info, error) { return nil, nil },
 		Qualify: v2FlowSealFunc(func(_ context.Context, req V2FlowSealRequest) (V2FlowSealResult, error) {
 			*seals++
 			return V2FlowSealResult{Order: req.Order, Candidate: digestOf("candidate/" + req.Seed), Ready: true, Configured: true}, nil
@@ -1174,6 +1178,7 @@ type v2FlowFakeClient struct {
 	describeType string
 	describeErr  error
 	absent       bool
+	failIDs      map[string]bool
 	lastOptions  client.StartWorkflowOptions
 	lastInput    V2FlowInput
 }
@@ -1183,6 +1188,9 @@ func (c *v2FlowFakeClient) ExecuteWorkflow(ctx context.Context, options client.S
 	defer c.mu.Unlock()
 	if c.live == nil {
 		c.live = map[string]string{}
+	}
+	if c.failIDs[options.ID] {
+		return nil, errors.New("V2 coordinator start failed")
 	}
 	if run, ok := c.live[options.ID]; ok {
 		return nil, serviceerror.NewWorkflowExecutionAlreadyStarted("already started", run, "")
@@ -1317,23 +1325,272 @@ func TestV2FlowStartSkipsFinishedOrders(t *testing.T) {
 	}
 }
 
-// TestV2FlowEntrypointsFailFast keeps the library preview honest: every
-// shipped flow entrypoint returns the explicit lifecycle error before opening
-// a desk, reading configuration or starting a Temporal workflow.
-func TestV2FlowEntrypointsFailFast(t *testing.T) {
+// TestV2FlowEntrypointsRejectDisabledConfiguration proves the production flow
+// entrypoints validate activation before opening a desk or dialing Temporal.
+func TestV2FlowEntrypointsRejectDisabledConfiguration(t *testing.T) {
 	ctx := context.Background()
 	cfg := Config{}
-	if result, err := StartV2Flow(ctx, cfg, "meter"); !errors.Is(err, ErrV2LifecycleUnavailable) || result != (V2FlowStartResult{}) {
-		t.Fatalf("StartV2Flow = %+v, %v; want ErrV2LifecycleUnavailable", result, err)
+	if result, err := StartV2Flow(ctx, cfg, "meter"); err == nil || !strings.Contains(err.Error(), "V2 work orders disabled") || result != (V2FlowStartResult{}) {
+		t.Fatalf("StartV2Flow = %+v, %v; want disabled V2 error", result, err)
 	}
-	if results, err := ScanV2FlowStarts(ctx, cfg); !errors.Is(err, ErrV2LifecycleUnavailable) || len(results) != 0 {
-		t.Fatalf("ScanV2FlowStarts = %+v, %v; want ErrV2LifecycleUnavailable", results, err)
+	if results, err := ScanV2FlowStarts(ctx, cfg); err == nil || !strings.Contains(err.Error(), "V2 work orders disabled") || len(results) != 0 {
+		t.Fatalf("ScanV2FlowStarts = %+v, %v; want disabled V2 error", results, err)
 	}
-	if err := WakeV2Flow(ctx, cfg, "meter"); !errors.Is(err, ErrV2LifecycleUnavailable) {
-		t.Fatalf("WakeV2Flow = %v; want ErrV2LifecycleUnavailable", err)
+	if err := WakeV2Flow(ctx, cfg, "meter"); err == nil || !strings.Contains(err.Error(), "V2 work orders disabled") {
+		t.Fatalf("WakeV2Flow = %v; want disabled V2 error", err)
 	}
-	if err := RunV2OrderWorker(ctx, cfg, V2RoleCoordinator); !errors.Is(err, ErrV2LifecycleUnavailable) {
-		t.Fatalf("RunV2OrderWorker = %v; want ErrV2LifecycleUnavailable", err)
+	if err := RunV2OrderWorker(ctx, cfg, V2RoleCoordinator); err == nil || !strings.Contains(err.Error(), "V2 work orders are disabled") {
+		t.Fatalf("RunV2OrderWorker = %v; want disabled V2 error", err)
+	}
+}
+
+// TestV2FlowStartsCoversPendingStages covers the durable scan coverage for
+// planning, draft, scope review, package review, returned work and the async
+// reviewer trial stage. Verified is a continuation stage and terminal stages
+// stay skipped.
+func TestV2FlowStartsCoversPendingStages(t *testing.T) {
+	desk, _ := v2TestDesk(t)
+	want := map[string]string{
+		"req-intake":   "planning",
+		"req-draft":    "planning",
+		"req-scope":    "scope",
+		"req-review":   "review",
+		"req-returned": "returned",
+		"req-trial":    "trial",
+	}
+	orderIDs := map[string]string{}
+	for eventID, stage := range map[string]string{
+		"req-intake":   V2StageIntake,
+		"req-draft":    V2StageDraft,
+		"req-scope":    V2StageScopeReview,
+		"req-review":   V2StageReview,
+		"req-returned": V2StageReturned,
+	} {
+		order, _, err := desk.Create(v2CreateEvent(t, "create", "alice", "proj", eventID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		orderIDs[order.ID] = eventID
+		if stage == V2StageIntake {
+			continue
+		}
+		ev, err := NewV2Event("stage", "coordinator", "proj", desk.Now(), map[string]string{"to": stage})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = ev.WithEventID("stage-" + eventID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = desk.Update(order.ID, ev, func(o *V2Order) (string, error) {
+			return "stage", o.Transition(stage, "test", ev)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Verified is a workflow continuation stage; Accepted is terminal.
+	for eventID, stage := range map[string]string{
+		"req-verified": V2StageVerified,
+		"req-trial":    V2StageTrial,
+		"req-accepted": V2StageAccepted,
+	} {
+		order, _, err := desk.Create(v2CreateEvent(t, "create", "alice", "proj", eventID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if eventID == "req-trial" {
+			orderIDs[order.ID] = eventID
+		}
+		ev, err := NewV2Event("stage", "coordinator", "proj", desk.Now(), map[string]string{"to": stage})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = ev.WithEventID("stage-" + eventID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = desk.Update(order.ID, ev, func(o *V2Order) (string, error) {
+			return "stage", o.Transition(stage, "test", ev)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	starts, err := desk.FlowStarts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(starts) != len(want) {
+		t.Fatalf("FlowStarts = %+v, want %d pending stages", starts, len(want))
+	}
+	for _, start := range starts {
+		eventID := orderIDs[start.Order]
+		if eventID == "" || want[eventID] != start.Reason {
+			t.Fatalf("unexpected start %+v (event %s)", start, eventID)
+		}
+	}
+}
+
+// TestV2FlowScanReportsEveryPendingResultAndIndependentFailure proves a scan
+// returns a result for every pending order, reports each start failure without
+// hiding the successful starts, and keeps the error summary bounded.
+func TestV2FlowScanReportsEveryPendingResultAndIndependentFailure(t *testing.T) {
+	desk, _ := v2TestDesk(t)
+	first, _, err := desk.Create(v2CreateEvent(t, "create", "alice", "proj", "req-scan-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := desk.Create(v2CreateEvent(t, "create", "alice", "proj", "req-scan-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := &v2FlowFakeClient{failIDs: map[string]bool{V2OrderFlowID(first.ID): true}}
+	results, err := v2FlowScan(t.Context(), desk, flow, "orders-v2")
+	if err == nil || !strings.Contains(err.Error(), "1 start(s) failed") {
+		t.Fatalf("scan error = %v, want one independent failure", err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("scan results = %+v, want both pending orders", results)
+	}
+	started := 0
+	for _, result := range results {
+		if result.Order == first.ID {
+			if result.Started || result.Reconciled {
+				t.Fatalf("failed start reported success: %+v", result)
+			}
+			continue
+		}
+		if result.Order != second.ID || !result.Started {
+			t.Fatalf("independent start was hidden: %+v", result)
+		}
+		started++
+	}
+	if started != 1 || flow.starts != 1 {
+		t.Fatalf("scan started %d results, %d executions", started, flow.starts)
+	}
+}
+
+// v2FlowFakeWaker records the wake signal sent to an existing workflow.
+type v2FlowFakeWaker struct {
+	mu       sync.Mutex
+	calls    int
+	id       string
+	signal   string
+	options  client.StartWorkflowOptions
+	wf       any
+	input    V2FlowInput
+	failWith error
+}
+
+func (w *v2FlowFakeWaker) SignalWithStartWorkflow(_ context.Context, workflowID, signalName string, _ any, options client.StartWorkflowOptions, wf any, args ...any) (client.WorkflowRun, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.calls++
+	w.id, w.signal, w.options, w.wf = workflowID, signalName, options, wf
+	for _, arg := range args {
+		if in, ok := arg.(V2FlowInput); ok {
+			w.input = in
+		}
+	}
+	if w.failWith != nil {
+		return nil, w.failWith
+	}
+	return &v2FlowFakeRun{id: workflowID, run: "run-wake"}, nil
+}
+
+// TestV2WakeSignalsExistingWorkflow proves wake uses the stable coordinator
+// workflow id and derived execution queue without granting authority.
+func TestV2WakeSignalsExistingWorkflow(t *testing.T) {
+	_, cfg := v2TestDesk(t)
+	order := "meter"
+	waker := &v2FlowFakeWaker{}
+	if err := wakeV2FlowWith(t.Context(), cfg, order, waker); err != nil {
+		t.Fatalf("wake: %v", err)
+	}
+	if waker.calls != 1 || waker.id != V2OrderFlowID(order) || waker.signal != V2FlowSignalName ||
+		waker.options.TaskQueue != "orders-v2" || waker.wf != V2OrderWorkflowName ||
+		waker.input.Order != order || waker.input.ExecutionQueue != "orders-v2-execution" {
+		t.Fatalf("wake signal = %+v", waker)
+	}
+	if waker.input.Schema != v2FlowInputSchema {
+		t.Fatalf("wake input schema = %q", waker.input.Schema)
+	}
+	waker.failWith = errors.New("temporal refused")
+	if err := wakeV2FlowWith(t.Context(), cfg, order, waker); err == nil || !strings.Contains(err.Error(), "V2 wake-up is unavailable") {
+		t.Fatalf("failed wake = %v", err)
+	}
+}
+
+// TestV2StopFencesBeforeCancellationAndIsIdempotent proves stop writes the
+// operator-stop hold before Temporal cancellation, tolerates a recorded order,
+// and a repeated stop does not fail or duplicate state.
+func TestV2StopFencesBeforeCancellationAndIsIdempotent(t *testing.T) {
+	desk, cfg := v2TestDesk(t)
+	order, _, err := desk.Create(v2CreateEvent(t, "create", "alice", "proj", "req-stop"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancellerCheck := &stopHoldCheck{t: t, cfg: cfg, order: order.ID}
+	if err := stopV2FlowWith(t.Context(), cfg, order.ID, cancellerCheck); err != nil {
+		t.Fatalf("first stop: %v", err)
+	}
+	if !cancellerCheck.holdSeen || cancellerCheck.calls != 1 {
+		t.Fatalf("stop did not fence before cancellation: %+v", cancellerCheck)
+	}
+	if err := stopV2FlowWith(t.Context(), cfg, order.ID, cancellerCheck); err != nil {
+		t.Fatalf("second stop: %v", err)
+	}
+	if cancellerCheck.calls != 2 || !cancellerCheck.holdSeen {
+		t.Fatalf("stop was not idempotent: %+v", cancellerCheck)
+	}
+	held, _, err := desk.Load(order.ID)
+	if err != nil || held.Hold != v2FlowHoldPrefix+v2FenceOperatorStop || held.Stage != V2StageHeld {
+		t.Fatalf("order was not held: %+v %v", held, err)
+	}
+	// A cancellation failure after the durable hold reports the cancellation
+	// failure without losing the hold.
+	failed := &stopHoldCheck{t: t, cfg: cfg, order: order.ID, fail: errors.New("temporal refused")}
+	if err := stopV2FlowWith(t.Context(), cfg, order.ID, failed); err == nil || !strings.Contains(err.Error(), "could not request cancellation") {
+		t.Fatalf("failed cancellation = %v", err)
+	}
+}
+
+// stopHoldCheck implements V2FlowCanceller and verifies the hold is already
+// durable when cancellation is requested for one known order.
+type stopHoldCheck struct {
+	t        *testing.T
+	cfg      Config
+	order    string
+	holdSeen bool
+	calls    int
+	fail     error
+}
+
+func (c *stopHoldCheck) CancelWorkflow(_ context.Context, workflowID, _ string) error {
+	c.calls++
+	if workflowID != V2OrderFlowID(c.order) {
+		c.t.Fatalf("cancel workflow id = %q, want %q", workflowID, V2OrderFlowID(c.order))
+	}
+	desk, err := OpenV2OrderDesk(c.cfg, false)
+	if err != nil {
+		c.t.Fatalf("open desk in canceller: %v", err)
+	}
+	order, _, err := desk.Load(c.order)
+	if err != nil || order.Hold != v2FlowHoldPrefix+v2FenceOperatorStop || order.Stage != V2StageHeld {
+		c.t.Fatalf("cancellation requested before durable hold: order=%+v err=%v", order, err)
+	}
+	c.holdSeen = true
+	return c.fail
+}
+
+// TestV2FlowStopToleratesMissingWorkflow treats a NotFound cancellation as
+// success after the durable hold is recorded.
+func TestV2FlowStopToleratesMissingWorkflow(t *testing.T) {
+	desk, cfg := v2TestDesk(t)
+	order, _, err := desk.Create(v2CreateEvent(t, "create", "alice", "proj", "req-stop-missing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceller := &stopHoldCheck{t: t, cfg: cfg, order: order.ID, fail: serviceerror.NewNotFound("gone")}
+	if err := stopV2FlowWith(t.Context(), cfg, order.ID, canceller); err != nil {
+		t.Fatalf("missing workflow stop: %v", err)
 	}
 }
 
@@ -2115,7 +2372,6 @@ func TestV2WorkerSettlementClosesReservationAndClaims(t *testing.T) {
 	startV2WorkerObserver(t, harness.socket, harness.observer, 1_000_000, 250_000)
 	provider := newV2WorkerTestProvider(t)
 	deps := v2WorkerHostDeps(cfg, flow, provider, harness)
-	deps.Meter = v2OrderRuntimeMeter(flow.desk.Policy().Runtime)
 	deps.RequireFundingSettlement = true
 	deps.SettleFunds = v2FlowFundSettlement(flow.desk)
 	acts := v2WorkerActivitiesWith(t, cfg, flow, deps)
@@ -2216,5 +2472,99 @@ func TestV2FinalSettlementClosesClaimedFirstUse(t *testing.T) {
 	}
 	if slices.Contains(health.Alerts, V2AlertOrphanLease) || health.OpenClaims != 0 {
 		t.Fatalf("final settlement left an orphan claim: %+v", health)
+	}
+}
+
+func TestV2FlowReconcileClaimsBindsOwnedCreationGuest(t *testing.T) {
+	desk, _ := v2BudgetDesk(t, v2Policy(nil))
+	reserveCreation := func(orderID, effect string) {
+		t.Helper()
+		if _, err := desk.Reserve(V2ReserveRequest{
+			Order: orderID, EffectID: effect, Phase: V2PhaseAttempt, Lease: "lease-" + effect,
+			Principal: "coordinator", Micros: 40, At: v2TestClock,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	order := v2ApprovedOrder(t, desk, "reconcile-claim")
+	reserveCreation(order.ID, "effect-reconcile")
+	request := v2CreationRequest("effect-reconcile")
+	if _, err := desk.ClaimFirstUse(order.ID, request); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := desk.BeginFirstUse(order.ID, request); err != nil {
+		t.Fatal(err)
+	}
+	guests := func(context.Context) ([]sandbox.Info, error) {
+		return []sandbox.Info{v2InventoryGuest("cube-owned", order.ID, "effect-reconcile", "attempt")}, nil
+	}
+	acts := &V2FlowActivities{Desk: desk, Guests: guests}
+	result, err := acts.V2FlowReconcileClaims(t.Context(), V2FlowReconcileRequest{Order: order.ID})
+	if err != nil || result.Reconciled != 1 {
+		t.Fatalf("reconcile claims = %v %+v", err, result)
+	}
+	reservation, err := desk.Reservation(order.ID, "effect-reconcile")
+	if err != nil || reservation.CubeID != "cube-owned" {
+		t.Fatalf("reconciled claim did not bind its guest: %v %+v", err, reservation)
+	}
+	claim, err := desk.FirstUseStatus(order.ID, V2ClaimCreation, "effect-reconcile")
+	if err != nil || claim.Status != V2FirstUseStarted || claim.GuestID != "cube-owned" {
+		t.Fatalf("reconciled claim = %v %+v", err, claim)
+	}
+
+	// Ambiguous or unavailable inventory keeps the in-flight claim held.
+	ambiguousOrder := v2ApprovedOrder(t, desk, "reconcile-ambiguous")
+	reserveCreation(ambiguousOrder.ID, "effect-ambiguous")
+	ambiguousRequest := v2CreationRequest("effect-ambiguous")
+	if _, err = desk.ClaimFirstUse(ambiguousOrder.ID, ambiguousRequest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = desk.BeginFirstUse(ambiguousOrder.ID, ambiguousRequest); err != nil {
+		t.Fatal(err)
+	}
+	ambiguousActs := &V2FlowActivities{Desk: desk, Guests: func(context.Context) ([]sandbox.Info, error) {
+		return []sandbox.Info{
+			v2InventoryGuest("cube-a", ambiguousOrder.ID, "effect-ambiguous", "attempt"),
+			v2InventoryGuest("cube-b", ambiguousOrder.ID, "effect-ambiguous", "attempt"),
+		}, nil
+	}}
+	result, err = ambiguousActs.V2FlowReconcileClaims(t.Context(), V2FlowReconcileRequest{Order: ambiguousOrder.ID})
+	if err != nil || result.Reconciled != 0 {
+		t.Fatalf("ambiguous reconcile = %v %+v", err, result)
+	}
+	if claim, err = desk.FirstUseStatus(ambiguousOrder.ID, V2ClaimCreation, "effect-ambiguous"); err != nil || claim.Status != V2FirstUseInFlight {
+		t.Fatalf("ambiguous inventory changed the claim: %v %+v", err, claim)
+	}
+	failingActs := &V2FlowActivities{Desk: desk, Guests: func(context.Context) ([]sandbox.Info, error) {
+		return nil, errors.New("inventory unavailable")
+	}}
+	before, err := desk.Reservation(ambiguousOrder.ID, "effect-ambiguous")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err = failingActs.V2FlowReconcileClaims(t.Context(), V2FlowReconcileRequest{Order: ambiguousOrder.ID}); err != nil || result.Reconciled != 0 {
+		t.Fatalf("unavailable inventory reconcile = %v %+v", err, result)
+	}
+	after, err := desk.Reservation(ambiguousOrder.ID, "effect-ambiguous")
+	if err != nil || after.CubeID != before.CubeID || after.Status != V2ReservationOpen {
+		t.Fatalf("unavailable inventory changed the reservation: %v %+v", err, after)
+	}
+}
+
+func TestV2WorkerRecoveryUsesProviderInventory(t *testing.T) {
+	flow, cfg, harness := v2WorkerFixtureFor(t)
+	provider := newV2WorkerTestProvider(t)
+	acts := v2WorkerActivities(t, cfg, flow, provider, harness, v2WorkerMeter(1_000))
+	if acts.Guests == nil {
+		t.Fatal("worker wiring did not install the provider inventory source")
+	}
+	recovery, err := acts.V2FlowRecover(t.Context(), V2FlowRef{Order: flow.order.ID})
+	if err != nil || !recovery.Configured {
+		t.Fatalf("worker recovery probe = %v %+v", err, recovery)
+	}
+	provider.failList = errors.New("inventory refused")
+	recovery, err = acts.V2FlowRecover(t.Context(), V2FlowRef{Order: flow.order.ID})
+	if err != nil || recovery.Healthy || !slices.Contains(recovery.Alerts, V2AlertGuestUnknown) {
+		t.Fatalf("unavailable provider inventory did not fence recovery: %v %+v", err, recovery)
 	}
 }

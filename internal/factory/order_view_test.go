@@ -284,7 +284,7 @@ func v2ViewPublishCandidate(t *testing.T, f *v2DecisionFixture) v2ViewEvidence {
 		"../escape": proof, "<script>alert(1)</script>": proof, "proof-../../x": proof,
 	}
 	generation := order.Generation + 1
-	scope := evidence.OrderV2Scope{OrderID: order.ID, Revision: order.Revision, Generation: generation}
+	scope := evidence.OrderV2Scope{OrderID: order.ID, Revision: order.Revision, Generation: generation, TrialInstructionsDigest: trial}
 	scopeSeal, err := evidence.SealOrder(evidence.OrderKindScopeV2, scope, f.desk.journal.key)
 	if err != nil {
 		t.Fatal(err)

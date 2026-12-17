@@ -1,28 +1,63 @@
 {{- $ordersEnabled := eq .Values.orders.enabled true -}}
-{{- $v2Mode := default "disabled" .Values.orders.v2Mode -}}
-{{- if ne $v2Mode "disabled" -}}
-{{- fail "V2 lifecycle wiring is not available in this build; V2 is a library preview" -}}
-{{- end -}}
-{{- if or .Values.orders.v2Queue .Values.orders.v2ExecutionQueue .Values.orders.v2VerificationQueue -}}
-{{- fail "V2 lifecycle wiring is not available in this build; V2 is a library preview" -}}
-{{- end -}}
-{{- if $ordersEnabled }}
 {{- $orders := .Values.orders -}}
 {{- $factory := .Values.factory -}}
+{{- $v2Mode := default "disabled" $orders.v2Mode -}}
+{{- if not (has $v2Mode (list "disabled" "shadow" "protected" "drain")) -}}
+{{- fail "orders.v2Mode must be disabled, shadow, protected or drain" -}}
+{{- end -}}
+{{- $proofKeyMode := default "" $orders.proofKeyMode -}}
+{{- if ne $proofKeyMode "dedicated" -}}
+{{- fail "orders.proofKeyMode must be dedicated; the chart and lab values refuse legacy-read, empty or invalid proof key modes" -}}
+{{- end -}}
+{{- $v2 := ne $v2Mode "disabled" -}}
+{{- if and (not $ordersEnabled) $v2 -}}
+{{- fail "orders.v2Mode requires orders.enabled=true; V2 workers are never enabled by accident" -}}
+{{- end -}}
+{{- if and $v2 $orders.execution.credentialSecret -}}
+{{- fail "orders.execution.credentialSecret is V1-only; V2 execution mounts only its Temporal/config Secret" -}}
+{{- end -}}
+{{- $v2QueueValues := or $orders.v2Queue $orders.v2ExecutionQueue $orders.v2VerificationQueue -}}
+{{- $verificationValues := or $orders.verification.configSecret $orders.verification.credentialSecret $orders.verification.inputClaim $orders.verification.outputClaim $orders.verification.observerClaim (gt (len (default (list) $orders.verification.egress)) 0) -}}
+{{- $v2OnlyValues := or $v2QueueValues $orders.v2ProfileSecret $orders.hostSocketRoot $orders.coordinator.observerClaim $orders.coordinator.sourceClaim (gt (len (default (list) $orders.coordinator.relayEgress)) 0) $verificationValues -}}
+{{- if and (not $v2) $v2OnlyValues -}}
+{{- fail "V2 orders values (V2 queues, v2ProfileSecret, hostSocketRoot, V2 socket/source claims, relayEgress and verification settings) require a non-disabled orders.v2Mode" -}}
+{{- end -}}
+{{- if $ordersEnabled }}
 {{- $base := include "esf.name" . -}}
 {{- $app := printf "%s-order" $base -}}
 {{- $image := include "esf.image" $factory.image -}}
-{{- $roles := list "coordinator" "execution" -}}
+{{- $roles := ternary (list "coordinator" "execution" "verification") (list "coordinator" "execution") $v2 -}}
 {{- $queue := required "orders.taskQueue is required" $orders.taskQueue -}}
 {{- $v1ExecQueue := printf "%s-execution" $queue -}}
-{{- $queues := list $queue $v1ExecQueue -}}
-{{- range $id := concat (list $orders.project) $queues }}
+{{- /*
+  Empty V2 queues derive from the V1 queue exactly as Config.V2Queues does:
+  <taskQueue>-v2, <v2Queue>-execution and <v2Queue>-verification.
+*/ -}}
+{{- $v2Queue := default (printf "%s-v2" $queue) $orders.v2Queue -}}
+{{- $v2ExecQueue := default (printf "%s-execution" $v2Queue) $orders.v2ExecutionQueue -}}
+{{- $v2VerifyQueue := default (printf "%s-verification" $v2Queue) $orders.v2VerificationQueue -}}
+{{- $checkedQueues := ternary (list $queue $v1ExecQueue $v2Queue $v2ExecQueue $v2VerifyQueue) (list $queue $v1ExecQueue) $v2 -}}
+{{- range $id := concat (list $orders.project) $checkedQueues }}
 {{- if not (regexMatch "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$" $id) }}
 {{- fail "orders.project and every order queue must be valid work order identifiers" }}
 {{- end }}
 {{- end }}
 {{- $legacyQueues := list $factory.taskQueue $factory.lifecycle.taskQueue -}}
-{{- range $q := $queues }}
+{{- if $v2 }}
+{{- if or (eq $v2Queue $v2ExecQueue) (eq $v2Queue $v2VerifyQueue) (eq $v2ExecQueue $v2VerifyQueue) }}
+{{- fail "V2 coordinator, execution and verification queues must be distinct" }}
+{{- end }}
+{{- if or (eq $v2Queue $queue) (eq $v2Queue $v1ExecQueue) (eq $v2ExecQueue $queue) (eq $v2ExecQueue $v1ExecQueue) (eq $v2VerifyQueue $queue) (eq $v2VerifyQueue $v1ExecQueue) }}
+{{- fail "V2 queues must stay separate from the V1 order queues" }}
+{{- end }}
+{{- $reservedQueues := list $factory.taskQueue (printf "%s-execution" $factory.taskQueue) $factory.lifecycle.taskQueue (printf "%s-execution" $factory.lifecycle.taskQueue) -}}
+{{- range $q := list $v2Queue $v2ExecQueue $v2VerifyQueue }}
+{{- if has $q $reservedQueues }}
+{{- fail "order queues must differ from the factory and lifecycle queues" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $q := list $queue $v1ExecQueue }}
 {{- if or (has $q $legacyQueues) (has (printf "%s-execution" $q) $legacyQueues) }}
 {{- fail "order queues must differ from the factory and lifecycle queues" }}
 {{- end }}
@@ -30,31 +65,65 @@
 {{- $secrets := list $factory.configSecret $factory.credentialSecret $factory.lifecycle.credentialSecret -}}
 {{- range $role := $roles }}
 {{- range $key := list "configSecret" "credentialSecret" }}
+{{- if and $v2 (eq $role "execution") (eq $key "credentialSecret") }}
+{{- else }}
 {{- $secret := required (printf "orders.%s.%s is required" $role $key) (index $orders $role $key) -}}
 {{- if has $secret $secrets }}{{ fail "work order Secrets must be distinct from each other and from factory Secrets" }}{{ end -}}
 {{- $secrets = append $secrets $secret -}}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- if $v2 }}
+{{- $profileSecret := required "orders.v2ProfileSecret is required when orders.v2Mode is not disabled" $orders.v2ProfileSecret -}}
+{{- if has $profileSecret $secrets }}{{ fail "orders.v2ProfileSecret must be distinct from every role and factory Secret" }}{{ end -}}
+{{- $secrets = append $secrets $profileSecret -}}
+{{- end }}
 {{- /*
-  The chart renders only the V1 coordinator and execution workers. V2 is a
-  library preview in this build: any non-disabled v2Mode fails the render above
-  so a V2 activation can never deploy workers that could not serve V2 orders.
-  A protected V1 installation keeps the V1 execution worker's observer claim:
-  that worker hosts Cube guests, measures through the observer socket and
-  clones enrolled sources.
+  Claims stay distinct from factory storage and from each other. A V1 protected
+  installation (v2Mode disabled) keeps orders.execution.observerClaim for its
+  V1 execution worker. With V2 active the execution role mounts no observer
+  claim; the coordinator and verification roles use their own observer claims,
+  the coordinator mounts a read-only source/projection claim, and verification
+  gets a read-only input claim plus a separate output staging claim.
 */ -}}
 {{- $claims := list $factory.agentClaim (default (printf "%s-factory" $base) $factory.storage.existingClaim) -}}
-{{- $requiredClaims := list $orders.dataClaim $orders.auditClaim (required "orders.execution.observerClaim is required when orders.v2Mode is disabled" $orders.execution.observerClaim) -}}
+{{- $requiredClaims := list $orders.dataClaim $orders.auditClaim -}}
+{{- if $v2 }}
+{{- if $orders.execution.observerClaim }}
+{{- fail "orders.execution.observerClaim is V1-only; remove it when V2 is active (use orders.coordinator.observerClaim and orders.verification.observerClaim)" }}
+{{- end }}
+{{- $requiredClaims = concat $requiredClaims (list $orders.coordinator.observerClaim $orders.coordinator.sourceClaim $orders.verification.inputClaim $orders.verification.outputClaim $orders.verification.observerClaim) -}}
+{{- else }}
+{{- $requiredClaims = append $requiredClaims (required "orders.execution.observerClaim is required when orders.v2Mode is disabled" $orders.execution.observerClaim) -}}
+{{- end }}
 {{- range $claim := $requiredClaims }}
 {{- if or (empty $claim) (has $claim $claims) }}
-{{- fail "work orders require distinct, non-empty data, audit and observer claims independent of factory storage" }}
+{{- fail "work orders require distinct, non-empty data, audit, observer, source, verification input and output claims independent of factory storage" }}
 {{- end }}
 {{- $claims = append $claims $claim }}
 {{- end }}
+{{- $hostSocketRoot := "" -}}
+{{- if $v2 }}
+{{- $hostSocketRoot = required "orders.hostSocketRoot is required when orders.v2Mode is not disabled" $orders.hostSocketRoot -}}
+{{- if or (not (hasPrefix "/" $hostSocketRoot)) (hasSuffix "/" $hostSocketRoot) (contains "//" $hostSocketRoot) (not (regexMatch "^/[A-Za-z0-9._/-]+$" $hostSocketRoot)) }}
+{{- fail "orders.hostSocketRoot must be an absolute canonical path without trailing slash or dot segments" }}
+{{- end }}
+{{- range $segment := splitList "/" $hostSocketRoot }}
+{{- if or (eq $segment ".") (eq $segment "..") }}
+{{- fail "orders.hostSocketRoot must be an absolute canonical path without trailing slash or dot segments" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $accepts := and $v2 (ne $v2Mode "drain") -}}
+{{- $dispatch := eq $v2Mode "protected" -}}
+{{- $serves := $v2 -}}
 {{- range $role := $roles }}
 {{- $worker := index $orders $role -}}
 {{- $execution := eq $role "execution" -}}
-{{- $roleQueue := ternary $v1ExecQueue $queue $execution -}}
+{{- $verification := eq $role "verification" -}}
+{{- $roleQueue := $queue -}}
+{{- if $execution }}{{ $roleQueue = ternary $v2ExecQueue $v1ExecQueue $v2 }}{{ end -}}
+{{- if $verification }}{{ $roleQueue = $v2VerifyQueue }}{{ end -}}
 {{- $name := printf "%s-%s" $app $role }}
 ---
 apiVersion: v1
@@ -92,6 +161,17 @@ spec:
         - {protocol: TCP, port: {{ . }}}
         {{- end }}
     {{- end }}
+    {{- if and $v2 (eq $role "coordinator") }}
+    {{- range $worker.relayEgress }}
+    - to:
+        - ipBlock:
+            cidr: {{ required "work order relay egress needs a CIDR" .cidr | quote }}
+      ports:
+        {{- range required "work order relay egress needs explicit TCP ports" .ports }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
+    {{- end }}
+    {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -99,10 +179,18 @@ metadata:
   name: {{ $name }}
   annotations:
     esf.io/order-task-queue: {{ $roleQueue | quote }}
-    esf.io/order-v2-mode: "disabled"
-    esf.io/order-v2-accepts-new-orders: "false"
-    esf.io/order-v2-protected-dispatch: "false"
-    esf.io/order-v2-serves-decisions: "false"
+    esf.io/order-v2-mode: {{ $v2Mode | quote }}
+    esf.io/order-v2-accepts-new-orders: {{ ternary "true" "false" $accepts | quote }}
+    esf.io/order-v2-protected-dispatch: {{ ternary "true" "false" $dispatch | quote }}
+    esf.io/order-v2-serves-decisions: {{ ternary "true" "false" $serves | quote }}
+    {{- if $v2 }}
+    esf.io/order-v2-role: {{ $role | quote }}
+    esf.io/order-v2-coordinator-queue: {{ $v2Queue | quote }}
+    esf.io/order-v2-execution-queue: {{ $v2ExecQueue | quote }}
+    esf.io/order-v2-verification-queue: {{ $v2VerifyQueue | quote }}
+    esf.io/order-v2-journal-signing: {{ ternary "true" "false" (eq $role "coordinator") | quote }}
+    esf.io/order-v2-verifier: {{ ternary "true" "false" $verification | quote }}
+    {{- end }}
 spec:
   replicas: 1
   strategy: {type: Recreate}
@@ -126,6 +214,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile: {type: RuntimeDefault}
       initContainers:
+        {{- if not (and $v2 $execution) }}
         - name: private-credentials
           image: {{ $image | quote }}
           command: ["/usr/local/bin/factory"]
@@ -140,14 +229,52 @@ spec:
           volumeMounts:
             - {name: credentials-source, mountPath: /credential-source, readOnly: true}
             - {name: credentials, mountPath: /credential-stage}
+        {{- end }}
+        {{- if and $v2 (not $execution) }}
+        # The V2 profile reader requires an owner-only regular file, while a
+        # projected Secret is group-readable and symlinked. Stage the
+        # credential-free profile into a bounded private memory volume; the
+        # worker mounts only that staged copy read-only.
+        - name: private-profile
+          image: {{ $image | quote }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              umask 077
+              mkdir -p /profile-stage/private
+              cp /profile-source/v2-profile.json /profile-stage/private/v2-profile.json
+              chmod 0600 /profile-stage/private/v2-profile.json
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: profile-source, mountPath: /profile-source, readOnly: true}
+            - {name: profile-staged, mountPath: /profile-stage}
+        {{- end }}
       containers:
         - name: order-{{ $role }}
           image: {{ $image | quote }}
           command: ["/usr/local/bin/factory"]
+          {{- if $v2 }}
+          args: ["--config", "/etc/esf/factory.toml", "order", "v2", "worker", {{ $role | quote }}]
+          {{- else }}
           args: ["--config", "/etc/esf/factory.toml", "order", "worker", {{ $role | quote }}]
+          {{- end }}
           env:
+            {{- if $v2 }}
+            - {name: ESF_EXPECT_ORDER_PROJECT, value: {{ $orders.project | quote }}}
+            - {name: ESF_EXPECT_V2_MODE, value: {{ $v2Mode | quote }}}
+            - {name: ESF_EXPECT_V2_QUEUE, value: {{ $v2Queue | quote }}}
+            - {name: ESF_EXPECT_V2_EXECUTION_QUEUE, value: {{ $v2ExecQueue | quote }}}
+            - {name: ESF_EXPECT_V2_VERIFICATION_QUEUE, value: {{ $v2VerifyQueue | quote }}}
+            {{- else }}
             - {name: ESF_EXPECT_ORDER_QUEUE, value: {{ $queue | quote }}}
             - {name: ESF_EXPECT_ORDER_PROJECT, value: {{ $orders.project | quote }}}
+            {{- end }}
           resources:
             {{- toYaml $factory.resources | nindent 12 }}
           securityContext:
@@ -156,11 +283,25 @@ spec:
             capabilities: {drop: [ALL]}
           volumeMounts:
             - {name: config, mountPath: /etc/esf/factory.toml, subPath: factory.toml, readOnly: true}
+            {{- if not (and $v2 $execution) }}
             - {name: credentials, mountPath: /etc/esf/credentials, subPath: private, readOnly: true}
+            {{- end }}
             - {name: tmp, mountPath: /tmp}
-            - {name: data, mountPath: /var/lib/esf/orders, readOnly: {{ $execution }}}
-            - {name: audit, mountPath: /var/lib/esf/order-audit, readOnly: {{ $execution }}}
-            {{- if $execution }}
+            {{- if $verification }}
+            # The credential-free verification worker mounts only its own
+            # config/credentials, the shared read-only profile, its read-only
+            # input claim, its writable output staging and its observer and
+            # admission sockets. It mounts no journal data/audit, command/proof
+            # socket, model/harness or policy Secret.
+            - {name: profile-staged, mountPath: /etc/esf/v2-profile.json, subPath: private/v2-profile.json, readOnly: true}
+            - {name: verification-input, mountPath: /var/lib/esf/verification/input, readOnly: true}
+            - {name: verification-output, mountPath: /var/lib/esf/verification/output, readOnly: false}
+            - {name: observer, mountPath: /run/esf-observer, readOnly: true}
+            - {name: host-admission, mountPath: {{ printf "%s/admission" $hostSocketRoot | quote }}, readOnly: true}
+            {{- else if $execution }}
+            {{- if not $v2 }}
+            - {name: data, mountPath: /var/lib/esf/orders, readOnly: true}
+            - {name: audit, mountPath: /var/lib/esf/order-audit, readOnly: true}
             {{- range $dir := list "blobs" "claims" "isolation" }}
             {{- $sub := printf "private/%s/%s" $orders.project $dir }}
             - {name: data, mountPath: /var/lib/esf/orders/{{ $sub }}, subPath: {{ $sub }}}
@@ -169,23 +310,90 @@ spec:
             # observer socket.
             - {name: observer, mountPath: /run/esf-observer, readOnly: true}
             {{- end }}
+            {{- else }}
+            - {name: data, mountPath: /var/lib/esf/orders, readOnly: false}
+            - {name: audit, mountPath: /var/lib/esf/order-audit, readOnly: false}
+            {{- if $v2 }}
+            - {name: profile-staged, mountPath: /etc/esf/v2-profile.json, subPath: private/v2-profile.json, readOnly: true}
+            - {name: observer, mountPath: /run/esf-observer, readOnly: true}
+            - {name: source, mountPath: /var/lib/esf/sources, readOnly: true}
+            - {name: verification-input, mountPath: /var/lib/esf/verification/input, readOnly: false}
+            - {name: verification-output, mountPath: /var/lib/esf/verification/output, readOnly: true}
+            - {name: host-command, mountPath: {{ printf "%s/command" $hostSocketRoot | quote }}, readOnly: false}
+            - {name: host-proof, mountPath: {{ printf "%s/proof" $hostSocketRoot | quote }}, readOnly: true}
+            - {name: host-admission, mountPath: {{ printf "%s/admission" $hostSocketRoot | quote }}, readOnly: false}
+            - {name: host-trial, mountPath: {{ printf "%s/trial" $hostSocketRoot | quote }}, readOnly: false}
+            {{- end }}
+            {{- end }}
       volumes:
         - name: config
           secret: {secretName: {{ $worker.configSecret | quote }}, defaultMode: 0440}
+        {{- if not (and $v2 $execution) }}
         - name: credentials-source
           secret: {secretName: {{ $worker.credentialSecret | quote }}, defaultMode: 0440}
         - name: credentials
           emptyDir: {medium: Memory, sizeLimit: 2Mi}
+        {{- end }}
         - name: tmp
           emptyDir: {sizeLimit: 512Mi}
+        {{- if $verification }}
+        - name: profile-source
+          secret:
+            secretName: {{ $orders.v2ProfileSecret | quote }}
+            defaultMode: 0440
+            items:
+              - {key: v2-profile.json, path: v2-profile.json}
+        - name: profile-staged
+          emptyDir: {medium: Memory, sizeLimit: 2Mi}
+        - name: verification-input
+          persistentVolumeClaim: {claimName: {{ $orders.verification.inputClaim | quote }}, readOnly: true}
+        - name: verification-output
+          persistentVolumeClaim: {claimName: {{ $orders.verification.outputClaim | quote }}, readOnly: false}
+        - name: observer
+          persistentVolumeClaim: {claimName: {{ $orders.verification.observerClaim | quote }}, readOnly: true}
+        - name: host-admission
+          hostPath: {path: {{ printf "%s/admission" $hostSocketRoot | quote }}, type: Directory}
+        {{- else if $execution }}
+        {{- if not $v2 }}
         - name: data
-          persistentVolumeClaim: {claimName: {{ $orders.dataClaim | quote }}, readOnly: false}
+          persistentVolumeClaim: {claimName: {{ $orders.dataClaim | quote }}, readOnly: {{ $v2 }}}
         - name: audit
-          persistentVolumeClaim: {claimName: {{ $orders.auditClaim | quote }}, readOnly: {{ $execution }}}
-        {{- if $execution }}
+          persistentVolumeClaim: {claimName: {{ $orders.auditClaim | quote }}, readOnly: true}
         # V1 execution mounts the observer socket read-only.
         - name: observer
           persistentVolumeClaim: {claimName: {{ $orders.execution.observerClaim | quote }}, readOnly: true}
+        {{- end }}
+        {{- else }}
+        - name: data
+          persistentVolumeClaim: {claimName: {{ $orders.dataClaim | quote }}, readOnly: false}
+        - name: audit
+          persistentVolumeClaim: {claimName: {{ $orders.auditClaim | quote }}, readOnly: false}
+        {{- if $v2 }}
+        - name: profile-source
+          secret:
+            secretName: {{ $orders.v2ProfileSecret | quote }}
+            defaultMode: 0440
+            items:
+              - {key: v2-profile.json, path: v2-profile.json}
+        - name: profile-staged
+          emptyDir: {medium: Memory, sizeLimit: 2Mi}
+        - name: observer
+          persistentVolumeClaim: {claimName: {{ $orders.coordinator.observerClaim | quote }}, readOnly: true}
+        - name: source
+          persistentVolumeClaim: {claimName: {{ $orders.coordinator.sourceClaim | quote }}, readOnly: true}
+        - name: verification-input
+          persistentVolumeClaim: {claimName: {{ $orders.verification.inputClaim | quote }}, readOnly: false}
+        - name: verification-output
+          persistentVolumeClaim: {claimName: {{ $orders.verification.outputClaim | quote }}, readOnly: true}
+        - name: host-command
+          hostPath: {path: {{ printf "%s/command" $hostSocketRoot | quote }}, type: Directory}
+        - name: host-proof
+          hostPath: {path: {{ printf "%s/proof" $hostSocketRoot | quote }}, type: Directory}
+        - name: host-admission
+          hostPath: {path: {{ printf "%s/admission" $hostSocketRoot | quote }}, type: Directory}
+        - name: host-trial
+          hostPath: {path: {{ printf "%s/trial" $hostSocketRoot | quote }}, type: Directory}
+        {{- end }}
         {{- end }}
 {{- end }}
 {{- end }}

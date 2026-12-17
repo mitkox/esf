@@ -27,33 +27,29 @@ changing a pin or an external authority.
 [Compiler fixtures](../internal/spec/testdata/telemetry-v1.json) and the
 [V2 compiler fixture](../internal/spec/testdata/telemetry-v2.json) supply the
 same recorded request, contributions, pinned revisions and citations the
-qualification exercises use. The
+qualification exercises use. The [production journey
+test](../internal/factory/order_v2_production_test.go) drives a representative
+order through the shipped profile, sealed envelope, signed scope, approved
+`trial.md` and complete qualification-input builders with fixture Cube
+providers, pinned programs, observer meter, gateway, proof/relay/viewer and
+local worker-peer bundles. It covers gateway intake, pre-grant planning
+accounting, discovery/planning, multi-principal scope quorum, metered attempts,
+the journal-free verification worker, asynchronous trial with the pinned guest
+runtime, package acceptance, a returned candidate and replacement, worker
+restart/recovery and offline export verification. The
 [coordinator tests](../internal/factory/order_integration_test.go) and the
 [team delivery exercise](../internal/factory/order_team_delivery_test.go)
-provide repeatable examples; the latter supplies a plain prompt, two pinned
-synthetic repositories, a deterministic planner and fake Cube providers. That
-exercise calls the committed V2 library packages and their test seams directly;
-it does not run the shipped binary or the deployed worker, so it establishes
-integration and failure behavior at the library boundary only. V2 worker and
-flow entrypoints fail fast in this build with `V2 lifecycle wiring is not
-available in this build; V2 is a library preview`; no shipped worker starts
-until that lifecycle wiring lands. The worker-level tests in
-[order_workflow_test.go](../internal/factory/order_workflow_test.go) drive the
-library `v2FlowWorkerWiring` seam with injected providers, harnesses and
-meters: `TestV2WorkerActivityRunsInstalledAttempt` runs a measured attempt
-through the installed harness, credits its usage and destroys its guest;
-`TestV2WorkerActivityFailsClosedOnRefusedStart` fails closed with no output or
-surviving guest when the provider refuses to start a guest; and
-`TestV2WorkerActivityFailsClosedOnLostClaim` fails without starting a guest or
-earning credit when another invocation holds the claim. These tests exercise
-the library wiring, not a deployed V2 worker. The
-[Temporal integration test](../internal/factory/integration_test.go)
-`TestOrderTemporal` exercises only the V1 worker registrations with the real
-service. `TestOrderV2TemporalLiveGate` is an always-skipped operator gate, not
-evidence: real-service V2 coordinator, execution and verification registration
-and queue behavior remain an unperformed operator gate. These tests cannot
-establish model judgment, identity delivery, site enforcement, live gateway
-behavior or human acceptance.
+remain deterministic library-boundary fixtures. The
+[tagged Temporal test](../internal/factory/integration_test.go)
+`TestV2OrderTemporal` starts the real coordinator, execution and verification
+worker registrations on isolated queues against a reachable Temporal service
+and asserts pollers, queue routing, duplicate-start reconciliation, wake and
+worker-restart recovery; without a reachable service it reports an explicit
+skip gate and never a live pass. These deterministic tests establish
+integration and failure behavior with fixtures; they cannot establish real
+model judgment, site enforcement, real program pins, live gateway identity
+delivery, real backup/restore or human acceptance. Those remain mandatory
+real-path lab gates below.
 
 ## Record the team delivery exercise
 
@@ -65,10 +61,10 @@ not proof that the shipped binary or the deployed worker qualified. It replaces
 only the external boundary: local commits stand in for the enrolled
 repositories, a deterministic planner for the pinned model, a fixture clock for
 wall time, deterministic providers for Cube, and generated keys for the gateway
-and decision signatures. V2 discovery, planning, qualification, trial, package
-review and feedback are library-only in this release, and the exported internal
-APIs are library seams without production callers; real model, site and human
-acceptance remain a separate gate.
+and decision signatures. Production discovery, planning, qualification, trial,
+package review, feedback, rework and export callers are deployed through the
+coordinator, execution and verification workers and the local operator gateway;
+real model, site and human acceptance remain a separate mandatory gate.
 
 | Stage | Deterministic observation | Live evidence still missing |
 | --- | --- | --- |
@@ -149,6 +145,58 @@ target; withholding the claim is not optional.
 Stop on a missed critical defect, unauthorized effect, accepted regression,
 inaccessible required evidence, lost decision, unaccounted spend or leaked
 guest. Follow [stop and reconcile](order-cli.md#stop-and-reconcile).
+
+## Qualify the dedicated lab host
+
+Unit U11 defines the mandatory real-path gate set for the dedicated on-prem
+lab host and records it with the template
+[docs/v2-lab-qualification.md](v2-lab-qualification.md). Run the gate with
+`scripts/esf-v2-lab-qualification.sh`: `--dry-run` is a repository/CI preflight
+that always reports **not passed** with protected admission closed;
+`--record RECORD --evidence-dir DIR` verifies a retained dedicated-host record
+and its hash manifest. A chart render, host syntax check or deterministic
+fixture test never substitutes for this batch.
+
+The mandatory gates that must all have retained, hash-verified evidence are:
+
+- `temporal_workers`: real Temporal coordinator, execution and verification
+  worker registrations on isolated queues, pollers, duplicate-start
+  reconciliation, wake, healthy recovery probe and worker/queue health.
+- `cube_template_isolation`: real CubeSandbox template, isolation probes,
+  observer/meter signed measurements and signed cutover evidence.
+- `pinned_programs`: real pinned planning/feedback, builder, installer,
+  verifier, observer, sanitizer and guest-side `trial_client`/`trial_browser`
+  programs started in fresh guests against the approved template contract.
+- `local_gateway_proof_console`: chart render plus effective mounts; local
+  operator gateway with at least two distinct operator accounts/principals;
+  dedicated proof key and proof service; read-only console; validated
+  credential-free profile and verification role config; shared host socket
+  root and mounts.
+- `github_permission_facts`: live GitHub permission facts, revoked/wrong-
+  recipient refusal and proof role/alias checks.
+- `browser_reviewer_trial`: real reviewer browser trial with pinned guest
+  runtime and candidate UI through the gateway viewer and allowlisted TLS relay
+  (`Check`/control), signed usage settlement and confirmed cleanup.
+- `recovery_backup_restore`: worker/queue recovery, authenticated provider
+  inventory, owned guest cleanup, backup/restore rehearsal, restore-check with
+  admission closed and cutover reconciliation.
+- `cost_effort_and_offline_evidence`: measured cost/effort and accepted plus
+  returned exports verified offline with independent keys and an external head,
+  claiming no merge, deployment or release authority.
+
+The batch must contain at least three representative orders, including an
+accepted order and a returned or failed candidate. The pass rule is explicit:
+only a retained dedicated-host batch with every mandatory gate passed and
+hash-verified yields `pass`; any missing, failed or unproven gate yields
+**not passed** and protected admission stays closed. The operator remains the
+authority for opening admission after review.
+
+List these legitimate deferrals separately; they are never presented as
+covered by the lab gates: full ESF 1.0 release qualification, HA/multi-node,
+external IEC audit/certification, Teams/enterprise IdP, indOS product
+implementation/acceptance, and V2 merge/deploy/release automation. The lab
+pass is not full ESF 1.0 release qualification and does not authorize merge,
+deployment or release.
 
 ## Qualify the product profile
 

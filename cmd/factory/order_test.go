@@ -98,22 +98,29 @@ func orderV2Help(t *testing.T) string {
 	return out.String()
 }
 
-// TestOrderV2UnwiredCommandsAreHidden keeps unreachable lifecycle and package
-// review entry points out of the shipped CLI help. The commands remain
-// callable only for explicit fail-fast/backward compatibility; V2 discovery,
-// planning, qualification, trial, package review and feedback are library-only
-// in this release.
-func TestOrderV2UnwiredCommandsAreHidden(t *testing.T) {
+// TestOrderV2ControlCommandsAreAdvertised keeps the production V2 lifecycle
+// controls, package review and export visible in CLI help.
+func TestOrderV2ControlCommandsAreAdvertised(t *testing.T) {
 	help := orderV2Help(t)
-	for _, name := range []string{"package", "export", "dispatch", "scan", "wake", "stop", "worker"} {
-		if strings.Contains(help, "  "+name+" ") || strings.Contains(help, "\n  "+name+"\n") {
-			t.Fatalf("order v2 help still advertises %s:\n%s", name, help)
+	if strings.Contains(strings.ToLower(help), "library preview") {
+		t.Fatalf("order v2 help still claims a library preview:\n%s", help)
+	}
+	for _, name := range []string{"worker", "dispatch", "scan", "wake", "stop"} {
+		cmd, _, err := rootCommand().Find([]string{"order", "v2", name})
+		if err != nil || cmd.Hidden {
+			t.Fatalf("order v2 %s must be advertised: %v", name, err)
 		}
-		for _, path := range [][]string{{"order", "v2", name}} {
-			cmd, _, err := rootCommand().Find(path)
-			if err != nil || !cmd.Hidden {
-				t.Fatalf("order v2 %s must stay hidden: %v", name, err)
-			}
+		if !strings.Contains(help, "  "+name) {
+			t.Fatalf("order v2 help does not list %s:\n%s", name, help)
+		}
+	}
+	for _, name := range []string{"package", "export"} {
+		cmd, _, err := rootCommand().Find([]string{"order", "v2", name})
+		if err != nil || cmd.Name() != name || cmd.Hidden {
+			t.Fatalf("order v2 %s must be advertised: %v", name, err)
+		}
+		if !strings.Contains(help, "  "+name) {
+			t.Fatalf("order v2 help does not list %s:\n%s", name, help)
 		}
 	}
 	for _, path := range [][]string{
@@ -123,40 +130,62 @@ func TestOrderV2UnwiredCommandsAreHidden(t *testing.T) {
 		{"order", "v2", "package", "status"},
 	} {
 		cmd, _, err := rootCommand().Find(path)
-		if err != nil || !cmd.Hidden {
-			t.Fatalf("command %v must stay hidden: %v", path, err)
+		if err != nil || cmd.Hidden {
+			t.Fatalf("command %v must be advertised: %v", path, err)
 		}
 	}
 	// Retained V2 operator surfaces stay visible.
-	for _, name := range []string{"serve", "submit", "contribute", "inspect", "team-import", "health", "restore", "cutover", "verify"} {
+	for _, name := range []string{"serve", "submit", "contribute", "inspect", "team-import", "health", "restore", "cutover", "verify", "worker", "dispatch", "scan", "wake", "stop"} {
 		cmd, _, err := rootCommand().Find([]string{"order", "v2", name})
 		if err != nil || cmd.Name() != name || cmd.Hidden {
 			t.Fatalf("retained order v2 %s must stay advertised: %v", name, err)
 		}
 	}
+	worker, _, _ := rootCommand().Find([]string{"order", "v2", "worker"})
+	if len(worker.ValidArgs) != 3 || worker.ValidArgs[2] != factory.V2RoleVerification {
+		t.Fatalf("order v2 worker roles = %v, want coordinator, execution and verification", worker.ValidArgs)
+	}
 }
 
-// TestOrderV2LifecycleCLIFailsFast proves the shipped CLI surfaces the explicit
-// lifecycle preview error instead of starting a worker or workflow.
-func TestOrderV2LifecycleCLIFailsFast(t *testing.T) {
+// TestOrderV2LifecycleCLIValidates proves the production control commands run
+// configuration and worker validation instead of the removed preview fail-fast.
+func TestOrderV2LifecycleCLIValidates(t *testing.T) {
 	config, _, _ := v2CLIConfig(t)
-	for name, args := range map[string][]string{
-		"v2 dispatch":     {"--config", config, "order", "v2", "dispatch", "meter"},
-		"v2 scan":         {"--config", config, "order", "v2", "scan"},
-		"v2 wake":         {"--config", config, "order", "v2", "wake", "meter"},
-		"v2 worker":       {"--config", config, "order", "v2", "worker", "coordinator"},
-		"v1 worker group": {"--config", config, "order", "worker", "coordinator"},
+	// A broken activation row is rejected by the real configuration path before
+	// any Temporal dial or worker start.
+	raw, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := strings.Replace(string(raw), `v2_mode = "protected"`, `v2_mode = "broken"`, 1)
+	if broken == string(raw) {
+		t.Fatal("test config did not contain the expected adjacent V2 mode")
+	}
+	brokenConfig := writeIngressFile(t, t.TempDir(), "broken.toml", broken)
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"v2 dispatch":     {[]string{"--config", brokenConfig, "order", "v2", "dispatch", "meter"}, "invalid V2 orders mode"},
+		"v2 scan":         {[]string{"--config", brokenConfig, "order", "v2", "scan"}, "invalid V2 orders mode"},
+		"v2 wake":         {[]string{"--config", brokenConfig, "order", "v2", "wake", "meter"}, "invalid V2 orders mode"},
+		"v2 stop":         {[]string{"--config", brokenConfig, "order", "v2", "stop", "meter"}, "invalid V2 orders mode"},
+		"v2 worker":       {[]string{"--config", brokenConfig, "order", "v2", "worker", "coordinator"}, "unknown V2 orders activation mode"},
+		"v1 worker group": {[]string{"--config", brokenConfig, "order", "worker", "coordinator"}, "unknown V2 orders activation mode"},
 	} {
-		out, err := executeFactoryCommand(t, args...)
-		if err == nil || !errors.Is(err, factory.ErrV2LifecycleUnavailable) {
-			t.Fatalf("%s: got %v, want V2 lifecycle preview error\n%s", name, err, out)
-		}
-		if !strings.Contains(err.Error(), "V2 lifecycle wiring is not available in this build; V2 is a library preview") {
-			t.Fatalf("%s: unclear error: %v", name, err)
+		out, err := executeFactoryCommand(t, tc.args...)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: got %v, want %q\n%s", name, err, tc.want, out)
 		}
 	}
-	if out, err := executeFactoryCommand(t, "--config", config, "order", "v2", "worker", "verification"); err == nil {
-		t.Fatalf("verification role was accepted: %s", out)
+	// A valid config reaches role validation before any poller. Verification
+	// rejects shared policy authority and execution rejects the journal key.
+	if out, err := executeFactoryCommand(t, "--config", config, "order", "v2", "worker", "verification"); err == nil ||
+		strings.Contains(err.Error(), "library preview") || !strings.Contains(err.Error(), "V2 verification") {
+		t.Fatalf("verification role validation = %v\n%s", err, out)
+	}
+	if out, err := executeFactoryCommand(t, "--config", config, "order", "v2", "worker", "execution"); err == nil || !strings.Contains(err.Error(), "must not carry") {
+		t.Fatalf("execution role validation = %v\n%s", err, out)
 	}
 }
 
@@ -452,9 +481,19 @@ func v2CLIConfig(t *testing.T) (string, string, ed25519.PrivateKey) {
 			t.Fatal(err)
 		}
 	}
-	policy, err := json.Marshal(factory.OrderPolicy{Project: "power", Teams: map[string]forge.TeamPolicy{
-		"product": {Owner: "ana", Requester: "tom", Sponsor: "bob", MaxAgeSeconds: 3600},
-	}})
+	proofPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := json.Marshal(factory.OrderPolicy{
+		Project: "power",
+		Approvals: factory.OrderApprovals{
+			ProofKey: proofPub, ProofKeyMode: factory.ProofKeyModeDedicated,
+		},
+		Teams: map[string]forge.TeamPolicy{
+			"product": {Owner: "ana", Requester: "tom", Sponsor: "bob", MaxAgeSeconds: 3600},
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -506,9 +545,10 @@ func v2CLIEvidence(t *testing.T, key ed25519.PrivateKey, orderID string) (eviden
 		Limits: evidence.OrderV2Limits{
 			AttachmentBytes: 1 << 20, AttachmentFiles: 16, SpendMicros: 1000, RepairAttempts: 1, TrialMinutes: 5,
 		},
-		Phases: []string{evidence.OrderV2PhaseBuilder, evidence.OrderV2PhaseTarget, evidence.OrderV2PhaseVerifier},
-		Files:  []string{"package.bin", evidence.OrderV2TrialInstructionsFile},
-		Trials: []evidence.OrderV2TrialAssignment{{ID: "trial-ana", Reviewer: "ana", Role: "reviewer"}},
+		Phases:                  []string{evidence.OrderV2PhaseBuilder, evidence.OrderV2PhaseTarget, evidence.OrderV2PhaseVerifier},
+		Files:                   []string{"package.bin", evidence.OrderV2TrialInstructionsFile},
+		TrialInstructionsDigest: digest(string(instructions)),
+		Trials:                  []evidence.OrderV2TrialAssignment{{ID: "trial-ana", Reviewer: "ana", Role: "reviewer"}},
 	}
 	scopeSeal, err := evidence.SealOrder(evidence.OrderKindScopeV2, scope, key)
 	if err != nil {
@@ -648,11 +688,11 @@ func v2CLIRejectedBundle(t *testing.T, key ed25519.PrivateKey, scopeSeal, candid
 func TestOrderV2PackageCommands(t *testing.T) {
 	for name, count := range map[string]int{"route": 1, "issue": 4, "decide": 2, "status": 1} {
 		cmd, _, err := rootCommand().Find([]string{"order", "v2", "package", name})
-		if err != nil || cmd.Name() != name || !cmd.Hidden {
-			t.Fatalf("order v2 package %s must exist hidden for compatibility: %v", name, err)
+		if err != nil || cmd.Name() != name || cmd.Hidden {
+			t.Fatalf("order v2 package %s must exist and be advertised: %v", name, err)
 		}
 		if cmd.Args == nil || cmd.Args(cmd, make([]string, count-1)) == nil || cmd.Args(cmd, make([]string, count+1)) == nil {
-			t.Fatalf("hidden order v2 package %s must require exactly %d arguments", name, count)
+			t.Fatalf("order v2 package %s must require exactly %d arguments", name, count)
 		}
 	}
 	for name, bounds := range map[string][2]int{"export": {1, 2}, "verify": {2, 2}} {
@@ -665,8 +705,8 @@ func TestOrderV2PackageCommands(t *testing.T) {
 			cmd.Args(cmd, make([]string, bounds[1]+1)) == nil {
 			t.Fatalf("order v2 %s must accept %d to %d arguments", name, bounds[0], bounds[1])
 		}
-		if name == "export" && !cmd.Hidden {
-			t.Fatal("order v2 export must stay hidden")
+		if name == "export" && cmd.Hidden {
+			t.Fatal("order v2 export must be advertised")
 		}
 	}
 	verify, _, err := rootCommand().Find([]string{"order", "v2", "verify"})
@@ -678,11 +718,11 @@ func TestOrderV2PackageCommands(t *testing.T) {
 			t.Fatalf("order v2 verify has no --%s flag", flag)
 		}
 	}
-	// Unwired lifecycle commands stay hidden rather than advertised.
+	// Production V2 lifecycle controls are advertised.
 	for _, name := range []string{"dispatch", "scan", "wake", "stop"} {
 		cmd, _, err := rootCommand().Find([]string{"order", "v2", name})
-		if err != nil || !cmd.Hidden {
-			t.Fatalf("unwired command %s must stay hidden: %v", name, err)
+		if err != nil || cmd.Hidden {
+			t.Fatalf("command %s must be advertised: %v", name, err)
 		}
 	}
 }
@@ -964,6 +1004,7 @@ func v2CLICutoverConfig(t *testing.T) (string, ed25519.PrivateKey) {
 	}
 	journalKey, journalPub, _ := cliEvidenceKeys(t, 0x54)
 	_, _, observer := cliEvidenceKeys(t, 0x55)
+	_, _, proofPriv := cliEvidenceKeys(t, 0x56)
 	root, audit := filepath.Join(dir, "root"), filepath.Join(dir, "audit")
 	for _, path := range []string{root, audit} {
 		if err := os.Mkdir(path, 0700); err != nil {
@@ -980,6 +1021,9 @@ func v2CLICutoverConfig(t *testing.T) (string, ed25519.PrivateKey) {
 	}
 	policy := factory.OrderPolicy{
 		Project: "power",
+		Approvals: factory.OrderApprovals{
+			ProofKey: proofPriv.Public().(ed25519.PublicKey), ProofKeyMode: factory.ProofKeyModeDedicated,
+		},
 		Teams: map[string]forge.TeamPolicy{
 			"product": {Owner: "ana", Requester: "tom", Sponsor: "bob", MaxAgeSeconds: 3600},
 		},

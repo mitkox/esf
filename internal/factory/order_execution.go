@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -414,6 +415,10 @@ type V2TaskOutput struct {
 	Paths       []string             `json:"paths,omitempty"`
 	Packet      string               `json:"packet"`
 	Observation V2AttemptObservation `json:"observation"`
+	// Projection is the digest of the qualified attempt's materialized
+	// projection manifest. Qualification input derivation requires it; legacy
+	// tests and attempts without a projector leave it empty.
+	Projection string `json:"projection,omitempty"`
 }
 
 // V2ExecutionSpend is the attempt ledger. Reservations are taken at admission
@@ -1210,6 +1215,14 @@ type V2StageResult struct {
 	Staged     repository.OrderDelta
 }
 
+// V2AttemptProjector is an optional trusted staging seam that materializes the
+// captured attempt's final projection. Production hosts implement it so the
+// qualification coordinator can derive the exact builder projection from the
+// journal; test stagers may omit it.
+type V2AttemptProjector interface {
+	V2Projection(ctx context.Context, staged V2StageResult) ([]OrderV2ProjectedFile, error)
+}
+
 // V2Stager keeps StageOrder/CaptureOrder inside trusted staging. Implementations
 // run in a prepared staging guest; tests use a local Git peer.
 type V2Stager interface {
@@ -1235,7 +1248,7 @@ func (s V2SandboxStager) V2Stage(ctx context.Context, req V2StageRequest) (V2Sta
 	if delta.OutputTree == "" || delta.ConfigSHA256 == "" {
 		return V2StageResult{}, errors.New("V2 staging returned no proof")
 	}
-	return V2StageResult{Directory: s.Directory, InputTree: delta.OutputTree, Allowed: slices.Clone(req.Writes), Staged: delta}, nil
+	return V2StageResult{Directory: s.Directory, Base: req.Base, InputTree: delta.OutputTree, Allowed: slices.Clone(req.Writes), Staged: delta}, nil
 }
 
 func (s V2SandboxStager) V2Apply(ctx context.Context, staged V2StageResult, patch []byte) (repository.OrderDelta, error) {
@@ -1244,6 +1257,57 @@ func (s V2SandboxStager) V2Apply(ctx context.Context, staged V2StageResult, patc
 }
 
 func (s V2SandboxStager) V2Cleanup(context.Context, V2StageResult) error { return nil }
+
+// V2Projection materializes the local staging tree's final projection for
+// qualification input derivation. It excludes Git metadata and enforces the
+// same approved path and byte bounds as the worker host projector.
+func (s V2SandboxStager) V2Projection(_ context.Context, staged V2StageResult) ([]OrderV2ProjectedFile, error) {
+	if s.Directory == "" || staged.Directory != s.Directory {
+		return nil, errors.New("V2 staging projection is not configured")
+	}
+	var files []OrderV2ProjectedFile
+	var total int64
+	err := filepath.WalkDir(s.Directory, func(name string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			if entry.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(s.Directory, name)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if orderV2QualifProjectionPath(rel) != nil {
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return errors.New("V2 staging projection contains a non-regular file")
+		}
+		data, err := os.ReadFile(name)
+		if err != nil || len(data) == 0 || int64(len(data)) > v2HostMaxProjectionFile {
+			return errors.New("V2 staging projection file is unreadable or oversized")
+		}
+		total += int64(len(data))
+		if total > v2HostMaxProjectionBytes || len(files) >= v2HostMaxProjectionFiles {
+			return errors.New("V2 staging projection exceeds its bound")
+		}
+		files = append(files, OrderV2ProjectedFile{Path: rel, Digest: digestOfBytes(data), Data: data})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, errors.New("V2 staging projection is empty")
+	}
+	slices.SortFunc(files, func(a, b OrderV2ProjectedFile) int { return strings.Compare(a.Path, b.Path) })
+	return files, nil
+}
 
 // V2AttemptExecution is what a trusted executor receives. It contains the
 // worker packet and, for a sample task, the private probe request. Neither is
@@ -1269,6 +1333,7 @@ type V2AttemptResult struct {
 	FailureDetail string
 	Observation   V2AttemptObservation
 	Usage         V2AttemptUsage
+	Projection    string
 }
 
 // V2AttemptExecutor runs the installed harness in trusted staging and returns
@@ -1404,6 +1469,17 @@ func (d *V2Desk) V2RunAttempt(ctx context.Context, id, attemptID string, stager 
 			if captureErr != nil {
 				class, _ := v2DeltaFailure(captureErr)
 				return settleFailure(class, "", cleanup(staged))
+			}
+			if projector, ok := stager.(V2AttemptProjector); ok {
+				projection, projErr := projector.V2Projection(ctx, staged)
+				if projErr != nil {
+					return settleFailure("stage-failed", "projection unavailable", cleanup(staged))
+				}
+				projectionDigest, storeErr := d.storeQualificationProjection(projection, staged.Base, capture.OutputTree)
+				if storeErr != nil {
+					return settleFailure("stage-failed", "projection unavailable", cleanup(staged))
+				}
+				result.Projection = projectionDigest
 			}
 			capture.ItemID, capture.DependsOn, capture.AllowedPaths = task.ID, v2SameRepoAncestors(proposal.Frozen.Tasks, task), slices.Clone(task.Writes)
 			result.Capture = &capture
@@ -1787,6 +1863,7 @@ func (d *V2Desk) V2SettleAttempt(id string, ev V2Event, result V2AttemptResult) 
 				}
 				output.Delta, output.InputTree, output.OutputTree = deltaHash, capture.InputTree, capture.OutputTree
 				output.PatchSHA256, output.Paths = capture.PatchSHA256, slices.Clone(capture.Paths)
+				output.Projection = result.Projection
 				attempt.Delta, attempt.OutputTree, attempt.PatchSHA256 = deltaHash, capture.OutputTree, capture.PatchSHA256
 				attempt.Paths = slices.Clone(capture.Paths)
 			}
@@ -2398,14 +2475,17 @@ func NewV2AttemptEnvironmentFactory(deps V2AttemptHostDeps) (V2AttemptEnvironmen
 			!evidenceDigestShapePattern.MatchString(rt.PolicyDigest) || rt.Model == "" {
 			return nil, errors.New("V2 attempt execution needs a pinned observer meter")
 		}
-		meter = v2OrderRuntimeMeter(rt)
 	}
 	now := deps.Now
 	if now == nil {
 		now = deps.Desk.Now
 	}
 	return func(ctx context.Context, attempt V2Attempt) (V2AttemptEnvironment, error) {
-		return openV2AttemptHost(ctx, deps, meter, now, attempt)
+		attemptMeter := meter
+		if attemptMeter == nil {
+			attemptMeter = v2AdmittedAttemptMeter(deps.Desk, attempt)
+		}
+		return openV2AttemptHost(ctx, deps, attemptMeter, now, attempt)
 	}, nil
 }
 
@@ -2530,6 +2610,55 @@ func (h *v2AttemptHost) V2Stage(ctx context.Context, req V2StageRequest) (V2Stag
 		Base: h.attempt.Base, Projection: base.Manifest, Staged: combined,
 	}
 	return h.stage, nil
+}
+
+// V2Projection materializes the attempt's final tree under the approved
+// projection roots after the captured patch has been applied. The qualification
+// coordinator stores these bytes as content-addressed journal blobs so a later
+// worker can rebuild the exact builder projection without host sources.
+func (h *v2AttemptHost) V2Projection(ctx context.Context, staged V2StageResult) ([]OrderV2ProjectedFile, error) {
+	if h.released || !h.staged || staged.Directory != h.dest {
+		return nil, errors.New("V2 attempt projection is unavailable")
+	}
+	ex, err := h.guest.Execute(ctx, sandbox.Command{Argv: []string{"find", h.dest, "-type", "f", "-print"}, Dir: "/workspace"})
+	if err != nil || !ex.Succeeded() {
+		return nil, errors.New("V2 attempt projection could not be listed")
+	}
+	roots, err := v2ProjectionRoots(h.proposal, h.attempt)
+	if err != nil {
+		return nil, errors.New("V2 attempt projection roots are unavailable")
+	}
+	prefix := h.dest + "/"
+	seen := map[string]bool{}
+	var files []OrderV2ProjectedFile
+	var total int64
+	for _, line := range bytes.Split(bytes.TrimSpace([]byte(ex.Stdout)), []byte("\n")) {
+		full := string(line)
+		if !strings.HasPrefix(full, prefix) {
+			continue
+		}
+		rel := strings.TrimPrefix(full, prefix)
+		if orderV2QualifProjectionPath(rel) != nil || seen[rel] || !slices.ContainsFunc(roots, func(root string) bool {
+			return root == "." || rel == root || strings.HasPrefix(rel, root+"/")
+		}) {
+			continue
+		}
+		data, readErr := h.guest.ReadFile(ctx, prefix+rel)
+		if readErr != nil || len(data) == 0 || int64(len(data)) > v2HostMaxProjectionFile {
+			return nil, errors.New("V2 attempt projection file is unreadable or oversized")
+		}
+		total += int64(len(data))
+		if total > v2HostMaxProjectionBytes || len(files) >= v2HostMaxProjectionFiles {
+			return nil, errors.New("V2 attempt projection exceeds its bound")
+		}
+		seen[rel] = true
+		files = append(files, OrderV2ProjectedFile{Path: rel, Digest: digestOfBytes(data), Data: data})
+	}
+	if len(files) == 0 {
+		return nil, errors.New("V2 attempt projection is empty")
+	}
+	slices.SortFunc(files, func(a, b OrderV2ProjectedFile) int { return strings.Compare(a.Path, b.Path) })
+	return files, nil
 }
 
 // projectedFiles reads the host projection through its verified manifest. It
@@ -2783,12 +2912,28 @@ func (h *v2AttemptHost) V2Release(ctx context.Context) error {
 	return nil
 }
 
-// v2OrderRuntimeMeter is the production meter seam: observe around the whole
-// guest workload and require the signed final measurement.
-func v2OrderRuntimeMeter(rt OrderRuntime) V2AttemptMeter {
+// v2AdmittedAttemptMeter is the production attempt meter seam. It binds one
+// attempt's lease and created guest to the coordinator desk, claims and commits
+// the metering right through OrderRuntime.MeterAdmitted, observes around the
+// whole guest workload and requires the signed final measurement.
+func v2AdmittedAttemptMeter(desk *V2Desk, attempt V2Attempt) V2AttemptMeter {
 	return func(ctx context.Context, guest sandbox.Sandbox, lease string, limit int64, run func(context.Context) error) (V2AttemptUsage, *OrderUsage, error) {
-		usage, err := rt.Meter(ctx, guest.ID(), lease, rt.Model, limit, run)
+		if desk == nil || guest == nil || lease == "" || lease != attempt.Lease {
+			return V2AttemptUsage{}, nil, errors.New("V2 attempt meter does not bind the admitted attempt")
+		}
+		reservation, err := desk.Reservation(attempt.Order, attempt.ID)
+		if err != nil {
+			return V2AttemptUsage{}, nil, err
+		}
+		if !slices.Contains([]string{V2PhaseAttempt, V2PhaseRepair, V2PhaseVerification}, reservation.Phase) ||
+			reservation.CubeID == "" || reservation.CubeID != guest.ID() || limit != reservation.Micros {
+			return V2AttemptUsage{}, nil, errors.New("V2 attempt meter does not bind the reserved guest or ceiling")
+		}
+		usage, err := desk.Policy().Runtime.MeterAdmitted(ctx, desk, attempt.Order, attempt.ID, lease, run)
 		if len(usage.Reservation.Signature) == 0 || len(usage.Completion.Signature) == 0 {
+			if err != nil {
+				return V2AttemptUsage{}, nil, err
+			}
 			return V2AttemptUsage{}, nil, errors.New("V2 attempt meter returned no signed measurement")
 		}
 		micros := usage.Completion.Report.SpentMicros

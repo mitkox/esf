@@ -82,6 +82,14 @@ func decodeOrder(raw []byte, dst any) error {
 	if d.Decode(new(any)) != io.EOF {
 		return errors.New("unexpected trailing data")
 	}
+	// Policy decoding is strict: an explicitly configured proof key mode must
+	// be internally consistent immediately, while an unset legacy policy is
+	// refused later when proof access is actually requested.
+	if policy, ok := dst.(*OrderPolicy); ok {
+		if err := policy.Approvals.validateExplicitProofPolicy(policy.ReadPublicKey); err != nil {
+			return fmt.Errorf("proof policy: %w", err)
+		}
+	}
 	return nil
 }
 

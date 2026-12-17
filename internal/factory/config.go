@@ -1126,6 +1126,40 @@ func LoadConfig(path string) (Config, error) {
 	return cfg, nil
 }
 
+// LoadV2WorkerConfig loads one opt-in V2 worker configuration without the
+// V1 factory defaults that carry authority forbidden to V2 roles. A V2
+// execution or verification worker mounts a minimal configuration with only
+// Temporal and [orders]; injecting the default harness, model catalog, Cube
+// provider, or intake model into that config would make the role boundary
+// reject every real deployment. Any authority the file or environment does
+// set is still decoded and checked by ValidateV2Worker.
+func LoadV2WorkerConfig(path, role string) (Config, error) {
+	switch role {
+	case V2RoleCoordinator, V2RoleExecution, V2RoleVerification:
+	default:
+		return Config{}, errors.New("unknown V2 worker role")
+	}
+	cfg := Default()
+	cfg.Harnesses = nil
+	cfg.Models = nil
+	cfg.Cube = cube.Config{}
+	cfg.Intake = IntakeConfig{}
+	if strings.TrimSpace(path) != "" {
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return Config{}, fmt.Errorf("read factory config %q: %w", path, err)
+		}
+		decoder := toml.NewDecoder(strings.NewReader(string(body)))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&cfg); err != nil {
+			return Config{}, fmt.Errorf("parse factory config %q: %w", path, err)
+		}
+	}
+	cfg.resolveForgeConnector()
+	applyEnvOverrides(&cfg)
+	return cfg, nil
+}
+
 // applyEnvOverrides lets environment variables win over the file, which is what
 // makes the same config deployable to a different host.
 func applyEnvOverrides(cfg *Config) {
@@ -1144,8 +1178,12 @@ func applyEnvOverrides(cfg *Config) {
 	if v := envOr("FACTORY_OTEL_ENDPOINT", ""); v != "" {
 		cfg.Observability.OTLPEndpoint = v
 	}
-	// Cube settings come from the environment unless the file set them.
-	if cfg.Cube.APIURL == "" {
+	// Cube settings come from the environment unless the file set them. Do not
+	// materialize cube.ConfigFromEnv's non-zero proxy defaults when no Cube
+	// environment is configured: V2 execution and verification workers hold
+	// no Cube provider authority and reject any non-zero Cube settings.
+	if cfg.Cube.APIURL == "" && (envOr("FACTORY_CUBE_API_URL", "") != "" ||
+		envOr("CUBE_API_URL", "") != "" || envOr("E2B_API_URL", "") != "") {
 		cfg.Cube = cube.ConfigFromEnv()
 	}
 }

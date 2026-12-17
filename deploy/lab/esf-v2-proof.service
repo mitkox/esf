@@ -1,0 +1,51 @@
+[Unit]
+# ESF V2 local proof service for the dedicated single-node lab host.
+#
+# Holds the dedicated proof private key and reads the policy, trusted journal
+# public key and V2 journal/audit roots read-only. Its owner-only JSON config
+# uses the exact fields project, policy_file, public_key_file, journal_root,
+# audit_root, proof_key_file and socket. It binds only the owner-only
+# /run/esf-v2/proof/proof.sock (0600, same service UID as the coordinator) and
+# never opens a writer desk or any network listener. The proof key must be
+# distinct from the gateway read key; the policy selects
+# proof_key_mode/ProofKeyMode "dedicated", pins a matching proof_key/ProofKey
+# and names the same socket in Approvals.ProofSocket.
+Description=ESF V2 local proof service
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=esf-v2
+Group=esf-v2
+WorkingDirectory=/
+ExecStart=/usr/local/bin/factory order gateway proof serve /etc/esf/v2/proof.json
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+KillSignal=SIGTERM
+UMask=0077
+LimitCORE=0
+MemoryMax=384M
+TasksMax=256
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+ReadOnlyPaths=/etc/esf/v2 /var/lib/esf/orders /var/lib/esf/order-audit
+ReadWritePaths=/run/esf-v2/proof
+
+[Install]
+WantedBy=multi-user.target

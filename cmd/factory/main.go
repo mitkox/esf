@@ -70,6 +70,7 @@ verification, one verified patch out.`,
 	// constructor (shared with another unit) keeps its existing surface.
 	orderCommand := newOrderCommand(&configPath)
 	addOrderV2Operations(orderCommand, &configPath)
+	addOrderGatewayOperations(orderCommand)
 
 	root.AddCommand(
 		newVersionCommand(),

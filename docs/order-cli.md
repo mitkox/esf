@@ -5,10 +5,13 @@ host. Keep the order store, audit volume, policy and command output private.
 Start with the [project setup and worked example](industrial-work-orders.md).
 The [console access protocol](order-access.md) covers reviewer access.
 
-V2 is a library preview in this release. The shipped CLI retains V2 intake,
-inspection, health, restore, cutover and offline verification; V2 discovery,
-planning, qualification, trial, package review and feedback are library-only,
-and the internal exported APIs are library seams without production callers.
+V2 is opt-in per project through a validated `orders.v2_mode` activation row:
+`disabled` (the default) keeps V1 only, `shadow` permits planning and draft
+work only, `protected` permits authorized protected work, and `drain` refuses
+new orders and new effects while serving active decisions, cleanup,
+reconciliation and exports. The shipped CLI exposes V2 intake, inspection,
+authenticated gateway actions, package review, export, worker, dispatch, scan,
+wake, stop, health, restore, cutover and offline verification surfaces.
 
 ## Prepare and inspect
 
@@ -78,10 +81,9 @@ long-running processes with their respective operator configurations.
 `order resume ORDER` reads the existing authorization and requires Temporal
 access. It cannot grant an approval.
 
-## V2 library preview
+## V2 work orders
 
-V2 is a library preview in this release. The shipped CLI exposes only the V2
-operator surfaces that still have production wiring:
+The V2 operator surfaces are:
 
 | Command | Result |
 | --- | --- |
@@ -90,37 +92,185 @@ operator surfaces that still have production wiring:
 | `order v2 contribute ORDER ENVELOPE` | Add one gateway-signed contribution to an order. |
 | `order v2 inspect ORDER ASSERTION` | Inspect one order through a signed read assertion. |
 | `order v2 team-import ORDER FILE` | Import one signed team statement into an order. |
+| `order v2 worker coordinator\|execution\|verification` | Serve one opt-in V2 worker role on its isolated Temporal queue. |
+| `order v2 dispatch ORDER` | Start or reconcile the durable V2 coordinator workflow for one order. |
+| `order v2 scan` | Start every V2 order whose journal permits a coordinator run. |
+| `order v2 wake ORDER` | Signal the coordinator to reread the journal now. |
+| `order v2 stop ORDER` | Record the operator-stop hold, then request workflow cancellation. |
 | `order v2 cutover bind FILE` / `status` | Bind or inspect the V2 project opening balance. |
 | `order v2 health ORDER STALE_AFTER` | Report private V2 order health for an alert manager. |
 | `order v2 restore baseline` / `check BASELINE` | Capture or verify V2 restore anchors. |
+| `order v2 package route ORDER` / `status ORDER` | Route or inspect package-review assignments, obligations, corrections and outcomes. |
+| `order v2 package issue` / `decide` | Local coordinator compatibility commands for package pickup and explicit confirmation; production operators use `order gateway`. |
+| `order v2 export ORDER [DIGEST]` | Export a candidate evidence bundle from a local reader/writer desk; production operators use the authenticated `order gateway export`. |
+| `order v2 inventory [FILE]` | Export authenticated provider guest inventory as bounded owner-only JSON compatible with `--guests`. |
+| `order v2 reconcile-creation ORDER EFFECT [--guests FILE] [--evidence FILE]` | Resolve one lost creation reply from owned guest inventory; signed no-start evidence resolves an empty inventory with zero spend. |
+| `order v2 reconcile-trial ORDER` | Reconcile interrupted trial sessions and owned cleanup from provider inventory. |
+| `order v2 cleanup-guests [ORDER]` | Destroy only proven-owned attempt, qualification and trial guests; prints counts only. |
 | `order v2 verify BUNDLE PUBLIC_KEYS [--head DIGEST --generation N --as-of RFC3339] [--require-current]` | Verify an export offline against independently trusted keys and an external head. |
 
-V2 discovery, planning, qualification, trial, package review and feedback are
-library-only in this release. They are exercised through the committed Go
-packages and their tests; the internal exported APIs are library seams without
-production callers. The shipped CLI does not advertise V2 package review,
-export, dispatch, scan or wake commands and does not start V2 workers. Those
-unwired commands remain hidden for compatibility only; `order v2 dispatch`,
-`order v2 scan`, `order v2 wake`, `order v2 worker` and `order worker` with a
-non-disabled V2 mode fail fast with:
+### Authenticated operator actions through the gateway
 
-```text
-V2 lifecycle wiring is not available in this build; V2 is a library preview
+Production V2 writes and private reads go through the local operator gateway.
+The gateway derives the local principal from kernel peer credentials and its
+owner-only registry; the CLI sends no person, project or role and reads no
+gateway key or console bearer. `--socket` names the group-owned operator
+socket.
+
+| Command | Result |
+| --- | --- |
+| `order gateway submit TEXT [--request-id ID]` | Sign and submit one ordinary-language request. A retry with the same request ID and content returns the recorded order and receipt; changed content is refused. |
+| `order gateway contribute ORDER TEXT [--request-id ID --revision N --parent ID --candidate-digest DIGEST --generation N]` | Add one contribution attributed to the authenticated principal, optionally bound to a parent contribution and displayed candidate. |
+| `order gateway inspect ORDER` / `inbox ORDER` | Read the role-filtered V2 view or pending decision deliveries for the authenticated person. |
+| `order gateway ack ORDER DELIVERY [--request-id ID]` | Durably acknowledge one delivery once; replay with the same request ID returns the recorded acknowledgement. |
+| `order gateway pickup ORDER ASSIGNMENT ANSWER [--request-id ID]` | Request the exact presentation, delivery and a fresh factory-signed challenge for an eligible assignment and frozen answer. No vote is recorded. |
+| `order gateway confirm ORDER PICKUP --confirm-verdict VERDICT` | Explicitly confirm the frozen answer against its challenge. `--confirm-verdict` is required and must match the answer; the gateway signs the observed decision event. |
+| `order gateway package route ORDER` / `status ORDER` | Route package-review seats or inspect obligations, outcomes, corrections and holds. |
+| `order gateway package accept ORDER ASSIGNMENT ANSWER --confirm accept` | Pick up and confirm a package acceptance. The coordinator still enforces assigned judgments, distinct-person quorum, required trial receipts, machine checks, proof access and unresolved holds. |
+| `order gateway package return ORDER ASSIGNMENT ANSWER --confirm return` | Confirm a return with one named failed obligation and concrete correction. |
+| `order gateway package reject ORDER ASSIGNMENT ANSWER --confirm reject` | Confirm a rejection without success. A closed replay prints the recorded outcome and exits closed. |
+| `order gateway feedback ORDER CLAIM [ADVICE] [--request-id ID]` | Submit an attributed feedback claim; unknown or unmapped input is refused or visibly held, never silently dropped. |
+| `order gateway ask-owner ORDER REPORT [--request-id ID]` | Route one competing-interpretation report to its mapped owner. |
+| `order gateway resolve ORDER REPORT --verdict uphold\|change [--reason TEXT] [--request-id ID]` | Record a resolution only when the authenticated person is the report's mapped owner under current policy. |
+| `order gateway export ORDER [DIGEST]` | Authenticated export of a candidate evidence bundle for offline verification. |
+| `order gateway trial begin ORDER --assignment ID [--candidate DIGEST] [--request-id ID]` | Authenticate the assigned reviewer, obtain one coordinator-signed trial grant and viewer assertion, and print the one-time viewer URL. Wrong principal, role, candidate, assignment, expired grant or replay is refused. |
+| `order gateway trial end ORDER --session SESSION [--request-id ID]` | End the reviewer's own trial session through the coordinator; teardown/cleanup and signed usage remain separate before a receipt seals. |
+| `order gateway trial relay CONFIG` | Run the allowlisted TLS lab trial relay; it calls the coordinator's `Check`/control RPC and holds no journal or gateway key. |
+| `order gateway serve CONFIG` | Run the local operator gateway (intake/decision actions, read-only console proxy and gateway-hosted reviewer viewer) from its owner-only config. |
+| `order gateway proof serve CONFIG` | Run the separate local proof service with the dedicated proof key and read-only journal/audit access. |
+| `order gateway session --socket SOCKET [--role ROLE]` | Issue one short-lived single-use browser session link for the authenticated local OS principal; the CLI holds no gateway key or console bearer. |
+
+`pickup` prints JSON containing the presentation, assignment, delivery and
+challenge; save it and pass the file to `confirm`. `confirm` and the package
+`accept`/`return`/`reject` commands require an explicit matching verdict flag
+and answer file; no verdict is preselected or defaulted. The gateway signs
+read-only actions with the read key and command/decision actions with the
+decision key; private keys never leave the gateway and never appear in CLI
+output. Refusal classes map to the exit statuses below (stale, expired or
+policy-changed to 3; closed recorded outcomes to 4; unavailable dependencies
+to 5; other refusals to 2).
+
+### Start V2 workers
+
+Each V2 role validates activation, role, its three distinct queues, credential
+files, durable roots and the expected `ESF_EXPECT_V2_MODE`,
+`ESF_EXPECT_V2_QUEUE`, `ESF_EXPECT_V2_EXECUTION_QUEUE`,
+`ESF_EXPECT_V2_VERIFICATION_QUEUE` and `ESF_EXPECT_ORDER_PROJECT` environment
+values before registering a Temporal poller. V2 workers reject delivery
+capabilities such as lifecycle, forge and evidence.
+
+| Role | Queue | Registration and credentials |
+| --- | --- | --- |
+| `order v2 worker coordinator` | V2 coordinator queue | Registers `V2OrderWorkflow`, `V2AttemptWorkflow` and all coordinator journal/lifecycle activities, wires the protected default attempt host (guarded provider, admitted observer meter and authenticated provider guest inventory) only for `protected` mode, serves configured `v2_command_socket` / `v2_admission_socket`, and runs the periodic start scan. Requires the journal signing key; the permission token file stays separate. |
+| `order v2 worker execution` | V2 execution queue | Journal-free execution worker: registers only `V2AttemptWorkflow`. Rejects the journal signing key and permission token. |
+| `order v2 worker verification` | V2 verification queue | Registers `V2VerificationQualify` and `V2VerificationTrial` after validating its credential-free role JSON (`esf/order/verification/config/v2`), the shared read-only profile/pins, distinct input/output/observer mounts and its admission/observer sockets. It rejects journal data/audit, policy, permission token, model/harness, gateway/proof and delivery authority before a poller starts, opens no journal desk, reads only its read-only digest input and writes only its output staging. |
+
+`order worker coordinator` and `order worker execution` keep the V1 path when
+`orders.v2_mode` is empty or `disabled`. With V2 active they validate and start
+the matching V2 role as well; `order worker verification` has no V1
+counterpart and requires an enabled V2 activation. `order v2 worker` accepts
+`coordinator`, `execution` and `verification`.
+
+### Coordinator controls
+
+The coordinator workflow is durable and bound to one order by its stable
+workflow id. The journal remains the sole authority; these commands prompt
+work that the journal already permits:
+
+- `order v2 dispatch ORDER` starts or reconciles the coordinator run from the
+  order's committed start request. A duplicate start reconciles against the
+  recorded execution instead of starting a second run.
+- `order v2 scan` starts every order whose journal permits a run, including
+  pending planning, draft, scope review, execution, package review and
+  returned work. It prints a result for every pending order, reports
+  independent start failures without hiding successful starts, and exits
+  nonzero when any start failed.
+- `order v2 wake ORDER` sends the wake signal to the existing coordinator
+  workflow. The signal grants no authority; a durable timer is still the
+  lost-signal path.
+- `order v2 stop ORDER` records the durable operator-stop hold before it
+  requests Temporal cancellation, so a lost cancellation reply cannot make
+  the order eligible for later work. A repeated stop is idempotent.
+
+Activation mode is enforced explicitly at runtime rather than by leaving a
+seam nil:
+
+- `shadow` permits planning and draft work and explicitly refuses protected
+  attempts, qualification, trials and protected guest creation. Planning
+  reservations and planning guests are permitted through the guarded provider
+  and admitted meter.
+- `protected` wires protected attempts, qualification, trials and guest
+  creation under the current grant.
+- `drain` refuses new orders, new attempts, qualification, trial starts and
+  guest creation while still wiring decisions, cleanup, cancellation,
+  reconciliation, trial retirement, settlement and exports.
+
+V2 package review and export commands use the same coordinator authority and
+are exposed through the operator gateway and the shipped CLI above. The chart
+keeps V2 disabled by default; a non-disabled `orders.v2Mode` renders the
+coordinator, execution and verification Deployments with distinct queues,
+Secrets, claims, profile/verification mounts and shared host sockets. See
+[deploy protected work order workers](order-deployment.md) for deployment and
+[lab qualification](order-qualification.md) plus the
+[v2-lab-qualification record template](v2-lab-qualification.md) for the
+mandatory real-path gates. A rendered chart or CLI smoke test is not lab
+qualification: missing, failed or unproven mandatory gates keep the result
+`not passed` and protected admission closed.
+
+### Planning, settlement and admission socket
+
+Pre-grant planning reservations are legal only in `Intake`, `Draft` or
+`ScopeReview` and are gated by a reconciled bound opening balance, the project
+and order ceilings, the `planning` phase share and `max_plans`. A planning
+reservation binds its discovery/proposal effect and lease and never authorizes
+protected dispatch or attempts. Production attempts meter through
+`OrderRuntime.MeterAdmitted`; a hold, budget or cutover denial before the
+first-use boundary prevents the observer call.
+
+Only a signed final measurement books actual spend. A confirmed teardown is
+cleanup evidence: `order v2 health` and the ledger keep the reservation and
+claims held until a signed final measurement or signed no-start evidence
+settles them. Unconfirmed cleanup, dropped usage, stale or tampered evidence
+and duplicate deliveries with a different amount never release the ceiling.
+
+Set `[orders].v2_admission_socket` to an owner-only private path in the
+coordinator configuration to serve the narrow admission socket. Journal-free
+verification callers build a client with `OpenV2AdmissionClient`, which holds
+no signing key or writer desk and fails closed when the socket is absent. The
+server applies the gateway's service-peer restriction and bounded frames for
+claim, begin, record and settlement primitives.
+
+### Inventory, reconciliation and cleanup
+
+The provider guest inventory is the authenticated source of live ownership
+data, read through the coordinator's Cube credentials. Export it to an
+owner-only (`0600`) file and pass that file to `--guests`; a relative path,
+public directory, public target file or symlink is refused:
+
+```sh
+factory --config /etc/esf/v2-writer.toml order v2 inventory /run/esf-guests.json
+factory --config /etc/esf/v2-reader.toml order v2 health power-1 45m --guests /run/esf-guests.json
+factory --config /etc/esf/v2-writer.toml order v2 reconcile-creation power-1 effect-1
+factory --config /etc/esf/v2-writer.toml order v2 reconcile-creation power-1 effect-1 \
+  --evidence /run/esf-no-start.json
+factory --config /etc/esf/v2-writer.toml order v2 reconcile-trial power-1
+factory --config /etc/esf/v2-writer.toml order v2 cleanup-guests power-1
 ```
 
-The chart refuses any `orders.v2Mode` other than `disabled` with the same
-message; see [deploy protected work order workers](order-deployment.md).
+`reconcile-creation` binds exactly one owned guest, keeps ambiguous ownership
+or unavailable inventory held, and releases the ceiling without spend only
+with signed no-start evidence. `reconcile-trial` records confirmed cleanup or
+visible uncertainty and never invents a trial receipt. `cleanup-guests` never
+creates work and never removes planning, unrelated or unattributed guests; it
+reports removal only after a fresh provider inventory confirms absence.
 
 The `order v2 cutover`, `order v2 health` and `order v2 restore` commands open
-the local V2 journal through `OpenV2OrderDesk`. Their `--config` file must be a
-local library-preview operator configuration with a non-disabled
-`[orders].v2_mode` (`shadow`, `protected` or `drain`) and explicit V2 queues; an
-empty or `disabled` `[orders].v2_mode` fails with `V2 work orders disabled`.
-The chart intentionally refuses every non-disabled `orders.v2Mode`, so use this
-configuration only on a trusted local operator host; it does not deploy V2
-workers. For example, `/etc/esf/v2-reader.toml` can contain this `[orders]`
-section (merge it into a working factory configuration if you run
-`factory config validate`):
+the local V2 journal through `OpenV2OrderDesk`. Their `--config` file must be an
+operator configuration with a non-disabled `[orders].v2_mode` (`shadow`,
+`protected` or `drain`) and explicit V2 queues; an empty or `disabled`
+`[orders].v2_mode` fails with `V2 work orders disabled`. For example,
+`/etc/esf/v2-reader.toml` can contain this `[orders]` section (merge it into a
+working factory configuration if you run `factory config validate`):
 
 ```toml
 [orders]
@@ -136,14 +286,19 @@ v2_execution_queue = "power-v2-execution"
 v2_verification_queue = "power-v2-verification"
 ```
 
-Use `v2_mode = "shadow"` for a read-only reader; the `protected` row also
-requires `key_file`. The journal root and audit root must be existing canonical
-private directories (`0700`), and the policy and public key must be regular
-owner-only files (`chmod 600`). `order v2 health`, `order v2 restore baseline`,
-`order v2 restore check` and `order v2 cutover status` open the desk read-only
-and do not need `key_file`. `order v2 cutover bind` opens a writer desk and also
-needs `key_file` pointing to the coordinator journal signing key plus a policy
-whose `options.v2_budget` names the billable account.
+The journal root and audit root must be existing canonical private directories
+(`0700`), and the policy and public key must be regular owner-only files
+(`chmod 600`). `order v2 health`, `order v2 restore baseline`,
+`order v2 restore check`, `order v2 cutover status`, `order v2 inventory` and
+`order v2 cleanup-guests` open the desk read-only and do not need `key_file`.
+`order v2 cutover bind`, `order v2 reconcile-creation`, `order v2
+reconcile-trial`, `order v2 dispatch`, `order v2 scan`, `order v2 wake`, `order
+v2 stop` and the V2 coordinator worker open a writer desk and need `key_file`
+pointing to the coordinator journal signing key; cutover bind also needs a
+policy whose `options.v2_budget` names the billable account. `inventory`,
+`reconcile-creation`, `reconcile-trial` and `cleanup-guests` also need the
+`[cube]` provider configuration so they can read the authenticated inventory;
+`inventory` and `cleanup-guests` never call Create.
 
 ```sh
 factory --config /etc/esf/v2-reader.toml order v2 health power-1 45m --authority-window 2h
@@ -169,9 +324,15 @@ coordinator.
 
 ### Verify a V2 export offline
 
-Export production is library-only in this release: obtain the signed bundle
-from the `V2Desk.V2ExportEvidence` library seam (the CLI `order v2 export`
-command is hidden and not part of the shipped operator flow).
+Export a candidate bundle through the authenticated local gateway:
+
+```sh
+umask 077
+factory order gateway export --socket /run/esf/operator/operator.sock ORDER > package.json
+```
+
+`order v2 export ORDER [DIGEST]` remains available for a local reader/writer
+desk. Verification is always offline:
 
 ```sh
 umask 077
@@ -180,6 +341,8 @@ factory order v2 verify package.json /etc/esf/trust/order-public-keys.pem \
   --as-of <trusted RFC 3339 time>
 ```
 
+`order v2 verify` reads only the bundle and trusted public keys. It makes no
+gateway or coordinator call and works after those services are stopped.
 Pass `--head` and `--generation` together with `--as-of` from an independently
 trusted checkpoint. Add `--require-current` to fail when the export is not the
 trusted active candidate. Omit the head to keep `freshness` visible as
@@ -192,9 +355,9 @@ Verification grants no publication, merge, deployment or release authority.
 | --- | --- |
 | 0 | Success; the printed JSON record is authoritative. |
 | 1 | Any other command error. |
-| 2 | Refused: malformed or non-canonical file, failed signature or integrity check or unknown digest. |
-| 3 | Stale or no usable anchor: the trusted head is not this candidate or the evidence is not current. |
-| 4 | Closed or recorded outcome: the export records a returned or rejected candidate. |
+| 2 | Refused: malformed or non-canonical file, failed signature or integrity check, unknown digest, or a gateway action refusal such as ineligible, wrong person/key/purpose, conflict or insufficient evidence. |
+| 3 | Stale or no usable anchor: the trusted head is not this candidate, the evidence is not current, or a gateway action was stale, expired or bound to a changed policy. |
+| 4 | Closed or recorded outcome: the export or gateway confirmation records a returned or rejected candidate. |
 | 5 | Unavailable dependency: configuration, authority, proof, desk or workflow access is unavailable. |
 
 A closed or recorded export still prints the JSON verdict, so an operator can

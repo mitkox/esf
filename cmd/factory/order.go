@@ -121,23 +121,33 @@ func newOrderCommand(path *string) *cobra.Command {
 // surfaces. Envelopes are signed by the operator gateway; this CLI never
 // handles a gateway private key. Without --socket it drives the local
 // coordinator desk directly, which keeps fixture tests independent of the live
-// socket.
-//
-// V2 discovery, planning, qualification, trial, package review and feedback
-// are library-only in this release. The unwired lifecycle/package-review
-// commands stay hidden and are not part of the advertised operator flow; the
-// exported flow entrypoints fail fast with ErrV2LifecycleUnavailable.
+// socket. Worker, dispatch, scan, wake and stop are the production V2
+// coordinator controls. Package review and export are visible; their
+// production human path is `order gateway package ...` and `order gateway
+// export`, which authenticate each local principal through the local gateway.
+// The local forms here are explicit compatibility/administrative operations on
+// the coordinator journal and never replace gateway authentication in
+// production.
 func newOrderV2Command(path *string) *cobra.Command {
 	v2 := &cobra.Command{
 		Use:   "v2",
-		Short: "Submit, contribute to and inspect V2 team work orders (library preview)",
+		Short: "Submit, contribute to, inspect and operate V2 team work orders",
 		Long: `Submit, contribute to and inspect V2 team work orders.
 
-V2 discovery, planning, qualification, trial, package review and feedback are
-library-only in this release. The shipped CLI exposes intake, inspection,
-health, restore, cutover and offline verification. Unwired lifecycle commands
-are hidden and the exported worker/flow entrypoints fail fast with "V2 lifecycle
-wiring is not available in this build; V2 is a library preview".`,
+V2 is opt-in per project through a validated orders.v2_mode activation row
+(shadow, protected or drain). The coordinator worker starts and resumes one
+durable workflow per order, scans pending starts after restart and
+periodically, reconciles duplicate starts, signals wake-ups and fences before
+cancelling. Execution and verification workers run as separate journal-free
+roles on their own V2 queues.
+
+The production operator path is the local gateway ("order gateway submit",
+contribute, inbox, pickup, confirm, package, feedback, resolve, export); each
+invocation authenticates its local principal
+through the group-owned private socket. Offline "verify" needs no gateway or
+coordinator access. The submit/contribute/inspect commands here accept
+pre-signed envelopes or read assertions; package/export here are local
+coordinator-journal compatibility operations.`,
 	}
 	var socket string
 	v2.PersistentFlags().StringVar(&socket, "socket", "", "private V2 gateway socket; omit to use the coordinator desk")
@@ -192,7 +202,12 @@ wiring is not available in this build; V2 is a library preview".`,
 	})
 	v2.AddCommand(&cobra.Command{
 		Use: "dispatch ORDER", Short: "Start or reconcile the durable V2 coordinator for one order",
-		Hidden: true, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		Long: `Start or reconcile the durable V2 coordinator workflow for one order.
+
+The stable workflow id makes a duplicate start reconcile against the recorded
+execution instead of starting a second run. The journal's committed start
+request is the only authority; this command grants nothing.`,
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig(*path)
 			if err != nil {
 				return err
@@ -206,7 +221,12 @@ wiring is not available in this build; V2 is a library preview".`,
 	})
 	v2.AddCommand(&cobra.Command{
 		Use: "scan", Short: "Start every V2 order whose journal permits a coordinator run",
-		Hidden: true, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+		Long: `Start every V2 order whose journal currently needs a coordinator run.
+
+Every pending stage is reported, including planning, scope review, execution,
+review and returned work. Independent start failures are reported without
+hiding the successful starts and make the command exit nonzero.`,
+		Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig(*path)
 			if err != nil {
 				return err
@@ -220,7 +240,11 @@ wiring is not available in this build; V2 is a library preview".`,
 	})
 	v2.AddCommand(&cobra.Command{
 		Use: "wake ORDER", Short: "Ask the V2 coordinator to reread the journal now",
-		Hidden: true, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		Long: `Signal the existing V2 coordinator workflow to reread the journal now.
+
+The signal grants no authority; it only prompts the journal reread the durable
+timer would reach. The stable workflow id starts or resumes the recorded run.`,
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig(*path)
 			if err != nil {
 				return err
@@ -232,8 +256,13 @@ wiring is not available in this build; V2 is a library preview".`,
 		},
 	})
 	v2.AddCommand(&cobra.Command{
-		Use: "stop ORDER", Short: "Fence a held V2 order before requesting cancellation",
-		Hidden: true, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		Use: "stop ORDER", Short: "Fence a V2 order before requesting cancellation",
+		Long: `Record the durable operator-stop hold, then request workflow cancellation.
+
+The hold is written to the journal before Temporal cancellation is requested,
+so a lost cancellation reply cannot make the order eligible for new work. A
+repeated stop is idempotent.`,
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := loadConfig(*path)
 			if err != nil {
 				return err
@@ -450,10 +479,18 @@ type v2PackageResponseFile struct {
 }
 
 func newV2PackageCommand(path *string) *cobra.Command {
-	pkg := &cobra.Command{Use: "package", Short: "Route and record V2 package review decisions", Hidden: true}
+	pkg := &cobra.Command{
+		Use: "package", Short: "Route and record V2 package review decisions",
+		Long: `Route and record V2 package review decisions.
+
+These commands operate directly on the local coordinator journal for
+compatibility and administration. Production operator package actions use
+"order gateway package route|status|accept|return|reject" through the local
+gateway, which authenticates each local principal and signs the response.`,
+	}
 	pkg.AddCommand(&cobra.Command{
 		Use: "route ORDER", Short: "Route the current candidate to its required review seats",
-		Hidden: true, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 			desk, cfg, err := openV2OrderDeskCLI(*path, true)
 			if err != nil {
 				return err
@@ -480,10 +517,9 @@ func newV2PackageCommand(path *string) *cobra.Command {
 		},
 	})
 	pkg.AddCommand(&cobra.Command{
-		Use:    "issue ORDER ASSIGNMENT PERSON ANSWER",
-		Short:  "Issue a signed review invitation for an exact assignment and frozen answer",
-		Hidden: true,
-		Args:   cobra.ExactArgs(4),
+		Use:   "issue ORDER ASSIGNMENT PERSON ANSWER",
+		Short: "Issue a signed review invitation for an exact assignment and frozen answer",
+		Args:  cobra.ExactArgs(4),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			answer, err := readV2PackageAnswerFile(args[3])
 			if err != nil {
@@ -513,7 +549,7 @@ func newV2PackageCommand(path *string) *cobra.Command {
 	})
 	pkg.AddCommand(&cobra.Command{
 		Use: "decide ORDER RESPONSE", Short: "Record one gateway-signed package decision",
-		Hidden: true, Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
+		Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
 			response, err := readV2PackageResponseFile(args[1])
 			if err != nil {
 				return err
@@ -547,7 +583,7 @@ func newV2PackageCommand(path *string) *cobra.Command {
 	})
 	pkg.AddCommand(&cobra.Command{
 		Use: "status ORDER", Short: "Report the current package outcome, pending roles and corrections",
-		Hidden: true, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 			desk, _, err := openV2OrderDeskCLI(*path, false)
 			if err != nil {
 				return err
@@ -568,7 +604,14 @@ func newV2PackageCommand(path *string) *cobra.Command {
 func newV2ExportCommand(path *string) *cobra.Command {
 	return &cobra.Command{
 		Use: "export ORDER [DIGEST]", Short: "Write the current or historical V2 package export to stdout",
-		Hidden: true, Args: cobra.RangeArgs(1, 2), RunE: func(cmd *cobra.Command, args []string) error {
+		Long: `Write one V2 candidate evidence bundle.
+
+This local compatibility form reads the coordinator journal directly and does
+not authenticate a human principal. Production operators export through the
+local gateway: "order gateway export ORDER [DIGEST]". Verification remains
+offline: "order v2 verify BUNDLE PUBLIC_KEYS" reads only the bundle and trusted
+keys and never calls the gateway or coordinator.`,
+		Args: cobra.RangeArgs(1, 2), RunE: func(cmd *cobra.Command, args []string) error {
 			digest := ""
 			if len(args) == 2 {
 				if !v2CLIDigestPattern.MatchString(args[1]) {

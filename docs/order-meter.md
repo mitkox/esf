@@ -9,16 +9,20 @@ require separate deployment evidence.
 ## What the operator must provide
 
 Use the private Unix stream socket and Ed25519 public key configured in
-`OrderRuntime.SocketPath` and `ObserverKey` for [order isolation](order-isolation.md).
+`OrderRuntime.SocketPath` and `ObserverKey` for [order isolation](order-isolation.md)
+and the V2 profile/verification role sockets.
 In the shipped chart, a protected V1 installation (`orders.v2Mode: disabled`)
 runs the V1 execution worker as the attempt host, so that worker mounts its own
 `orders.execution.observerClaim` read-only at `/run/esf-observer`; the V1
-coordinator mounts no observer socket. The chart refuses every non-disabled
-`orders.v2Mode`, so no V2 worker is deployed and no V2 coordinator or execution
-pod mounts the observer socket. V2 attempt-host observer and meter wiring is a
-library preview exercised by library tests with injected providers, harnesses
-and meters; it is not deployed in this build. Keep the observer signing key
-outside every worker pod.
+coordinator mounts no observer socket. With a non-disabled `orders.v2Mode` the
+chart renders the V2 coordinator, execution and verification roles: the
+coordinator mounts its observer claim read-only, serves the admission/observer
+sockets and wires the guarded attempt host, admitted observer meter and
+authenticated provider guest inventory; the journal-free execution role mounts
+no observer claim and registers only the attempt workflow; the journal-free
+verification worker mounts its own observer claim read-only and meters each
+qualification/trial phase through the observer socket plus the narrow
+admission socket. Keep the observer signing key outside every worker pod.
 Dispatch by protocol version on each fresh connection. Restrict access to
 authorized workers. Keep signing keys, metering credentials and observation
 data outside the guest. Synchronize worker and observer clocks.
@@ -162,6 +166,34 @@ ceiling
 An unreadable V2 balance, an unreadable V1 balance, a broken inventory anchor or
 an unreconciled account blocks admission. It never reads as zero.
 
+### Planning window
+
+Pre-grant discovery and proposal work has its own reservation path. A planning
+reservation (`phase: "planning"`) is legal only while the order is in
+`Intake`, `Draft` or `ScopeReview`, is bounded by the project ceiling, the
+order ceiling, the `planning` phase share and `max_plans`, and requires a
+reconciled bound opening balance even when the project names no account or has
+no V1 orders. A missing, stale, mismatched or unreadable cutover refuses
+planning spend. The reservation effect and lease bind the discovery/proposal
+attempt; a planning reservation never authorizes protected dispatch, an
+attempt, qualification or a trial without a current grant.
+
+`shadow` permits planning reservations and planning guest creation. `protected`
+permits planning and protected work. `drain` refuses new planning spend and
+planning guest creation while still serving cleanup, reconciliation and
+settlement. A protected attempt, qualification or trial reservation requires
+`protected` mode and a granted stage (`Approved`, `Running`, `Verified` or
+`Trial`); the stage/phase matrix and the activation capability must both agree.
+
+`V2Desk.ReservePlanning` (or `Reserve` with the planning phase), `V2Desk.
+OpenPlanningGuest` and `OrderRuntime.MeterAdmitted` are the exported planning
+primitives. A planning guest is created only through the guarded provider with
+its single-use creation claim, carries the order/effect ownership marker and
+meters through the admitted observer path with a single-use metering claim.
+`V2Desk.SettlePlanningUsage` records the signed final measurement with the
+discovery/proposal result; `V2Desk.SettlePlanningNoStart` closes an unused
+right with signed no-start evidence and books no spend.
+
 ### Opening balance
 
 Before V2 spends on an existing billable account, bind one reconciled opening
@@ -187,13 +219,16 @@ allowance; crossing it blocks admission until the operator reconciles the share.
 
 The observer service produces the signed file; the coordinator binds and reads
 it. ESF never signs cutover evidence and the CLI has no signing-key option.
-The commands need a local library-preview operator configuration with a
-non-disabled `[orders].v2_mode` and explicit V2 queues; the chart intentionally
-refuses every non-disabled `orders.v2Mode`. `status` opens the desk read-only
-and does not need `key_file`; `bind` opens a writer desk and also needs
-`key_file` set to the coordinator journal signing key. See [Monitor V2
+The commands need a local operator configuration with a
+non-disabled `[orders].v2_mode` and explicit V2 queues; the shipped chart
+renders the three V2 roles only for a non-disabled `orders.v2Mode` and rejects
+unrelated or colliding V2 values. `status` opens the desk read-only and does
+not need `key_file`; `bind` opens a writer desk and also needs `key_file` set
+to the coordinator journal signing key. See [Monitor V2
 orders](order-deployment.md#monitor-v2-orders) for the configuration
-requirements and example.
+requirements and example. Real observer/meter/cutover signatures remain a
+mandatory lab gate in [order-qualification.md](order-qualification.md); a
+rendered chart or fixture signature is not a lab pass.
 
 ```sh
 # Bind one observer-signed opening balance. Repeating the exact same bytes is
@@ -279,6 +314,71 @@ The creation adapter installs a create guard on the Cube provider. A direct
 `Create` call without an unused claim token is refused before the API request.
 The adapter completes the journal transition first and then calls Cube, so no
 journal lock is held over a provider call.
+
+### Settlement
+
+Only a signed final measurement releases actual spend, whether it is an
+observer-signed final admission/usage proof or the meter's signed completion
+report. The reservation books that actual amount once, releases the unused
+difference and closes its first-use claims. Replaying the same signed
+measurement returns the recorded settlement; a second delivery with a
+different amount, a stale measurement predating the reservation, or tampered
+or mismatched evidence is refused without changing the ledger.
+
+A signed no-start closes the named first-use claim and settles the reservation
+at zero spend. A confirmed teardown is cleanup evidence, not a measurement:
+`Settle` verifies the teardown binding against the reserved guest (and, for a
+trial, the recorded session lease) and returns `status: "held"` with the
+reservation and claims still open. It never books the full bounded ceiling. An
+unconfirmed teardown is refused; a repeated teardown before measurement keeps
+the hold; a teardown replayed after a signed measurement returns the recorded
+settled outcome. Missing or dropped usage and unconfirmed cleanup therefore
+keep the ceiling held across restart until reconciliation supplies signed
+evidence.
+
+Production attempts do not call the observer meter directly. `MeterAdmitted`
+checks the budget, anchors and cutover, claims and commits the metering right
+at the order's first-use boundary, calls the observer without a journal lock
+and books the signed final measurement once. A hold, exhausted budget,
+unavailable or mismatched cutover, or stale generation that wins before the
+boundary stops the metered call before the observer is contacted. A lost
+final bill leaves the reservation and metering claim open; double delivery
+settles once.
+
+### Admission socket for journal-free callers
+
+Set `[orders].v2_admission_socket` to an absolute canonical socket path in an
+owner-only directory to start the coordinator's narrow admission server beside
+the coordinator worker. The path must not already exist; coordinator startup
+validates it and removes the socket on shutdown. The server refuses a desk
+without the coordinator signing key, applies the same service peer restriction
+as the gateway socket, reads one bounded request per connection and returns
+only stable error classes.
+
+`OpenV2AdmissionClient(cfg)` builds the journal-free client for verification
+callers. It holds no signing key and opens no desk; each call dials the
+configured socket for one claim, begin, record or settlement exchange. The
+client exposes `ClaimFirstUse`, `BeginFirstUse`, `RecordFirstUse`,
+`ClaimMetering`, `BeginMetering`, `Settle` and `SettleMeterUsage`. An absent
+`v2_admission_socket`, a missing socket file or a disallowed peer fails
+closed. The client never creates a guest or books spend without the
+coordinator server's single-use right and signed evidence.
+
+### Operator reconciliation and cleanup
+
+`V2Desk.ReconcileCreation` (and `ReconcileV2Creation` /
+`ReconcileCreationWithProvider`) resolves a lost creation reply from the
+authenticated provider guest inventory. Exactly one owned guest for the order
+and effect binds the reservation; several owned guests are reported as
+ambiguous and keep the ceiling held; zero guests release the ceiling only
+with signed no-start evidence. An unreadable inventory resolves nothing.
+`order v2 reconcile-creation` and `order v2 reconcile-trial` expose the
+creation and trial callers; `order v2 cleanup-guests` removes only live
+guests whose ownership marker and durable order/effect reservation or claim
+binding prove them owned attempt, qualification or trial guests. Planning,
+unrelated and unattributed guests are retained. Cleanup never calls Create,
+reports counts only and requires a fresh provider inventory to confirm
+removal.
 
 ### Reconciling a lost V2 reply
 

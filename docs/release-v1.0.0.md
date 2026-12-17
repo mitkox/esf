@@ -25,6 +25,13 @@ and CLI, and the existing direct-run factory. The proposed candidate adds
 path that ends at human attestation. Complete the [site exercises](order-qualification.md)
 before enabling it. Track them separately from release qualification.
 
+A V2 lab qualification result from `scripts/esf-v2-lab-qualification.sh` and
+the [v2-lab-qualification record](v2-lab-qualification.md) is only a dedicated
+host-pilot gate record; it is not ESF 1.0.0 release qualification, does not
+cover the listed deferrals (including this release program), and never
+authorizes merge, deployment or release. Missing, failed or unproven mandatory
+R21 gates keep lab qualification not passed and protected admission closed.
+
 Every comparison uses the `v1.0.0-rc.5` baseline:
 
 - performance compares the 1.0.0 build with rc.5 on the same host and fixture;

@@ -399,6 +399,38 @@ type OrderV2QualifyPins struct {
 	Sanitizer      OrderProgram
 }
 
+// validate checks a complete profile-derived qualification pin set.
+func (p OrderV2QualifyPins) validate() error {
+	if strings.TrimSpace(p.Template) == "" || strings.TrimSpace(p.Template) != p.Template ||
+		len(p.Template) > 256 || strings.ContainsAny(p.Template, " \t\r\n\x00") {
+		return errors.New("qualification template pin is invalid")
+	}
+	if p.TimeoutSeconds < 1 || p.TimeoutSeconds > orderV2QualifMaxGuestSeconds {
+		return errors.New("qualification timeout pin is invalid")
+	}
+	if len(p.AllowOut) == 0 || len(p.AllowOut) > 64 {
+		return errors.New("qualification allowlist pin is missing")
+	}
+	seen := map[string]bool{}
+	for _, host := range p.AllowOut {
+		if strings.TrimSpace(host) == "" || strings.TrimSpace(host) != host || len(host) > 512 ||
+			strings.ContainsAny(host, " \t\r\n\x00") || seen[host] {
+			return errors.New("qualification allowlist pin is invalid")
+		}
+		seen[host] = true
+	}
+	for name, program := range map[string]OrderProgram{
+		"builder": p.Builder, "installer": p.Installer, "verifier": p.Verifier,
+		"observer": p.Observer, "sanitizer": p.Sanitizer,
+	} {
+		if !strings.HasPrefix(program.Path, "/opt/") || path.Clean(program.Path) != program.Path ||
+			strings.ContainsAny(program.Path, "\x00\r\n") || !orderV2QualifDigest(program.Digest) {
+			return fmt.Errorf("qualification %s pin is missing or invalid", name)
+		}
+	}
+	return nil
+}
+
 func (p OrderV2QualifyPins) phaseProgram(phase string) OrderProgram {
 	switch phase {
 	case evidence.OrderV2PhaseBuilder:
@@ -556,6 +588,17 @@ type orderV2QualifPlan struct {
 	policy         V2BudgetPolicy
 	runID          string
 	reserveMicros  int64
+	challenge      string
+	// funding pins the phase identity reserved by the coordinator prepare
+	// activity. Nil uses the legacy library challenge-derived identity.
+	funding map[string]v2QualifPhaseFunding
+}
+
+// v2QualifPhaseFunding names one prepared qualification phase reservation.
+type v2QualifPhaseFunding struct {
+	EffectID string
+	Lease    string
+	Micros   int64
 }
 
 type orderV2QualifBuildSource struct{ Dir, Base, Tree string }
@@ -662,98 +705,11 @@ func (d *V2Desk) QualifyOrderV2(ctx context.Context, provider sandbox.Provider, 
 	if plan.reserveMicros, err = d.v2QualifReservationMicros(plan, policy); err != nil {
 		return out, fmt.Errorf("%w: %v", ErrOrderV2Qualification, err)
 	}
-	runs := map[string]orderV2QualifPhaseRun{}
-
-	var built orderV2QualifBuilt
-	builderRun, err := d.orderV2QualifRunPhase(ctx, provider, plan, evidence.OrderV2PhaseBuilder, func(phaseCtx context.Context, sb sandbox.Sandbox) error {
-		got, buildErr := d.orderV2QualifBuild(phaseCtx, sb, plan)
-		if buildErr != nil {
-			return buildErr
-		}
-		built = got
-		return nil
-	})
+	exec, err := orderV2QualifExecute(ctx, provider, plan, v2DeskQualifBackend{desk: d}, challenge)
 	if err != nil {
 		return out, err
 	}
-	runs[evidence.OrderV2PhaseBuilder] = builderRun
-
-	target, targetStarted, err := d.orderV2QualifOpenGuest(ctx, provider, plan, evidence.OrderV2PhaseTarget)
-	if err != nil {
-		return out, err
-	}
-	targetClosed := false
-	defer func() {
-		if targetClosed {
-			return
-		}
-		if _, closeErr := d.orderV2QualifCloseGuest(ctx, provider, plan, evidence.OrderV2PhaseTarget, target); closeErr != nil {
-			err = errors.Join(err, closeErr)
-		}
-	}()
-	targetEnded := targetStarted
-	installErr := func() error {
-		if err := orderV2QualifWrite(ctx, target, "/workspace/package.bin", built.Package, built.PackageDigest); err != nil {
-			return err
-		}
-		if _, err := plan.programs[evidence.OrderV2PhaseTarget].run(ctx, target, orderPackage{built.PackageDigest}); err != nil {
-			return fmt.Errorf("%w: installer failed: %v", ErrOrderV2Qualification, err)
-		}
-		targetEnded = time.Now().UTC()
-		return nil
-	}()
-	if installErr != nil {
-		return out, installErr
-	}
-
-	var observed map[string]orderV2QualifSeen
-	verifierRun, err := d.orderV2QualifRunPhase(ctx, provider, plan, evidence.OrderV2PhaseVerifier, func(phaseCtx context.Context, sb sandbox.Sandbox) error {
-		got, observeErr := d.orderV2QualifVerify(phaseCtx, sb, plan, target.ID(), challenge, built)
-		if observeErr != nil {
-			return observeErr
-		}
-		observed = got
-		return nil
-	})
-	if err != nil {
-		return out, err
-	}
-	runs[evidence.OrderV2PhaseVerifier] = verifierRun
-
-	if len(plan.captureChecks) > 0 {
-		captureRun, captureErr := d.orderV2QualifRunPhase(ctx, provider, plan, evidence.OrderV2PhaseCapture, func(phaseCtx context.Context, sb sandbox.Sandbox) error {
-			captured, observeErr := d.orderV2QualifCapture(phaseCtx, sb, plan, target.ID(), challenge, built)
-			if observeErr != nil {
-				return observeErr
-			}
-			for id, row := range captured {
-				if _, exists := observed[id]; exists {
-					return fmt.Errorf("%w: duplicate captured criterion %q", ErrOrderV2Qualification, id)
-				}
-				observed[id] = row
-			}
-			return nil
-		})
-		if captureErr != nil {
-			return out, captureErr
-		}
-		runs[evidence.OrderV2PhaseCapture] = captureRun
-	}
-
-	if _, err = d.orderV2QualifCloseGuest(ctx, provider, plan, evidence.OrderV2PhaseTarget, target); err != nil {
-		return out, err
-	}
-	targetClosed = true
-	runs[evidence.OrderV2PhaseTarget] = orderV2QualifPhaseRun{CubeID: target.ID(), Started: targetStarted, Ended: targetEnded}
-
-	phases, err := orderV2QualifPhases(plan, challenge, runs, built.PackageDigest, built.InputDigest)
-	if err != nil {
-		return out, err
-	}
-	assembled, err := d.orderV2QualifAssemble(plan, built, challenge, target.ID(), observed)
-	if err != nil {
-		return out, err
-	}
+	built, phases, assembled := exec.Built, exec.Phases, exec.Assembled
 	risk, admitted, riskHold := d.orderV2QualifRisk(plan)
 
 	candidate := evidence.OrderV2Candidate{
@@ -865,15 +821,52 @@ func (p *orderV2QualifPlan) phaseEffect(phase string) string {
 	return "qualification-" + phase + "-" + digest[:16]
 }
 
+const orderV2EvidenceSealSchema = "esf.order-evidence/v1"
+
+// orderV2QualifOpenSeal decodes one coordinator-signed subject. The desk path
+// verifies the Ed25519 signature with the coordinator public key; the
+// journal-free verification worker only has the digest-bound input mount, so it
+// verifies the seal's self-digest and schema without inventing a trust key.
+func orderV2QualifOpenSeal(seal evidence.OrderSeal, kind string, keys []ed25519.PublicKey, verify bool, out any) error {
+	if verify {
+		return evidence.VerifyOrderSeal(seal, kind, keys, out)
+	}
+	if seal.SchemaVersion != orderV2EvidenceSealSchema || seal.Kind != kind || seal.SignedAt.IsZero() ||
+		len(seal.Payload) == 0 || !orderV2QualifDigest(seal.Digest) || len(seal.Signature) != ed25519.SignatureSize {
+		return errors.New("invalid or incomplete order seal")
+	}
+	raw, err := evidence.Canonicalize(seal.Payload)
+	if err != nil || digestOfBytes(raw) != seal.Digest {
+		return errors.New("order seal payload differs from its digest")
+	}
+	if err = decodeOrder(raw, out); err != nil {
+		return fmt.Errorf("malformed order seal payload: %w", err)
+	}
+	return nil
+}
+
 // orderV2QualifPrepare validates every authorized input before any guest is
 // created. It derives the exact projection, capture, check and file sets the
 // pipeline may use; nothing here trusts a worker summary.
 func (d *V2Desk) orderV2QualifPrepare(in *OrderV2QualifyInput) (*orderV2QualifPlan, error) {
-	if d == nil || !d.Protected() {
-		return nil, fmt.Errorf("%w: protected V2 mode is required", ErrOrderV2Qualification)
-	}
-	if len(d.journal.key) != ed25519.PrivateKeySize || len(d.journal.pub) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("%w: qualification requires the coordinator signing key", ErrOrderV2Qualification)
+	return orderV2QualifPrepareWith(in, d, true)
+}
+
+// orderV2QualifPrepareWorker validates a reconstructed input inside the
+// journal-free verification worker. The input arrived through the digest-bound
+// coordinator manifest; no journal or signing key exists in this process.
+func orderV2QualifPrepareWorker(in *OrderV2QualifyInput) (*orderV2QualifPlan, error) {
+	return orderV2QualifPrepareWith(in, nil, false)
+}
+
+func orderV2QualifPrepareWith(in *OrderV2QualifyInput, d *V2Desk, verifySeals bool) (*orderV2QualifPlan, error) {
+	if verifySeals {
+		if d == nil || !d.Protected() {
+			return nil, fmt.Errorf("%w: protected V2 mode is required", ErrOrderV2Qualification)
+		}
+		if len(d.journal.key) != ed25519.PrivateKeySize || len(d.journal.pub) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("%w: qualification requires the coordinator signing key", ErrOrderV2Qualification)
+		}
 	}
 	if in == nil || !orderName.MatchString(in.OrderID) || in.Revision == 0 {
 		return nil, fmt.Errorf("%w: incomplete order qualification identity", ErrOrderV2Qualification)
@@ -920,15 +913,27 @@ func (d *V2Desk) orderV2QualifPrepare(in *OrderV2QualifyInput) (*orderV2QualifPl
 
 	// The authorized scope seal is the review subject. Reusing a persisted seal
 	// proves the caller did not rewrite it at qualification time.
-	if in.ScopeSeal.IsZero() {
+	switch {
+	case !verifySeals && in.ScopeSeal.IsZero():
+		return nil, fmt.Errorf("%w: the verification worker requires the pre-authorized scope seal", ErrOrderV2Qualification)
+	case !verifySeals:
+		var sealed evidence.OrderV2Scope
+		if err := orderV2QualifOpenSeal(in.ScopeSeal, evidence.OrderKindScopeV2, nil, false, &sealed); err != nil {
+			return nil, fmt.Errorf("%w: authorized scope seal does not open: %v", ErrOrderV2Qualification, err)
+		}
+		if !orderV2QualifSameJSON(scope, sealed) {
+			return nil, fmt.Errorf("%w: supplied scope differs from its authorized seal", ErrOrderV2Qualification)
+		}
+		plan.scope, plan.scopeSeal = sealed, in.ScopeSeal
+	case in.ScopeSeal.IsZero():
 		seal, err := evidence.SealOrder(evidence.OrderKindScopeV2, scope, d.journal.key)
 		if err != nil {
 			return nil, fmt.Errorf("%w: cannot seal authorized scope: %v", ErrOrderV2Qualification, err)
 		}
 		plan.scope, plan.scopeSeal = scope, seal
-	} else {
+	default:
 		var sealed evidence.OrderV2Scope
-		if err := evidence.VerifyOrderSeal(in.ScopeSeal, evidence.OrderKindScopeV2, []ed25519.PublicKey{d.journal.pub}, &sealed); err != nil {
+		if err := orderV2QualifOpenSeal(in.ScopeSeal, evidence.OrderKindScopeV2, []ed25519.PublicKey{d.journal.pub}, true, &sealed); err != nil {
 			return nil, fmt.Errorf("%w: authorized scope seal does not verify: %v", ErrOrderV2Qualification, err)
 		}
 		if !orderV2QualifSameJSON(scope, sealed) {
@@ -963,7 +968,11 @@ func (d *V2Desk) orderV2QualifPrepare(in *OrderV2QualifyInput) (*orderV2QualifPl
 
 	// Generation and return-chain continuity.
 	plan.history = slices.Clone(in.History)
-	rows, err := orderV2QualifHistory(scope, plan.history, []ed25519.PublicKey{d.journal.pub})
+	var verifyKeys []ed25519.PublicKey
+	if verifySeals {
+		verifyKeys = []ed25519.PublicKey{d.journal.pub}
+	}
+	rows, err := orderV2QualifHistoryMode(scope, plan.history, verifyKeys, verifySeals)
 	if err != nil {
 		return nil, err
 	}
@@ -1412,11 +1421,15 @@ func orderV2QualifProbes(scope evidence.OrderV2Scope) (verifier, capture []order
 }
 
 func orderV2QualifHistory(scope evidence.OrderV2Scope, seals []evidence.OrderSeal, keys []ed25519.PublicKey) ([]evidence.OrderV2Disposition, error) {
+	return orderV2QualifHistoryMode(scope, seals, keys, true)
+}
+
+func orderV2QualifHistoryMode(scope evidence.OrderV2Scope, seals []evidence.OrderSeal, keys []ed25519.PublicKey, verify bool) ([]evidence.OrderV2Disposition, error) {
 	rows := make([]evidence.OrderV2Disposition, len(seals))
 	previous := ""
 	var lastGeneration, lastRevision uint64
 	for index := range seals {
-		if err := evidence.VerifyOrderSeal(seals[index], evidence.OrderKindDispositionV2, keys, &rows[index]); err != nil {
+		if err := orderV2QualifOpenSeal(seals[index], evidence.OrderKindDispositionV2, keys, verify, &rows[index]); err != nil {
 			return nil, fmt.Errorf("%w: return history does not verify: %v", ErrOrderV2Qualification, err)
 		}
 		row := rows[index]
@@ -1447,72 +1460,144 @@ func (p *orderV2QualifPlan) correctionIDs() []string {
 	return ids
 }
 
-// orderV2QualifRunPhase creates one disposable guest, runs the phase callback
-// and destroys the guest. It is used for builder, verifier and capture. The
-// target is installed separately because it must keep serving.
-func (d *V2Desk) orderV2QualifRunPhase(ctx context.Context, provider sandbox.Provider, plan *orderV2QualifPlan, phase string, run func(context.Context, sandbox.Sandbox) error) (orderV2QualifPhaseRun, error) {
-	var result orderV2QualifPhaseRun
-	phaseCtx, cancel := context.WithTimeout(ctx, time.Duration(plan.pins.TimeoutSeconds)*time.Second)
-	defer cancel()
-	sb, started, err := d.orderV2QualifOpenGuest(phaseCtx, provider, plan, phase)
-	if err != nil {
-		return result, err
-	}
-	if err := run(phaseCtx, sb); err != nil {
-		phaseErr := fmt.Errorf("%w: %s phase failed: %v", ErrOrderV2Qualification, phase, err)
-		if _, closeErr := d.orderV2QualifCloseGuest(phaseCtx, provider, plan, phase, sb); closeErr != nil {
-			return result, errors.Join(phaseErr, closeErr)
-		}
-		return result, phaseErr
-	}
-	ended, err := d.orderV2QualifCloseGuest(phaseCtx, provider, plan, phase, sb)
-	if err != nil {
-		return result, err
-	}
-	return orderV2QualifPhaseRun{CubeID: sb.ID(), Started: started, Ended: ended}, nil
+// v2QualifBackend splits the qualification phase boundary: the coordinator
+// desk reserves phases and books only the observer's signed final measurement;
+// the journal-free verification worker claims first-use rights through the
+// admission socket, meters with its own observer peer and returns signed usage
+// for the coordinator to settle after verifying the candidate evidence.
+type v2QualifBackend interface {
+	ReservePhase(ctx context.Context, plan *orderV2QualifPlan, phase string, funding v2QualifPhaseFunding) error
+	CreateGuest(ctx context.Context, provider sandbox.Provider, guard *V2CreateGuard, plan *orderV2QualifPlan, phase string, funding v2QualifPhaseFunding, spec sandbox.Spec) (sandbox.Sandbox, error)
+	MeterPhase(ctx context.Context, plan *orderV2QualifPlan, phase string, funding v2QualifPhaseFunding, sb sandbox.Sandbox, run func(context.Context) error) (OrderUsage, error)
+	SettlePhase(ctx context.Context, plan *orderV2QualifPlan, phase string, funding v2QualifPhaseFunding, cubeID string, usage OrderUsage) error
+	Now() time.Time
 }
 
-func (d *V2Desk) orderV2QualifOpenGuest(ctx context.Context, provider sandbox.Provider, plan *orderV2QualifPlan, phase string) (sandbox.Sandbox, time.Time, error) {
-	started := time.Now().UTC()
-	timeout := time.Duration(plan.pins.TimeoutSeconds) * time.Second
-	internet := false
-	effect, lease := plan.phaseEffect(phase), plan.phaseLease(phase)
-	if _, err := d.Reserve(V2ReserveRequest{
-		Order: plan.orderID, EffectID: effect, Phase: V2PhaseVerification, Lease: lease,
-		Account: plan.policy.Account, Principal: "coordinator", Micros: plan.reserveMicros, At: d.Now(),
+type v2DeskQualifBackend struct{ desk *V2Desk }
+
+func (b v2DeskQualifBackend) Now() time.Time { return b.desk.Now() }
+
+func (b v2DeskQualifBackend) ReservePhase(_ context.Context, plan *orderV2QualifPlan, phase string, funding v2QualifPhaseFunding) error {
+	if _, err := b.desk.Reserve(V2ReserveRequest{
+		Order: plan.orderID, EffectID: funding.EffectID, Phase: V2PhaseVerification, Lease: funding.Lease,
+		Account: plan.policy.Account, Principal: "coordinator", Micros: funding.Micros, At: b.desk.Now(),
 	}); err != nil {
-		return nil, started, fmt.Errorf("%w: cannot reserve the %s guest: %v", ErrOrderV2Qualification, phase, err)
+		return fmt.Errorf("%w: cannot reserve the %s guest: %v", ErrOrderV2Qualification, phase, err)
 	}
-	adapter := V2CreationAdapter{
-		Provider: provider, Authority: d, Guard: plan.guard, Account: plan.policy.Account, Now: d.Now,
+	return nil
+}
+
+func (b v2DeskQualifBackend) CreateGuest(ctx context.Context, provider sandbox.Provider, guard *V2CreateGuard, plan *orderV2QualifPlan, _ string, funding v2QualifPhaseFunding, spec sandbox.Spec) (sandbox.Sandbox, error) {
+	request := V2FirstUseRequest{
+		EffectID: funding.EffectID, Kind: V2ClaimCreation, Phase: V2PhaseVerification,
+		Lease: funding.Lease, Account: plan.policy.Account, At: b.desk.Now(),
 	}
-	sb, err := adapter.Create(ctx, plan.orderID, effect, V2PhaseVerification, lease, sandbox.Spec{
+	claim, err := b.desk.ClaimFirstUse(plan.orderID, request)
+	if err != nil {
+		return nil, err
+	}
+	if claim.Status != V2FirstUseClaimed {
+		return nil, fmt.Errorf("qualification creation claim is %s; reconcile instead of creating a second guest", claim.Status)
+	}
+	adapter := V2CreationAdapter{Provider: provider, Authority: b.desk, Guard: guard, Account: plan.policy.Account, Now: b.desk.Now}
+	return adapter.Create(ctx, plan.orderID, funding.EffectID, V2PhaseVerification, funding.Lease, spec)
+}
+
+func (b v2DeskQualifBackend) MeterPhase(ctx context.Context, plan *orderV2QualifPlan, phase string, funding v2QualifPhaseFunding, sb sandbox.Sandbox, run func(context.Context) error) (OrderUsage, error) {
+	var usage OrderUsage
+	rt := b.desk.policy.Runtime
+	request := V2FirstUseRequest{
+		EffectID: funding.EffectID, Kind: V2ClaimMetering, Phase: V2PhaseVerification, Lease: funding.Lease,
+		CubeID: sb.ID(), Account: plan.policy.Account, At: b.desk.Now(),
+	}
+	claim, err := b.desk.ClaimFirstUse(plan.orderID, request)
+	if err != nil {
+		return usage, fmt.Errorf("%w: %s phase could not claim metering: %v", ErrOrderV2Qualification, phase, err)
+	}
+	if claim.Status != V2FirstUseClaimed {
+		return usage, fmt.Errorf("%w: %s phase metering claim is %s; reconcile instead of metering twice", ErrOrderV2Qualification, phase, claim.Status)
+	}
+	if _, err = b.desk.BeginFirstUse(plan.orderID, request); err != nil {
+		return usage, fmt.Errorf("%w: %s phase could not begin metering: %v", ErrOrderV2Qualification, phase, err)
+	}
+	usage, err = rt.Meter(ctx, sb.ID(), funding.Lease, rt.Model, funding.Micros, run)
+	if err != nil {
+		return usage, fmt.Errorf("%w: %s phase meter: %v", ErrOrderV2Qualification, phase, err)
+	}
+	if len(usage.Reservation.Signature) == 0 || len(usage.Completion.Signature) == 0 {
+		return usage, fmt.Errorf("%w: %s phase meter returned no signed final measurement", ErrOrderV2Qualification, phase)
+	}
+	if err = rt.VerifyUsage(usage, sb.ID(), funding.Lease, rt.Model, funding.Micros); err != nil {
+		return usage, fmt.Errorf("%w: %s phase signed usage does not verify: %v", ErrOrderV2Qualification, phase, err)
+	}
+	return usage, nil
+}
+
+func (b v2DeskQualifBackend) SettlePhase(_ context.Context, plan *orderV2QualifPlan, phase string, funding v2QualifPhaseFunding, _ string, usage OrderUsage) error {
+	if len(usage.Completion.Signature) == 0 || len(usage.Reservation.Signature) == 0 {
+		return fmt.Errorf("%w: %s phase has no signed final measurement to settle", ErrOrderV2Qualification, phase)
+	}
+	result, err := b.desk.Settle(V2Settlement{
+		Order: plan.orderID, EffectID: funding.EffectID, Final: true,
+		Usage: &usage, LeaseToken: funding.Lease, Model: b.desk.policy.Runtime.Model,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: cannot settle %s phase usage: %v", ErrOrderV2Qualification, phase, err)
+	}
+	if result.Status != V2SettlementSettled {
+		return fmt.Errorf("%w: %s phase usage was not settled (%s)", ErrOrderV2Qualification, phase, result.Status)
+	}
+	return nil
+}
+
+func (p *orderV2QualifPlan) phaseFundingFor(phase string) v2QualifPhaseFunding {
+	if p.funding != nil {
+		if funding, ok := p.funding[phase]; ok && funding.EffectID != "" && funding.Lease != "" && funding.Micros > 0 {
+			return funding
+		}
+	}
+	return v2QualifPhaseFunding{
+		EffectID: p.phaseEffect(phase), Lease: p.phaseLease(phase), Micros: p.reserveMicros,
+	}
+}
+
+func orderV2QualifGuestSpec(plan *orderV2QualifPlan, phase string, funding v2QualifPhaseFunding) sandbox.Spec {
+	internet := false
+	return sandbox.Spec{
 		Template:    plan.pins.Template,
-		IdleTimeout: timeout,
+		IdleTimeout: time.Duration(plan.pins.TimeoutSeconds) * time.Second,
 		Metadata: map[string]string{
 			v2MetadataOrigin:  v2OriginV2,
 			v2MetadataOrder:   plan.orderID,
-			v2MetadataEffect:  effect,
+			v2MetadataEffect:  funding.EffectID,
 			v2MetadataPurpose: "qualification-" + phase,
 		},
 		Network: sandbox.Network{AllowInternet: &internet, AllowOut: slices.Clone(plan.pins.AllowOut)},
-	})
+	}
+}
+
+// orderV2QualifCreateGuest creates one guarded guest and verifies its template
+// contract before any program runs. A wrong template is destroyed before the
+// error returns; an unconfirmed teardown is joined to the refusal.
+func orderV2QualifCreateGuest(ctx context.Context, provider sandbox.Provider, plan *orderV2QualifPlan, backend v2QualifBackend, phase string, funding v2QualifPhaseFunding, _ time.Time) (sandbox.Sandbox, error) {
+	sb, err := backend.CreateGuest(ctx, provider, plan.guard, plan, phase, funding, orderV2QualifGuestSpec(plan, phase, funding))
 	if err != nil {
-		return nil, started, fmt.Errorf("%w: cannot create the %s guest: %v", ErrOrderV2Qualification, phase, err)
+		return nil, fmt.Errorf("%w: cannot create the %s guest: %v", ErrOrderV2Qualification, phase, err)
 	}
 	if sb.Template() != plan.pins.Template {
 		templateErr := fmt.Errorf("%w: %s guest came from the wrong template", ErrOrderV2Qualification, phase)
-		if _, closeErr := d.orderV2QualifCloseGuest(ctx, provider, plan, phase, sb); closeErr != nil {
-			return nil, started, errors.Join(templateErr, closeErr)
+		if _, closeErr := orderV2QualifCloseGuest(ctx, provider, sb); closeErr != nil {
+			return nil, errors.Join(templateErr, closeErr)
 		}
-		return nil, started, templateErr
+		return nil, templateErr
 	}
-	return sb, started, nil
+	return sb, nil
 }
 
-// orderV2QualifCloseGuest destroys one guest and confirms it is gone. An
-// unconfirmed teardown invalidates the whole qualification.
-func (d *V2Desk) orderV2QualifCloseGuest(ctx context.Context, provider sandbox.Provider, plan *orderV2QualifPlan, phase string, sb sandbox.Sandbox) (time.Time, error) {
+// orderV2QualifCloseGuest destroys one guest and confirms it is gone. Cleanup
+// confirmation alone never settles spend: a missing signed final measurement
+// leaves the reservation and its claims held for reconciliation.
+func orderV2QualifCloseGuest(ctx context.Context, provider sandbox.Provider, sb sandbox.Sandbox) (time.Time, error) {
 	if sb == nil {
 		return time.Time{}, fmt.Errorf("%w: missing qualification guest", ErrOrderV2Qualification)
 	}
@@ -1531,21 +1616,190 @@ func (d *V2Desk) orderV2QualifCloseGuest(ctx context.Context, provider sandbox.P
 			return time.Time{}, fmt.Errorf("%w: qualification guest %s cleanup is unconfirmed", ErrOrderV2Qualification, id)
 		}
 	}
-	ended := time.Now().UTC()
-	effect := plan.phaseEffect(phase)
-	reservation, err := d.Reservation(plan.orderID, effect)
-	if err != nil && !errors.Is(err, errV2UnknownEffect) {
-		return time.Time{}, fmt.Errorf("%w: cannot read qualification reservation: %v", ErrOrderV2Qualification, err)
+	return time.Now().UTC(), nil
+}
+
+// orderV2QualifRunPhaseCore creates one disposable guest, runs the workload
+// inside the admitted meter window, confirms teardown and only then settles the
+// signed final measurement.
+func orderV2QualifRunPhaseCore(ctx context.Context, provider sandbox.Provider, plan *orderV2QualifPlan, backend v2QualifBackend, phase string, run func(context.Context, sandbox.Sandbox) error) (orderV2QualifPhaseRun, OrderUsage, error) {
+	var result orderV2QualifPhaseRun
+	var usage OrderUsage
+	funding := plan.phaseFundingFor(phase)
+	if err := backend.ReservePhase(ctx, plan, phase, funding); err != nil {
+		return result, usage, err
 	}
-	if err == nil && reservation.Status == V2ReservationOpen {
-		if _, err = d.Settle(V2Settlement{
-			Order: plan.orderID, EffectID: effect,
-			Teardown: &V2ConfirmedTeardown{GuestID: id, Confirmed: true, At: ended},
-		}); err != nil {
-			return time.Time{}, fmt.Errorf("%w: cannot settle qualification guest %s: %v", ErrOrderV2Qualification, id, err)
+	phaseCtx, cancel := context.WithTimeout(ctx, time.Duration(plan.pins.TimeoutSeconds)*time.Second)
+	defer cancel()
+	started := time.Now().UTC()
+	sb, err := orderV2QualifCreateGuest(phaseCtx, provider, plan, backend, phase, funding, started)
+	if err != nil {
+		return result, usage, err
+	}
+	usage, runErr := backend.MeterPhase(phaseCtx, plan, phase, funding, sb, func(runCtx context.Context) error {
+		return run(runCtx, sb)
+	})
+	if runErr != nil {
+		phaseErr := fmt.Errorf("%w: %s phase failed: %v", ErrOrderV2Qualification, phase, runErr)
+		if _, closeErr := orderV2QualifCloseGuest(phaseCtx, provider, sb); closeErr != nil {
+			return result, usage, errors.Join(phaseErr, closeErr)
 		}
+		return result, usage, phaseErr
 	}
-	return ended, nil
+	ended, err := orderV2QualifCloseGuest(phaseCtx, provider, sb)
+	if err != nil {
+		return result, usage, err
+	}
+	if err = backend.SettlePhase(ctx, plan, phase, funding, sb.ID(), usage); err != nil {
+		return result, usage, err
+	}
+	return orderV2QualifPhaseRun{CubeID: sb.ID(), Started: started, Ended: ended}, usage, nil
+}
+
+// orderV2QualifExecution is the journal-free phase result shared by the
+// library QualifyOrderV2 path and the production verification worker activity.
+type orderV2QualifExecution struct {
+	Built      orderV2QualifBuilt
+	Observed   map[string]orderV2QualifSeen
+	Runs       map[string]orderV2QualifPhaseRun
+	Usages     map[string]OrderUsage
+	TargetCube string
+	Challenge  string
+	Assembled  orderV2QualifAssembled
+	Phases     map[string]evidence.OrderV2PhaseReceipt
+}
+
+// orderV2QualifExecute runs the shared builder, installer, verifier and capture
+// phases. Guests are disposable; every phase requires its own signed final
+// measurement and confirmed cleanup. The target remains live until the verifier
+// and capture phases finish, then its teardown and signed usage settle.
+func orderV2QualifExecute(ctx context.Context, provider sandbox.Provider, plan *orderV2QualifPlan, backend v2QualifBackend, challenge string) (exec orderV2QualifExecution, err error) {
+	exec = orderV2QualifExecution{Runs: map[string]orderV2QualifPhaseRun{}, Usages: map[string]OrderUsage{}, Challenge: challenge}
+	plan.challenge = challenge
+
+	builderRun, builderUsage, err := orderV2QualifRunPhaseCore(ctx, provider, plan, backend, evidence.OrderV2PhaseBuilder, func(phaseCtx context.Context, sb sandbox.Sandbox) error {
+		got, buildErr := orderV2QualifBuild(phaseCtx, sb, plan)
+		if buildErr != nil {
+			return buildErr
+		}
+		exec.Built = got
+		return nil
+	})
+	if err != nil {
+		return exec, err
+	}
+	exec.Runs[evidence.OrderV2PhaseBuilder] = builderRun
+	exec.Usages[evidence.OrderV2PhaseBuilder] = builderUsage
+
+	targetFunding := plan.phaseFundingFor(evidence.OrderV2PhaseTarget)
+	if err = backend.ReservePhase(ctx, plan, evidence.OrderV2PhaseTarget, targetFunding); err != nil {
+		return exec, err
+	}
+	targetCtx, targetCancel := context.WithTimeout(ctx, time.Duration(plan.pins.TimeoutSeconds)*time.Second)
+	targetStarted := time.Now().UTC()
+	target, err := orderV2QualifCreateGuest(targetCtx, provider, plan, backend, evidence.OrderV2PhaseTarget, targetFunding, targetStarted)
+	if err != nil {
+		targetCancel()
+		return exec, err
+	}
+	exec.TargetCube = target.ID()
+	targetEnded := targetStarted
+	targetUsage, installErr := backend.MeterPhase(targetCtx, plan, evidence.OrderV2PhaseTarget, targetFunding, target, func(runCtx context.Context) error {
+		if err := orderV2QualifWrite(runCtx, target, "/workspace/package.bin", exec.Built.Package, exec.Built.PackageDigest); err != nil {
+			return err
+		}
+		if _, err := plan.programs[evidence.OrderV2PhaseTarget].run(runCtx, target, orderPackage{exec.Built.PackageDigest}); err != nil {
+			return fmt.Errorf("%w: installer failed: %v", ErrOrderV2Qualification, err)
+		}
+		targetEnded = time.Now().UTC()
+		return nil
+	})
+	targetCancel()
+	targetOpen := true
+	closeTarget := func() error {
+		if !targetOpen {
+			return nil
+		}
+		targetOpen = false
+		ended, closeErr := orderV2QualifCloseGuest(ctx, provider, target)
+		if closeErr != nil {
+			return closeErr
+		}
+		if installErr == nil && len(targetUsage.Reservation.Signature) != 0 && len(targetUsage.Completion.Signature) != 0 {
+			if settleErr := backend.SettlePhase(ctx, plan, evidence.OrderV2PhaseTarget, targetFunding, target.ID(), targetUsage); settleErr != nil {
+				return settleErr
+			}
+			exec.Usages[evidence.OrderV2PhaseTarget] = targetUsage
+		}
+		runEnded := targetEnded
+		if !runEnded.After(targetStarted) {
+			runEnded = ended
+		}
+		exec.Runs[evidence.OrderV2PhaseTarget] = orderV2QualifPhaseRun{CubeID: target.ID(), Started: targetStarted, Ended: runEnded}
+		return nil
+	}
+	defer func() {
+		if closeErr := closeTarget(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	if installErr != nil {
+		phaseErr := fmt.Errorf("%w: %s phase failed: %v", ErrOrderV2Qualification, evidence.OrderV2PhaseTarget, installErr)
+		if closeErr := closeTarget(); closeErr != nil {
+			return exec, errors.Join(phaseErr, closeErr)
+		}
+		return exec, phaseErr
+	}
+
+	var observed map[string]orderV2QualifSeen
+	verifierRun, verifierUsage, err := orderV2QualifRunPhaseCore(ctx, provider, plan, backend, evidence.OrderV2PhaseVerifier, func(phaseCtx context.Context, sb sandbox.Sandbox) error {
+		got, observeErr := orderV2QualifVerify(phaseCtx, sb, plan, target.ID(), challenge, exec.Built)
+		if observeErr != nil {
+			return observeErr
+		}
+		observed = got
+		return nil
+	})
+	if err != nil {
+		return exec, err
+	}
+	exec.Runs[evidence.OrderV2PhaseVerifier] = verifierRun
+	exec.Usages[evidence.OrderV2PhaseVerifier] = verifierUsage
+
+	if len(plan.captureChecks) > 0 {
+		captureRun, captureUsage, captureErr := orderV2QualifRunPhaseCore(ctx, provider, plan, backend, evidence.OrderV2PhaseCapture, func(phaseCtx context.Context, sb sandbox.Sandbox) error {
+			captured, observeErr := orderV2QualifObserveCapture(phaseCtx, sb, plan, target.ID(), challenge, exec.Built)
+			if observeErr != nil {
+				return observeErr
+			}
+			for id, row := range captured {
+				if _, exists := observed[id]; exists {
+					return fmt.Errorf("%w: duplicate captured criterion %q", ErrOrderV2Qualification, id)
+				}
+				observed[id] = row
+			}
+			return nil
+		})
+		if captureErr != nil {
+			return exec, captureErr
+		}
+		exec.Runs[evidence.OrderV2PhaseCapture] = captureRun
+		exec.Usages[evidence.OrderV2PhaseCapture] = captureUsage
+	}
+
+	if err = closeTarget(); err != nil {
+		return exec, err
+	}
+	exec.Observed = observed
+	exec.Phases, err = orderV2QualifPhases(plan, challenge, exec.Runs, exec.Built.PackageDigest, exec.Built.InputDigest)
+	if err != nil {
+		return exec, err
+	}
+	exec.Assembled, err = orderV2QualifAssemble(plan, exec.Built, challenge, target.ID(), observed)
+	if err != nil {
+		return exec, err
+	}
+	return exec, nil
 }
 
 func orderV2QualifWrite(ctx context.Context, sb sandbox.Sandbox, name string, data []byte, digest string) error {
@@ -1562,7 +1816,7 @@ func orderV2QualifWrite(ctx context.Context, sb sandbox.Sandbox, name string, da
 	return nil
 }
 
-func (d *V2Desk) orderV2QualifBuild(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan) (orderV2QualifBuilt, error) {
+func orderV2QualifBuild(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan) (orderV2QualifBuilt, error) {
 	var built orderV2QualifBuilt
 	input := orderV2QualifBuildInput{Repositories: map[string]orderV2QualifBuildSource{}}
 	for _, repository := range slices.Sorted(maps.Keys(plan.projections)) {
@@ -1606,7 +1860,7 @@ func (d *V2Desk) orderV2QualifBuild(ctx context.Context, sb sandbox.Sandbox, pla
 	return built, nil
 }
 
-func (d *V2Desk) orderV2QualifVerify(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan, targetCube, challenge string, built orderV2QualifBuilt) (map[string]orderV2QualifSeen, error) {
+func orderV2QualifVerify(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan, targetCube, challenge string, built orderV2QualifBuilt) (map[string]orderV2QualifSeen, error) {
 	manifest := map[string]string{}
 	for _, name := range plan.verifierFiles {
 		data, ok := orderV2QualifFileData(plan, built, name)
@@ -1683,7 +1937,7 @@ func (d *V2Desk) orderV2QualifVerify(ctx context.Context, sb sandbox.Sandbox, pl
 	return seen, nil
 }
 
-func (d *V2Desk) orderV2QualifCapture(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan, targetCube, challenge string, built orderV2QualifBuilt) (map[string]orderV2QualifSeen, error) {
+func orderV2QualifObserveCapture(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan, targetCube, challenge string, built orderV2QualifBuilt) (map[string]orderV2QualifSeen, error) {
 	manifest := map[string]string{"package.bin": built.PackageDigest}
 	if err := orderV2QualifWrite(ctx, sb, "/workspace/package.bin", built.Package, built.PackageDigest); err != nil {
 		return nil, err
@@ -1775,7 +2029,7 @@ func (d *V2Desk) orderV2QualifCapture(ctx context.Context, sb sandbox.Sandbox, p
 	return seen, nil
 }
 
-func (d *V2Desk) orderV2QualifAssemble(plan *orderV2QualifPlan, built orderV2QualifBuilt, challenge, targetCube string, observed map[string]orderV2QualifSeen) (orderV2QualifAssembled, error) {
+func orderV2QualifAssemble(plan *orderV2QualifPlan, built orderV2QualifBuilt, challenge, targetCube string, observed map[string]orderV2QualifSeen) (orderV2QualifAssembled, error) {
 	assembled := orderV2QualifAssembled{
 		Attachments: map[string][]byte{}, Manifest: map[string]string{},
 		ProofManifest: map[string]string{}, RawMedia: map[string][]byte{},

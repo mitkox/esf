@@ -1,6 +1,8 @@
 package factory
 
 import (
+	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -572,5 +574,83 @@ func TestV2HealthRestoreRejectsInvalidBaseline(t *testing.T) {
 	}
 	if _, err = desk.CheckRestore(baseline, func() ([]sandbox.Info, error) { return nil, os.ErrPermission }); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestV2RecoveryProbeBlocksUnprovenCleanup(t *testing.T) {
+	desk := v2HealthDesk(t)
+	clean := v2HealthOrder(t, desk, "recover-clean")
+	probe := V2InventoryRecoveryProbe{
+		Desk: desk, StaleAfter: time.Hour,
+		Guests: func() ([]sandbox.Info, error) { return []sandbox.Info{}, nil },
+	}
+	recovery, err := probe.V2ProbeFlow(t.Context(), clean.ID)
+	if err != nil || !recovery.Configured || !recovery.Healthy || len(recovery.Alerts) != 0 {
+		t.Fatalf("clean recovery probe = %v %+v", err, recovery)
+	}
+	// Provider inventory that cannot be read is recovery-blocking.
+	failing := probe
+	failing.Guests = func() ([]sandbox.Info, error) { return nil, errors.New("provider unavailable") }
+	recovery, err = failing.V2ProbeFlow(t.Context(), clean.ID)
+	if err != nil || recovery.Healthy || !slices.Contains(recovery.Alerts, V2AlertGuestUnknown) {
+		t.Fatalf("unavailable inventory did not block recovery: %v %+v", err, recovery)
+	}
+	// The workflow probe uses the same inventory source and alert fence.
+	acts := &V2FlowActivities{
+		Desk: desk,
+		Guests: func(context.Context) ([]sandbox.Info, error) {
+			return nil, errors.New("inventory refused")
+		},
+	}
+	activityRecovery, err := acts.V2FlowRecover(t.Context(), V2FlowRef{Order: clean.ID})
+	if err != nil || activityRecovery.Healthy || !activityRecovery.Configured ||
+		!slices.Contains(activityRecovery.Alerts, V2AlertGuestUnknown) {
+		t.Fatalf("recovery activity did not fence unavailable inventory: %v %+v", err, activityRecovery)
+	}
+
+	// Observer and creation stalls are critical recovery-blocking alerts even
+	// when provider inventory is available and empty.
+	now := desk.Now()
+	stalled := v2HealthOrder(t, desk, "recover-stalls")
+	v2HealthBudget(t, desk, stalled.ID, "stalls", func(budget *V2OrderBudget) {
+		budget.Reservations = map[string]V2Reservation{
+			"e-observer": {EffectID: "e-observer", Phase: V2PhaseAttempt, Lease: "lease-o", CubeID: "cube-o", Micros: 100, Status: V2ReservationOpen, At: now.Add(-2 * time.Hour)},
+			"e-creation": {EffectID: "e-creation", Phase: V2PhaseAttempt, Lease: "lease-c", Micros: 100, Status: V2ReservationOpen, At: now.Add(-2 * time.Hour)},
+		}
+		budget.Claims = map[string]V2FirstUseClaim{
+			"metering/e-observer": {EffectID: "e-observer", Kind: V2ClaimMetering, Phase: V2PhaseAttempt, Lease: "lease-o", CubeID: "cube-o", Status: V2FirstUseClaimed, ClaimedAt: now.Add(-2 * time.Hour)},
+			"creation/e-creation": {EffectID: "e-creation", Kind: V2ClaimCreation, Phase: V2PhaseAttempt, Lease: "lease-c", Status: V2FirstUseClaimed, ClaimedAt: now.Add(-2 * time.Hour)},
+		}
+	})
+	recovery, err = probe.V2ProbeFlow(t.Context(), stalled.ID)
+	if err != nil || recovery.Healthy ||
+		!slices.Contains(recovery.Alerts, V2AlertObserverStalled) ||
+		!slices.Contains(recovery.Alerts, V2AlertCreationStalled) {
+		t.Fatalf("observer/creation stalls did not block recovery: %v %+v", err, recovery)
+	}
+	acts.Guests = func(context.Context) ([]sandbox.Info, error) { return nil, nil }
+	activityRecovery, err = acts.V2FlowRecover(t.Context(), V2FlowRef{Order: stalled.ID})
+	if err != nil || activityRecovery.Healthy ||
+		!slices.Contains(activityRecovery.Alerts, V2AlertObserverStalled) ||
+		!slices.Contains(activityRecovery.Alerts, V2AlertCreationStalled) {
+		t.Fatalf("recovery activity reported stalled claims healthy: %v %+v", err, activityRecovery)
+	}
+	// Owned orphan and missing guests also fence recovery.
+	orphan := v2HealthOrder(t, desk, "recover-guests")
+	v2HealthBudget(t, desk, orphan.ID, "guest-claim", func(budget *V2OrderBudget) {
+		budget.Claims = map[string]V2FirstUseClaim{
+			"creation/e-guest": {EffectID: "e-guest", Kind: V2ClaimCreation, Phase: V2PhaseAttempt, Lease: "lease-g", GuestID: "guest-owned", Status: V2FirstUseStarted, ClaimedAt: now, StartedAt: now},
+		}
+	})
+	orphanProbe := probe
+	orphanProbe.Guests = func() ([]sandbox.Info, error) {
+		return []sandbox.Info{
+			{ID: "guest-owned", Metadata: map[string]string{v2MetadataOrigin: v2OriginV2, v2MetadataOrder: orphan.ID, v2MetadataEffect: "e-guest"}},
+			{ID: "guest-orphan", Metadata: map[string]string{v2MetadataOrigin: v2OriginV2, v2MetadataOrder: orphan.ID, v2MetadataEffect: "e-unknown"}},
+		}, nil
+	}
+	recovery, err = orphanProbe.V2ProbeFlow(t.Context(), orphan.ID)
+	if err != nil || recovery.Healthy || !slices.Contains(recovery.Alerts, V2AlertOrphanGuest) {
+		t.Fatalf("owned orphan guest did not block recovery: %v %+v", err, recovery)
 	}
 }

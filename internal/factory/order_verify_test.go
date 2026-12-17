@@ -806,6 +806,8 @@ func qualifyV2RiskPolicy(allowCode bool) RiskPolicy {
 func newQualifyV2Fixture(t *testing.T) *qualifyV2Fixture {
 	t.Helper()
 	desk, _ := v2TestDesk(t)
+	observer := startV2PlanMeterObserver(t, 5)
+	desk.policy.Runtime = observer.runtime
 	desk.cfg.Policies = map[string]RiskPolicy{"v2-test": qualifyV2RiskPolicy(true)}
 	desk.policy.RiskPolicy = "v2-test"
 	desk.policy.WorkType = "feature"
@@ -881,10 +883,11 @@ func newQualifyV2Fixture(t *testing.T) *qualifyV2Fixture {
 			Builder: pins.Builder.Digest, Installer: pins.Installer.Digest, Verifier: pins.Verifier.Digest,
 			Observer: pins.Observer.Digest, Sanitizer: pins.Sanitizer.Digest,
 		},
-		Limits: evidence.OrderV2Limits{AttachmentBytes: 16 << 20, AttachmentFiles: 64, SpendMicros: 1_000_000, RepairAttempts: 2, TrialMinutes: 30},
-		Phases: []string{evidence.OrderV2PhaseBuilder, evidence.OrderV2PhaseTarget, evidence.OrderV2PhaseVerifier, evidence.OrderV2PhaseCapture},
-		Files:  []string{"package.bin", "sbom.json", "provenance.json", "reproduction.json", "runbook.md", "rollback.md", evidence.OrderV2TrialInstructionsFile},
-		Trials: []evidence.OrderV2TrialAssignment{{ID: "trial-ana", Reviewer: "ana", Role: "reviewer"}},
+		Limits:                  evidence.OrderV2Limits{AttachmentBytes: 16 << 20, AttachmentFiles: 64, SpendMicros: 1_000_000, RepairAttempts: 2, TrialMinutes: 30},
+		Phases:                  []string{evidence.OrderV2PhaseBuilder, evidence.OrderV2PhaseTarget, evidence.OrderV2PhaseVerifier, evidence.OrderV2PhaseCapture},
+		Files:                   []string{"package.bin", "sbom.json", "provenance.json", "reproduction.json", "runbook.md", "rollback.md", evidence.OrderV2TrialInstructionsFile},
+		Trials:                  []evidence.OrderV2TrialAssignment{{ID: "trial-ana", Reviewer: "ana", Role: "reviewer"}},
+		TrialInstructionsDigest: digestOfBytes(trialDocument),
 	}
 	attempts := []OrderV2AttemptCapture{
 		{
