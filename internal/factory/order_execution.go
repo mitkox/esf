@@ -18,6 +18,7 @@ import (
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/repository"
 	"github.com/mitkox/esf/internal/sandbox"
+	"github.com/mitkox/esf/internal/sandbox/cube"
 	"github.com/mitkox/esf/internal/spec"
 )
 
@@ -2432,6 +2433,7 @@ const (
 	v2HostMaxProjectionBytes = 128 << 20
 	v2HostMaxPacketBytes     = 4 << 20
 	v2HostMaxPatchBytes      = 64 << 20
+	v2AttemptEnvironmentPath = V2AttemptEnvironmentPath
 )
 
 // NewV2AttemptEnvironmentFactory validates every execution pin before a worker
@@ -2445,7 +2447,11 @@ func NewV2AttemptEnvironmentFactory(deps V2AttemptHostDeps) (V2AttemptEnvironmen
 		return nil, errors.New("V2 attempt execution requires protected V2 mode")
 	}
 	rt := deps.Desk.Policy().Runtime
-	if rt.Template == "" || rt.TimeoutSeconds <= 0 || rt.TimeoutSeconds > 7200 || len(rt.AllowOut) == 0 ||
+	allowOutConfigured := len(rt.AllowOut) > 0
+	if !allowOutConfigured && deps.Desk.profile != nil && deps.Desk.profile.Trial.egressSplitConfigured() {
+		allowOutConfigured = len(deps.Desk.profile.Trial.AllowOutExecution) > 0
+	}
+	if rt.Template == "" || rt.TimeoutSeconds <= 0 || rt.TimeoutSeconds > 7200 || !allowOutConfigured ||
 		rt.Model == "" || !evidenceDigestShapePattern.MatchString(rt.AgentDigest) {
 		return nil, errors.New("invalid protected V2 execution settings")
 	}
@@ -2507,6 +2513,275 @@ type v2AttemptHost struct {
 	stage      V2StageResult
 	released   bool
 	releaseErr error
+	envDigest  string
+}
+
+// V2AttemptEnvironmentDatabase is the per-attempt database/schema view derived
+// from the pinned slice environment manifest. Unrelated manifest fields and
+// secrets never enter this view.
+type V2AttemptEnvironmentDatabase struct {
+	Endpoint string `json:"endpoint,omitempty"`
+	Database string `json:"database,omitempty"`
+	Schema   string `json:"schema,omitempty"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+	CA       string `json:"ca_pem,omitempty"`
+}
+
+// V2AttemptEnvironmentView is the attempt-specific derived environment file
+// delivered only to the execution-attempt guest. It carries the per-attempt
+// database view and lab CA, never the verbatim source manifests or unrelated
+// manifest secrets, and never enters the model worker packet.
+type V2AttemptEnvironmentView struct {
+	Schema              string                                  `json:"schema"`
+	Order               string                                  `json:"order"`
+	Attempt             string                                  `json:"attempt"`
+	Task                string                                  `json:"task,omitempty"`
+	OrderGeneration     uint64                                  `json:"order_generation,omitempty"`
+	IssuedAt            time.Time                               `json:"issued_at"`
+	CredentialExpiresAt time.Time                               `json:"credential_expires_at,omitzero"`
+	Database            *V2AttemptEnvironmentDatabase           `json:"database,omitempty"`
+	Databases           map[string]V2AttemptEnvironmentDatabase `json:"databases,omitempty"`
+}
+
+func v2AttemptSlug(attemptID string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(attemptID) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	slug := strings.Trim(b.String(), "_")
+	if slug == "" {
+		slug = "attempt"
+	}
+	if len(slug) > 40 {
+		slug = slug[len(slug)-40:]
+	}
+	return slug
+}
+
+// v2AttemptBoundIdentifier returns a bounded attempt-specific identifier. An
+// explicit manifest name is kept only when it is bound to this attempt; a
+// shared name is treated as a prefix so two attempts can never share a
+// database, schema or role identity.
+func v2AttemptBoundIdentifier(explicit, prefix, fallback, slug string) string {
+	var value string
+	switch {
+	case strings.Contains(explicit, "{{attempt}}"):
+		value = strings.ReplaceAll(explicit, "{{attempt}}", slug)
+	case explicit != "" && strings.Contains(strings.ToLower(explicit), strings.ToLower(slug)):
+		value = explicit
+	default:
+		if prefix == "" {
+			prefix = fallback
+		}
+		if prefix != "" && !strings.HasSuffix(prefix, "_") {
+			prefix += "_"
+		}
+		value = prefix + slug
+	}
+	value = strings.ToLower(value)
+	var b strings.Builder
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		out = "attempt_" + slug
+	}
+	if len(out) > 63 {
+		out = out[:63]
+	}
+	return out
+}
+
+func v2StringField(object map[string]json.RawMessage, keys ...string) string {
+	for _, key := range keys {
+		raw, ok := object[key]
+		if !ok {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) == nil && strings.TrimSpace(value) != "" {
+			return value
+		}
+		var number json.Number
+		if json.Unmarshal(raw, &number) == nil && number.String() != "" {
+			return number.String()
+		}
+	}
+	return ""
+}
+
+// v2BuildAttemptEnvironmentView derives the attempt-specific environment view
+// from the pinned manifests. The view carries only the per-attempt database/
+// schema/username identifiers, the attempt-scoped credential and the lab CA.
+// Unrelated manifest fields (Keycloak/fixture credentials, tokens or other
+// service settings) are not copied into the view. It is written only into the
+// attempt guest, separately from the model worker packet.
+func v2BuildAttemptEnvironmentView(attempt V2Attempt, files []V2EnvironmentManifestFile, cfg OrderV2ProfileAttemptEnvironment, now time.Time) (V2AttemptEnvironmentView, []byte, error) {
+	view := V2AttemptEnvironmentView{
+		Schema: V2AttemptEnvironmentViewSchema, Order: attempt.Order, Attempt: attempt.ID,
+		Task: attempt.Task, OrderGeneration: attempt.Generation, IssuedAt: now.UTC(),
+	}
+	ttl := cfg.CredentialTTLSeconds
+	if ttl <= 0 {
+		ttl = 3600
+	}
+	if ttl < 1 || ttl > 86400 {
+		return view, nil, errors.New("attempt environment credential lifetime is invalid")
+	}
+	view.CredentialExpiresAt = now.UTC().Add(time.Duration(ttl) * time.Second)
+	for _, file := range files {
+		if !evidenceDigestShapePattern.MatchString(file.Digest) || len(file.Data) == 0 ||
+			int64(len(file.Data)) > OrderV2EnvironmentManifestMaxBytes || digestOfBytes(file.Data) != file.Digest {
+			return view, nil, errors.New("attempt environment manifest is missing or tampered")
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(file.Data, &object); err != nil || len(object) == 0 || object == nil {
+			return view, nil, errors.New("attempt environment manifest is not a JSON object")
+		}
+		dbObject := map[string]json.RawMessage{}
+		if raw, ok := object["database"]; ok {
+			if json.Unmarshal(raw, &dbObject) != nil {
+				dbObject = map[string]json.RawMessage{}
+			}
+		}
+		attemptObject := map[string]json.RawMessage{}
+		for _, key := range []string{"attempt", "attempt_environment"} {
+			if raw, ok := object[key]; ok {
+				if json.Unmarshal(raw, &attemptObject) == nil {
+					break
+				}
+				attemptObject = map[string]json.RawMessage{}
+			}
+		}
+		credObject := map[string]json.RawMessage{}
+		for _, key := range []string{"attempt_credentials", "credentials"} {
+			if raw, ok := object[key]; ok {
+				if json.Unmarshal(raw, &credObject) == nil {
+					break
+				}
+				credObject = map[string]json.RawMessage{}
+			}
+		}
+		slug := v2AttemptSlug(attempt.ID)
+		databasePrefix := cfg.DatabasePrefix
+		if databasePrefix == "" {
+			databasePrefix = v2StringField(dbObject, "attempt_database_prefix", "attempt_database", "database_prefix")
+		}
+		if databasePrefix == "" {
+			databasePrefix = v2StringField(attemptObject, "database_prefix", "database")
+		}
+		schemaPrefix := cfg.SchemaPrefix
+		if schemaPrefix == "" {
+			schemaPrefix = v2StringField(dbObject, "attempt_schema_prefix", "attempt_schema", "schema_prefix")
+		}
+		if schemaPrefix == "" {
+			schemaPrefix = v2StringField(attemptObject, "schema_prefix", "schema")
+		}
+		usernamePrefix := cfg.UsernamePrefix
+		if usernamePrefix == "" {
+			usernamePrefix = v2StringField(dbObject, "attempt_username_prefix", "attempt_username", "username_prefix")
+		}
+		if usernamePrefix == "" {
+			usernamePrefix = v2StringField(attemptObject, "username_prefix", "username")
+		}
+		// Explicit per-attempt names are honoured only when they are actually
+		// bound to this attempt (contain its slug or the {{attempt}} template).
+		explicitDatabase := v2StringField(dbObject, "attempt_database")
+		if explicitDatabase == "" {
+			explicitDatabase = v2StringField(attemptObject, "database")
+		}
+		explicitSchema := v2StringField(dbObject, "attempt_schema")
+		if explicitSchema == "" {
+			explicitSchema = v2StringField(attemptObject, "schema")
+		}
+		explicitUsername := v2StringField(dbObject, "attempt_username")
+		if explicitUsername == "" {
+			explicitUsername = v2StringField(credObject, "attempt_username", "username")
+		}
+		if explicitUsername == "" {
+			explicitUsername = v2StringField(attemptObject, "username")
+		}
+		database := V2AttemptEnvironmentDatabase{
+			Database: v2AttemptBoundIdentifier(explicitDatabase, databasePrefix, "esf_attempt_", slug),
+			Schema:   v2AttemptBoundIdentifier(explicitSchema, schemaPrefix, "esf_attempt_", slug),
+			Username: v2AttemptBoundIdentifier(explicitUsername, usernamePrefix, "esf_attempt_", slug),
+			CA:       v2StringField(object, "ca_pem", "ca", "lab_ca", "ca_bundle", "ca_bundle_pem", "lab_ca_pem", "certificate_pem", "tls_ca_pem"),
+		}
+		database.Endpoint = v2StringField(dbObject, "endpoint")
+		if database.Endpoint == "" {
+			host := v2StringField(dbObject, "host")
+			port := v2StringField(dbObject, "port")
+			if host != "" && port != "" {
+				database.Endpoint = host + ":" + port
+			} else if host != "" {
+				database.Endpoint = host
+			} else {
+				database.Endpoint = v2StringField(object, "database_endpoint", "db_endpoint")
+			}
+		}
+		if database.CA == "" {
+			database.CA = v2StringField(dbObject, "ca_pem", "ca", "lab_ca", "ca_bundle", "ca_bundle_pem", "lab_ca_pem", "certificate_pem", "tls_ca_pem")
+		}
+		if database.CA == "" {
+			database.CA = v2StringField(attemptObject, "ca_pem", "ca", "lab_ca")
+		}
+		// The attempt gets its own database/schema/username. A manifest may
+		// supply an explicit attempt credential template; otherwise the
+		// manifest's database credential is the bounded attempt credential.
+		database.Password = v2StringField(credObject, "attempt_password", "role_password", "password", "secret")
+		if database.Password == "" {
+			database.Password = v2StringField(dbObject, "attempt_password", "role_password", "password", "secret")
+		}
+		if database.Password == "" {
+			database.Password = v2StringField(attemptObject, "attempt_password", "role_password", "password")
+		}
+		if database.Password == "" {
+			database.Password = v2StringField(object, "attempt_password", "role_password", "database_password")
+		}
+		if file.Name != "" {
+			if view.Databases == nil {
+				view.Databases = map[string]V2AttemptEnvironmentDatabase{}
+			}
+			view.Databases[file.Name] = database
+		}
+		if view.Database == nil && (database.Endpoint != "" || database.Password != "" || database.CA != "" || database.Database != "") {
+			view.Database = &database
+		}
+	}
+	raw, err := json.Marshal(view)
+	if err != nil {
+		return view, nil, err
+	}
+	if len(raw) == 0 || len(raw) > 1<<20 {
+		return view, nil, errors.New("attempt environment view exceeds its bound")
+	}
+	return view, raw, nil
+}
+
+func writeV2AttemptEnvironment(ctx context.Context, guest sandbox.Sandbox, raw []byte, digest string) error {
+	if guest == nil || ctx == nil || ctx.Err() != nil || len(raw) == 0 || len(raw) > 1<<20 || digestOfBytes(raw) != digest {
+		return errors.New("attempt environment view requires a live guest and exact bytes")
+	}
+	if err := guest.WriteFile(ctx, V2AttemptEnvironmentPath, raw); err != nil {
+		return fmt.Errorf("write attempt environment view: %w", err)
+	}
+	got, err := guest.ReadFile(ctx, V2AttemptEnvironmentPath)
+	if err != nil || digestOfBytes(got) != digest {
+		return errors.New("attempt guest did not retain the exact environment view")
+	}
+	return nil
 }
 
 func openV2AttemptHost(ctx context.Context, deps V2AttemptHostDeps, meter V2AttemptMeter, now func() time.Time, attempt V2Attempt) (*v2AttemptHost, error) {
@@ -2550,14 +2825,41 @@ func openV2AttemptHost(ctx context.Context, deps V2AttemptHostDeps, meter V2Atte
 		return nil, err
 	}
 	rt := deps.Desk.Policy().Runtime
-	internet := false
+	allowOut := slices.Clone(rt.AllowOut)
+	var envFiles []V2EnvironmentManifestFile
+	var envCfg OrderV2ProfileAttemptEnvironment
+	if deps.Desk.hasV2Profile() {
+		profile, profileErr := deps.Desk.V2Profile()
+		if profileErr != nil {
+			return nil, profileErr
+		}
+		allowOut = profile.ExecutionAllowOut(rt.AllowOut)
+		envFiles, err = profile.EnvironmentManifests()
+		if err != nil {
+			return nil, err
+		}
+		envCfg = profile.Environment.Attempt
+	}
+	network, err := cube.GuestNetwork(allowOut)
+	if err != nil {
+		return nil, fmt.Errorf("V2 attempt guest network: %w", err)
+	}
+	var envRaw []byte
+	envDigest := ""
+	if len(envFiles) > 0 {
+		_, envRaw, err = v2BuildAttemptEnvironmentView(attempt, envFiles, envCfg, now())
+		if err != nil {
+			return nil, err
+		}
+		envDigest = digestOfBytes(envRaw)
+	}
 	timeout := time.Duration(rt.TimeoutSeconds) * time.Second
 	adapter := V2CreationAdapter{Provider: deps.Provider, Authority: deps.Desk, Guard: deps.Guard, Account: budget.Account, Now: now}
 	guest, err := adapter.Create(ctx, attempt.Order, attempt.ID, deps.Desk.v2FlowAttemptPhase(attempt), attempt.Lease, sandbox.Spec{
 		Template:    rt.Template,
 		IdleTimeout: timeout,
 		Metadata:    map[string]string{v2MetadataPurpose: "attempt"},
-		Network:     sandbox.Network{AllowInternet: &internet, AllowOut: slices.Clone(rt.AllowOut)},
+		Network:     network,
 	})
 	if err != nil {
 		return nil, errors.New("V2 attempt guest was not admitted")
@@ -2569,6 +2871,13 @@ func openV2AttemptHost(ctx context.Context, deps V2AttemptHostDeps, meter V2Atte
 	if guest.Template() != rt.Template {
 		_ = host.V2Release(ctx)
 		return nil, errors.New("V2 attempt guest came from the wrong template")
+	}
+	if len(envRaw) > 0 {
+		if writeErr := writeV2AttemptEnvironment(ctx, guest, envRaw, envDigest); writeErr != nil {
+			_ = host.V2Release(ctx)
+			return nil, writeErr
+		}
+		host.envDigest = envDigest
 	}
 	return host, nil
 }

@@ -170,7 +170,9 @@ The mandatory gates that must all have retained, hash-verified evidence are:
 - `local_gateway_proof_console`: chart render plus effective mounts; local
   operator gateway with at least two distinct operator accounts/principals;
   dedicated proof key and proof service; read-only console; validated
-  credential-free profile and verification role config; shared host socket
+  operator profile (no operator/provider/coordinator/journal or gateway
+  credentials; the optional bounded `trial.identity` lab test credential is
+  the only exception) and verification role config; shared host socket
   root and mounts.
 - `github_permission_facts`: live GitHub permission facts, revoked/wrong-
   recipient refusal and proof role/alias checks.

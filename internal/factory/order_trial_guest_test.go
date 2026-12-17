@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -265,4 +266,111 @@ func TestV2TrialGuestClientRefusesUnsafeRelay(t *testing.T) {
 	// The evidence package contract binds trial inputs separately from proof.
 	_ = evidence.OrderKindTrialV2
 	_ = errors.New
+}
+
+func TestV2TrialGuestIdentityAndEnvironmentTransfer(t *testing.T) {
+	pins := trialGuestTestPins(t)
+	identity := OrderV2ProfileTrialIdentity{
+		Username: "trial-viewer-1", Password: "trial-scoped-pass-1", Role: "viewer",
+		Realm: "indos", ClientID: "indos-trial", TTLSeconds: 300,
+	}
+	identityBytes, err := identity.payload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityDigest := digestOfBytes(identityBytes)
+	envBytes := []byte(`{"schema":"esf/order/environment/v2","database":{"endpoint":"db.lab.example:5432"},"ca_pem":"lab-ca"}`)
+	envDigest := digestOfBytes(envBytes)
+	envPin := V2TrialEnvironmentFile{Path: V2EnvironmentManifestPath, Digest: envDigest}
+	pins.IdentityDigest = identityDigest
+	pins.Environment = []V2TrialEnvironmentFile{envPin}
+	if err := pins.validate(); err != nil {
+		t.Fatalf("valid identity/environment pins refused: %v", err)
+	}
+
+	manifest := trialGuestTestManifest(t, pins)
+	manifest.IdentityPath = V2TrialIdentityPath
+	manifest.IdentityDigest = identityDigest
+	manifest.IdentityExpiresAt = manifest.IssuedAt.Add(5 * time.Minute)
+	manifest.EnvironmentPath = envPin.Path
+	manifest.EnvironmentDigest = envPin.Digest
+	manifest.EnvironmentFiles = []V2TrialEnvironmentFile{envPin}
+	if err := manifest.validate(); err != nil {
+		t.Fatalf("valid identity/environment manifest refused: %v", err)
+	}
+	raw, _ := json.Marshal(manifest)
+	if strings.Contains(string(raw), identity.Password) {
+		t.Fatal("trial guest manifest exposes the test identity password")
+	}
+	guest := newTrialGuestTestSandbox(t, pins.Template, trialGuestTestPrograms(pins))
+	if err := installV2TrialIdentity(t.Context(), guest, identityBytes, identityDigest); err != nil {
+		t.Fatalf("install trial identity: %v", err)
+	}
+	if err := installV2TrialEnvironment(t.Context(), guest, pins.Environment, map[string][]byte{envDigest: envBytes}); err != nil {
+		t.Fatalf("install trial environment: %v", err)
+	}
+	if err := verifyV2TrialGuestBindings(t.Context(), guest, manifest); err != nil {
+		t.Fatalf("verify trial guest bindings: %v", err)
+	}
+
+	// Tampered, missing and unpinned identity or environment bytes fail closed.
+	if err := installV2TrialIdentity(t.Context(), guest, append(bytes.Clone(identityBytes), ' '), identityDigest); err == nil {
+		t.Fatal("tampered trial identity accepted")
+	}
+	if err := installV2TrialEnvironment(t.Context(), guest, pins.Environment, nil); err == nil {
+		t.Fatal("missing trial environment accepted")
+	}
+	if err := installV2TrialEnvironment(t.Context(), guest, pins.Environment, map[string][]byte{
+		envDigest: append(bytes.Clone(envBytes), ' '), digestOfBytes([]byte("other")): envBytes,
+	}); err == nil {
+		t.Fatal("tampered or unpinned trial environment accepted")
+	}
+	if err := guest.WriteFile(t.Context(), V2TrialIdentityPath, []byte("substituted")); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyV2TrialGuestBindings(t.Context(), guest, manifest); err == nil {
+		t.Fatal("tampered guest identity file passed pre-harness verification")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*V2TrialGuestManifest)
+	}{
+		{"identity without path", func(m *V2TrialGuestManifest) { m.IdentityPath = "" }},
+		{"identity wrong path", func(m *V2TrialGuestManifest) { m.IdentityPath = "/tmp/identity.json" }},
+		{"identity digest missing", func(m *V2TrialGuestManifest) { m.IdentityDigest = "" }},
+		{"identity expiry beyond trial", func(m *V2TrialGuestManifest) { m.IdentityExpiresAt = m.ExpiresAt.Add(time.Minute) }},
+		{"environment path escapes", func(m *V2TrialGuestManifest) {
+			m.EnvironmentPath = "/etc/passwd"
+			m.EnvironmentFiles[0].Path = "/etc/passwd"
+		}},
+		{"environment digest mismatch", func(m *V2TrialGuestManifest) { m.EnvironmentDigest = digestOfBytes([]byte("other")) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := trialGuestTestManifest(t, pins)
+			bad.IdentityPath = V2TrialIdentityPath
+			bad.IdentityDigest = identityDigest
+			bad.IdentityExpiresAt = bad.IssuedAt.Add(5 * time.Minute)
+			bad.EnvironmentPath = envPin.Path
+			bad.EnvironmentDigest = envPin.Digest
+			bad.EnvironmentFiles = []V2TrialEnvironmentFile{envPin}
+			tc.mutate(&bad)
+			if err := bad.validate(); err == nil {
+				t.Fatalf("invalid trial guest manifest %s accepted", tc.name)
+			}
+		})
+	}
+	for name, mutate := range map[string]func(*V2TrialGuestPins){
+		"identity digest": func(p *V2TrialGuestPins) { p.IdentityDigest = "not-a-digest" },
+		"env path":        func(p *V2TrialGuestPins) { p.Environment[0].Path = "/run/esf/trial/elsewhere.json" },
+		"env digest":      func(p *V2TrialGuestPins) { p.Environment[0].Digest = "bad" },
+	} {
+		bad := pins
+		bad.Environment = slices.Clone(pins.Environment)
+		bad.Environment[0] = envPin
+		mutate(&bad)
+		if err := bad.validate(); err == nil {
+			t.Fatalf("invalid trial guest pins %s accepted", name)
+		}
+	}
 }

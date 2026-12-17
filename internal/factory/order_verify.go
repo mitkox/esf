@@ -19,6 +19,7 @@ import (
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/repository"
 	"github.com/mitkox/esf/internal/sandbox"
+	"github.com/mitkox/esf/internal/sandbox/cube"
 	"github.com/mitkox/esf/internal/spec"
 )
 
@@ -411,13 +412,8 @@ func (p OrderV2QualifyPins) validate() error {
 	if len(p.AllowOut) == 0 || len(p.AllowOut) > 64 {
 		return errors.New("qualification allowlist pin is missing")
 	}
-	seen := map[string]bool{}
-	for _, host := range p.AllowOut {
-		if strings.TrimSpace(host) == "" || strings.TrimSpace(host) != host || len(host) > 512 ||
-			strings.ContainsAny(host, " \t\r\n\x00") || seen[host] {
-			return errors.New("qualification allowlist pin is invalid")
-		}
-		seen[host] = true
+	if err := cube.ValidateAllowOut(p.AllowOut); err != nil {
+		return fmt.Errorf("qualification allowlist pin is invalid: %w", err)
 	}
 	for name, program := range map[string]OrderProgram{
 		"builder": p.Builder, "installer": p.Installer, "verifier": p.Verifier,
@@ -501,9 +497,13 @@ type OrderV2QualifyInput struct {
 	Attempts          []OrderV2AttemptCapture
 	Reuse             []evidence.OrderV2Reuse
 	TrialInstructions []byte
-	Documents         map[string][]byte
-	Pins              OrderV2QualifyPins
-	Authorization     OrderV2QualifyAuthorization
+	// EnvironmentManifests are the digest-bound slice environment manifests
+	// delivered into target, verifier and capture guests. Legacy profiles leave
+	// this empty.
+	EnvironmentManifests []V2EnvironmentManifestFile
+	Documents            map[string][]byte
+	Pins                 OrderV2QualifyPins
+	Authorization        OrderV2QualifyAuthorization
 }
 
 // OrderV2CandidateRef is the factory's addressable reference to one sealed
@@ -581,6 +581,7 @@ type orderV2QualifPlan struct {
 	verifierChecks []orderV2QualifProbe
 	captureChecks  []orderV2QualifProbe
 	trialDocument  []byte
+	environment    []V2EnvironmentManifestFile
 	documents      map[string][]byte
 	verifierFiles  []string
 	authorization  OrderV2QualifyAuthorization
@@ -893,6 +894,16 @@ func orderV2QualifPrepareWith(in *OrderV2QualifyInput, d *V2Desk, verifySeals bo
 	if in.Pins.Template == "" || in.Pins.TimeoutSeconds <= 0 || in.Pins.TimeoutSeconds > orderV2QualifMaxGuestSeconds {
 		return nil, fmt.Errorf("%w: invalid qualification guest settings", ErrOrderV2Qualification)
 	}
+	seenEnvironment := map[string]bool{}
+	for _, file := range in.EnvironmentManifests {
+		if !v2EnvironmentPathAllowed(file.GuestPath) || !orderV2QualifDigest(file.Digest) ||
+			len(file.Data) == 0 || int64(len(file.Data)) > OrderV2EnvironmentManifestMaxBytes ||
+			digestOfBytes(file.Data) != file.Digest || seenEnvironment[file.GuestPath] {
+			return nil, fmt.Errorf("%w: invalid or tampered environment manifest", ErrOrderV2Qualification)
+		}
+		seenEnvironment[file.GuestPath] = true
+	}
+	plan.environment = slices.Clone(in.EnvironmentManifests)
 	captureRequired := slices.Contains(scope.Phases, evidence.OrderV2PhaseCapture)
 	for _, program := range []struct {
 		name string
@@ -1705,6 +1716,9 @@ func orderV2QualifExecute(ctx context.Context, provider sandbox.Provider, plan *
 	exec.TargetCube = target.ID()
 	targetEnded := targetStarted
 	targetUsage, installErr := backend.MeterPhase(targetCtx, plan, evidence.OrderV2PhaseTarget, targetFunding, target, func(runCtx context.Context) error {
+		if err := orderV2QualifTransferEnvironment(runCtx, target, plan); err != nil {
+			return err
+		}
 		if err := orderV2QualifWrite(runCtx, target, "/workspace/package.bin", exec.Built.Package, exec.Built.PackageDigest); err != nil {
 			return err
 		}
@@ -1816,6 +1830,26 @@ func orderV2QualifWrite(ctx context.Context, sb sandbox.Sandbox, name string, da
 	return nil
 }
 
+// orderV2QualifTransferEnvironment writes every digest-bound slice
+// environment manifest into the qualification guest at its fixed path. Missing,
+// tampered or oversized manifests fail closed before the guest program runs.
+func orderV2QualifTransferEnvironment(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan) error {
+	if plan == nil || len(plan.environment) == 0 {
+		return nil
+	}
+	for _, file := range plan.environment {
+		if !v2EnvironmentPathAllowed(file.GuestPath) || !orderV2QualifDigest(file.Digest) ||
+			len(file.Data) == 0 || int64(len(file.Data)) > OrderV2EnvironmentManifestMaxBytes ||
+			digestOfBytes(file.Data) != file.Digest {
+			return fmt.Errorf("%w: invalid or tampered environment manifest", ErrOrderV2Qualification)
+		}
+		if err := orderV2QualifWrite(ctx, sb, file.GuestPath, file.Data, file.Digest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func orderV2QualifBuild(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan) (orderV2QualifBuilt, error) {
 	var built orderV2QualifBuilt
 	input := orderV2QualifBuildInput{Repositories: map[string]orderV2QualifBuildSource{}}
@@ -1861,6 +1895,9 @@ func orderV2QualifBuild(ctx context.Context, sb sandbox.Sandbox, plan *orderV2Qu
 }
 
 func orderV2QualifVerify(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan, targetCube, challenge string, built orderV2QualifBuilt) (map[string]orderV2QualifSeen, error) {
+	if err := orderV2QualifTransferEnvironment(ctx, sb, plan); err != nil {
+		return nil, err
+	}
 	manifest := map[string]string{}
 	for _, name := range plan.verifierFiles {
 		data, ok := orderV2QualifFileData(plan, built, name)
@@ -1938,6 +1975,9 @@ func orderV2QualifVerify(ctx context.Context, sb sandbox.Sandbox, plan *orderV2Q
 }
 
 func orderV2QualifObserveCapture(ctx context.Context, sb sandbox.Sandbox, plan *orderV2QualifPlan, targetCube, challenge string, built orderV2QualifBuilt) (map[string]orderV2QualifSeen, error) {
+	if err := orderV2QualifTransferEnvironment(ctx, sb, plan); err != nil {
+		return nil, err
+	}
 	manifest := map[string]string{"package.bin": built.PackageDigest}
 	if err := orderV2QualifWrite(ctx, sb, "/workspace/package.bin", built.Package, built.PackageDigest); err != nil {
 		return nil, err

@@ -321,6 +321,10 @@ func (d *V2Desk) BuildOrderV2QualifyInput(id string) (OrderV2QualifyInput, error
 		digestOfBytes(trialDoc) != grant.TrialInstructionsDigest {
 		return input, errors.New("approved trial instructions do not match the scope digest")
 	}
+	environment, err := profile.EnvironmentManifests()
+	if err != nil {
+		return input, fmt.Errorf("approved environment manifest is unavailable: %w", err)
+	}
 	wantPrograms := map[string]string{
 		evidence.OrderV2PhaseBuilder:  pins.Builder.Digest,
 		evidence.OrderV2PhaseTarget:   pins.Installer.Digest,
@@ -648,7 +652,8 @@ func (d *V2Desk) BuildOrderV2QualifyInput(id string) (OrderV2QualifyInput, error
 		PreviousReceipt: previousReceipt, History: history, Corrections: corrections,
 		Scope: scope, ScopeSeal: scopeSeal, Repositories: repositories,
 		Attempts: attempts, Reuse: reuseSorted, TrialInstructions: trialDoc,
-		Documents: documents, Pins: pins, Authorization: authorization,
+		EnvironmentManifests: environment,
+		Documents:            documents, Pins: pins, Authorization: authorization,
 	}
 	if _, err = d.orderV2QualifPrepare(&input); err != nil {
 		return OrderV2QualifyInput{}, err
@@ -764,6 +769,15 @@ type OrderV2VerificationDocumentRef struct {
 	BlobID string `json:"blob_id"`
 }
 
+// V2EnvironmentManifestRef binds one slice environment manifest blob to its
+// fixed guest path for target, verifier and capture transfer.
+type V2EnvironmentManifestRef struct {
+	Name      string `json:"name,omitempty"`
+	GuestPath string `json:"guest_path"`
+	Digest    string `json:"digest"`
+	BlobID    string `json:"blob_id"`
+}
+
 // OrderV2VerificationManifest is the complete digest-bound projection of the
 // derived OrderV2QualifyInput. Raw bytes live only in the content-addressed
 // input blobs; this manifest binds every projection, attempt, document,
@@ -795,6 +809,7 @@ type OrderV2VerificationManifest struct {
 	Attempts          []OrderV2VerificationAttemptRef    `json:"attempts"`
 	Repositories      []OrderV2VerificationRepositoryRef `json:"repositories"`
 	Documents         []OrderV2VerificationDocumentRef   `json:"documents,omitempty"`
+	Environment       []V2EnvironmentManifestRef         `json:"environment,omitempty"`
 	Blobs             []OrderV2VerificationBlobRef       `json:"blobs"`
 }
 
@@ -902,6 +917,44 @@ func (m OrderV2VerificationManifest) request() V2VerificationRequest {
 	}
 }
 
+// v2VerifyEnvironmentPins requires the reconstructed verification input's
+// slice environment manifests to match the profile pins exactly: same count,
+// name, fixed guest path, digest and exact bytes. Missing, extra, renamed,
+// moved, mismatched or tampered manifests fail closed before a guest is
+// created. A legacy profile with no environment pins accepts an empty input
+// and refuses any unexpected manifest.
+func v2VerifyEnvironmentPins(got []V2EnvironmentManifestFile, expected []V2TrialEnvironmentFile) error {
+	if len(got) != len(expected) {
+		return fmt.Errorf("qualification environment manifests differ from the configured profile pins: got %d, want %d", len(got), len(expected))
+	}
+	used := make([]bool, len(expected))
+	for _, file := range got {
+		if !v2EnvironmentPathAllowed(file.GuestPath) || !orderV2QualifDigest(file.Digest) ||
+			len(file.Data) == 0 || int64(len(file.Data)) > OrderV2EnvironmentManifestMaxBytes ||
+			digestOfBytes(file.Data) != file.Digest {
+			return fmt.Errorf("qualification environment manifest %q has missing, oversized or tampered bytes", file.GuestPath)
+		}
+		matched := false
+		for i, pin := range expected {
+			if used[i] || pin.Name != file.Name || pin.Path != file.GuestPath || pin.Digest != file.Digest {
+				continue
+			}
+			used[i] = true
+			matched = true
+			break
+		}
+		if !matched {
+			return fmt.Errorf("qualification environment manifest %q (%s, %s) does not match the configured profile pins", file.Name, file.GuestPath, file.Digest)
+		}
+	}
+	for i, pin := range expected {
+		if !used[i] {
+			return fmt.Errorf("configured profile environment manifest %q (%s) is missing from the qualification input", pin.Name, pin.Path)
+		}
+	}
+	return nil
+}
+
 // v2VerificationDir validates one canonical private directory for the input or
 // output mount. The output side must already be writable.
 func v2VerificationDir(name, dir string, writable bool) error {
@@ -1006,6 +1059,22 @@ func (d *V2Desk) v2BuildVerificationManifest(in *OrderV2QualifyInput, plan *orde
 		}
 		manifestSchema.Documents = append(manifestSchema.Documents, OrderV2VerificationDocumentRef{Name: name, BlobID: key})
 	}
+	seenEnvironmentPaths := map[string]bool{}
+	for index, file := range in.EnvironmentManifests {
+		if !v2EnvironmentPathAllowed(file.GuestPath) || !orderV2QualifDigest(file.Digest) ||
+			len(file.Data) == 0 || int64(len(file.Data)) > OrderV2EnvironmentManifestMaxBytes ||
+			digestOfBytes(file.Data) != file.Digest || seenEnvironmentPaths[file.GuestPath] {
+			return manifest, nil, errors.New("qualification environment manifest is invalid or tampered")
+		}
+		seenEnvironmentPaths[file.GuestPath] = true
+		key := fmt.Sprintf("environment:%d", index)
+		if err := add(key, file.Data); err != nil {
+			return manifest, nil, err
+		}
+		manifestSchema.Environment = append(manifestSchema.Environment, V2EnvironmentManifestRef{
+			Name: file.Name, GuestPath: file.GuestPath, Digest: file.Digest, BlobID: key,
+		})
+	}
 	for _, repo := range slices.Sorted(maps.Keys(in.Repositories)) {
 		assembled := in.Repositories[repo]
 		patchKey := "repo:" + repo + ":patch"
@@ -1057,6 +1126,10 @@ func (d *V2Desk) v2BuildVerificationManifest(in *OrderV2QualifyInput, plan *orde
 	for index := range manifestSchema.Documents {
 		ref := &manifestSchema.Documents[index]
 		ref.BlobID = keysToID["document:"+ref.Name]
+	}
+	for index := range manifestSchema.Environment {
+		ref := &manifestSchema.Environment[index]
+		ref.BlobID = keysToID[fmt.Sprintf("environment:%d", index)]
 	}
 	for index := range manifestSchema.Repositories {
 		ref := &manifestSchema.Repositories[index]
@@ -1432,6 +1505,16 @@ func v2ReconstructQualifyInput(manifest OrderV2VerificationManifest, blobs map[s
 	}
 	if input.TrialInstructions, err = blob(manifest.TrialBlobID); err != nil {
 		return input, err
+	}
+	for _, ref := range manifest.Environment {
+		data, err := blob(ref.BlobID)
+		if err != nil || !v2EnvironmentPathAllowed(ref.GuestPath) || !orderV2QualifDigest(ref.Digest) ||
+			digestOfBytes(data) != ref.Digest || len(data) > OrderV2EnvironmentManifestMaxBytes {
+			return input, errors.New("qualification environment manifest blob is missing or tampered")
+		}
+		input.EnvironmentManifests = append(input.EnvironmentManifests, V2EnvironmentManifestFile{
+			Name: ref.Name, GuestPath: ref.GuestPath, Digest: ref.Digest, Data: data,
+		})
 	}
 	input.Documents = map[string][]byte{}
 	for _, ref := range manifest.Documents {

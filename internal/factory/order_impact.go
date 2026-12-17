@@ -1713,7 +1713,7 @@ func v2MirrorImpactHold(state *V2DecisionState, id, text string, at time.Time) {
 }
 
 // v2DifferencePins returns the model/tool digest pair recorded on a rework or
-// scope-difference binding. The validated credential-free profile is the sole
+// scope-difference binding. The validated V2 operator profile is the sole
 // V2 pin source; legacy runtime pins are only a fallback for profile-less
 // library fixtures.
 func (d *V2Desk) v2DifferencePins() (string, string) {

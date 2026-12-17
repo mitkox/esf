@@ -364,6 +364,13 @@ func (a *V2VerificationActivities) V2VerificationQualify(ctx context.Context, re
 	if err != nil {
 		return result, err
 	}
+	expectedEnvironment, err := profile.environmentPins()
+	if err != nil {
+		return result, err
+	}
+	if err = v2VerifyEnvironmentPins(input.EnvironmentManifests, expectedEnvironment); err != nil {
+		return result, err
+	}
 	if input.ScopeSeal.Digest != manifest.ScopeDigest || input.Generation != manifest.Generation ||
 		input.Revision != manifest.Revision || input.OrderID != manifest.Order ||
 		manifest.Generation != max(manifest.OrderGeneration, uint64(1)) {

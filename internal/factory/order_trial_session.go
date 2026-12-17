@@ -300,6 +300,8 @@ type V2TrialJob struct {
 	Pins               V2TrialGuestPins `json:"pins"`
 	Meter              V2TrialMeter     `json:"meter"`
 	Ticket             string           `json:"ticket"`
+	IdentityDigest     string           `json:"identity_digest,omitempty"`
+	IdentityExpiresAt  time.Time        `json:"identity_expires_at,omitzero"`
 	InputDigest        string           `json:"input_digest"`
 }
 
@@ -380,6 +382,16 @@ func (j V2TrialJob) validate() error {
 	}
 	if err := j.Pins.validate(); err != nil {
 		return err
+	}
+	if j.Pins.IdentityDigest == "" {
+		if j.IdentityDigest != "" || !j.IdentityExpiresAt.IsZero() {
+			return errors.New("V2 trial job carries an unpinned trial identity")
+		}
+	} else {
+		if j.IdentityDigest != j.Pins.IdentityDigest || !evidenceDigestShapePattern.MatchString(j.IdentityDigest) ||
+			j.IdentityExpiresAt.IsZero() || !j.IdentityExpiresAt.After(j.IssuedAt) || j.IdentityExpiresAt.After(j.ExpiresAt) {
+			return errors.New("V2 trial job trial identity is missing, tampered or outside the trial window")
+		}
 	}
 	if err := j.Meter.validate(); err != nil {
 		return err
@@ -571,6 +583,61 @@ func v2LoadTrialJob(inputDir, manifestDigest string) (V2TrialJob, []byte, []byte
 		return job, nil, nil, errors.New("trial instructions bytes are missing or tampered")
 	}
 	return job, pkg, instructions, nil
+}
+
+// v2LoadTrialIdentity resolves and verifies the digest-bound short-lived trial
+// identity from the read-only verification input mount. A legacy job with no
+// pinned identity returns nil; a missing or tampered blob fails closed.
+func v2LoadTrialIdentity(inputDir string, job V2TrialJob) ([]byte, error) {
+	if job.Pins.IdentityDigest == "" {
+		if job.IdentityDigest != "" || !job.IdentityExpiresAt.IsZero() {
+			return nil, errors.New("trial job carries an unpinned trial identity")
+		}
+		return nil, nil
+	}
+	if job.IdentityDigest != job.Pins.IdentityDigest || !evidenceDigestShapePattern.MatchString(job.IdentityDigest) {
+		return nil, errors.New("trial job identity digest does not match its pinned profile contract")
+	}
+	raw, err := v2ReadInputBlob(inputDir, job.IdentityDigest, v2TrialIdentityMaxBytes)
+	if err != nil {
+		return nil, errors.New("trial identity bytes are missing or tampered")
+	}
+	if digestOfBytes(raw) != job.IdentityDigest {
+		return nil, errors.New("trial identity digest mismatch")
+	}
+	var identity OrderV2ProfileTrialIdentity
+	if err = decodeOrder(raw, &identity); err != nil {
+		return nil, errors.New("trial identity is malformed")
+	}
+	if err = identity.validate(); err != nil {
+		return nil, fmt.Errorf("trial identity is invalid: %w", err)
+	}
+	canonical, err := identity.payload()
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return nil, errors.New("trial identity is not in its canonical signed form")
+	}
+	return raw, nil
+}
+
+// v2LoadTrialEnvironment resolves every pinned environment manifest from the
+// read-only verification input mount. Missing, tampered or unpinned bytes fail
+// closed before any guest is created.
+func v2LoadTrialEnvironment(inputDir string, job V2TrialJob) (map[string][]byte, error) {
+	out := map[string][]byte{}
+	for _, file := range job.Pins.Environment {
+		if !evidenceDigestShapePattern.MatchString(file.Digest) {
+			return nil, errors.New("trial environment pin digest is invalid")
+		}
+		if _, exists := out[file.Digest]; exists {
+			return nil, errors.New("trial environment pin repeats its digest")
+		}
+		raw, err := v2ReadInputBlob(inputDir, file.Digest, OrderV2EnvironmentManifestMaxBytes)
+		if err != nil || digestOfBytes(raw) != file.Digest {
+			return nil, fmt.Errorf("trial environment manifest %s is missing or tampered", file.Path)
+		}
+		out[file.Digest] = raw
+	}
+	return out, nil
 }
 
 func v2WriteTrialOutput(outputDir string, output V2TrialWorkerOutput, manifestDigest string) (string, error) {
@@ -768,6 +835,26 @@ func (d *V2Desk) BeginOrderV2Trial(ctx context.Context, in V2TrialBeginRequest) 
 	if err != nil {
 		return out, fmt.Errorf("%w: trial budget reservation refused: %v", ErrOrderV2Trial, err)
 	}
+	identityBytes, identityDigest, identityTTL, err := d.v2TrialIdentity()
+	if err != nil {
+		return out, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
+	}
+	if identityDigest != pins.IdentityDigest {
+		return out, fmt.Errorf("%w: trial identity differs from the pinned profile contract", ErrOrderV2Trial)
+	}
+	environmentFiles, err := d.v2TrialEnvironment()
+	if err != nil {
+		return out, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
+	}
+	if len(environmentFiles) != len(pins.Environment) {
+		return out, fmt.Errorf("%w: trial environment manifests differ from the pinned profile contract", ErrOrderV2Trial)
+	}
+	for i, file := range environmentFiles {
+		pin := pins.Environment[i]
+		if file.GuestPath != pin.Path || file.Digest != pin.Digest || digestOfBytes(file.Data) != pin.Digest {
+			return out, fmt.Errorf("%w: trial environment manifest differs from the pinned profile contract", ErrOrderV2Trial)
+		}
+	}
 	job := V2TrialJob{
 		Schema: V2TrialJobSchema, Version: V2TrialJobVersion, JobID: jobID,
 		Order: order.ID, Session: session, Assignment: plan.assignment.ID,
@@ -785,12 +872,22 @@ func (d *V2Desk) BeginOrderV2Trial(ctx context.Context, in V2TrialBeginRequest) 
 			ObserverKey: slices.Clone(d.policy.Runtime.ObserverKey), PolicyDigest: d.policy.Runtime.PolicyDigest,
 			Model: d.policy.Runtime.Model, TimeoutSeconds: d.policy.Runtime.TimeoutSeconds,
 		},
+		IdentityDigest: identityDigest,
+	}
+	if identityDigest != "" {
+		job.IdentityExpiresAt = issued.Add(identityTTL)
+		if job.IdentityExpiresAt.After(job.ExpiresAt) {
+			return out, fmt.Errorf("%w: trial identity lifetime exceeds the trial window", ErrOrderV2Trial)
+		}
 	}
 	if err = job.Meter.validate(); err != nil {
 		return out, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
 	}
 	job.InputDigest, err = job.computeInputDigest()
 	if err != nil {
+		return out, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
+	}
+	if err = job.validate(); err != nil {
 		return out, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
 	}
 	// Reserve the bounded trial ceiling before any input materialization or
@@ -800,6 +897,16 @@ func (d *V2Desk) BeginOrderV2Trial(ctx context.Context, in V2TrialBeginRequest) 
 		Account: plan.policy.Account, Principal: "coordinator", Micros: reserveMicros, At: now,
 	}); err != nil {
 		return out, fmt.Errorf("%w: trial budget reservation refused: %v", ErrOrderV2Trial, err)
+	}
+	if len(identityBytes) > 0 {
+		if err = v2WriteInputBlob(inputDir, identityDigest, identityBytes, v2TrialIdentityMaxBytes); err != nil {
+			return out, fmt.Errorf("%w: trial identity materialization failed: %v", ErrOrderV2Trial, err)
+		}
+	}
+	for _, file := range environmentFiles {
+		if err = v2WriteInputBlob(inputDir, file.Digest, file.Data, OrderV2EnvironmentManifestMaxBytes); err != nil {
+			return out, fmt.Errorf("%w: trial environment materialization failed: %v", ErrOrderV2Trial, err)
+		}
 	}
 	manifestDigest, err := v2WriteTrialJob(inputDir, job, plan.packageBytes, instructions)
 	if err != nil {

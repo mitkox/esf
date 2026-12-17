@@ -46,9 +46,39 @@ func (r OrderRuntime) V2TrialGuestSpec(relay, orderID, effectID string) (sandbox
 	if !orderName.MatchString(orderID) || !v2EffectIDShape.MatchString(effectID) {
 		return spec, errors.New("invalid trial order or effect")
 	}
-	network, err := cube.RelayNetwork(relay)
-	if err != nil {
-		return spec, err
+	var network sandbox.Network
+	if len(r.AllowOut) == 0 {
+		// Legacy runtime-only callers keep the relay-only trial boundary.
+		var err error
+		network, err = cube.RelayNetwork(relay)
+		if err != nil {
+			return spec, err
+		}
+	} else {
+		// The profile trial allowlist includes the relay plus only the approved
+		// candidate, identity and slice database endpoints. Internet remains
+		// explicitly denied and every entry is validated at host granularity.
+		relayHost, err := cube.AllowOutHost(relay)
+		if err != nil {
+			return spec, err
+		}
+		allowed := false
+		for _, entry := range r.AllowOut {
+			host, hostErr := cube.AllowOutHost(entry)
+			if hostErr != nil {
+				return spec, hostErr
+			}
+			if host == relayHost {
+				allowed = true
+			}
+		}
+		if !allowed {
+			return spec, errors.New("trial relay is not in the configured trial allowlist")
+		}
+		network, err = cube.GuestNetwork(r.AllowOut)
+		if err != nil {
+			return spec, err
+		}
 	}
 	return sandbox.Spec{
 		Template:    r.Template,

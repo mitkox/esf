@@ -316,7 +316,9 @@ can embed it into `package.bin`.
 ## Exact lab profile values
 
 Profile file (`orders.v2_profile_file`, schema `esf/order/profile/v2`,
-version 1, credential-free, strict unknown-field refusal):
+version 1, no operator/provider/coordinator/journal or gateway credentials;
+the optional bounded `trial.identity` lab test credential is its only
+exception, strict unknown-field refusal):
 
 ```json
 {
@@ -426,10 +428,16 @@ Notes/caveats for the profile:
   until the program is updated.
 - `trial.allow_out` must contain **both** `192.168.0.16:80` (CubeProxy for
   verifier/observer qualification guests) and `192.168.0.16:7443` (trial
-  relay). The same profile allowlist is copied to planning and qualification
-  guests by `PlanningGuestSpec` / `orderV2QualifGuestSpec`; omitting the proxy
-  endpoint blocks verifier/observer egress. `trial.allow_out` must also
-  contain the relay verbatim for trial validation.
+  relay). This legacy profile shape remains valid: when the optional split
+  fields (`trial.allow_out_qualification`, `trial.allow_out_planning`,
+  `trial.allow_out_execution`, `trial.fixture_allow_out`) are absent, the same
+  profile allowlist is copied to planning and qualification guests by
+  `PlanningGuestSpec` / `orderV2QualifGuestSpec`; omitting the proxy endpoint
+  blocks verifier/observer egress. `trial.allow_out` must also contain the
+  relay verbatim for trial validation. For an indOS lane the operator can
+  instead set all four split fields (validated at Cube host granularity) plus
+  the optional `trial.identity` and `environment` manifest pins; see
+  [order-isolation.md](../../../../docs/order-isolation.md) for the contract.
 - `trial.template` is used for planning, qualification (builder/target/
   verifier/capture) and trial guests. It must be the baked template containing
   all `/opt/esf/qualification/*` programs at the pinned paths/digests, plus

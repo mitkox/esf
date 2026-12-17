@@ -23,13 +23,30 @@ import (
 	"time"
 
 	"github.com/mitkox/esf/internal/sandbox"
+	"github.com/mitkox/esf/internal/sandbox/cube"
 )
 
 const (
 	V2TrialGuestManifestSchema = "esf/order/trial/guest-manifest/v2"
 	V2TrialGuestManifestPath   = "/run/esf/trial/manifest.json"
-	v2TrialGuestManifestMax    = 256 << 10
+	// V2TrialIdentityPath is the owner-only file carrying the short-lived,
+	// trial-scoped test identity. It is written before the browser harness runs.
+	V2TrialIdentityPath     = "/run/esf/trial/identity.json"
+	v2TrialGuestManifestMax = 256 << 10
+	v2TrialIdentityMaxBytes = 8 << 10
+
+	v2TrialIdentityPath       = V2TrialIdentityPath
+	v2EnvironmentManifestPath = V2EnvironmentManifestPath
 )
+
+// V2TrialEnvironmentFile is one digest-bound environment manifest pinned for
+// the trial guest. The bytes travel in the verification input mount; the job
+// and guest manifest carry only this metadata.
+type V2TrialEnvironmentFile struct {
+	Name   string `json:"name,omitempty"`
+	Path   string `json:"path"`
+	Digest string `json:"digest"`
+}
 
 // V2TrialGuestPins is the profile-derived guest template contract and the pins
 // of the immutable guest-side trial browser/client runtime.
@@ -46,6 +63,8 @@ type V2TrialGuestPins struct {
 	Browser        OrderV2ProgramPin               `json:"browser"`
 	Immutable      []OrderV2ProgramPin             `json:"immutable"`
 	Verification   OrderV2ProfileTrialVerification `json:"verification"`
+	IdentityDigest string                          `json:"identity_digest,omitempty"`
+	Environment    []V2TrialEnvironmentFile        `json:"environment,omitempty"`
 }
 
 func (p V2TrialGuestPins) validate() error {
@@ -59,11 +78,8 @@ func (p V2TrialGuestPins) validate() error {
 	if len(p.AllowOut) == 0 {
 		return errors.New("trial guest needs an allowlisted outbound destination")
 	}
-	for _, dest := range p.AllowOut {
-		if strings.TrimSpace(dest) == "" || len(dest) > 256 || strings.TrimSpace(dest) != dest ||
-			strings.ContainsAny(dest, " \t\r\n\x00") {
-			return errors.New("trial guest outbound allowlist is invalid")
-		}
+	if err := cube.ValidateAllowOut(p.AllowOut); err != nil {
+		return fmt.Errorf("trial guest outbound allowlist: %w", err)
 	}
 	if origin, err := v2TrialOrigin(p.Origin); err != nil || origin != p.Origin {
 		return errors.New("trial guest origin pin is invalid")
@@ -115,6 +131,19 @@ func (p V2TrialGuestPins) validate() error {
 	if !v.VerifyDigests || !v.RequireCleanup || !v.RequireSignedUsage || v.MaxSessions < 1 || v.MaxSessions > 16 {
 		return errors.New("trial guest verification contract is incomplete")
 	}
+	if p.IdentityDigest != "" && !evidenceDigestShapePattern.MatchString(p.IdentityDigest) {
+		return errors.New("trial guest identity digest is invalid")
+	}
+	seenEnvPath := map[string]bool{}
+	seenEnvDigest := map[string]bool{}
+	for _, file := range p.Environment {
+		if !v2TrialEnvironmentPathAllowed(file.Path, file.Name) || !evidenceDigestShapePattern.MatchString(file.Digest) ||
+			seenEnvPath[file.Path] || seenEnvDigest[file.Digest] {
+			return errors.New("trial guest environment manifest pin is invalid")
+		}
+		seenEnvPath[file.Path] = true
+		seenEnvDigest[file.Digest] = true
+	}
 	return nil
 }
 
@@ -136,6 +165,22 @@ func v2TrialPinsFromProfile(profile OrderV2Profile) (V2TrialGuestPins, []byte, e
 		Client: profile.Programs.TrialClient, Browser: profile.Programs.TrialBrowser,
 		Immutable: slices.Clone(t.Immutable), Verification: t.Verification,
 	}
+	identity, err := profile.trialIdentity()
+	if err != nil {
+		return V2TrialGuestPins{}, nil, err
+	}
+	if identity.configured() {
+		digest, err := identity.digest()
+		if err != nil {
+			return V2TrialGuestPins{}, nil, err
+		}
+		pins.IdentityDigest = digest
+	}
+	envPins, err := profile.environmentPins()
+	if err != nil {
+		return V2TrialGuestPins{}, nil, err
+	}
+	pins.Environment = append(pins.Environment, envPins...)
 	if err := pins.validate(); err != nil {
 		return V2TrialGuestPins{}, nil, err
 	}
@@ -151,7 +196,7 @@ func v2TrialPinsFromProfile(profile OrderV2Profile) (V2TrialGuestPins, []byte, e
 // contract and instructions directly.
 func (d *V2Desk) v2TrialPins() (V2TrialGuestPins, []byte, error) {
 	if d == nil || d.profile == nil {
-		return V2TrialGuestPins{}, nil, errors.New("V2 trial requires the validated credential-free profile")
+		return V2TrialGuestPins{}, nil, errors.New("V2 trial requires the validated operator profile")
 	}
 	if d.cfg.Orders.V2ProfileFile != "" {
 		profile, err := d.V2Profile()
@@ -163,31 +208,98 @@ func (d *V2Desk) v2TrialPins() (V2TrialGuestPins, []byte, error) {
 	return v2TrialPinsFromProfile(*d.profile)
 }
 
+// v2TrialIdentity returns the exact canonical trial identity bytes, their
+// digest and lifetime for the desk's current validated profile. A legacy
+// profile without a pinned identity returns nil bytes and an empty digest.
+func (d *V2Desk) v2TrialIdentity() ([]byte, string, time.Duration, error) {
+	if d == nil || d.profile == nil {
+		return nil, "", 0, errors.New("V2 trial requires the validated operator profile")
+	}
+	profile := *d.profile
+	if d.cfg.Orders.V2ProfileFile != "" {
+		loaded, err := d.V2Profile()
+		if err != nil {
+			return nil, "", 0, err
+		}
+		profile = loaded
+	}
+	identity, err := profile.trialIdentity()
+	if err != nil {
+		return nil, "", 0, err
+	}
+	if !identity.configured() {
+		return nil, "", 0, nil
+	}
+	if err := identity.validate(); err != nil {
+		return nil, "", 0, err
+	}
+	ttl, err := identity.lifetime()
+	if err != nil {
+		return nil, "", 0, err
+	}
+	raw, err := identity.payload()
+	if err != nil {
+		return nil, "", 0, err
+	}
+	digest := digestOfBytes(raw)
+	startupIdentity, startupErr := d.profile.trialIdentity()
+	if startupErr != nil {
+		return nil, "", 0, startupErr
+	}
+	if digest != startupIdentity.digestOrEmpty() {
+		return nil, "", 0, errors.New("trial identity changed after startup")
+	}
+	return raw, digest, time.Duration(ttl) * time.Second, nil
+}
+
+// v2TrialEnvironment returns the exact pinned environment manifest bytes for
+// the desk's current validated profile.
+func (d *V2Desk) v2TrialEnvironment() ([]V2EnvironmentManifestFile, error) {
+	if d == nil || d.profile == nil {
+		return nil, errors.New("V2 trial requires the validated operator profile")
+	}
+	profile := *d.profile
+	if d.cfg.Orders.V2ProfileFile != "" {
+		loaded, err := d.V2Profile()
+		if err != nil {
+			return nil, err
+		}
+		profile = loaded
+	}
+	return profile.EnvironmentManifests()
+}
+
 // V2TrialGuestManifest is the only launch material written into the guest.
 // It carries no reviewer grant, gateway credential, journal key or model
 // secret; the guest receives only its one-time relay ticket.
 type V2TrialGuestManifest struct {
-	Schema             string        `json:"schema"`
-	Session            string        `json:"session"`
-	Guest              string        `json:"guest"`
-	Relay              string        `json:"relay"`
-	RelayTLS           bool          `json:"relay_tls"`
-	Ticket             string        `json:"ticket"`
-	Fixture            string        `json:"fixture"`
-	Origin             string        `json:"origin"`
-	PackageDigest      string        `json:"package_digest"`
-	InstructionsDigest string        `json:"instructions_digest"`
-	EvidenceDigest     string        `json:"evidence_digest"`
-	AllowedInputs      []string      `json:"allowed_inputs"`
-	Limits             V2TrialLimits `json:"limits"`
-	ClientPath         string        `json:"client_path"`
-	BrowserPath        string        `json:"browser_path"`
-	PackagePath        string        `json:"package_path"`
-	InstructionsPath   string        `json:"instructions_path"`
-	IssuedAt           time.Time     `json:"issued_at"`
-	ExpiresAt          time.Time     `json:"expires_at"`
-	AbsoluteDeadline   time.Time     `json:"absolute_deadline"`
-	IdleSeconds        int           `json:"idle_seconds"`
+	Schema             string                   `json:"schema"`
+	Session            string                   `json:"session"`
+	Guest              string                   `json:"guest"`
+	Relay              string                   `json:"relay"`
+	RelayTLS           bool                     `json:"relay_tls"`
+	Ticket             string                   `json:"ticket"`
+	Fixture            string                   `json:"fixture"`
+	Origin             string                   `json:"origin"`
+	PackageDigest      string                   `json:"package_digest"`
+	InstructionsDigest string                   `json:"instructions_digest"`
+	EvidenceDigest     string                   `json:"evidence_digest"`
+	AllowedInputs      []string                 `json:"allowed_inputs"`
+	Limits             V2TrialLimits            `json:"limits"`
+	ClientPath         string                   `json:"client_path"`
+	BrowserPath        string                   `json:"browser_path"`
+	PackagePath        string                   `json:"package_path"`
+	InstructionsPath   string                   `json:"instructions_path"`
+	IdentityPath       string                   `json:"identity_path,omitempty"`
+	IdentityDigest     string                   `json:"identity_digest,omitempty"`
+	IdentityExpiresAt  time.Time                `json:"identity_expires_at,omitzero"`
+	EnvironmentPath    string                   `json:"environment_path,omitempty"`
+	EnvironmentDigest  string                   `json:"environment_digest,omitempty"`
+	EnvironmentFiles   []V2TrialEnvironmentFile `json:"environment_files,omitempty"`
+	IssuedAt           time.Time                `json:"issued_at"`
+	ExpiresAt          time.Time                `json:"expires_at"`
+	AbsoluteDeadline   time.Time                `json:"absolute_deadline"`
+	IdleSeconds        int                      `json:"idle_seconds"`
 }
 
 func (m V2TrialGuestManifest) validate() error {
@@ -244,10 +356,47 @@ func (m V2TrialGuestManifest) validate() error {
 	if m.PackagePath != v2TrialPackagePath || m.InstructionsPath != v2TrialInstructionsPath {
 		return errors.New("trial guest manifest package paths differ from the installed candidate")
 	}
+	// Identity and environment paths are optional for legacy trials, but any
+	// field that is present must be complete and digest-bound.
+	if m.IdentityPath != "" || m.IdentityDigest != "" || !m.IdentityExpiresAt.IsZero() {
+		if m.IdentityPath != V2TrialIdentityPath || !evidenceDigestShapePattern.MatchString(m.IdentityDigest) ||
+			m.IdentityExpiresAt.IsZero() {
+			return errors.New("invalid trial guest identity binding")
+		}
+	}
+	if m.EnvironmentPath != "" || m.EnvironmentDigest != "" {
+		if m.EnvironmentPath == "" || m.EnvironmentDigest == "" ||
+			!v2EnvironmentPathAllowed(m.EnvironmentPath) || !evidenceDigestShapePattern.MatchString(m.EnvironmentDigest) {
+			return errors.New("invalid trial guest environment binding")
+		}
+	}
+	seenEnvPath, seenEnvDigest := map[string]bool{}, map[string]bool{}
+	for _, file := range m.EnvironmentFiles {
+		if !v2TrialEnvironmentPathAllowed(file.Path, file.Name) || !evidenceDigestShapePattern.MatchString(file.Digest) ||
+			seenEnvPath[file.Path] || seenEnvDigest[file.Digest] {
+			return errors.New("invalid trial guest environment file")
+		}
+		seenEnvPath[file.Path] = true
+		seenEnvDigest[file.Digest] = true
+	}
+	if m.EnvironmentPath != "" && len(m.EnvironmentFiles) > 0 {
+		matched := false
+		for _, file := range m.EnvironmentFiles {
+			if file.Path == m.EnvironmentPath && file.Digest == m.EnvironmentDigest {
+				matched = true
+			}
+		}
+		if !matched {
+			return errors.New("trial guest environment binding differs from its file list")
+		}
+	}
 	if m.IssuedAt.IsZero() || m.ExpiresAt.IsZero() || m.AbsoluteDeadline.IsZero() ||
 		!m.ExpiresAt.After(m.IssuedAt) || m.AbsoluteDeadline.Before(m.ExpiresAt) ||
 		m.ExpiresAt.Sub(m.IssuedAt) > v2TrialMaxLifetime || m.AbsoluteDeadline.Sub(m.IssuedAt) > v2TrialMaxAbsolute {
 		return errors.New("invalid trial guest manifest lifetime")
+	}
+	if !m.IdentityExpiresAt.IsZero() && (!m.IdentityExpiresAt.After(m.IssuedAt) || m.IdentityExpiresAt.After(m.ExpiresAt)) {
+		return errors.New("trial guest identity lifetime exceeds the trial window")
 	}
 	if m.IdleSeconds < 1 || m.IdleSeconds > 3600 || time.Duration(m.IdleSeconds)*time.Second > m.AbsoluteDeadline.Sub(m.IssuedAt) {
 		return errors.New("invalid trial guest manifest idle limit")
@@ -290,13 +439,43 @@ func writeV2TrialGuestManifest(ctx context.Context, sb sandbox.Sandbox, manifest
 }
 
 func writeTrialGuestFile(ctx context.Context, sb sandbox.Sandbox, path string, data []byte) error {
+	if len(data) == 0 || len(data) > 16<<20 ||
+		path != V2TrialGuestManifestPath && path != v2TrialPackagePath && path != v2TrialInstructionsPath &&
+			path != V2TrialIdentityPath && !v2EnvironmentPathAllowed(path) {
+		return errors.New("invalid trial guest file write")
+	}
 	if err := sb.WriteFile(ctx, path, data); err != nil {
 		return fmt.Errorf("write trial guest %s: %w", path, err)
 	}
-	if len(data) == 0 || len(data) > 16<<20 || path != V2TrialGuestManifestPath && path != v2TrialPackagePath && path != v2TrialInstructionsPath {
-		return errors.New("invalid trial guest file write")
-	}
 	return nil
+}
+
+func v2EnvironmentPathAllowed(path string) bool {
+	if path == V2EnvironmentManifestPath {
+		return true
+	}
+	_, ok := v2EnvironmentMapPathName(path)
+	return ok
+}
+
+func v2EnvironmentMapPathName(path string) (string, bool) {
+	prefix := v2EnvironmentManifestDir + "/"
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, ".json") {
+		return "", false
+	}
+	name := strings.TrimSuffix(strings.TrimPrefix(path, prefix), ".json")
+	if name == "" || !orderName.MatchString(name) || strings.Contains(name, "/") {
+		return "", false
+	}
+	return name, true
+}
+
+func v2TrialEnvironmentPathAllowed(path, name string) bool {
+	if path == V2EnvironmentManifestPath {
+		return name == ""
+	}
+	got, ok := v2EnvironmentMapPathName(path)
+	return ok && got == name
 }
 
 // VerifyV2TrialGuestPins proves the disposable guest template carries the
@@ -349,6 +528,84 @@ func installV2TrialCandidate(ctx context.Context, sb sandbox.Sandbox, packageByt
 		got, err := sb.ReadFile(ctx, path)
 		if err != nil || digestOfBytes(got) != want {
 			return fmt.Errorf("trial guest did not receive the exact %s bytes", path)
+		}
+	}
+	return nil
+}
+
+// installV2TrialIdentity writes the bounded trial-scoped test identity into the
+// disposable guest before the browser harness runs and proves the exact bytes
+// are readable back.
+func installV2TrialIdentity(ctx context.Context, sb sandbox.Sandbox, data []byte, digest string) error {
+	if sb == nil || len(data) == 0 || len(data) > v2TrialIdentityMaxBytes || digestOfBytes(data) != digest {
+		return errors.New("trial identity bytes do not match their sealed digest")
+	}
+	if err := writeTrialGuestFile(ctx, sb, V2TrialIdentityPath, data); err != nil {
+		return fmt.Errorf("write trial identity: %w", err)
+	}
+	got, err := sb.ReadFile(ctx, V2TrialIdentityPath)
+	if err != nil || digestOfBytes(got) != digest {
+		return errors.New("trial guest did not receive the exact trial identity bytes")
+	}
+	return nil
+}
+
+// installV2TrialEnvironment writes the digest-bound environment manifest(s)
+// into the trial guest. Every pinned file must be present exactly once and
+// unchanged; missing, tampered or unpinned bytes fail closed.
+func installV2TrialEnvironment(ctx context.Context, sb sandbox.Sandbox, files []V2TrialEnvironmentFile, data map[string][]byte) error {
+	if sb == nil {
+		return errors.New("trial environment transfer requires a live guest")
+	}
+	pinned := map[string]bool{}
+	for _, file := range files {
+		if !v2TrialEnvironmentPathAllowed(file.Path, file.Name) || !evidenceDigestShapePattern.MatchString(file.Digest) || pinned[file.Digest] {
+			return errors.New("trial environment file pin is invalid")
+		}
+		pinned[file.Digest] = true
+		raw, ok := data[file.Digest]
+		if !ok || len(raw) == 0 || len(raw) > OrderV2EnvironmentManifestMaxBytes || digestOfBytes(raw) != file.Digest {
+			return fmt.Errorf("trial environment manifest %s is missing or tampered", file.Path)
+		}
+		if err := writeTrialGuestFile(ctx, sb, file.Path, raw); err != nil {
+			return fmt.Errorf("write trial environment manifest: %w", err)
+		}
+		got, err := sb.ReadFile(ctx, file.Path)
+		if err != nil || digestOfBytes(got) != file.Digest {
+			return fmt.Errorf("trial guest did not receive the exact environment manifest %s", file.Path)
+		}
+	}
+	for digest := range data {
+		if !pinned[digest] {
+			return errors.New("trial environment data carries an unpinned manifest")
+		}
+	}
+	return nil
+}
+
+// verifyV2TrialGuestBindings rechecks the guest-side identity and environment
+// files before the pinned browser harness starts.
+func verifyV2TrialGuestBindings(ctx context.Context, sb sandbox.Sandbox, manifest V2TrialGuestManifest) error {
+	if sb == nil || ctx == nil || ctx.Err() != nil {
+		return errors.New("trial guest binding verification requires a live guest")
+	}
+	if manifest.IdentityDigest != "" {
+		if manifest.IdentityPath != V2TrialIdentityPath || !manifest.IdentityExpiresAt.IsZero() && !time.Now().UTC().Before(manifest.IdentityExpiresAt) {
+			return errors.New("trial identity has expired before the browser harness started")
+		}
+		got, err := sb.ReadFile(ctx, manifest.IdentityPath)
+		if err != nil || digestOfBytes(got) != manifest.IdentityDigest {
+			return errors.New("trial identity is missing or tampered before the browser harness started")
+		}
+	}
+	files := slices.Clone(manifest.EnvironmentFiles)
+	if manifest.EnvironmentPath != "" && len(files) == 0 {
+		files = append(files, V2TrialEnvironmentFile{Path: manifest.EnvironmentPath, Digest: manifest.EnvironmentDigest})
+	}
+	for _, file := range files {
+		got, err := sb.ReadFile(ctx, file.Path)
+		if err != nil || digestOfBytes(got) != file.Digest {
+			return fmt.Errorf("trial environment manifest %s is missing or tampered before the browser harness started", file.Path)
 		}
 	}
 	return nil

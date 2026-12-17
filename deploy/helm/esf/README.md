@@ -79,7 +79,9 @@ proof key (`proof_key`/`ProofKey`, distinct from `ReadPublicKey`), selects
 private key.
 
 - **Coordinator**: mounts its config/credentials, journals data and audit
-  read-write, the credential-free profile (staged owner-only from the read-only
+  read-write, the V2 operator profile (no operator/provider/coordinator/journal
+  or gateway credentials; the optional bounded `trial.identity` lab test
+  credential is the only exception) (staged owner-only from the read-only
   `v2-profile.json` Secret by a restricted init container, then mounted read-only
   at `/etc/esf/v2-profile.json`), its own observer claim and approved-source
   claim read-only, the verification input claim read-write and output staging
@@ -110,14 +112,25 @@ private key.
   harness or coordinator/execution Secret. The coordinator mounts the same
   input claim read-write and output claim read-only.
 
-The credential-free `v2-profile.json` profile is the sole source of V2 program
-pins: it includes the guest-side trial browser/client pins
+The `v2-profile.json` operator profile is the sole source of V2 program pins:
+it contains no operator/provider/coordinator/journal or gateway credentials
+(the optional bounded `trial.identity` lab test credential is the only
+exception) and includes the guest-side trial browser/client pins
 (`programs.trial_client`/`programs.trial_browser`), the approved `trial.md` pin
 and the trial guest template contract (`trial.template`, timeout, outbound
 allowlist, `trial.origin`, idle/session limits, digest-shaped
 `trial.allowed_inputs`, fixtures, assignments and verification settings). The
 outbound allowlist must contain the coordinator `v2_trial_relay` and the
 profile `trial.origin` must be an allowlisted HTTPS origin in the relay config.
+The profile may additionally carry the additive indOS guest-boundary fields:
+the split guest-class allowlists (`trial.allow_out_qualification`,
+`trial.allow_out_planning`, `trial.allow_out_execution`,
+`trial.fixture_allow_out`), the optional bounded `trial.identity` lab test
+identity, and the pinned slice environment manifest(s) under `environment`.
+Those fields are validated at Cube host granularity and fail closed on partial
+or shared-host configuration; profiles without them keep the legacy behavior.
+No operator, provider, coordinator, journal or gateway credential belongs in
+the profile.
 That contract gives the lab trial relay a pinned guest runtime as well as the
 gateway-hosted reviewer viewer. A restricted init container stages the profile
 Secret owner-only before the coordinator and verification workers mount it

@@ -1,7 +1,10 @@
 package factory
 
-// OrderV2Profile is the versioned, credential-free operator profile that
-// supplies the operator decisions OrderPolicy does not carry for V2: pinned
+// OrderV2Profile is the versioned operator profile that supplies the operator
+// decisions OrderPolicy does not carry for V2. It carries no operator,
+// provider, coordinator, journal or gateway credentials; the optional bounded
+// trial.identity lab test credential is the only exception. The profile
+// supplies pinned
 // repository bases and path roots, interfaces, check families, people and role
 // seats, capability owner, limits, budget, risk, and the pinned programs for
 // planning/feedback, qualification and the guest-side trial browser/client.
@@ -12,6 +15,7 @@ package factory
 // digest exactly.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +24,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -27,12 +32,15 @@ import (
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/forge"
 	"github.com/mitkox/esf/internal/sandbox"
+	"github.com/mitkox/esf/internal/sandbox/cube"
 	"github.com/mitkox/esf/internal/secretfile"
 	"github.com/mitkox/esf/internal/spec"
 )
 
 const (
-	// OrderV2ProfileSchema versions the credential-free V2 operator profile.
+	// OrderV2ProfileSchema versions the V2 operator profile (no operator,
+	// provider, coordinator, journal or gateway credentials; optional bounded
+	// trial.identity lab test credential excepted).
 	OrderV2ProfileSchema = "esf/order/profile/v2"
 	// OrderV2ProfileVersion is the supported schema version.
 	OrderV2ProfileVersion = 1
@@ -41,6 +49,12 @@ const (
 	// OrderV2TrialInstructionsMaxBytes caps the operator-approved trial.md
 	// document. A missing, changed or oversized document blocks scope building.
 	OrderV2TrialInstructionsMaxBytes = 1 << 20
+	// OrderV2EnvironmentManifestMaxBytes caps one pinned slice environment
+	// manifest. A missing, changed or oversized manifest fails closed.
+	OrderV2EnvironmentManifestMaxBytes = 512 << 10
+	// V2EnvironmentManifestSchema is the canonical slice environment manifest
+	// schema when the manifest declares one.
+	V2EnvironmentManifestSchema = "esf/order/environment/v2"
 )
 
 // OrderV2ProgramPin is one pinned executable or operator-approved file.
@@ -64,6 +78,22 @@ func (p OrderV2ProgramPin) valid() bool { return p.pinnedProgram() == nil }
 func (p OrderV2ProgramPin) program() OrderProgram {
 	return OrderProgram{Path: p.Path, Digest: p.Digest}
 }
+
+// pinnedFile validates an operator-pinned owner-only data file such as a
+// slice environment manifest. Unlike pinnedProgram it does not require the
+// immutable /opt root: manifests live with the lane's pinned configuration.
+func (p OrderV2ProgramPin) pinnedFile() error {
+	if p.Path == "" || !filepath.IsAbs(p.Path) || filepath.Clean(p.Path) != p.Path ||
+		len(p.Path) > 1024 || strings.ContainsAny(p.Path, "\x00\r\n\t") {
+		return errors.New("pinned file path must be an absolute clean path")
+	}
+	if !evidenceDigestShapePattern.MatchString(p.Digest) {
+		return errors.New("pinned file digest must be sha256:<64 hex>")
+	}
+	return nil
+}
+
+func (p OrderV2ProgramPin) isZero() bool { return p.Path == "" && p.Digest == "" }
 
 // OrderV2ProfileRepository pins one enrolled repository and its approved read
 // and write roots.
@@ -172,19 +202,186 @@ type OrderV2ProfileTrialVerification struct {
 // OrderV2ProfileTrial is the operator-approved trial guest contract and the
 // reviewer-bound trial assignment set.
 type OrderV2ProfileTrial struct {
-	Instructions   OrderV2ProgramPin                 `json:"instructions"`
-	Template       string                            `json:"template"`
-	TimeoutSeconds int                               `json:"timeout_seconds"`
-	AllowOut       []string                          `json:"allow_out"`
-	Immutable      []OrderV2ProgramPin               `json:"immutable"`
-	Origin         string                            `json:"origin"`
-	IdleSeconds    int                               `json:"idle_seconds"`
-	MaxMinutes     int                               `json:"max_minutes"`
-	AllowedInputs  []string                          `json:"allowed_inputs"`
-	Fixtures       []string                          `json:"fixtures"`
-	Assignments    []evidence.OrderV2TrialAssignment `json:"assignments"`
-	Verification   OrderV2ProfileTrialVerification   `json:"verification"`
+	Instructions   OrderV2ProgramPin `json:"instructions"`
+	Template       string            `json:"template"`
+	TimeoutSeconds int               `json:"timeout_seconds"`
+	AllowOut       []string          `json:"allow_out"`
+	// The split guest-class allowlists are additive. When any of them is set
+	// all four are required; when all are absent the lane keeps the legacy
+	// shared allow_out behaviour. Trial guests keep AllowOut (candidate,
+	// identity and slice database endpoints plus the relay), qualification and
+	// capture guests get AllowOutQualification (which must include the fixture
+	// destinations), planning guests get only AllowOutPlanning and execution
+	// attempt guests get only AllowOutExecution.
+	AllowOutQualification []string `json:"allow_out_qualification,omitempty"`
+	AllowOutPlanning      []string `json:"allow_out_planning,omitempty"`
+	AllowOutExecution     []string `json:"allow_out_execution,omitempty"`
+	// Alias field names accepted for the same split lists.
+	QualificationAllowOut []string `json:"qualification_allow_out,omitempty"`
+	CaptureAllowOut       []string `json:"capture_allow_out,omitempty"`
+	PlanningAllowOut      []string `json:"planning_allow_out,omitempty"`
+	ExecutionAllowOut     []string `json:"execution_allow_out,omitempty"`
+	// FixtureAllowOut names the fixture service destinations explicitly. Cube
+	// enforces host granularity, so no fixture host may overlap a trial,
+	// planning or execution-attempt destination.
+	FixtureAllowOut     []string                          `json:"fixture_allow_out,omitempty"`
+	FixturesAllowOut    []string                          `json:"fixtures_allow_out,omitempty"`
+	FixtureDestinations []string                          `json:"fixture_destinations,omitempty"`
+	FixtureHosts        []string                          `json:"fixture_hosts,omitempty"`
+	FixtureHost         string                            `json:"fixture_host,omitempty"`
+	Immutable           []OrderV2ProgramPin               `json:"immutable"`
+	Origin              string                            `json:"origin"`
+	IdleSeconds         int                               `json:"idle_seconds"`
+	MaxMinutes          int                               `json:"max_minutes"`
+	AllowedInputs       []string                          `json:"allowed_inputs"`
+	Fixtures            []string                          `json:"fixtures"`
+	Assignments         []evidence.OrderV2TrialAssignment `json:"assignments"`
+	Verification        OrderV2ProfileTrialVerification   `json:"verification"`
+	// Identity is the operator-approved short-lived trial-scoped test identity
+	// delivered to the trial guest before the browser harness runs. It is
+	// optional for legacy profiles and must be complete when any field is set.
+	Identity      OrderV2ProfileTrialIdentity `json:"identity,omitempty"`
+	TestIdentity  OrderV2ProfileTrialIdentity `json:"test_identity,omitempty"`
+	TrialIdentity OrderV2ProfileTrialIdentity `json:"trial_identity,omitempty"`
+	// EnvironmentManifest is an accepted alias for a single pinned slice
+	// environment manifest; the top-level environment block is canonical.
+	EnvironmentManifest OrderV2ProgramPin `json:"environment_manifest,omitempty"`
 }
+
+// OrderV2ProfileTrialIdentity is one bounded, trial-scoped test identity. It
+// never names a reviewer, coordinator or gateway secret and is expected to be
+// a disposable lab identity that expires with the trial window.
+type OrderV2ProfileTrialIdentity struct {
+	Username        string `json:"username,omitempty"`
+	Password        string `json:"password,omitempty"`
+	Role            string `json:"role,omitempty"`
+	Realm           string `json:"realm,omitempty"`
+	ClientID        string `json:"client_id,omitempty"`
+	TTLSeconds      int    `json:"ttl_seconds,omitempty"`
+	LifetimeSeconds int    `json:"lifetime_seconds,omitempty"`
+}
+
+var v2TrialIdentityToken = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$`)
+
+func (i OrderV2ProfileTrialIdentity) configured() bool {
+	return i.Username != "" || i.Password != "" || i.Role != "" || i.Realm != "" ||
+		i.ClientID != "" || i.TTLSeconds != 0 || i.LifetimeSeconds != 0
+}
+
+func (i OrderV2ProfileTrialIdentity) lifetime() (int, error) {
+	if i.TTLSeconds != 0 && i.LifetimeSeconds != 0 && i.TTLSeconds != i.LifetimeSeconds {
+		return 0, errors.New("trial identity declares two different lifetimes")
+	}
+	if i.TTLSeconds != 0 {
+		return i.TTLSeconds, nil
+	}
+	return i.LifetimeSeconds, nil
+}
+
+// validate checks a trial identity. A zero identity is valid for legacy
+// profiles; a partial or unsafe identity fails closed.
+func (i OrderV2ProfileTrialIdentity) validate() error {
+	if !i.configured() {
+		return nil
+	}
+	if !v2TrialIdentityToken.MatchString(i.Username) {
+		return errors.New("trial identity username is missing or invalid")
+	}
+	if len(i.Password) < 1 || len(i.Password) > 512 || strings.TrimSpace(i.Password) != i.Password ||
+		strings.ContainsAny(i.Password, "\x00\r\n") {
+		return errors.New("trial identity password is missing or malformed")
+	}
+	if strings.TrimSpace(i.Role) == "" || !v2TrialIdentityToken.MatchString(i.Role) {
+		return errors.New("trial identity role is missing or invalid")
+	}
+	for name, value := range map[string]string{"realm": i.Realm, "client_id": i.ClientID} {
+		if value != "" && !v2TrialIdentityToken.MatchString(value) {
+			return fmt.Errorf("trial identity %s is invalid", name)
+		}
+	}
+	ttl, err := i.lifetime()
+	if err != nil {
+		return err
+	}
+	if ttl < 1 || ttl > 3600 || time.Duration(ttl)*time.Second > v2TrialMaxLifetime {
+		return errors.New("trial identity lifetime is missing or exceeds the trial window")
+	}
+	return nil
+}
+
+func (i OrderV2ProfileTrialIdentity) payload() ([]byte, error) {
+	ttl, err := i.lifetime()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(struct {
+		Username   string `json:"username"`
+		Password   string `json:"password"`
+		Role       string `json:"role"`
+		Realm      string `json:"realm,omitempty"`
+		ClientID   string `json:"client_id,omitempty"`
+		TTLSeconds int    `json:"ttl_seconds"`
+	}{i.Username, i.Password, i.Role, i.Realm, i.ClientID, ttl})
+}
+
+func (i OrderV2ProfileTrialIdentity) digest() (string, error) {
+	raw, err := i.payload()
+	if err != nil {
+		return "", err
+	}
+	return digestOfBytes(raw), nil
+}
+
+func (i OrderV2ProfileTrialIdentity) digestOrEmpty() string {
+	if !i.configured() {
+		return ""
+	}
+	digest, err := i.digest()
+	if err != nil {
+		return ""
+	}
+	return digest
+}
+
+// OrderV2ProfileAttemptEnvironment configures the attempt-specific view derived
+// from the pinned slice environment manifest for one execution attempt.
+type OrderV2ProfileAttemptEnvironment struct {
+	DatabasePrefix       string `json:"database_prefix,omitempty"`
+	SchemaPrefix         string `json:"schema_prefix,omitempty"`
+	UsernamePrefix       string `json:"username_prefix,omitempty"`
+	CredentialTTLSeconds int    `json:"credential_ttl_seconds,omitempty"`
+}
+
+// OrderV2ProfileEnvironment pins the lane's slice environment manifests and
+// the attempt-view derivation settings. A single Manifest covers simple lanes;
+// Manifests covers a lane with one manifest per slice. Legacy profiles omit the
+// environment block entirely and no environment file is delivered.
+type OrderV2ProfileEnvironment struct {
+	Manifest  OrderV2ProgramPin                `json:"manifest,omitempty"`
+	Manifests map[string]OrderV2ProgramPin     `json:"manifests,omitempty"`
+	Attempt   OrderV2ProfileAttemptEnvironment `json:"attempt,omitempty"`
+}
+
+func (e OrderV2ProfileEnvironment) configured() bool {
+	return !e.Manifest.isZero() || len(e.Manifests) > 0
+}
+
+// V2EnvironmentManifestFile is one digest-bound environment manifest to deliver
+// into a guest. GuestPath is the exact fixed path the guest program reads.
+type V2EnvironmentManifestFile struct {
+	Name      string `json:"name,omitempty"`
+	GuestPath string `json:"guest_path"`
+	Digest    string `json:"digest"`
+	Data      []byte `json:"-"`
+}
+
+// V2EnvironmentManifestPaths are the fixed guest paths for environment files.
+const (
+	V2EnvironmentManifestPath      = "/workspace/environment.json"
+	v2EnvironmentManifestDir       = "/workspace/environments"
+	V2AttemptEnvironmentPath       = "/run/esf/attempt/environment.json"
+	V2AttemptEnvironmentViewSchema = "esf/order/attempt/environment/v2"
+)
 
 // OrderV2Profile is the complete versioned operator profile.
 type OrderV2Profile struct {
@@ -202,7 +399,14 @@ type OrderV2Profile struct {
 	Risk            OrderV2ProfileRisk                   `json:"risk"`
 	Programs        OrderV2ProfilePrograms               `json:"programs"`
 	Trial           OrderV2ProfileTrial                  `json:"trial"`
-	RequiredFiles   []string                             `json:"required_files,omitempty"`
+	Environment     OrderV2ProfileEnvironment            `json:"environment,omitempty"`
+	// TrialIdentity and EnvironmentManifest are accepted aliases of the nested
+	// trial.identity and environment.manifest fields.
+	TrialIdentity       OrderV2ProfileTrialIdentity `json:"trial_identity,omitempty"`
+	EnvironmentManifest OrderV2ProgramPin           `json:"environment_manifest,omitempty"`
+	// EnvironmentManifestSet is an accepted alias for environment.manifests.
+	EnvironmentManifestSet map[string]OrderV2ProgramPin `json:"environment_manifests,omitempty"`
+	RequiredFiles          []string                     `json:"required_files,omitempty"`
 
 	// fileDigest binds the loaded profile to its exact file bytes. A profile
 	// assembled programmatically (tests) falls back to its canonical digest.
@@ -468,10 +672,34 @@ func (p OrderV2Profile) ValidateTrialContract() error {
 	if len(t.AllowOut) == 0 {
 		return errors.New("profile trial guest needs an approved outbound allowlist")
 	}
-	for _, host := range t.AllowOut {
-		if strings.TrimSpace(host) == "" || len(host) > 256 || strings.TrimSpace(host) != host || strings.ContainsAny(host, " \t\r\n\x00") {
-			return errors.New("profile trial allowlist has an invalid destination")
+	if err := cube.ValidateAllowOut(t.AllowOut); err != nil {
+		return fmt.Errorf("profile trial allowlist: %w", err)
+	}
+	if err := p.validateEgressSplit(); err != nil {
+		return err
+	}
+	identity, err := p.trialIdentity()
+	if err != nil {
+		return err
+	}
+	if err := identity.validate(); err != nil {
+		return err
+	}
+	if identity.configured() {
+		ttl, err := identity.lifetime()
+		if err != nil {
+			return err
 		}
+		if t.MaxMinutes > 0 && ttl > t.MaxMinutes*60 {
+			return errors.New("trial identity lifetime exceeds the trial session limit")
+		}
+	}
+	environment, err := p.environmentConfig()
+	if err != nil {
+		return err
+	}
+	if err := environment.validate(); err != nil {
+		return err
 	}
 	if len(t.Immutable) == 0 {
 		return errors.New("profile trial template needs immutable pinned programs")
@@ -543,6 +771,406 @@ func (p OrderV2Profile) ValidateTrialContract() error {
 		return errors.New("profile trial verification settings are incomplete")
 	}
 	return nil
+}
+
+// v2EgressSplitConfigured reports whether any split guest-class allowlist is
+// present. Partial split configuration fails closed.
+func (t OrderV2ProfileTrial) egressSplitConfigured() bool {
+	return len(t.AllowOutQualification) > 0 || len(t.AllowOutPlanning) > 0 ||
+		len(t.AllowOutExecution) > 0 || len(t.FixtureAllowOut) > 0 ||
+		len(t.QualificationAllowOut) > 0 || len(t.PlanningAllowOut) > 0 ||
+		len(t.ExecutionAllowOut) > 0 || len(t.FixturesAllowOut) > 0 ||
+		len(t.FixtureDestinations) > 0 || len(t.CaptureAllowOut) > 0 ||
+		len(t.FixtureHosts) > 0 || t.FixtureHost != ""
+}
+
+// egressLists resolves the canonical split allowlists and their accepted
+// alias spellings. Conflicting values fail closed.
+func (t OrderV2ProfileTrial) egressLists() (qualification, planning, execution, fixture []string, split bool, err error) {
+	pick := func(name string, values ...[]string) ([]string, error) {
+		var chosen []string
+		for _, value := range values {
+			if len(value) == 0 {
+				continue
+			}
+			if chosen == nil {
+				chosen = value
+				continue
+			}
+			if !slices.Equal(chosen, value) {
+				return nil, fmt.Errorf("profile %s allowlist is declared twice with different values", name)
+			}
+		}
+		return chosen, nil
+	}
+	if qualification, err = pick("qualification", t.AllowOutQualification, t.QualificationAllowOut, t.CaptureAllowOut); err != nil {
+		return
+	}
+	if planning, err = pick("planning", t.AllowOutPlanning, t.PlanningAllowOut); err != nil {
+		return
+	}
+	if execution, err = pick("execution", t.AllowOutExecution, t.ExecutionAllowOut); err != nil {
+		return
+	}
+	fixtureHosts := t.FixtureHosts
+	if t.FixtureHost != "" {
+		fixtureHosts = append(slices.Clone(fixtureHosts), t.FixtureHost)
+	}
+	if fixture, err = pick("fixture", t.FixtureAllowOut, t.FixturesAllowOut, t.FixtureDestinations, fixtureHosts); err != nil {
+		return
+	}
+	split = t.egressSplitConfigured()
+	return
+}
+
+// trialIdentity resolves the canonical trial.identity and its accepted aliases.
+func (p OrderV2Profile) trialIdentity() (OrderV2ProfileTrialIdentity, error) {
+	var chosen OrderV2ProfileTrialIdentity
+	for _, candidate := range []OrderV2ProfileTrialIdentity{p.Trial.Identity, p.Trial.TestIdentity, p.Trial.TrialIdentity, p.TrialIdentity} {
+		if !candidate.configured() {
+			continue
+		}
+		if chosen.configured() && chosen != candidate {
+			return OrderV2ProfileTrialIdentity{}, errors.New("profile trial identity is declared twice with different values")
+		}
+		chosen = candidate
+	}
+	return chosen, nil
+}
+
+// environmentConfig resolves the canonical environment block and accepted
+// single-manifest aliases.
+func (p OrderV2Profile) environmentConfig() (OrderV2ProfileEnvironment, error) {
+	env := p.Environment
+	for _, alias := range []OrderV2ProgramPin{p.EnvironmentManifest, p.Trial.EnvironmentManifest} {
+		if alias.isZero() {
+			continue
+		}
+		if !env.Manifest.isZero() && env.Manifest != alias {
+			return OrderV2ProfileEnvironment{}, errors.New("profile environment manifest is declared twice with different values")
+		}
+		if len(env.Manifests) != 0 {
+			return OrderV2ProfileEnvironment{}, errors.New("profile environment must pin either manifest or manifests, not both")
+		}
+		env.Manifest = alias
+	}
+	if len(p.EnvironmentManifestSet) != 0 {
+		if !env.Manifest.isZero() {
+			return OrderV2ProfileEnvironment{}, errors.New("profile environment must pin either manifest or manifests, not both")
+		}
+		if len(env.Manifests) != 0 && !maps.Equal(env.Manifests, p.EnvironmentManifestSet) {
+			return OrderV2ProfileEnvironment{}, errors.New("profile environment manifests are declared twice with different values")
+		}
+		if len(env.Manifests) == 0 {
+			env.Manifests = p.EnvironmentManifestSet
+		}
+	}
+	return env, nil
+}
+
+// validateEgressSplit validates the additive per-guest-class allowlists while
+// keeping the legacy single-allowout profile shape valid.
+func (p OrderV2Profile) validateEgressSplit() error {
+	t := p.Trial
+	if !t.egressSplitConfigured() {
+		return nil
+	}
+	qualification, planning, execution, fixture, _, err := t.egressLists()
+	if err != nil {
+		return err
+	}
+	if len(qualification) == 0 || len(planning) == 0 || len(execution) == 0 || len(fixture) == 0 {
+		return errors.New("profile split egress requires qualification, planning, execution and fixture allowlists together")
+	}
+	for name, list := range map[string][]string{
+		"qualification": qualification,
+		"planning":      planning,
+		"execution":     execution,
+		"fixture":       fixture,
+	} {
+		if err := cube.ValidateAllowOut(list); err != nil {
+			return fmt.Errorf("profile %s allowlist: %w", name, err)
+		}
+	}
+	trialHosts, err := cube.AllowOutHosts(t.AllowOut)
+	if err != nil {
+		return fmt.Errorf("profile trial allowlist: %w", err)
+	}
+	fixtureHosts, err := cube.AllowOutHosts(fixture)
+	if err != nil {
+		return fmt.Errorf("profile fixture allowlist: %w", err)
+	}
+	qualificationHosts, err := cube.AllowOutHosts(qualification)
+	if err != nil {
+		return fmt.Errorf("profile qualification allowlist: %w", err)
+	}
+	// Cube normalizes host:port entries to host granularity. A fixture service
+	// sharing a trial, planning or execution host would therefore be reachable
+	// by that class, so such a topology fails validation instead of silently
+	// exposing the fixture service.
+	for name, list := range map[string][]string{
+		"trial":     t.AllowOut,
+		"planning":  planning,
+		"execution": execution,
+	} {
+		overlap, err := cube.AllowOutOverlap(list, fixture)
+		if err != nil {
+			return fmt.Errorf("profile fixture host check: %w", err)
+		}
+		if len(overlap) > 0 {
+			return fmt.Errorf("profile fixture host %s overlaps the %s guest allowlist", strings.Join(overlap, ","), name)
+		}
+	}
+	if overlap, err := cube.AllowOutOverlap(t.AllowOut, planning); err != nil {
+		return err
+	} else if len(overlap) > 0 {
+		return fmt.Errorf("profile planning allowlist must contain only the model gateway; it overlaps the trial allowlist at %s", strings.Join(overlap, ","))
+	}
+	// Execution attempts may share only the slice database host with the trial
+	// allowlist; reusing more than one trial host would also expose the
+	// candidate or identity endpoints to the attempt guest.
+	if overlap, err := cube.AllowOutOverlap(t.AllowOut, execution); err != nil {
+		return err
+	} else if len(overlap) > 1 {
+		return fmt.Errorf("profile execution allowlist must contain only the model gateway and its own slice database endpoint; it overlaps the trial allowlist at %s", strings.Join(overlap, ","))
+	}
+	// Qualification and capture guests may reach everything trial guests reach
+	// plus the fixture service. Extra operator-approved endpoints are allowed
+	// but every required host must be present.
+	present := map[string]bool{}
+	for _, host := range qualificationHosts {
+		present[host] = true
+	}
+	for _, host := range append(trialHosts, fixtureHosts...) {
+		if !present[host] {
+			return fmt.Errorf("profile qualification allowlist does not include required host %s", host)
+		}
+	}
+	return nil
+}
+
+// TrialAllowOut returns the trial guest's approved allowlist.
+func (p OrderV2Profile) TrialAllowOut() []string { return slices.Clone(p.Trial.AllowOut) }
+
+// QualificationAllowOut returns the qualification/capture allowlist. Legacy
+// profiles without the split fall back to the shared trial list.
+func (p OrderV2Profile) QualificationAllowOut() []string {
+	if p.Trial.egressSplitConfigured() {
+		qualification, _, _, _, _, err := p.Trial.egressLists()
+		if err == nil {
+			return slices.Clone(qualification)
+		}
+	}
+	return slices.Clone(p.Trial.AllowOut)
+}
+
+// PlanningAllowOut returns the planning guest allowlist. Legacy profiles fall
+// back to the shared trial list.
+func (p OrderV2Profile) PlanningAllowOut() []string {
+	if p.Trial.egressSplitConfigured() {
+		_, planning, _, _, _, err := p.Trial.egressLists()
+		if err == nil {
+			return slices.Clone(planning)
+		}
+	}
+	return slices.Clone(p.Trial.AllowOut)
+}
+
+// ExecutionAllowOut returns the execution-attempt allowlist. Legacy profiles
+// keep the policy runtime allowlist; split profiles use the profile list.
+func (p OrderV2Profile) ExecutionAllowOut(legacy []string) []string {
+	if p.Trial.egressSplitConfigured() {
+		_, _, execution, _, _, err := p.Trial.egressLists()
+		if err == nil {
+			return slices.Clone(execution)
+		}
+	}
+	return slices.Clone(legacy)
+}
+
+func (e OrderV2ProfileEnvironment) validate() error {
+	if !e.configured() {
+		if !e.Attempt.isZero() {
+			return errors.New("profile attempt environment requires a pinned environment manifest")
+		}
+		return nil
+	}
+	if !e.Manifest.isZero() && len(e.Manifests) != 0 {
+		return errors.New("profile environment must pin either manifest or manifests, not both")
+	}
+	if !e.Manifest.isZero() {
+		if err := e.Manifest.pinnedFile(); err != nil {
+			return fmt.Errorf("profile environment manifest: %w", err)
+		}
+	}
+	for name, pin := range e.Manifests {
+		if !orderName.MatchString(name) || len(name) > 64 {
+			return fmt.Errorf("profile environment manifest %q has an invalid slice name", name)
+		}
+		if err := pin.pinnedFile(); err != nil {
+			return fmt.Errorf("profile environment manifest %q: %w", name, err)
+		}
+	}
+	return e.Attempt.validate()
+}
+
+func (a OrderV2ProfileAttemptEnvironment) isZero() bool {
+	return a.DatabasePrefix == "" && a.SchemaPrefix == "" && a.UsernamePrefix == "" && a.CredentialTTLSeconds == 0
+}
+
+func (a OrderV2ProfileAttemptEnvironment) validate() error {
+	for name, prefix := range map[string]string{"database": a.DatabasePrefix, "schema": a.SchemaPrefix, "username": a.UsernamePrefix} {
+		if prefix == "" {
+			continue
+		}
+		if len(prefix) > 32 || !orderName.MatchString(prefix) {
+			return fmt.Errorf("profile attempt %s prefix is invalid", name)
+		}
+	}
+	if a.CredentialTTLSeconds < 0 || a.CredentialTTLSeconds > 86400 {
+		return errors.New("profile attempt credential lifetime is invalid")
+	}
+	return nil
+}
+
+// EnvironmentManifests reads every pinned slice environment manifest, verifies
+// its exact digest and returns the fixed guest paths to write it to. A missing,
+// changed, oversized or non-object manifest fails closed.
+func (p OrderV2Profile) EnvironmentManifests() ([]V2EnvironmentManifestFile, error) {
+	e, err := p.environmentConfig()
+	if err != nil {
+		return nil, err
+	}
+	if !e.configured() {
+		return nil, nil
+	}
+	if err := e.validate(); err != nil {
+		return nil, err
+	}
+	read := func(name string, pin OrderV2ProgramPin, guestPath string) (V2EnvironmentManifestFile, error) {
+		var file V2EnvironmentManifestFile
+		data, err := readV2PinnedDataFile(pin, OrderV2EnvironmentManifestMaxBytes)
+		if err != nil {
+			return file, fmt.Errorf("environment manifest %s: %w", name, err)
+		}
+		if digestOfBytes(data) != pin.Digest {
+			return file, fmt.Errorf("environment manifest %s digest does not match the approved profile", name)
+		}
+		var object map[string]json.RawMessage
+		if err = json.Unmarshal(data, &object); err != nil || len(object) == 0 || object == nil {
+			return file, fmt.Errorf("environment manifest %s is not a bounded JSON object", name)
+		}
+		if raw, ok := object["schema"]; ok {
+			var schema string
+			if json.Unmarshal(raw, &schema) != nil {
+				return file, fmt.Errorf("environment manifest %s has an unknown schema", name)
+			}
+			if schema == V2EnvironmentManifestSchema || schema == "esf/order/environment-manifest/v2" {
+				version := v2ManifestStringField(object, "platform_contract_version", "platform_contract", "platform_version")
+				if version == "" || len(version) > 128 {
+					return file, fmt.Errorf("environment manifest %s has no pinned platform contract version", name)
+				}
+				if ca := v2ManifestStringField(object, "ca_pem", "ca", "lab_ca", "ca_bundle", "ca_bundle_pem", "lab_ca_pem", "certificate_pem", "tls_ca_pem"); ca == "" {
+					return file, fmt.Errorf("environment manifest %s has no pinned lab CA", name)
+				}
+			}
+		}
+		return V2EnvironmentManifestFile{Name: name, GuestPath: guestPath, Digest: pin.Digest, Data: data}, nil
+	}
+	if !e.Manifest.isZero() {
+		file, err := read("", e.Manifest, V2EnvironmentManifestPath)
+		if err != nil {
+			return nil, err
+		}
+		return []V2EnvironmentManifestFile{file}, nil
+	}
+	names := slices.Sorted(maps.Keys(e.Manifests))
+	out := make([]V2EnvironmentManifestFile, 0, len(names))
+	for _, name := range names {
+		file, err := read(name, e.Manifests[name], v2EnvironmentManifestDir+"/"+name+".json")
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, file)
+	}
+	return out, nil
+}
+
+// environmentPins returns the digest-bound metadata of every pinned slice
+// environment manifest without reading host files. The coordinator reads the
+// exact bytes with EnvironmentManifests; the verification worker compares the
+// reconstructed input's environment files against these pins exactly (name,
+// guest path, digest and bound bytes) and resolves the bytes from the
+// read-only input mount.
+func (p OrderV2Profile) environmentPins() ([]V2TrialEnvironmentFile, error) {
+	e, err := p.environmentConfig()
+	if err != nil {
+		return nil, err
+	}
+	if !e.configured() {
+		return nil, nil
+	}
+	if err := e.validate(); err != nil {
+		return nil, err
+	}
+	if !e.Manifest.isZero() {
+		return []V2TrialEnvironmentFile{{Path: V2EnvironmentManifestPath, Digest: e.Manifest.Digest}}, nil
+	}
+	names := slices.Sorted(maps.Keys(e.Manifests))
+	out := make([]V2TrialEnvironmentFile, 0, len(names))
+	for _, name := range names {
+		out = append(out, V2TrialEnvironmentFile{Name: name, Path: v2EnvironmentManifestDir + "/" + name + ".json", Digest: e.Manifests[name].Digest})
+	}
+	return out, nil
+}
+
+func v2ManifestStringField(object map[string]json.RawMessage, keys ...string) string {
+	for _, key := range keys {
+		raw, ok := object[key]
+		if !ok {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) == nil && strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// readV2PinnedDataFile reads one bounded regular owner-only file after
+// verifying the opened file is the same inode as the lstat result.
+func readV2PinnedDataFile(pin OrderV2ProgramPin, limit int64) ([]byte, error) {
+	if err := pin.pinnedFile(); err != nil {
+		return nil, err
+	}
+	before, err := os.Lstat(pin.Path)
+	if err != nil {
+		return nil, fmt.Errorf("unavailable: %w", err)
+	}
+	if !before.Mode().IsRegular() || before.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("must be an owner-only regular file")
+	}
+	if before.Size() <= 0 || before.Size() > limit {
+		return nil, errors.New("is empty or oversized")
+	}
+	f, err := os.Open(pin.Path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !os.SameFile(before, info) || !info.Mode().IsRegular() {
+		return nil, errors.New("changed while opening")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 || int64(len(data)) > limit {
+		return nil, errors.New("is empty or oversized")
+	}
+	return data, nil
 }
 
 // TrialInstructions reads the operator-approved trial.md bytes, verifies the
@@ -797,14 +1425,18 @@ func (p OrderV2Profile) Envelope() (spec.V2Envelope, error) {
 // egress and receives no credentials.
 func (p OrderV2Profile) PlanningGuestSpec() (sandbox.Spec, error) {
 	t := p.Trial
-	if strings.TrimSpace(t.Template) == "" || t.TimeoutSeconds < 1 || t.TimeoutSeconds > 7200 || len(t.AllowOut) == 0 {
+	allowOut := p.PlanningAllowOut()
+	if strings.TrimSpace(t.Template) == "" || t.TimeoutSeconds < 1 || t.TimeoutSeconds > 7200 || len(allowOut) == 0 {
 		return sandbox.Spec{}, errors.New("profile has no valid planning guest contract")
 	}
-	internet := false
+	network, err := cube.GuestNetwork(allowOut)
+	if err != nil {
+		return sandbox.Spec{}, fmt.Errorf("profile planning guest contract: %w", err)
+	}
 	return sandbox.Spec{
 		Template:    t.Template,
 		IdleTimeout: time.Duration(t.TimeoutSeconds) * time.Second,
-		Network:     sandbox.Network{AllowInternet: &internet, AllowOut: slices.Clone(t.AllowOut)},
+		Network:     network,
 	}, nil
 }
 

@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -748,5 +749,298 @@ v2_profile_file = "` + dir + `/profile.json"
 	}
 	if err := f.cfg.ValidateV2Worker(V2RoleCoordinator); err == nil || !strings.Contains(err.Error(), "base differs") {
 		t.Fatalf("worker preflight accepted a mismatched profile: %v", err)
+	}
+}
+
+func v2SplitEgressProfile(t *testing.T) OrderV2Profile {
+	t.Helper()
+	p := v2ProfileDocument(t, filepath.Join(t.TempDir(), "trial.md"), map[string]string{"api": strings.Repeat("a", 40)})
+	p.Trial.AllowOut = []string{"candidate.lab.example:8443", "keycloak.lab.example:443", "db.lab.example:5432", "relay.lab.example:7443"}
+	p.Trial.FixtureAllowOut = []string{"fixture.lab.example:8080"}
+	p.Trial.AllowOutQualification = append(slices.Clone(p.Trial.AllowOut), p.Trial.FixtureAllowOut...)
+	p.Trial.AllowOutQualification = append(p.Trial.AllowOutQualification, "proxy.lab.example:80")
+	p.Trial.AllowOutPlanning = []string{"gateway.lab.example:8000"}
+	p.Trial.AllowOutExecution = []string{"gateway.lab.example:8000", "db.lab.example:5432"}
+	return p
+}
+
+func TestV2ProfileGuestClassEgressSplit(t *testing.T) {
+	p := v2SplitEgressProfile(t)
+	if err := p.Validate(); err != nil {
+		t.Fatalf("valid split profile refused: %v", err)
+	}
+	if !slices.Equal(p.TrialAllowOut(), p.Trial.AllowOut) || !slices.Equal(p.QualificationAllowOut(), p.Trial.AllowOutQualification) ||
+		!slices.Equal(p.PlanningAllowOut(), p.Trial.AllowOutPlanning) || !slices.Equal(p.ExecutionAllowOut([]string{"legacy:1"}), p.Trial.AllowOutExecution) {
+		t.Fatalf("split getters do not return the class allowlists")
+	}
+	spec, err := p.PlanningGuestSpec()
+	if err != nil {
+		t.Fatalf("planning guest spec: %v", err)
+	}
+	if spec.Network.AllowsInternet() || !slices.Equal(spec.Network.AllowOut, []string{"gateway.lab.example:8000"}) {
+		t.Fatalf("planning guest network = %+v", spec.Network)
+	}
+	pins, err := v2ProfileQualifyPins(p)
+	if err != nil {
+		t.Fatalf("qualification pins: %v", err)
+	}
+	if !slices.Equal(pins.AllowOut, p.Trial.AllowOutQualification) {
+		t.Fatalf("qualification pins allowlist = %v", pins.AllowOut)
+	}
+	trialPins, _, err := v2TrialPinsFromProfile(func() OrderV2Profile {
+		root := t.TempDir()
+		trialFile := filepath.Join(root, "trial.md")
+		if err := os.WriteFile(trialFile, []byte(v2ProfileTrialText), 0600); err != nil {
+			t.Fatal(err)
+		}
+		pinsProfile := p
+		pinsProfile.Trial.Instructions = OrderV2ProgramPin{Path: trialFile, Digest: digestOfBytes([]byte(v2ProfileTrialText))}
+		return pinsProfile
+	}())
+	if err != nil {
+		t.Fatalf("trial pins: %v", err)
+	}
+	// The trial guest keeps the trial list, not the fixture list or the
+	// qualification list.
+	if !slices.Equal(trialPins.AllowOut, p.Trial.AllowOut) {
+		t.Fatalf("trial pins allowlist = %v", trialPins.AllowOut)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*OrderV2Profile)
+		want   string
+	}{
+		{"shared fixture host", func(p *OrderV2Profile) { p.Trial.FixtureAllowOut = []string{"candidate.lab.example:8080"} },
+			"overlaps the trial guest allowlist"},
+		{"fixture host reaches planning", func(p *OrderV2Profile) { p.Trial.AllowOutPlanning = []string{"fixture.lab.example:8080"} },
+			"overlaps the planning guest allowlist"},
+		{"fixture host reaches execution", func(p *OrderV2Profile) {
+			p.Trial.AllowOutExecution = []string{"fixture.lab.example:8080"}
+		}, "overlaps the execution guest allowlist"},
+		{"partial split", func(p *OrderV2Profile) { p.Trial.AllowOutPlanning = nil }, "together"},
+		{"planning includes trial host", func(p *OrderV2Profile) { p.Trial.AllowOutPlanning = []string{"candidate.lab.example:8443"} },
+			"only the model gateway"},
+		{"qualification misses fixture", func(p *OrderV2Profile) { p.Trial.AllowOutQualification = slices.Clone(p.Trial.AllowOut) },
+			"does not include required host"},
+		{"wildcard planning", func(p *OrderV2Profile) { p.Trial.AllowOutPlanning = []string{"*:443"} },
+			"invalid outbound destination"},
+		{"malformed execution", func(p *OrderV2Profile) { p.Trial.AllowOutExecution = []string{"https://gateway.lab.example"} },
+			"invalid outbound destination"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := v2SplitEgressProfile(t)
+			tc.mutate(&bad)
+			if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("split profile refusal = %v, want %q", err, tc.want)
+			}
+		})
+	}
+
+	// A legacy profile without split fields keeps the shared allowout for every
+	// class, and a legacy runtime list for execution attempts.
+	legacy := v2ProfileDocument(t, filepath.Join(t.TempDir(), "trial.md"), map[string]string{"api": strings.Repeat("a", 40)})
+	if err := legacy.Validate(); err != nil {
+		t.Fatalf("legacy profile refused after split support: %v", err)
+	}
+	if !slices.Equal(legacy.QualificationAllowOut(), legacy.Trial.AllowOut) ||
+		!slices.Equal(legacy.PlanningAllowOut(), legacy.Trial.AllowOut) ||
+		!slices.Equal(legacy.ExecutionAllowOut([]string{"legacy.test:443"}), []string{"legacy.test:443"}) {
+		t.Fatalf("legacy egress fallback changed")
+	}
+}
+
+func TestV2ProfileEnvironmentManifestBinding(t *testing.T) {
+	root := t.TempDir()
+	manifestFile := filepath.Join(root, "environment.json")
+	manifest := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"host":"db.lab.example","port":5432,"username":"app","password":"attempt-password","attempt_database":"indos_attempt","attempt_schema":"indos_attempt","attempt_username":"indos_attempt"},"ca_pem":"lab-ca","keycloak_client_secret":"unrelated-keycloak-secret","fixture_token":"unrelated-fixture-token"}`)
+	if err := os.WriteFile(manifestFile, manifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := v2ProfileDocument(t, filepath.Join(root, "trial.md"), map[string]string{"api": strings.Repeat("a", 40)})
+	p.Environment.Manifest = OrderV2ProgramPin{Path: manifestFile, Digest: digestOfBytes(manifest)}
+	p.Environment.Attempt = OrderV2ProfileAttemptEnvironment{DatabasePrefix: "attempt_db_", SchemaPrefix: "attempt_schema_", UsernamePrefix: "attempt_user_", CredentialTTLSeconds: 120}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("profile with environment manifest refused: %v", err)
+	}
+	files, err := p.EnvironmentManifests()
+	if err != nil || len(files) != 1 || files[0].GuestPath != V2EnvironmentManifestPath ||
+		!bytes.Equal(files[0].Data, manifest) || files[0].Digest != digestOfBytes(manifest) {
+		t.Fatalf("environment manifest files = %+v %v", files, err)
+	}
+	// The attempt view carries only the derived per-attempt database/schema/
+	// username, credential and CA; unrelated manifest secrets are omitted.
+	attempt := V2Attempt{Order: "v2-order-env", ID: "attempt-abc123", Task: "task-1", Generation: 2}
+	view, raw, err := v2BuildAttemptEnvironmentView(attempt, files, p.Environment.Attempt, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("attempt environment view: %v", err)
+	}
+	if view.Database == nil || view.Database.Database != "attempt_db_attempt_abc123" ||
+		view.Database.Schema != "attempt_schema_attempt_abc123" || view.Database.Username != "attempt_user_attempt_abc123" ||
+		view.Database.Password != "attempt-password" || view.Database.CA != "lab-ca" ||
+		view.Database.Endpoint != "db.lab.example:5432" {
+		t.Fatalf("attempt environment database = %+v", view.Database)
+	}
+	if !bytes.Contains(raw, []byte("attempt-password")) || !bytes.Contains(raw, []byte("db.lab.example:5432")) ||
+		bytes.Contains(raw, []byte("unrelated-keycloak-secret")) || bytes.Contains(raw, []byte("unrelated-fixture-token")) {
+		t.Fatalf("attempt environment view overexposes or drops database fields: %s", raw)
+	}
+	// A tampered, missing or wrong-digest manifest fails closed before any guest.
+	tampered := append([]byte(nil), manifest...)
+	tampered = append(tampered, ' ')
+	if err := os.WriteFile(manifestFile, tampered, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.EnvironmentManifests(); err == nil || !strings.Contains(err.Error(), "digest") {
+		t.Fatalf("tampered environment manifest accepted: %v", err)
+	}
+	if err := os.Remove(manifestFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.EnvironmentManifests(); err == nil {
+		t.Fatal("missing environment manifest accepted")
+	}
+	p.Environment.Manifest.Digest = digestOfBytes(manifest)
+	p.Environment.Manifest.Path = ""
+	if err := p.Validate(); err == nil {
+		t.Fatal("partially pinned environment manifest accepted")
+	}
+}
+
+func TestV2ProfileTrialIdentityIsBoundedAndDigestBound(t *testing.T) {
+	root := t.TempDir()
+	trialFile := filepath.Join(root, "trial.md")
+	if err := os.WriteFile(trialFile, []byte(v2ProfileTrialText), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := v2ProfileDocument(t, trialFile, map[string]string{"api": strings.Repeat("a", 40)})
+	identity := OrderV2ProfileTrialIdentity{
+		Username: "trial-viewer-1", Password: "trial-scoped-pass-1", Role: "viewer",
+		Realm: "indos", ClientID: "indos-trial", TTLSeconds: 300,
+	}
+	p.Trial.Identity = identity
+	if err := p.Validate(); err != nil {
+		t.Fatalf("profile with trial identity refused: %v", err)
+	}
+	pins, _, err := v2TrialPinsFromProfile(p)
+	if err != nil {
+		t.Fatalf("trial pins with identity: %v", err)
+	}
+	digest, err := identity.digest()
+	if err != nil || pins.IdentityDigest != digest {
+		t.Fatalf("trial identity pin = %q %v, want %q", pins.IdentityDigest, err, digest)
+	}
+	now := time.Now().UTC()
+	job := V2TrialJob{
+		Schema: V2TrialJobSchema, Version: V2TrialJobVersion, JobID: "trial-job-identity", Order: "v2-order-identity",
+		Session: "trial-session-identity", Assignment: "trial-bob", Reviewer: "bob", Role: "reviewer",
+		Effect: "effect-identity", Account: "acct", ReserveMicros: 10,
+		CandidateDigest: digestOfBytes([]byte("candidate")), ScopeDigest: digestOfBytes([]byte("scope")),
+		Generation: 1, Revision: 1, PackageDigest: digestOfBytes([]byte("package")),
+		InstructionsDigest: digestOfBytes([]byte("instructions")), EvidenceDigest: digestOfBytes([]byte("evidence")),
+		Relay: pins.AllowOut[0], RelayTLS: true, Origin: pins.Origin, Fixture: pins.Fixtures[0],
+		Fixtures: []string{pins.Fixtures[0]}, AllowedInputs: []string{pins.AllowedInputs[0]},
+		IdleSeconds: 30, Limits: defaultV2TrialLimits(), Pins: pins,
+		Meter:    V2TrialMeter{ObserverKey: make([]byte, ed25519.PublicKeySize), PolicyDigest: digestOfBytes([]byte("policy")), Model: "model-a", TimeoutSeconds: 60},
+		IssuedAt: now, ExpiresAt: now.Add(10 * time.Minute), AbsoluteDeadline: now.Add(15 * time.Minute),
+		Ticket: "ticket", IdentityDigest: digest, IdentityExpiresAt: now.Add(5 * time.Minute),
+	}
+	job.InputDigest, err = job.computeInputDigest()
+	if err != nil || job.validate() != nil {
+		t.Fatalf("identity-bound trial job refused: %v", err)
+	}
+	manifest := v2TrialGuestManifestFor(job, "guest-identity")
+	if err := manifest.validate(); err != nil {
+		t.Fatalf("identity-bound guest manifest refused: %v", err)
+	}
+	if manifest.IdentityPath != V2TrialIdentityPath || manifest.IdentityDigest != digest {
+		t.Fatalf("guest manifest identity binding = %q %q", manifest.IdentityPath, manifest.IdentityDigest)
+	}
+	raw, _ := json.Marshal(manifest)
+	if strings.Contains(string(raw), identity.Password) {
+		t.Fatalf("guest manifest exposes the trial identity password")
+	}
+	// Missing, tampered, unpinned and out-of-window identity bindings fail.
+	for _, mutate := range []func(*V2TrialJob){
+		func(j *V2TrialJob) { j.IdentityDigest = "" },
+		func(j *V2TrialJob) { j.IdentityDigest = digestOfBytes([]byte("other")) },
+		func(j *V2TrialJob) { j.IdentityExpiresAt = j.ExpiresAt.Add(time.Minute) },
+		func(j *V2TrialJob) { j.Pins.IdentityDigest = "" },
+	} {
+		bad := job
+		mutate(&bad)
+		if err := bad.validate(); err == nil {
+			t.Fatalf("invalid trial identity binding accepted: %+v", bad.IdentityDigest)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*OrderV2Profile)
+	}{
+		{"missing password", func(p *OrderV2Profile) { p.Trial.Identity.Password = "" }},
+		{"whitespace password", func(p *OrderV2Profile) { p.Trial.Identity.Password = " has space" }},
+		{"missing role", func(p *OrderV2Profile) { p.Trial.Identity.Role = "" }},
+		{"lifetime exceeds trial", func(p *OrderV2Profile) { p.Trial.Identity.TTLSeconds = 4000 }},
+		{"conflicting lifetimes", func(p *OrderV2Profile) { p.Trial.Identity.LifetimeSeconds = 120 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := p
+			tc.mutate(&bad)
+			if err := bad.Validate(); err == nil {
+				t.Fatalf("invalid trial identity %s accepted", tc.name)
+			}
+		})
+	}
+}
+
+func TestV2ProfileAcceptedAliasFormsResolve(t *testing.T) {
+	root := t.TempDir()
+	trialFile := filepath.Join(root, "trial.md")
+	if err := os.WriteFile(trialFile, []byte(v2ProfileTrialText), 0600); err != nil {
+		t.Fatal(err)
+	}
+	envBytes := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432"},"ca_pem":"lab-ca"}`)
+	envFile := filepath.Join(root, "environment.json")
+	if err := os.WriteFile(envFile, envBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := v2ProfileDocument(t, trialFile, map[string]string{"api": strings.Repeat("a", 40)})
+	p.Trial.AllowOut = []string{"candidate.lab.example:8443", "relay.lab.example:7443"}
+	p.Trial.QualificationAllowOut = []string{"candidate.lab.example:8443", "relay.lab.example:7443", "fixture.lab.example:8080"}
+	p.Trial.PlanningAllowOut = []string{"gateway.lab.example:8000"}
+	p.Trial.ExecutionAllowOut = []string{"gateway.lab.example:8000", "db.lab.example:5432"}
+	p.Trial.FixtureHosts = []string{"fixture.lab.example"}
+	p.TrialIdentity = OrderV2ProfileTrialIdentity{
+		Username: "trial-viewer-1", Password: "trial-scoped-pass-1", Role: "viewer", LifetimeSeconds: 120,
+	}
+	p.EnvironmentManifest = OrderV2ProgramPin{Path: envFile, Digest: digestOfBytes(envBytes)}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("alias-form profile refused: %v", err)
+	}
+	if !slices.Equal(p.QualificationAllowOut(), p.Trial.QualificationAllowOut) ||
+		!slices.Equal(p.PlanningAllowOut(), p.Trial.PlanningAllowOut) ||
+		!slices.Equal(p.ExecutionAllowOut(nil), p.Trial.ExecutionAllowOut) {
+		t.Fatal("alias-form egress lists did not resolve")
+	}
+	pins, _, err := v2TrialPinsFromProfile(p)
+	if err != nil || pins.IdentityDigest == "" {
+		t.Fatalf("alias-form trial identity did not resolve: %+v %v", pins, err)
+	}
+	files, err := p.EnvironmentManifests()
+	if err != nil || len(files) != 1 || files[0].GuestPath != V2EnvironmentManifestPath {
+		t.Fatalf("alias-form environment manifest did not resolve: %+v %v", files, err)
+	}
+	// Conflicting aliases fail closed.
+	bad := p
+	bad.Trial.AllowOutPlanning = []string{"other.lab.example:8000"}
+	if err := bad.Validate(); err == nil {
+		t.Fatal("conflicting split allowlist aliases accepted")
+	}
+	bad = p
+	bad.Trial.Identity = p.TrialIdentity
+	bad.TrialIdentity.Password = "different-pass-1"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("conflicting trial identity aliases accepted")
 	}
 }

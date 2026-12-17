@@ -12,6 +12,7 @@ package factory
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,7 +44,122 @@ const (
 	v2PlanningProjectionMaxBytes  = 64 << 20
 	v2PlanningProgramSourceRoot   = "/workspace/sources"
 	v2LifecycleMaxTransitions     = 8
+
+	// V2PlanningGrantSchema versions the coordinator-signed planning/feedback
+	// grant delivered to a planning guest. The host model gateway verifies it
+	// with the coordinator public key and binds a short-lived capability to the
+	// exact order, stage and active request digest.
+	V2PlanningGrantSchema      = "esf/order/planning/grant/v2"
+	V2PlanningGrantVersion     = 1
+	V2PlanningGrantPath        = "/run/esf/planning/grant.json"
+	v2PlanningGrantDomain      = "esf.order.planning.grant.v2\x00"
+	v2PlanningGrantMaxLifetime = 15 * time.Minute
+	v2PlanningGrantMaxBytes    = 16 << 10
+
+	// Order-prefixed aliases for the public planning grant contract names.
+	OrderV2PlanningGrantSchema = V2PlanningGrantSchema
+	OrderV2PlanningGrantPath   = V2PlanningGrantPath
 )
+
+// V2PlanningGrant is the only authority material delivered into a planning
+// guest. It carries no provider credential or capability secret: the gateway
+// verifies the coordinator signature and issues the capability bound to the
+// grant's order, stage and request digest.
+type V2PlanningGrant struct {
+	Schema        string    `json:"schema"`
+	Version       int       `json:"version"`
+	Project       string    `json:"project"`
+	Order         string    `json:"order"`
+	Stage         string    `json:"stage"`
+	RequestDigest string    `json:"request_digest"`
+	Model         string    `json:"model,omitempty"`
+	IssuedAt      time.Time `json:"issued_at"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	Signature     []byte    `json:"signature,omitempty"`
+}
+
+func v2PlanningStageValid(stage string) bool {
+	switch stage {
+	case v2PlanningProgramModeDiscover, v2PlanningProgramModeDraft, v2PlanningProgramModePropose, "feedback":
+		return true
+	}
+	return false
+}
+
+func (g V2PlanningGrant) payload() ([]byte, error) {
+	g.Signature = nil
+	return json.Marshal(g)
+}
+
+func (g V2PlanningGrant) validate() error {
+	if g.Schema != V2PlanningGrantSchema || g.Version != V2PlanningGrantVersion ||
+		!orderName.MatchString(g.Project) || !orderName.MatchString(g.Order) || !v2PlanningStageValid(g.Stage) ||
+		!evidenceDigestShapePattern.MatchString(g.RequestDigest) ||
+		len(g.Model) > 256 ||
+		g.IssuedAt.IsZero() || g.ExpiresAt.IsZero() || !g.ExpiresAt.After(g.IssuedAt) ||
+		g.ExpiresAt.Sub(g.IssuedAt) > v2PlanningGrantMaxLifetime {
+		return errors.New("invalid V2 planning grant")
+	}
+	return nil
+}
+
+// SignV2PlanningGrant signs the canonical grant bytes with the coordinator
+// journal key.
+func SignV2PlanningGrant(g *V2PlanningGrant, key ed25519.PrivateKey) error {
+	if g == nil || len(key) != ed25519.PrivateKeySize {
+		return errors.New("V2 planning grant requires the coordinator signing key")
+	}
+	if err := g.validate(); err != nil {
+		return err
+	}
+	raw, err := g.payload()
+	if err != nil {
+		return err
+	}
+	g.Signature = ed25519.Sign(key, append([]byte(v2PlanningGrantDomain), raw...))
+	return nil
+}
+
+// VerifyV2PlanningGrant authenticates one planning/feedback grant and binds it
+// to the expected project, order, stage and active request digest. A missing,
+// tampered, expired or cross-stage grant is refused.
+func VerifyV2PlanningGrant(g V2PlanningGrant, key ed25519.PublicKey, project, order, stage, requestDigest string, now time.Time) error {
+	if err := g.validate(); err != nil {
+		return err
+	}
+	if project != "" && g.Project != project {
+		return errors.New("V2 planning grant names another project")
+	}
+	if order != "" && g.Order != order {
+		return errors.New("V2 planning grant names another order")
+	}
+	if stage != "" && g.Stage != stage {
+		return errors.New("V2 planning grant names another stage")
+	}
+	if requestDigest != "" && g.RequestDigest != requestDigest {
+		return errors.New("V2 planning grant names another request digest")
+	}
+	if len(key) != ed25519.PublicKeySize || len(g.Signature) != ed25519.SignatureSize {
+		return errors.New("unauthenticated V2 planning grant")
+	}
+	raw, err := g.payload()
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(key, append([]byte(v2PlanningGrantDomain), raw...), g.Signature) {
+		return errors.New("unauthenticated V2 planning grant")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if now.Add(v2TrialClockSkew).Before(g.IssuedAt) {
+		return errors.New("V2 planning grant is not yet valid")
+	}
+	if !now.Before(g.ExpiresAt) {
+		return errors.New("V2 planning grant has expired")
+	}
+	return nil
+}
 
 // V2LifecyclePlanner is the pinned lifecycle program seam. The production
 // implementation is V2ProgramPlanner, which runs the profile-pinned planning
@@ -824,6 +940,12 @@ type V2PlanningProgramRequest struct {
 	Context    *V2PlannerContext       `json:"context,omitempty"`
 	SourceRoot string                  `json:"source_root,omitempty"`
 	Sources    []V2PlanningSourceEntry `json:"sources,omitempty"`
+	// GrantPath and GrantDigest name the coordinator-signed planning grant
+	// written into the guest before the program starts. The gateway reads the
+	// grant, verifies its signature and issues a capability bound to the exact
+	// order/stage/request digest.
+	GrantPath   string `json:"grant_path,omitempty"`
+	GrantDigest string `json:"grant_digest,omitempty"`
 }
 
 // V2PlanningSourceEntry is one materialized projection file entry.
@@ -1050,11 +1172,29 @@ func (p *V2ProgramPlanner) execute(ctx context.Context, orderID, stage, binding 
 		p.recordUsage(effectID, stage, "held", OrderUsage{}, 0)
 		return nil, err
 	}
+	grant, err := p.v2PlanningGrant(orderID, stage, binding)
+	if err != nil {
+		_ = p.cleanupGuest(ctx, sb)
+		p.recordUsage(effectID, stage, "held", OrderUsage{}, 0)
+		return nil, err
+	}
+	grantRaw, err := json.Marshal(grant)
+	if err != nil || len(grantRaw) == 0 || len(grantRaw) > v2PlanningGrantMaxBytes {
+		_ = p.cleanupGuest(ctx, sb)
+		p.recordUsage(effectID, stage, "held", OrderUsage{}, 0)
+		return nil, errors.New("V2 planning grant exceeds its bound")
+	}
+	grantDigest := digestOfBytes(grantRaw)
 	var output []byte
 	run := func(runCtx context.Context) error {
+		if err := writeV2PlanningGrant(runCtx, sb, grantRaw, grantDigest); err != nil {
+			return err
+		}
 		if err := p.writeSources(runCtx, sb, sources); err != nil {
 			return err
 		}
+		request.GrantPath = V2PlanningGrantPath
+		request.GrantDigest = grantDigest
 		out, err := p.runProgram(runCtx, sb, request)
 		if err != nil {
 			return err
@@ -1087,6 +1227,59 @@ func (p *V2ProgramPlanner) execute(ctx context.Context, orderID, stage, binding 
 		return nil, errors.New("V2 planning program produced no result")
 	}
 	return output, nil
+}
+
+// v2PlanningGrant builds and signs the short-lived grant for one planning stage.
+func (p *V2ProgramPlanner) v2PlanningGrant(orderID, stage, requestDigest string) (V2PlanningGrant, error) {
+	var grant V2PlanningGrant
+	if p == nil || p.desk == nil || len(p.desk.journal.key) != ed25519.PrivateKeySize {
+		return grant, errors.New("V2 planning grant requires the coordinator signing key")
+	}
+	if !orderName.MatchString(orderID) || !v2PlanningStageValid(stage) || !evidenceDigestShapePattern.MatchString(requestDigest) {
+		return grant, errors.New("V2 planning grant identity is incomplete")
+	}
+	now := p.now().UTC()
+	lifetime := time.Duration(p.profile.Trial.TimeoutSeconds) * time.Second
+	if lifetime < time.Second || lifetime > v2PlanningGrantMaxLifetime {
+		lifetime = v2PlanningGrantMaxLifetime
+	}
+	grant = V2PlanningGrant{
+		Schema: V2PlanningGrantSchema, Version: V2PlanningGrantVersion,
+		Project: p.desk.policy.Project, Order: orderID, Stage: stage,
+		RequestDigest: requestDigest, Model: p.desk.policy.Runtime.Model,
+		IssuedAt: now, ExpiresAt: now.Add(lifetime),
+	}
+	if err := SignV2PlanningGrant(&grant, p.desk.journal.key); err != nil {
+		return V2PlanningGrant{}, err
+	}
+	return grant, nil
+}
+
+// writeV2PlanningGrant writes the signed grant at the fixed planning grant
+// path and verifies the exact bytes are readable back. A missing or tampered
+// grant refuses the planning program before it can present anything.
+func writeV2PlanningGrant(ctx context.Context, sb sandbox.Sandbox, raw []byte, digest string) error {
+	if sb == nil || ctx == nil || ctx.Err() != nil {
+		return errors.New("V2 planning grant requires a live planning guest")
+	}
+	if len(raw) == 0 || len(raw) > v2PlanningGrantMaxBytes || digestOfBytes(raw) != digest || !evidenceDigestShapePattern.MatchString(digest) {
+		return errors.New("V2 planning grant bytes do not match their digest")
+	}
+	var grant V2PlanningGrant
+	if err := decodeOrder(raw, &grant); err != nil {
+		return errors.New("V2 planning grant is malformed")
+	}
+	if err := grant.validate(); err != nil {
+		return err
+	}
+	if err := sb.WriteFile(ctx, V2PlanningGrantPath, raw); err != nil {
+		return fmt.Errorf("write V2 planning grant: %w", err)
+	}
+	got, err := sb.ReadFile(ctx, V2PlanningGrantPath)
+	if err != nil || digestOfBytes(got) != digest {
+		return errors.New("planning guest did not retain the exact signed grant")
+	}
+	return nil
 }
 
 // Discover runs the pinned program in discover mode over the materialized

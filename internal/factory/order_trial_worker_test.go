@@ -29,7 +29,12 @@ import (
 // so the order has a current sealed scope, grant and published candidate.
 func newVerifiedTrialFixture(t *testing.T) *v2VerificationFixture {
 	t.Helper()
-	f := v2VerificationFixtureFor(t)
+	return newVerifiedTrialFixtureWithProfile(t, nil)
+}
+
+func newVerifiedTrialFixtureWithProfile(t *testing.T, mutate func(*OrderV2Profile)) *v2VerificationFixture {
+	t.Helper()
+	f := v2VerificationFixtureWithProfile(t, mutate)
 	f.startAdmission()
 	coord := f.coordinatorActivities()
 	prepared, err := coord.V2FlowQualifPrepare(t.Context(), V2FlowSealRequest{Order: f.order.ID, Seed: "trial-seed"})

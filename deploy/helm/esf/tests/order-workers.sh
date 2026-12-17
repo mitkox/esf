@@ -4,7 +4,9 @@
 # These checks render the chart with Helm and inspect the YAML only. They prove
 # default/V1 behavior, the V2 activation rows (shadow, protected and drain), the
 # three isolated worker roles and queues, distinct Secrets/claims, the
-# credential-free profile mount, dedicated verification config/input/output
+# V2 operator profile mount (no operator/provider/coordinator/journal or
+# gateway credentials; optional bounded trial.identity test credential
+# excepted), dedicated verification config/input/output
 # mounts, the shared host socket root layout, proof-key-mode validation and all
 # refusal cases. They do NOT prove effective permissions, storage enforcement,
 # NetworkPolicy enforcement by a CNI, worker startup against real Temporal/Cube,
@@ -60,8 +62,10 @@ orders:
 YAML
 
 # Complete V2 activation fixture. The Secrets are synthetic names; Helm cannot
-# read their contents. The lab operator supplies the credential-free profile
-# key `v2-profile.json`, the minimal verification factory.toml and its dedicated
+# read their contents. The lab operator supplies the V2 operator profile
+# key `v2-profile.json` (no operator/provider/coordinator/journal or gateway
+# credentials; optional bounded trial.identity test credential excepted),
+# the minimal verification factory.toml and its dedicated
 # v2-verification.json role config plus Cube credentials as documented.
 cat >"$tmp/v2.yaml" <<'YAML'
 factory:

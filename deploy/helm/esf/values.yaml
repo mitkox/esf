@@ -55,17 +55,26 @@ orders:
   v2Queue: ""
   v2ExecutionQueue: ""
   v2VerificationQueue: ""
-  # Credential-free V2 operator profile Secret. It must contain the key
+  # V2 operator profile Secret (no operator/provider/coordinator/journal or
+  # gateway credentials; the optional bounded trial.identity lab test
+  # credential is the only exception). It must contain the key
   # `v2-profile.json` (schema esf/order/profile/v2). A restricted init container
   # stages it owner-only from the read-only Secret into a bounded memory volume;
   # the coordinator and verification workers mount only that staged copy
   # read-only at /etc/esf/v2-profile.json. Required when v2Mode is not disabled;
-  # distinct from every role and factory Secret. No payload credentials go here.
+  # distinct from every role and factory Secret. No operator/provider/
+  # coordinator/journal or gateway credentials go here; only the optional
+  # bounded trial.identity lab test credential may be present.
   # The profile pins the planning/feedback, builder, installer, verifier,
   # observer and sanitizer programs, the profile-pinned guest-side trial
   # browser/client (programs.trial_client/programs.trial_browser), the approved
   # trial.md pin, and the trial guest template contract (trial.template,
   # trial.timeout_seconds, trial.allow_out, trial.immutable and limits).
+  # Optional additive indOS guest-boundary fields: split guest-class allowlists
+  # (allow_out_qualification, allow_out_planning, allow_out_execution,
+  # fixture_allow_out), the short-lived trial.identity test identity and the
+  # pinned slice environment manifest(s) under environment. Legacy profiles
+  # without them keep the previous behavior.
   v2ProfileSecret: ""
   # Shared private host socket root for the same-node dedicated lab host, for
   # example /run/esf-v2. Required when v2Mode is not disabled. The operator

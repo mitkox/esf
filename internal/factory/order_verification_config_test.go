@@ -330,6 +330,56 @@ func TestV2VerificationRoleConfigRefusalMatrix(t *testing.T) {
 	_ = evidence.MaxAttachmentBytes
 }
 
+func TestV2VerificationAllowlistCrossChecksQualificationSplit(t *testing.T) {
+	f := newV2VerifyConfigFixture(t)
+	profile := v2SplitEgressProfile(t)
+	profile.Trial.Instructions = f.profile.Trial.Instructions
+	profile.Programs = f.profile.Programs
+	profile.Trial.Immutable = f.profile.Trial.Immutable
+	profile.People = f.profile.People
+	profile.Roles = f.profile.Roles
+	profile.CapabilityOwner = f.profile.CapabilityOwner
+	profile.Repositories = f.profile.Repositories
+	profile.CheckFamilies = f.profile.CheckFamilies
+	profile.Interfaces = f.profile.Interfaces
+	profile.Limits = f.profile.Limits
+	profile.Budget = f.profile.Budget
+	profile.Risk = f.profile.Risk
+	profile.Trial.Assignments = f.profile.Trial.Assignments
+	profile.Trial.Fixtures = f.profile.Trial.Fixtures
+	profile.Trial.AllowedInputs = f.profile.Trial.AllowedInputs
+	profile.Trial.Origin = f.profile.Trial.Origin
+	profile.Trial.Template = f.profile.Trial.Template
+	profile.Trial.TimeoutSeconds = f.profile.Trial.TimeoutSeconds
+	profile.Trial.Verification = f.profile.Trial.Verification
+	f.writeProfile(profile)
+	defer f.writeProfile(f.profile)
+
+	role := f.role
+	role.AllowOut = append([]string(nil), profile.Trial.AllowOutQualification...)
+	writeV2VerifyRole(t, f.configFile, role)
+	defer writeV2VerifyRole(t, f.configFile, f.role)
+	if _, _, err := f.cfg.LoadV2VerificationRole(); err != nil {
+		t.Fatalf("verification role with qualification allowlist refused: %v", err)
+	}
+
+	// Once the split is configured the role must cross-check against the
+	// qualification/capture allowlist, not the trial list.
+	role.AllowOut = append([]string(nil), profile.Trial.AllowOut...)
+	writeV2VerifyRole(t, f.configFile, role)
+	if _, _, err := f.cfg.LoadV2VerificationRole(); err == nil || !strings.Contains(err.Error(), "qualification allowlist") {
+		t.Fatalf("verification role with trial allowlist = %v, want qualification allowlist refusal", err)
+	}
+	// Malformed and wildcard role allowlists fail closed too.
+	for _, bad := range [][]string{{"*:443"}, {"https://proxy.lab.example"}, {"proxy.lab.example:0"}} {
+		role.AllowOut = bad
+		writeV2VerifyRole(t, f.configFile, role)
+		if _, _, err := f.cfg.LoadV2VerificationRole(); err == nil {
+			t.Fatalf("verification role allowlist %v accepted", bad)
+		}
+	}
+}
+
 func TestV2VerificationWorkerStartsOnVerificationQueue(t *testing.T) {
 	f := newV2VerifyConfigFixture(t)
 	service, cancel, done := startV2WorkerRole(t, f.cfg, V2RoleVerification)

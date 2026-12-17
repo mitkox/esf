@@ -16,7 +16,11 @@ after finishing its part. Send diagnostics to standard error. Builder and
 verifier standard output must each contain one JSON object with the exact
 field names below. Repeated and unknown fields are invalid.
 
-The shared template and outbound allowlist apply to all three Cubes.
+The shared template applies to all three Cubes. V2 profiles may split the
+outbound allowlist by guest class (trial, qualification/capture, planning and
+execution-attempt); legacy profiles without the split keep the shared
+`trial.allow_out` for trial, qualification and planning guests and the policy
+runtime allowlist for execution attempts.
 Keep private fixtures, expected outputs and observer credentials out of the
 template. Provide an authenticated fixture service that admits only the
 verifier for this attempt. Route observation traffic through an approved
@@ -149,7 +153,9 @@ feedback are coordinator lifecycle callers exposed through the operator
 gateway.
 
 V2 keeps the V1 split between build, install and observe, then adds an
-independent capture step for visible criteria. The credential-free profile pins
+independent capture step for visible criteria. The operator profile (no
+operator/provider/coordinator/journal or gateway credentials; the optional
+bounded `trial.identity` lab test credential is the only exception) pins
 the lifecycle/trial programs as well as the five qualification executables:
 `planning`, `feedback`, `builder`, `installer`, `verifier`, `observer`,
 `sanitizer`, and the guest-side `trial_client` and `trial_browser`, plus the
@@ -337,7 +343,9 @@ The verification worker uses its own owner-only role config at
 read-only `orders.v2_profile_file` (or the role config's `profile_file`, which
 must agree when both are set). The role config carries the project, the
 dedicated verification queue, the approved template/timeout/outbound
-allowlist, the observer and admission sockets, the input and output mount
+allowlist (the profile's `trial.allow_out_qualification` when the split egress
+fields are configured, otherwise the legacy `trial.allow_out`), the observer
+and admission sockets, the input and output mount
 paths and its own Cube endpoint credential. It carries no policy file, journal
 signing key, permission token, proof key, journal root, model/harness
 registry, gateway/forge socket, lifecycle/evidence authority or deploy/intake
@@ -351,6 +359,22 @@ through the observer socket. A recorded result marker makes a restart return
 the same result without creating a second guest or charging twice; a held
 order, refused first-use claim or lost admission reply fails before guest
 creation.
+
+When the profile pins `environment.manifest` or `environment.manifests`, the
+coordinator materializes the digest-bound slice environment manifest(s) as
+content-addressed verification input blobs and records them in the sealed job
+manifest. The target, verifier and capture guests each receive the exact
+bytes at `/workspace/environment.json` (or
+`/workspace/environments/<slice>.json`) before their pinned program runs; a
+missing, tampered, wrong-digest or oversized manifest fails before the guest
+is created or before the program runs. The builder guest does not receive the
+environment manifest. Attempt execution guests receive a separate derived
+view at `/run/esf/attempt/environment.json` with the per-attempt database/
+schema/username, attempt-scoped database credential and lab CA (plus a
+per-slice `databases` map when several manifests are pinned); unrelated
+manifest fields such as Keycloak/fixture secrets or tokens are never copied
+into it. That view is written after guest creation and before the pinned
+harness runs and never enters the model worker packet.
 
 ### Asynchronous reviewer trial worker
 
@@ -370,15 +394,27 @@ and guest template contract, then runs `V2TrialWorker`:
 
 1. Claim the trial creation right through the narrow admission socket and
    create one guarded disposable guest from the profile template with only the
-   relay egress allowed and no environment secrets. The guest-side
+   profile trial allowlist (candidate, Keycloak and slice database endpoints
+   plus the relay) allowed, public internet denied and no environment
+   variables. The guest-side
    `trial_client` and `trial_browser` pins, their digest checks and the
    template contract are verified inside the template before any candidate
    bytes are installed.
 2. Install the exact candidate package and trial instructions by digest, then
-   write the bounded owner-only launch manifest. The manifest binds session and
-   guest IDs, relay address/TLS expectation, one-time ticket, fixture, origin,
-   candidate/scope/instructions/evidence digests, allowed inputs and limits;
-   it contains no gateway, journal, reviewer grant or model secret.
+   install the pinned digest-bound slice environment manifest(s) at their fixed
+   guest paths and, when the profile pins `trial.identity`, the short-lived
+   trial-scoped test identity at `/run/esf/trial/identity.json`. The identity
+   bytes travel only through the verification input mount as a
+   content-addressed blob pinned by `identity_digest`; the job carries only
+   that digest and expiry. Then write the bounded owner-only launch manifest.
+   The manifest binds session and guest IDs, relay address/TLS expectation,
+   one-time ticket, fixture, origin, candidate/scope/instructions/evidence
+   digests, allowed inputs and limits, plus `identity_path`/`identity_digest`/
+   `identity_expires_at` and `environment_path`/`environment_digest`/
+   `environment_files` when present; it contains no identity password,
+   gateway, journal, reviewer grant or model secret. Missing, tampered,
+   expired or unpinned identity or environment bytes fail before the browser
+   harness runs.
 3. Claim and begin the metering right, run the pinned guest-side client/browser
    through the worker's production runner under the grant expiry and absolute
    deadline while recording Temporal heartbeats, and verify the signed
@@ -415,8 +451,10 @@ for a product decision.
 
 ## V2 operator profile and trial instructions
 
-The V2 lifecycle runs from the owner-only, credential-free operator profile at
-`orders.v2_profile_file`. The profile is versioned
+The V2 lifecycle runs from the owner-only operator profile at
+`orders.v2_profile_file` (no operator, provider, coordinator, journal or
+gateway credentials; the optional bounded `trial.identity` lab test identity
+is the only credential-like value allowed). The profile is versioned
 (`schema = "esf/order/profile/v2"`, `version = 1`), read with a bounded size
 and strict unknown-field refusal, and its exact file digest is bound into the
 planning scope context. It supplies the pinned repositories and safe read/write
@@ -434,8 +472,15 @@ discovery evidence before compiling a proposal. The profile also defines the
 trial guest template contract (template, timeout, outbound allowlist,
 immutable `/opt/` program pins including the trial client and browser, origin,
 idle/session limits, allowed input and fixture digests, reviewer assignments
-and verification settings) and the operator-approved `trial.md` path and
-digest. The exact `trial.md` bytes (bounded to 1 MiB) are read and hashed when
+and verification settings), the optional split guest-class allowlists
+(`trial.allow_out_qualification`, `trial.allow_out_planning`,
+`trial.allow_out_execution` and `trial.fixture_allow_out`, all-or-nothing and
+validated at Cube host granularity), the optional short-lived trial identity
+(`trial.identity`), the optional pinned slice environment manifest(s)
+(`environment.manifest`/`environment.manifests` and `environment.attempt`),
+and the operator-approved `trial.md` path and digest. Legacy profiles without
+the split, identity or environment fields keep the previous behavior. The
+exact `trial.md` bytes (bounded to 1 MiB) are read and hashed when
 the coordinator builds the sealed `evidence.OrderV2Scope`. A missing, changed
 or oversized document blocks scope building and approval; changing it requires
 a new profile/scope revision and fresh authorization. The sealed scope carries
@@ -448,4 +493,13 @@ program runs in a fresh guarded planning guest; its bounded JSON output is
 untrusted and must pass the existing discovery/compiler validation. Signed
 observer measurements settle the planning spend with the recorded result, and
 an unmeasured, failed or uncleaned-planning run fails closed and keeps its
-visible hold.
+visible hold. Before the planning or feedback program starts, the coordinator
+writes the coordinator-signed grant for the current order, stage
+(`discover`, `draft`, `propose` or `feedback`) and active request digest to
+`/run/esf/planning/grant.json` (schema `esf/order/planning/grant/v2`, Ed25519
+domain `esf.order.planning.grant.v2`, lifetime at most 15 minutes) and names
+its path and digest in the program request (`grant_path`, `grant_digest`). The
+host model gateway verifies the grant with the coordinator public key and
+issues a planning/feedback capability bound to that order, stage and request
+digest; a missing, tampered, expired or cross-stage grant is refused. No
+provider credential or capability secret enters the planning guest.

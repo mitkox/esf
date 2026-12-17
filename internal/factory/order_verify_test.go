@@ -639,8 +639,14 @@ func (p *qualifyV2Provider) installer(ctx context.Context, guest *qualifyV2Guest
 	}
 	workspace := filepath.Join(guest.root, "workspace")
 	entries, err := os.ReadDir(workspace)
-	if err != nil || len(entries) != 2 {
-		p.t.Fatalf("target must receive only the package and installer input, got %v (%v)", entries, err)
+	if err != nil {
+		p.t.Fatalf("target workspace is unreadable: %v", err)
+	}
+	allowed := map[string]bool{".esf-input.json": true, "package.bin": true, "environment.json": true}
+	for _, entry := range entries {
+		if !allowed[entry.Name()] {
+			p.t.Fatalf("target must receive only the package, installer input and pinned environment manifest, got %v", entries)
+		}
 	}
 	p.targetSaw = nil
 	for _, entry := range entries {

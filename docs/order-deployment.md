@@ -56,7 +56,7 @@ row:
 | --- | --- | --- | --- |
 | Coordinator | `factory --config /etc/esf/factory.toml order v2 worker coordinator` | V2 coordinator queue | Holds the journal signing key, permission token, policy/trust roots and profile; registers `V2OrderWorkflow`, `V2AttemptWorkflow` and coordinator journal/lifecycle activities; wires the guarded protected attempt host (guarded Cube provider, admitted observer meter and authenticated provider guest inventory) only for `protected` mode; serves configured `v2_command_socket`, `v2_admission_socket` and `v2_trial_socket`, and pins `v2_trial_relay` into grants; runs the periodic start scan. Mounts journal data/audit read-write, profile read-only, observer/source read-only, verification input read-write, output staging read-only and the shared command/proof/admission/trial socket subdirectories. |
 | Execution | `factory --config /etc/esf/factory.toml order v2 worker execution` | V2 execution queue | Journal-free role: registers only the attempt workflow, rejects the journal signing key and permission token, and holds no observer, profile, source, verification input/output, host socket or Cube/observer capability. Mounts only its own config/credentials and read-only data/audit roots (needed for startup root validation). No V1 `observerClaim` is mounted; `orders.execution.observerClaim` is rejected when V2 is active. |
-| Verification | `factory --config /etc/esf/factory.toml order v2 worker verification` | V2 verification queue | Journal-free, credential-free role. Loads only its minimal role config (`orders.v2_verification_config_file`), the shared read-only `orders.v2_profile_file` and its own Cube credentials; rejects journal data/audit, command/proof socket, model/harness, policy and gateway authority before registering a poller. Registers qualification/trial activities on the verification queue, reads its read-only digest input, writes only its separate output staging, claims single-use creation/metering rights through the narrow admission socket and meters through the observer socket. It never seals a candidate or writes the journal; the coordinator verifies returned outputs and settles only signed measurements. |
+| Verification | `factory --config /etc/esf/factory.toml order v2 worker verification` | V2 verification queue | Journal-free role. Loads only its minimal role config (`orders.v2_verification_config_file`), the shared read-only `orders.v2_profile_file` (no operator/provider/coordinator/journal or gateway credentials; the optional bounded `trial.identity` lab test credential is the profile's only exception) and its own Cube credentials; rejects journal data/audit, command/proof socket, model/harness, policy and gateway authority before registering a poller. Registers qualification/trial activities on the verification queue, reads its read-only digest input, writes only its separate output staging, claims single-use creation/metering rights through the narrow admission socket and meters through the observer socket. It never seals a candidate or writes the journal; the coordinator verifies returned outputs and settles only signed measurements. |
 
 The V1 worker commands remain `factory order worker coordinator|execution`
 (with `orders.v2Mode: disabled` they run the V1 roles only; `RunOrderWorkerGroup`
@@ -93,7 +93,7 @@ orders:
   v2Queue: protected-v2                # empty derives <taskQueue>-v2
   v2ExecutionQueue: protected-v2-execution
   v2VerificationQueue: protected-v2-verification
-  v2ProfileSecret: power-v2-profile    # key v2-profile.json, credential-free
+  v2ProfileSecret: power-v2-profile    # key v2-profile.json; no operator creds except optional trial.identity
   hostSocketRoot: /run/esf-v2          # absolute canonical same-node path
   nodeHostname: lab-node-a
   dataClaim: power-orders
@@ -167,13 +167,14 @@ must supply owner-only files with only the authority each role needs:
   32-byte Ed25519 `proof_key`/`ProofKey` matching the proof service's
   `proof_key_file` and distinct from `ReadPublicKey`, and
   `ProofSocket = "<hostSocketRoot>/proof/proof.sock"`.
-- **Credential-free V2 profile** (`orders.v2ProfileSecret`, key
+- **V2 operator profile (no operator/provider/coordinator/journal/gateway credentials; optional bounded `trial.identity` lab test credential excepted)** (`orders.v2ProfileSecret`, key
   `v2-profile.json`): schema `esf/order/profile/v2`, version 1. A restricted
   init container stages the read-only profile Secret into an owner-only regular
   file in a bounded memory volume (the profile reader requires mode with no
   group/other access), and the coordinator and verification workers mount only
   that staged copy read-only at `/etc/esf/v2-profile.json`. It contains no
-  credentials and is the sole source of truth for V2 program
+  operator, provider, coordinator, journal or gateway credentials and is the
+  sole source of truth for V2 program
   pins and runtime policy inputs: pinned repository bases and read/write
   paths, interfaces, check families, people/role seats, capability owner,
   limits, budget, risk ladder, program pins for planning/feedback, builder,
@@ -195,9 +196,39 @@ must supply owner-only files with only the authority each role needs:
   `verify_digests`/`require_cleanup`/`require_signed_usage` with
   `max_sessions` between 1 and 16. The verification worker validates its own
   role config (including matching `template`, `timeout_seconds` and
-  `allow_out`) against the shared profile and queue; legacy `OrderRuntime` pins,
-  if populated, must exactly equal the profile pins and never replace a missing
-  profile pin.
+  `allow_out`) against the shared profile and queue. With the split egress
+  fields configured, the role `allow_out` mirrors
+  `trial.allow_out_qualification` (not `trial.allow_out`); without them it
+  mirrors `trial.allow_out` as before. Legacy `OrderRuntime` pins, if populated,
+  must exactly equal the profile pins and never replace a missing profile pin.
+
+  The profile also carries the additive indOS guest-boundary fields. The
+  split egress fields `trial.allow_out_qualification`,
+  `trial.allow_out_planning`, `trial.allow_out_execution` and
+  `trial.fixture_allow_out` are all-or-nothing and validated at Cube host
+  granularity: wildcard, URL, path or malformed entries fail closed, trial
+  guests keep only the candidate, Keycloak, slice database and relay
+  destinations, qualification/capture guests additionally reach the fixture
+  service, planning guests reach only the model gateway, execution attempts
+  reach the model gateway and their own slice database, and a fixture host that
+  overlaps a trial, planning or execution host fails profile validation. The
+  optional `trial.identity` object (`username`, `password`, `role`, optional
+  `realm`/`client_id`, `ttl_seconds`) pins the short-lived trial-scoped test
+  identity delivered to the trial guest before the browser harness runs; its
+  password never enters the trial job, launch manifest or logs. This bounded
+  lab test credential is the only credential-like value the profile may carry;
+  reviewer, coordinator and gateway secrets never belong in it. The optional
+  `environment` object pins one owner-only slice environment manifest
+  (`environment.manifest`) or one per slice (`environment.manifests`) and
+  optional attempt-view prefixes (`environment.attempt`); the manifest bytes
+  are delivered to target, verifier, capture and trial guests, and an
+  attempt-specific view is written only to execution-attempt guests at
+  `/run/esf/attempt/environment.json`. The planning grant is signed by the
+  coordinator and written to the planning guest at
+  `/run/esf/planning/grant.json`. A profile without these fields keeps the
+  previous behavior and old profile fixtures remain valid. See
+  [order-isolation.md](order-isolation.md) for the guest-class allowlist and
+  guest-local file contracts.
 - **Execution config/credentials**: `factory.toml` with only `[temporal]` and
   the V1 enrollment/policy/trust-root fields needed for read-only preflight
   (`repositories`, `policy_file`, `public_key`, `root`, `audit_root`), the V2
@@ -384,7 +415,20 @@ using owner-only `/etc/esf/v2` configuration and the shared
   profile-pinned guest-side trial browser/client in the disposable guest with a
   bounded launch manifest (relay TLS endpoint, session/guest IDs, one-time
   ticket, fixture, origin, package/instructions/evidence digests and limits);
-  the guest speaks framed display/input/export data only over its outbound
+  when the profile pins them, the worker also writes the digest-bound slice
+  environment manifest (`/workspace/environment.json`), the short-lived
+  trial-scoped identity (`/run/esf/trial/identity.json`) and records
+  `identity_path`/`identity_digest`/`identity_expires_at` plus
+  `environment_path`/`environment_digest`/`environment_files` in the manifest.
+  The manifest never contains the test identity password, reviewer grant,
+  coordinator journal key or gateway credential. Planning/feedback guests get
+  only the coordinator-signed grant at `/run/esf/planning/grant.json` (schema
+  `esf/order/planning/grant/v2`, bound to order, stage and active request
+  digest) for the host gateway to issue a capability, and execution-attempt
+  guests get the derived attempt-specific database environment view at
+  `/run/esf/attempt/environment.json` (no verbatim source manifest or
+  unrelated service secrets) separately from the model worker packet.
+  The guest speaks framed display/input/export data only over its outbound
   relay channel with no direct ingress and no gateway/journal/model secret.
   Revocation, expiry, worker loss or candidate replacement tears down and
   reconciles the owned guest before a receipt can retire. The profile must pin

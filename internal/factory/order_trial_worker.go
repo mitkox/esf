@@ -48,6 +48,8 @@ type V2TrialGuestSession struct {
 	Pins         V2TrialGuestPins
 	Package      []byte
 	Instructions []byte
+	Identity     []byte
+	Environment  map[string][]byte
 	StartedAt    time.Time
 }
 
@@ -63,6 +65,8 @@ type V2TrialWorker struct {
 	Pins         V2TrialGuestPins
 	Package      []byte
 	Instructions []byte
+	Identity     []byte
+	Environment  map[string][]byte
 	Provider     sandbox.Provider
 	Guard        *V2CreateGuard
 	Admission    V2VerificationAdmission
@@ -118,6 +122,9 @@ func defaultV2TrialSessionRunner(session V2TrialGuestSession) V2TrialSessionRunn
 		// Execute the profile-pinned guest-side browser/client inside the
 		// disposable guest. The pinned client launches the candidate UI in the
 		// pinned browser and speaks only the outbound relay protocol.
+		if err := verifyV2TrialGuestBindings(ctx, s.Guest, s.Manifest); err != nil {
+			return out, err
+		}
 		ex, err := s.Guest.Execute(ctx, sandbox.Command{
 			Argv: []string{s.Pins.Client.Path, s.Pins.Browser.Path, V2TrialGuestManifestPath},
 			Dir:  "/workspace",
@@ -151,6 +158,9 @@ func (w *V2TrialWorker) RunTrialJob(ctx context.Context) (V2TrialWorkerOutput, e
 	}
 	if digestOfBytes(w.Package) != w.Job.PackageDigest || digestOfBytes(w.Instructions) != w.Job.InstructionsDigest {
 		return output, errors.New("trial worker input bytes differ from the job digests")
+	}
+	if err := w.validateGuestBindings(); err != nil {
+		return output, err
 	}
 	providerGuard, err := v2CreateGuardFor(w.Provider)
 	if err != nil || providerGuard != w.Guard {
@@ -204,6 +214,16 @@ func (w *V2TrialWorker) RunTrialJob(ctx context.Context) (V2TrialWorkerOutput, e
 	if err := installV2TrialCandidate(ctx, guest, w.Package, w.Instructions, w.Job.PackageDigest, w.Job.InstructionsDigest); err != nil {
 		_, _ = teardownGuest()
 		return output, err
+	}
+	if err := installV2TrialEnvironment(ctx, guest, w.Job.Pins.Environment, w.Environment); err != nil {
+		_, _ = teardownGuest()
+		return output, err
+	}
+	if w.Job.IdentityDigest != "" {
+		if err := installV2TrialIdentity(ctx, guest, w.Identity, w.Job.IdentityDigest); err != nil {
+			_, _ = teardownGuest()
+			return output, err
+		}
 	}
 	manifest := v2TrialGuestManifestFor(w.Job, guestID)
 	if _, err := writeV2TrialGuestManifest(ctx, guest, manifest); err != nil {
@@ -265,7 +285,8 @@ func (w *V2TrialWorker) RunTrialJob(ctx context.Context) (V2TrialWorkerOutput, e
 		}
 		outcome, runErr = runner(sessionCtx, V2TrialGuestSession{
 			Job: w.Job, Guest: guest, Manifest: manifest, Pins: w.Pins,
-			Package: w.Package, Instructions: w.Instructions, StartedAt: opened,
+			Package: w.Package, Instructions: w.Instructions,
+			Identity: w.Identity, Environment: w.Environment, StartedAt: opened,
 		})
 		if runErr != nil {
 			return runErr
@@ -330,6 +351,48 @@ func (w *V2TrialWorker) RunTrialJob(ctx context.Context) (V2TrialWorkerOutput, e
 	return output, nil
 }
 
+// validateGuestBindings refuses a missing, tampered or unpinned trial identity
+// or environment manifest before any guest is claimed or created.
+func (w *V2TrialWorker) validateGuestBindings() error {
+	if w == nil {
+		return errors.New("trial worker is not configured")
+	}
+	if w.Job.Pins.IdentityDigest == "" {
+		if len(w.Identity) != 0 || w.Job.IdentityDigest != "" {
+			return errors.New("trial worker carries an unpinned trial identity")
+		}
+	} else {
+		if w.Job.IdentityDigest != w.Job.Pins.IdentityDigest || len(w.Identity) == 0 ||
+			len(w.Identity) > v2TrialIdentityMaxBytes || digestOfBytes(w.Identity) != w.Job.IdentityDigest {
+			return errors.New("trial identity bytes are missing, tampered or unpinned")
+		}
+		var identity OrderV2ProfileTrialIdentity
+		if err := decodeOrder(w.Identity, &identity); err != nil {
+			return errors.New("trial identity is malformed")
+		}
+		if err := identity.validate(); err != nil || identity.digestOrEmpty() != w.Job.IdentityDigest {
+			return errors.New("trial identity is invalid or unpinned")
+		}
+	}
+	pinned := map[string]bool{}
+	for _, file := range w.Job.Pins.Environment {
+		if !evidenceDigestShapePattern.MatchString(file.Digest) || pinned[file.Digest] {
+			return errors.New("trial environment pin is invalid")
+		}
+		pinned[file.Digest] = true
+		raw, ok := w.Environment[file.Digest]
+		if !ok || len(raw) == 0 || len(raw) > OrderV2EnvironmentManifestMaxBytes || digestOfBytes(raw) != file.Digest {
+			return fmt.Errorf("trial environment manifest %s is missing or tampered", file.Path)
+		}
+	}
+	for digest := range w.Environment {
+		if !pinned[digest] {
+			return errors.New("trial worker carries an unpinned environment manifest")
+		}
+	}
+	return nil
+}
+
 func (m OrderRuntime) validateMeter(job V2TrialJob, guestID string) error {
 	if err := job.Meter.validate(); err != nil {
 		return err
@@ -360,7 +423,7 @@ func reflectJobPins(jobPins, profilePins V2TrialGuestPins) error {
 }
 
 func v2TrialGuestManifestFor(job V2TrialJob, guestID string) V2TrialGuestManifest {
-	return V2TrialGuestManifest{
+	manifest := V2TrialGuestManifest{
 		Schema: V2TrialGuestManifestSchema, Session: job.Session, Guest: guestID,
 		Relay: job.Relay, RelayTLS: job.RelayTLS, Ticket: job.Ticket,
 		Fixture: job.Fixture, Origin: job.Origin,
@@ -371,6 +434,17 @@ func v2TrialGuestManifestFor(job V2TrialJob, guestID string) V2TrialGuestManifes
 		IssuedAt: job.IssuedAt, ExpiresAt: job.ExpiresAt, AbsoluteDeadline: job.AbsoluteDeadline,
 		IdleSeconds: job.IdleSeconds,
 	}
+	if job.IdentityDigest != "" {
+		manifest.IdentityPath = V2TrialIdentityPath
+		manifest.IdentityDigest = job.IdentityDigest
+		manifest.IdentityExpiresAt = job.IdentityExpiresAt
+	}
+	manifest.EnvironmentFiles = slices.Clone(job.Pins.Environment)
+	if len(manifest.EnvironmentFiles) == 1 {
+		manifest.EnvironmentPath = manifest.EnvironmentFiles[0].Path
+		manifest.EnvironmentDigest = manifest.EnvironmentFiles[0].Digest
+	}
+	return manifest
 }
 
 // V2VerificationTrial runs one asynchronous reviewer trial session on the
@@ -409,6 +483,14 @@ func (a *V2VerificationActivities) V2VerificationTrial(ctx context.Context, req 
 		return result, errors.New("V2 trial verification request is malformed")
 	}
 	job, pkg, instructions, err := v2LoadTrialJob(cfg.InputDir, req.ManifestDigest)
+	if err != nil {
+		return result, err
+	}
+	identity, err := v2LoadTrialIdentity(cfg.InputDir, job)
+	if err != nil {
+		return result, err
+	}
+	environment, err := v2LoadTrialEnvironment(cfg.InputDir, job)
 	if err != nil {
 		return result, err
 	}
@@ -468,6 +550,7 @@ func (a *V2VerificationActivities) V2VerificationTrial(ctx context.Context, req 
 	}
 	worker := &V2TrialWorker{
 		Job: job, Pins: pins, Package: pkg, Instructions: instructions,
+		Identity: identity, Environment: environment,
 		Provider: provider, Guard: guard, Admission: admission, Meter: meterRuntime,
 		Now: a.now, Runner: runner,
 		Heartbeat: func(ctx context.Context) {

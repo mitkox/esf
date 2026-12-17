@@ -1,10 +1,12 @@
 package factory
 
-// Dedicated credential-free V2 verification worker configuration.
+// Dedicated journal-free V2 verification worker configuration.
 //
 // The coordinator keeps the policy, journal signing key, profile and delivery
 // authority. The verification role reads only this minimal owner-only config,
-// the shared read-only V2 profile and its digest-addressed input mount, and
+// the shared read-only V2 profile (no operator/provider/coordinator/journal or
+// gateway credentials; the optional bounded trial.identity lab test credential
+// is its only exception) and its digest-addressed input mount, and
 // writes only its separate output staging directory. It refuses every shared
 // credential or authority field before a Temporal poller is registered.
 
@@ -181,16 +183,8 @@ func (c OrderV2VerificationConfig) Validate() error {
 	if c.TimeoutSeconds < 1 || c.TimeoutSeconds > 7200 {
 		return errors.New("invalid timeout_seconds")
 	}
-	if len(c.AllowOut) == 0 || len(c.AllowOut) > 64 {
-		return errors.New("invalid allow_out")
-	}
-	seenHost := map[string]bool{}
-	for _, host := range c.AllowOut {
-		if strings.TrimSpace(host) == "" || strings.TrimSpace(host) != host ||
-			len(host) > 512 || strings.ContainsAny(host, " \t\r\n\x00") || seenHost[host] {
-			return errors.New("invalid allow_out")
-		}
-		seenHost[host] = true
+	if err := cube.ValidateAllowOut(c.AllowOut); err != nil {
+		return fmt.Errorf("invalid allow_out: %w", err)
 	}
 	if err := v2PrivateSocketPath("observer_socket", c.ObserverSocket); err != nil {
 		return err
@@ -266,7 +260,7 @@ func v2ProfileQualifyPins(profile OrderV2Profile) (OrderV2QualifyPins, error) {
 	}
 	pins := OrderV2QualifyPins{
 		Template: profile.Trial.Template, TimeoutSeconds: profile.Trial.TimeoutSeconds,
-		AllowOut: slices.Clone(profile.Trial.AllowOut),
+		AllowOut: profile.QualificationAllowOut(),
 		Builder:  programs.Builder.program(), Installer: programs.Installer.program(),
 		Verifier: programs.Verifier.program(), Observer: programs.Observer.program(),
 		Sanitizer: programs.Sanitizer.program(),
@@ -286,11 +280,13 @@ func validateV2VerificationConfigProfile(cfg OrderV2VerificationConfig, profile 
 	if cfg.Template != profile.Trial.Template || cfg.TimeoutSeconds != profile.Trial.TimeoutSeconds {
 		return errors.New("V2 verification template contract differs from the profile")
 	}
-	left, right := slices.Clone(cfg.AllowOut), slices.Clone(profile.Trial.AllowOut)
+	// The verification role's allowlist mirrors the qualification/capture
+	// guest list. Legacy profiles without the split fall back to trial.allow_out.
+	left, right := slices.Clone(cfg.AllowOut), profile.QualificationAllowOut()
 	slices.Sort(left)
 	slices.Sort(right)
 	if !slices.Equal(left, right) {
-		return errors.New("V2 verification allowlist differs from the profile")
+		return errors.New("V2 verification allowlist differs from the profile qualification allowlist")
 	}
 	pins, err := v2ProfileQualifyPins(profile)
 	if err != nil {
@@ -331,7 +327,7 @@ func v2VerificationProfilePath(cfg Config, role OrderV2VerificationConfig) (stri
 	case main != "":
 		return main, nil
 	default:
-		return "", errors.New("V2 verification requires a credential-free profile file")
+		return "", errors.New("V2 verification requires a V2 operator profile file")
 	}
 }
 
@@ -391,7 +387,9 @@ func v2VerificationForbidden(c Config) error {
 }
 
 // LoadV2VerificationRole loads and cross-checks the dedicated verification
-// worker config and its shared credential-free profile. It is called at
+// worker config and its shared operator profile (no operator/provider/
+// coordinator credentials; the optional bounded trial.identity test credential
+// is the only exception). It is called at
 // startup and before every verification activity.
 func (c Config) LoadV2VerificationRole() (OrderV2VerificationConfig, OrderV2Profile, error) {
 	if err := v2VerificationForbidden(c); err != nil {

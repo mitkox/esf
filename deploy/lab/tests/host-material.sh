@@ -205,6 +205,21 @@ assert_has "$lab_readme" 'max_height' "lab README relay limits schema"
 assert_has "$lab_readme" 'max_sessions' "lab README relay limits schema"
 assert_has "$lab_readme" 'allow_out' "lab README trial profile allowlist"
 assert_has "$lab_readme" 'allowed_inputs' "lab README trial allowed inputs"
+
+# U2 guest boundary: split guest-class allowlists, trial identity, environment
+# manifests, planning grant and attempt environment contracts.
+for needle in 'allow_out_qualification' 'fixture_allow_out' 'trial.identity' \
+  'environment.manifest' '/run/esf/planning/grant.json' \
+  '/run/esf/trial/identity.json' '/run/esf/attempt/environment.json' \
+  'only exception'; do
+  assert_has "$deployment_doc" "$needle" "U2 deployment guest boundary documentation"
+done
+for needle in 'allow_out_qualification' 'fixture_allow_out' 'trial.identity' \
+  'environment.manifest' '/run/esf/planning/grant.json' \
+  '/run/esf/trial/identity.json' '/run/esf/attempt/environment.json' \
+  'only exception'; do
+  assert_has "$lab_readme" "$needle" "U2 lab guest boundary documentation"
+done
 for needle in 'v2_trial_socket' 'v2_trial_relay' 'trial_socket' \
   'coordinator_public_key_file' 'trial_relay_ca_file' 'allowed_relays' \
   'allowed_origins' 'coordinator_trial_socket' 'check_timeout_seconds' \

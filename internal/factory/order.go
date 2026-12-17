@@ -80,8 +80,10 @@ type OrderConfig struct {
 	// carries no journal signing key or writer desk. Empty keeps coordinator
 	// startup unchanged and verification callers fail closed.
 	V2AdmissionSocket string `toml:"v2_admission_socket"`
-	// V2ProfileFile is the owner-only, read-only credential-free V2 operator
-	// profile. It is the sole source of truth for V2 program pins and the
+	// V2ProfileFile is the owner-only, read-only V2 operator profile. It carries
+	// no operator, provider, coordinator, journal or gateway credentials; the
+	// optional bounded trial.identity lab test credential is the only exception.
+	// It is the sole source of truth for V2 program pins and the
 	// production source of repositories, checks, people, limits, budget, risk
 	// and the trial guest contract. Empty keeps legacy library seams usable;
 	// production coordinator startup requires it.

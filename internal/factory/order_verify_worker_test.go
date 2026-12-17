@@ -181,7 +181,7 @@ func v2VerificationFixtureWithProfile(t *testing.T, mutate func(*OrderV2Profile)
 		Schema: OrderV2VerificationConfigSchema, Version: OrderV2VerificationConfigVersion,
 		Project: "proj", Queue: "orders-v2-verification",
 		Template: f.profile.Trial.Template, TimeoutSeconds: f.profile.Trial.TimeoutSeconds,
-		AllowOut:       append([]string(nil), f.profile.Trial.AllowOut...),
+		AllowOut:       f.profile.QualificationAllowOut(),
 		ObserverSocket: obs.runtime.SocketPath, AdmissionSocket: admission,
 		ProfileFile: f.profileFile, InputDir: inputDir, OutputDir: outputDir,
 		Cube: OrderV2VerificationCube{APIURL: "http://127.0.0.1:4000"},

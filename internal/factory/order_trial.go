@@ -716,7 +716,17 @@ func (d *V2Desk) orderV2TrialPrepare(ctx context.Context, provider sandbox.Provi
 	issued := d.Now()
 	session := v2TrialSessionID(order.ID, assignment.ID, in.CandidateSeal.Digest, in.EventID)
 	effect := v2TrialEffectID(session)
-	guestSpec, err := d.policy.Runtime.V2TrialGuestSpec(relay, order.ID, effect)
+	trialRuntime := d.policy.Runtime
+	if d.profile != nil {
+		pins, _, pinErr := d.v2TrialPins()
+		if pinErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrOrderV2Trial, pinErr)
+		}
+		trialRuntime.Template = pins.Template
+		trialRuntime.TimeoutSeconds = pins.TimeoutSeconds
+		trialRuntime.AllowOut = slices.Clone(pins.AllowOut)
+	}
+	guestSpec, err := trialRuntime.V2TrialGuestSpec(relay, order.ID, effect)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrOrderV2Trial, err)
 	}

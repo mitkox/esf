@@ -233,8 +233,10 @@ spec:
         {{- if and $v2 (not $execution) }}
         # The V2 profile reader requires an owner-only regular file, while a
         # projected Secret is group-readable and symlinked. Stage the
-        # credential-free profile into a bounded private memory volume; the
-        # worker mounts only that staged copy read-only.
+        # V2 operator profile (no operator/provider/coordinator/journal or
+        # gateway credentials; optional bounded trial.identity test credential
+        # excepted) into a bounded private memory volume; the worker mounts only
+        # that staged copy read-only.
         - name: private-profile
           image: {{ $image | quote }}
           command: ["/bin/sh", "-ec"]

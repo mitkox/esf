@@ -196,7 +196,7 @@ orders:
   v2Queue: protected-v2          # empty derives <taskQueue>-v2
   v2ExecutionQueue: protected-v2-execution
   v2VerificationQueue: protected-v2-verification
-  v2ProfileSecret: power-v2-profile   # key v2-profile.json, no credentials
+  v2ProfileSecret: power-v2-profile   # key v2-profile.json; no operator creds except optional trial.identity
   hostSocketRoot: /run/esf-v2
   nodeHostname: lab-node-a
   dataClaim: power-orders
@@ -303,7 +303,8 @@ Secrets; the chart cannot inspect Secret contents):
 
   The role JSON must match the shared profile and the configured queue
   (`template`, `timeout_seconds` and `allow_out` must equal the profile trial
-  contract). The
+  contract; when the profile configures the split guest-class allowlists,
+  `allow_out` must equal `trial.allow_out_qualification` instead). The
   `input_dir` and `output_dir` are the chart-mounted claim paths; prepare both
   mount directories as canonical private `0700` directories owned by UID
   `10001` (they must not be group/other writable and must not overlap).
@@ -312,12 +313,14 @@ Secrets; the chart cannot inspect Secret contents):
   admission socket is created by the coordinator). `sources` is optional and,
   if set, must name read-only private source directories outside input/output
   with no overlap.
-- **Credential-free profile `v2-profile.json`** (Secret `v2ProfileSecret`; a
+- **V2 operator profile `v2-profile.json`** (Secret `v2ProfileSecret`; a
   restricted init container copies the read-only Secret file into an
   owner-only regular file in a bounded memory volume, and the coordinator and
   verification workers mount that staged copy read-only at
   `/etc/esf/v2-profile.json`; schema `esf/order/profile/v2`, version 1):
-  contains no credentials and is the sole source of V2 program pins. It supplies pinned
+  contains no operator, provider, coordinator, journal or gateway credentials
+  (the optional bounded `trial.identity` lab test credential is the only
+  credential-like value allowed) and is the sole source of V2 program pins. It supplies pinned
   repository bases and read/write roots, interfaces, check families,
   people/role seats, capability owner, limits, budget, risk, program pins for
   planning/feedback, builder, installer, verifier, observer, sanitizer and the
@@ -385,14 +388,30 @@ Secrets; the chart cannot inspect Secret contents):
   must not exceed `trial.timeout_seconds`, and every `trial.allowed_inputs`
   entry must be a pinned `sha256:<64 hex>` digest.
 
+  For the indOS lane the profile optionally adds the split guest-class egress
+  fields `trial.allow_out_qualification`, `trial.allow_out_planning`,
+  `trial.allow_out_execution` and `trial.fixture_allow_out` (all four are
+  required together; trial keeps `trial.allow_out`; no fixture host may overlap
+  a trial, planning or execution host because Cube normalizes to host
+  granularity), the short-lived `trial.identity` test identity, and the pinned
+  slice environment manifest(s) under `environment.manifest` or
+  `environment.manifests` (with optional `environment.attempt` prefixes). The
+  profile stays valid without them; current power profile fixtures need no
+  edit. The exact guest file contracts (`/workspace/environment.json` or
+  `/workspace/environments/<slice>.json`, `/run/esf/trial/identity.json`,
+  `/run/esf/planning/grant.json`, `/run/esf/attempt/environment.json`) are in
+  [order-isolation.md](../../docs/order-isolation.md).
+
   The coordinator's `v2_trial_relay` is pinned into each coordinator-signed
   trial grant; `V2TrialService` and trial begin fail closed when it is empty or
   not allowlisted by the profile. The coordinator serves `v2_trial_socket` at
   `0600` for trial begin/end, guest attach and signed control subscriptions.
 
-The verification worker validates its credential-free config/profile/pins and
-rejects journal, permission, model/harness, gateway/proof and policy authority
-before registering a poller. It registers only qualification/trial activities
+The verification worker validates its minimal role config and the operator
+profile/pins (no operator/provider/coordinator/journal or gateway credentials;
+the optional bounded `trial.identity` lab test credential is the profile's only exception)
+and rejects journal, permission, model/harness, gateway/proof and
+policy authority before registering a poller. It registers only qualification/trial activities
 on the verification queue, reads its read-only input mount, writes its separate
 output staging mount, claims single-use rights through the narrow admission
 socket and meters through the observer socket. The coordinator derives the
