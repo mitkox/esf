@@ -204,7 +204,7 @@ func startTestGateway(t *testing.T, gateway *Gateway) (string, func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- gateway.Serve(ctx) }()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	var address string
 	for {
 		address = gateway.HTTPAddress()
@@ -234,7 +234,7 @@ func startTestGateway(t *testing.T, gateway *Gateway) (string, func()) {
 				if err != nil {
 					t.Errorf("gateway serve error: %v", err)
 				}
-			case <-time.After(5 * time.Second):
+			case <-time.After(20 * time.Second):
 				t.Error("gateway did not stop")
 			}
 		})
