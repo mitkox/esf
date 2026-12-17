@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/mitkox/esf/deploy/lab/qualification/programs/internal/lab"
@@ -10,11 +11,13 @@ import (
 	"github.com/mitkox/esf/internal/spec"
 )
 
+var testRevision = strings.Repeat("0123456789abcdef", 2) + "01234567"
+
 func testContext() factory.V2PlannerContext {
 	return factory.V2PlannerContext{
 		Project: "power", Request: "Serve the selected site north",
 		Sources:      []factory.V2PlannerSource{{ID: "request", Author: "alice", Revision: 1, Text: "Serve the selected site north"}},
-		Repositories: map[string]string{"api": "0123456789abcdef0123456789abcdef01234567"},
+		Repositories: map[string]string{"api": testRevision},
 		Interfaces:   map[string]string{"site-data": "v1"},
 		Checks: map[string]factory.V2PlannerCheckFamily{
 			"replay":       {Description: "replay", Measure: "site value served by candidate", Mandatory: true},
@@ -22,7 +25,7 @@ func testContext() factory.V2PlannerContext {
 		},
 		DiscoveryDigest: "sha256:" + "1111111111111111111111111111111111111111111111111111111111111111",
 		Citations: []factory.V2DiscoveryCitation{{
-			Repository: "api", Revision: "0123456789abcdef0123456789abcdef01234567",
+			Repository: "api", Revision: testRevision,
 			Path: "src/site.txt", Digest: "sha256:" + "2222222222222222222222222222222222222222222222222222222222222222",
 			StartLine: 1, EndLine: 1,
 		}},
@@ -63,7 +66,7 @@ func TestProposeCompilesAgainstProductionCompiler(t *testing.T) {
 	}
 	env := spec.V2Envelope{
 		Schema: spec.V2EnvelopeSchema, Project: "power",
-		Repositories: map[string]spec.V2Repository{"api": {Base: "0123456789abcdef0123456789abcdef01234567", Read: []string{"docs", "src"}, Write: []string{"src"}}},
+		Repositories: map[string]spec.V2Repository{"api": {Base: testRevision, Read: []string{"docs", "src"}, Write: []string{"src"}}},
 		Interfaces:   map[string]spec.V2Interface{"site-data": {Version: "v1"}},
 		Checks: map[string]spec.V2CheckFamily{
 			"replay":       {Description: "replay", Measure: "site value served by candidate", Mandatory: true},
@@ -77,8 +80,8 @@ func TestProposeCompilesAgainstProductionCompiler(t *testing.T) {
 	}
 	env.Seal()
 	evidence := spec.V2Evidence{
-		Digest: ctx.DiscoveryDigest, Repositories: map[string]string{"api": "0123456789abcdef0123456789abcdef01234567"},
-		Citations: []spec.V2Citation{{Repository: "api", Revision: "0123456789abcdef0123456789abcdef01234567", Path: "src/site.txt", Digest: "sha256:" + "2222222222222222222222222222222222222222222222222222222222222222", StartLine: 1, EndLine: 1}},
+		Digest: ctx.DiscoveryDigest, Repositories: map[string]string{"api": testRevision},
+		Citations: []spec.V2Citation{{Repository: "api", Revision: testRevision, Path: "src/site.txt", Digest: "sha256:" + "2222222222222222222222222222222222222222222222222222222222222222", StartLine: 1, EndLine: 1}},
 	}
 	sources := map[string]spec.V2Source{"request": {Text: "Serve the selected site north", Author: "alice", Revision: 0, Mandatory: true}}
 	draft, err := spec.CompileV2(spec.V2Input{Sources: sources, Evidence: evidence, Envelope: env, Proposal: decoded}, testResolver{})

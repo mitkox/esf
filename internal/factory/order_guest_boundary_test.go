@@ -235,7 +235,7 @@ func TestV2TrialVerificationInputIdentityAndEnvironmentRoundTrip(t *testing.T) {
 	inputDir := t.TempDir()
 	pins := trialGuestTestPins(t)
 	identity := OrderV2ProfileTrialIdentity{
-		Username: "trial-viewer-1", Password: "trial-scoped-pass-1", Role: "viewer",
+		Username: "trial-viewer-1", Password: trialIdentityFixture, Role: "viewer",
 		Realm: "indos", ClientID: "indos-trial", TTLSeconds: 300,
 	}
 	identityBytes, err := identity.payload()
@@ -367,7 +367,7 @@ func TestV2TrialWorkerDeliversIdentityAndEnvironmentBeforeHarness(t *testing.T) 
 		t.Fatal(err)
 	}
 	identity := OrderV2ProfileTrialIdentity{
-		Username: "trial-viewer-1", Password: "trial-scoped-pass-1", Role: "viewer",
+		Username: "trial-viewer-1", Password: trialIdentityFixture, Role: "viewer",
 		Realm: "indos", ClientID: "indos-trial", TTLSeconds: 300,
 	}
 	identityBytes, err := identity.payload()

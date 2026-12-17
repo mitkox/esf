@@ -514,7 +514,7 @@ func TestV2TrialWorkerJoinsUnconfirmedCleanupOnInstallFailure(t *testing.T) {
 		}},
 		{"identity", V2TrialIdentityPath, func(t *testing.T, p *OrderV2Profile) {
 			p.Trial.Identity = OrderV2ProfileTrialIdentity{
-				Username: "trial-viewer-1", Password: "trial-scoped-pass-1", Role: "viewer",
+				Username: "trial-viewer-1", Password: trialIdentityFixture, Role: "viewer",
 				Realm: "indos", ClientID: "indos-trial", TTLSeconds: 300,
 			}
 		}},

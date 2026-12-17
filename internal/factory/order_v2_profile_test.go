@@ -1104,7 +1104,7 @@ func TestV2ProfileTrialIdentityIsBoundedAndDigestBound(t *testing.T) {
 	}
 	p := v2ProfileDocument(t, trialFile, map[string]string{"api": strings.Repeat("a", 40)})
 	identity := OrderV2ProfileTrialIdentity{
-		Username: "trial-viewer-1", Password: "trial-scoped-pass-1", Role: "viewer",
+		Username: "trial-viewer-1", Password: trialIdentityFixture, Role: "viewer",
 		Realm: "indos", ClientID: "indos-trial", TTLSeconds: 300,
 	}
 	p.Trial.Identity = identity
