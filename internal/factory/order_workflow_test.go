@@ -1807,7 +1807,11 @@ func v2WorkerFixtureFor(t *testing.T) (*v2FlowFixture, Config, *v2WorkerTestHarn
 // bytes on macOS), where t.TempDir() is too long for bind(2).
 func v2ShortSocketDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "esf-obs-")
+	base, err := filepath.EvalSymlinks("/tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp(base, "esf-obs-")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -593,11 +593,7 @@ func (j *v2ProductionJourney) prepareQualification(t *testing.T) *v2Verification
 			t.Fatal(err)
 		}
 	}
-	socketDir, err := os.MkdirTemp("/tmp", "esf-vfy-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	socketDir := v2ShortSocketDir(t)
 	if err = os.Chmod(socketDir, 0o700); err != nil {
 		t.Fatal(err)
 	}

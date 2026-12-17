@@ -161,11 +161,7 @@ func v2VerificationFixtureWithProfile(t *testing.T, mutate func(*OrderV2Profile)
 			t.Fatal(err)
 		}
 	}
-	socketDir, err := os.MkdirTemp("/tmp", "esf-vfy-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	socketDir := v2ShortSocketDir(t)
 	if err = os.Chmod(socketDir, 0700); err != nil {
 		t.Fatal(err)
 	}
