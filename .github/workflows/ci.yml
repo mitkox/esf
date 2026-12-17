@@ -182,7 +182,7 @@ jobs:
         run: test "$(go env GOVERSION)" = "go1.27.5"
       - name: Run Go tests with the race detector
         env:
-          TMPDIR: /tmp
+          TMPDIR: /private/tmp
         run: go test -race -timeout 60m ./...
       - name: Build factory
         run: |
