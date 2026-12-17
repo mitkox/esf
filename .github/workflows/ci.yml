@@ -181,6 +181,8 @@ jobs:
       - name: Confirm toolchain
         run: test "$(go env GOVERSION)" = "go1.27.5"
       - name: Run Go tests with the race detector
+        env:
+          TMPDIR: /tmp
         run: go test -race -timeout 60m ./...
       - name: Build factory
         run: |
