@@ -34,9 +34,6 @@ const (
 	V2TrialIdentityPath     = "/run/esf/trial/identity.json"
 	v2TrialGuestManifestMax = 256 << 10
 	v2TrialIdentityMaxBytes = 8 << 10
-
-	v2TrialIdentityPath       = V2TrialIdentityPath
-	v2EnvironmentManifestPath = V2EnvironmentManifestPath
 )
 
 // V2TrialEnvironmentFile is one digest-bound environment manifest pinned for
@@ -165,10 +162,7 @@ func v2TrialPinsFromProfile(profile OrderV2Profile) (V2TrialGuestPins, []byte, e
 		Client: profile.Programs.TrialClient, Browser: profile.Programs.TrialBrowser,
 		Immutable: slices.Clone(t.Immutable), Verification: t.Verification,
 	}
-	identity, err := profile.trialIdentity()
-	if err != nil {
-		return V2TrialGuestPins{}, nil, err
-	}
+	identity := t.Identity
 	if identity.configured() {
 		digest, err := identity.digest()
 		if err != nil {
@@ -223,10 +217,7 @@ func (d *V2Desk) v2TrialIdentity() ([]byte, string, time.Duration, error) {
 		}
 		profile = loaded
 	}
-	identity, err := profile.trialIdentity()
-	if err != nil {
-		return nil, "", 0, err
-	}
+	identity := profile.Trial.Identity
 	if !identity.configured() {
 		return nil, "", 0, nil
 	}
@@ -242,11 +233,7 @@ func (d *V2Desk) v2TrialIdentity() ([]byte, string, time.Duration, error) {
 		return nil, "", 0, err
 	}
 	digest := digestOfBytes(raw)
-	startupIdentity, startupErr := d.profile.trialIdentity()
-	if startupErr != nil {
-		return nil, "", 0, startupErr
-	}
-	if digest != startupIdentity.digestOrEmpty() {
+	if digest != d.profile.Trial.Identity.digestOrEmpty() {
 		return nil, "", 0, errors.New("trial identity changed after startup")
 	}
 	return raw, digest, time.Duration(ttl) * time.Second, nil
@@ -564,7 +551,7 @@ func installV2TrialEnvironment(ctx context.Context, sb sandbox.Sandbox, files []
 		}
 		pinned[file.Digest] = true
 		raw, ok := data[file.Digest]
-		if !ok || len(raw) == 0 || len(raw) > OrderV2EnvironmentManifestMaxBytes || digestOfBytes(raw) != file.Digest {
+		if !ok || !v2EnvironmentManifestBytesValid(raw, file.Digest) {
 			return fmt.Errorf("trial environment manifest %s is missing or tampered", file.Path)
 		}
 		if err := writeTrialGuestFile(ctx, sb, file.Path, raw); err != nil {

@@ -29,10 +29,12 @@ type OrderRuntime struct {
 	SampleProbe OrderProgram
 }
 
-// V2TrialGuestSpec builds the disposable browser guest for one trial. The only
-// outbound destination is the allowlisted relay and public internet is
-// explicitly denied. The specification carries no gateway credential or
-// coordinator key; the guest receives its one-time channel ticket separately.
+// V2TrialGuestSpec builds the disposable browser guest for one trial. With no
+// configured AllowOut it keeps the legacy relay-only egress boundary; when
+// AllowOut is set, only that validated allowlist (which must include the relay)
+// is outbound and public internet is explicitly denied in both cases. The
+// specification carries no gateway credential or coordinator key; the guest
+// receives its one-time channel ticket separately.
 //
 // The production launch path is V2Desk.LaunchOrderV2Trial (order_trial.go),
 // which verifies the sealed candidate, instructions and assignment before it

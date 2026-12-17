@@ -48,8 +48,6 @@ type V2TrialGuestSession struct {
 	Pins         V2TrialGuestPins
 	Package      []byte
 	Instructions []byte
-	Identity     []byte
-	Environment  map[string][]byte
 	StartedAt    time.Time
 }
 
@@ -285,8 +283,7 @@ func (w *V2TrialWorker) RunTrialJob(ctx context.Context) (V2TrialWorkerOutput, e
 		}
 		outcome, runErr = runner(sessionCtx, V2TrialGuestSession{
 			Job: w.Job, Guest: guest, Manifest: manifest, Pins: w.Pins,
-			Package: w.Package, Instructions: w.Instructions,
-			Identity: w.Identity, Environment: w.Environment, StartedAt: opened,
+			Package: w.Package, Instructions: w.Instructions, StartedAt: opened,
 		})
 		if runErr != nil {
 			return runErr
@@ -358,7 +355,7 @@ func (w *V2TrialWorker) validateGuestBindings() error {
 		return errors.New("trial worker is not configured")
 	}
 	if w.Job.Pins.IdentityDigest == "" {
-		if len(w.Identity) != 0 || w.Job.IdentityDigest != "" {
+		if len(w.Identity) != 0 {
 			return errors.New("trial worker carries an unpinned trial identity")
 		}
 	} else {
@@ -381,7 +378,7 @@ func (w *V2TrialWorker) validateGuestBindings() error {
 		}
 		pinned[file.Digest] = true
 		raw, ok := w.Environment[file.Digest]
-		if !ok || len(raw) == 0 || len(raw) > OrderV2EnvironmentManifestMaxBytes || digestOfBytes(raw) != file.Digest {
+		if !ok || !v2EnvironmentManifestBytesValid(raw, file.Digest) {
 			return fmt.Errorf("trial environment manifest %s is missing or tampered", file.Path)
 		}
 	}

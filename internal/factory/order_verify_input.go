@@ -929,9 +929,7 @@ func v2VerifyEnvironmentPins(got []V2EnvironmentManifestFile, expected []V2Trial
 	}
 	used := make([]bool, len(expected))
 	for _, file := range got {
-		if !v2EnvironmentPathAllowed(file.GuestPath) || !orderV2QualifDigest(file.Digest) ||
-			len(file.Data) == 0 || int64(len(file.Data)) > OrderV2EnvironmentManifestMaxBytes ||
-			digestOfBytes(file.Data) != file.Digest {
+		if !v2EnvironmentManifestValid(file) {
 			return fmt.Errorf("qualification environment manifest %q has missing, oversized or tampered bytes", file.GuestPath)
 		}
 		matched := false
@@ -1061,9 +1059,7 @@ func (d *V2Desk) v2BuildVerificationManifest(in *OrderV2QualifyInput, plan *orde
 	}
 	seenEnvironmentPaths := map[string]bool{}
 	for index, file := range in.EnvironmentManifests {
-		if !v2EnvironmentPathAllowed(file.GuestPath) || !orderV2QualifDigest(file.Digest) ||
-			len(file.Data) == 0 || int64(len(file.Data)) > OrderV2EnvironmentManifestMaxBytes ||
-			digestOfBytes(file.Data) != file.Digest || seenEnvironmentPaths[file.GuestPath] {
+		if !v2EnvironmentManifestValid(file) || seenEnvironmentPaths[file.GuestPath] {
 			return manifest, nil, errors.New("qualification environment manifest is invalid or tampered")
 		}
 		seenEnvironmentPaths[file.GuestPath] = true
@@ -1508,8 +1504,7 @@ func v2ReconstructQualifyInput(manifest OrderV2VerificationManifest, blobs map[s
 	}
 	for _, ref := range manifest.Environment {
 		data, err := blob(ref.BlobID)
-		if err != nil || !v2EnvironmentPathAllowed(ref.GuestPath) || !orderV2QualifDigest(ref.Digest) ||
-			digestOfBytes(data) != ref.Digest || len(data) > OrderV2EnvironmentManifestMaxBytes {
+		if err != nil || !v2EnvironmentPathAllowed(ref.GuestPath) || !v2EnvironmentManifestBytesValid(data, ref.Digest) {
 			return input, errors.New("qualification environment manifest blob is missing or tampered")
 		}
 		input.EnvironmentManifests = append(input.EnvironmentManifests, V2EnvironmentManifestFile{

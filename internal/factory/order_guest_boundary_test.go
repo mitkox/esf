@@ -192,6 +192,33 @@ func TestV2AttemptEnvironmentViewIsGuestLocalAndSecretBound(t *testing.T) {
 	}
 }
 
+func TestV2AttemptEnvironmentViewIsolatesAttemptIdentifiers(t *testing.T) {
+	manifest := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432","password":"attempt-password"},"ca_pem":"lab-ca"}`)
+	files := []V2EnvironmentManifestFile{{GuestPath: V2EnvironmentManifestPath, Digest: digestOfBytes(manifest), Data: manifest}}
+	cfg := OrderV2ProfileAttemptEnvironment{DatabasePrefix: "db_", SchemaPrefix: "schema_", UsernamePrefix: "user_"}
+	first, _, err := v2BuildAttemptEnvironmentView(V2Attempt{Order: "v2-order-iso", ID: "attempt-one", Task: "task-1"}, files, cfg, time.Now().UTC())
+	if err != nil || first.Database == nil {
+		t.Fatalf("first attempt view: %+v %v", first.Database, err)
+	}
+	second, _, err := v2BuildAttemptEnvironmentView(V2Attempt{Order: "v2-order-iso", ID: "attempt-two", Task: "task-1"}, files, cfg, time.Now().UTC())
+	if err != nil || second.Database == nil {
+		t.Fatalf("second attempt view: %+v %v", second.Database, err)
+	}
+	for name, pair := range map[string][2]string{
+		"database": {first.Database.Database, second.Database.Database},
+		"schema":   {first.Database.Schema, second.Database.Schema},
+		"username": {first.Database.Username, second.Database.Username},
+	} {
+		if pair[0] == pair[1] || pair[0] == "" || pair[1] == "" {
+			t.Fatalf("attempt-specific %s identifiers collide: %q vs %q", name, pair[0], pair[1])
+		}
+	}
+	if first.Database.Endpoint != second.Database.Endpoint || first.Database.Password != second.Database.Password ||
+		first.Database.CA != second.Database.CA {
+		t.Fatalf("attempt views differ on shared manifest endpoint/credential/CA: %+v %+v", first.Database, second.Database)
+	}
+}
+
 func jsonTypeOf(value any) string {
 	typ := reflect.TypeOf(value)
 	var fields []string
@@ -358,8 +385,8 @@ func TestV2TrialWorkerDeliversIdentityAndEnvironmentBeforeHarness(t *testing.T) 
 	}); err == nil || !strings.Contains(err.Error(), "identity") {
 		t.Fatalf("tampered identity blob = %v, want identity refusal", err)
 	}
-	if live := provider2.Live(); len(live) != 0 {
-		t.Fatalf("tampered identity created a guest: %v", live)
+	if created := provider2.Created(); len(created) != 0 {
+		t.Fatalf("tampered identity created %d guest(s): %v", len(created), created)
 	}
 }
 

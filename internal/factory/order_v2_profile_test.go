@@ -823,6 +823,12 @@ func TestV2ProfileGuestClassEgressSplit(t *testing.T) {
 			"only the model gateway"},
 		{"qualification misses fixture", func(p *OrderV2Profile) { p.Trial.AllowOutQualification = slices.Clone(p.Trial.AllowOut) },
 			"does not include required host"},
+		{"qualification misses trial host", func(p *OrderV2Profile) {
+			p.Trial.AllowOutQualification = []string{"keycloak.lab.example:443", "db.lab.example:5432", "relay.lab.example:7443", "proxy.lab.example:80", "fixture.lab.example:8080"}
+		}, "does not include required host"},
+		{"execution reuses two trial hosts", func(p *OrderV2Profile) {
+			p.Trial.AllowOutExecution = []string{"gateway.lab.example:8000", "candidate.lab.example:8443", "db.lab.example:5432"}
+		}, "execution allowlist must contain only"},
 		{"wildcard planning", func(p *OrderV2Profile) { p.Trial.AllowOutPlanning = []string{"*:443"} },
 			"invalid outbound destination"},
 		{"malformed execution", func(p *OrderV2Profile) { p.Trial.AllowOutExecution = []string{"https://gateway.lab.example"} },
@@ -908,6 +914,47 @@ func TestV2ProfileEnvironmentManifestBinding(t *testing.T) {
 	}
 }
 
+func TestV2ProfileEnvironmentManifestReaderRefusesUnsafeFiles(t *testing.T) {
+	root := t.TempDir()
+	manifest := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432"},"ca_pem":"lab-ca"}`)
+	path := filepath.Join(root, "environment.json")
+	if err := os.WriteFile(path, manifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := v2ProfileDocument(t, filepath.Join(root, "trial.md"), map[string]string{"api": strings.Repeat("a", 40)})
+	p.Environment.Manifest = OrderV2ProgramPin{Path: path, Digest: digestOfBytes(manifest)}
+	if _, err := p.EnvironmentManifests(); err != nil {
+		t.Fatalf("owner-only manifest refused: %v", err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.EnvironmentManifests(); err == nil || !strings.Contains(err.Error(), "permissions") {
+		t.Fatalf("group-readable environment manifest accepted: %v", err)
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "environment-link.json")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	symlink := p
+	symlink.Environment.Manifest.Path = link
+	if _, err := symlink.EnvironmentManifests(); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("symlinked environment manifest accepted: %v", err)
+	}
+	empty := filepath.Join(root, "empty.json")
+	if err := os.WriteFile(empty, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	emptyProfile := p
+	emptyProfile.Environment.Manifest = OrderV2ProgramPin{Path: empty, Digest: digestOfBytes(nil)}
+	if _, err := emptyProfile.EnvironmentManifests(); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("empty environment manifest accepted: %v", err)
+	}
+}
+
 func TestV2ProfileTrialIdentityIsBoundedAndDigestBound(t *testing.T) {
 	root := t.TempDir()
 	trialFile := filepath.Join(root, "trial.md")
@@ -982,7 +1029,6 @@ func TestV2ProfileTrialIdentityIsBoundedAndDigestBound(t *testing.T) {
 		{"whitespace password", func(p *OrderV2Profile) { p.Trial.Identity.Password = " has space" }},
 		{"missing role", func(p *OrderV2Profile) { p.Trial.Identity.Role = "" }},
 		{"lifetime exceeds trial", func(p *OrderV2Profile) { p.Trial.Identity.TTLSeconds = 4000 }},
-		{"conflicting lifetimes", func(p *OrderV2Profile) { p.Trial.Identity.LifetimeSeconds = 120 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := p
@@ -991,56 +1037,5 @@ func TestV2ProfileTrialIdentityIsBoundedAndDigestBound(t *testing.T) {
 				t.Fatalf("invalid trial identity %s accepted", tc.name)
 			}
 		})
-	}
-}
-
-func TestV2ProfileAcceptedAliasFormsResolve(t *testing.T) {
-	root := t.TempDir()
-	trialFile := filepath.Join(root, "trial.md")
-	if err := os.WriteFile(trialFile, []byte(v2ProfileTrialText), 0600); err != nil {
-		t.Fatal(err)
-	}
-	envBytes := []byte(`{"schema":"esf/order/environment/v2","platform_contract_version":"v1","database":{"endpoint":"db.lab.example:5432"},"ca_pem":"lab-ca"}`)
-	envFile := filepath.Join(root, "environment.json")
-	if err := os.WriteFile(envFile, envBytes, 0600); err != nil {
-		t.Fatal(err)
-	}
-	p := v2ProfileDocument(t, trialFile, map[string]string{"api": strings.Repeat("a", 40)})
-	p.Trial.AllowOut = []string{"candidate.lab.example:8443", "relay.lab.example:7443"}
-	p.Trial.QualificationAllowOut = []string{"candidate.lab.example:8443", "relay.lab.example:7443", "fixture.lab.example:8080"}
-	p.Trial.PlanningAllowOut = []string{"gateway.lab.example:8000"}
-	p.Trial.ExecutionAllowOut = []string{"gateway.lab.example:8000", "db.lab.example:5432"}
-	p.Trial.FixtureHosts = []string{"fixture.lab.example"}
-	p.TrialIdentity = OrderV2ProfileTrialIdentity{
-		Username: "trial-viewer-1", Password: "trial-scoped-pass-1", Role: "viewer", LifetimeSeconds: 120,
-	}
-	p.EnvironmentManifest = OrderV2ProgramPin{Path: envFile, Digest: digestOfBytes(envBytes)}
-	if err := p.Validate(); err != nil {
-		t.Fatalf("alias-form profile refused: %v", err)
-	}
-	if !slices.Equal(p.QualificationAllowOut(), p.Trial.QualificationAllowOut) ||
-		!slices.Equal(p.PlanningAllowOut(), p.Trial.PlanningAllowOut) ||
-		!slices.Equal(p.ExecutionAllowOut(nil), p.Trial.ExecutionAllowOut) {
-		t.Fatal("alias-form egress lists did not resolve")
-	}
-	pins, _, err := v2TrialPinsFromProfile(p)
-	if err != nil || pins.IdentityDigest == "" {
-		t.Fatalf("alias-form trial identity did not resolve: %+v %v", pins, err)
-	}
-	files, err := p.EnvironmentManifests()
-	if err != nil || len(files) != 1 || files[0].GuestPath != V2EnvironmentManifestPath {
-		t.Fatalf("alias-form environment manifest did not resolve: %+v %v", files, err)
-	}
-	// Conflicting aliases fail closed.
-	bad := p
-	bad.Trial.AllowOutPlanning = []string{"other.lab.example:8000"}
-	if err := bad.Validate(); err == nil {
-		t.Fatal("conflicting split allowlist aliases accepted")
-	}
-	bad = p
-	bad.Trial.Identity = p.TrialIdentity
-	bad.TrialIdentity.Password = "different-pass-1"
-	if err := bad.Validate(); err == nil {
-		t.Fatal("conflicting trial identity aliases accepted")
 	}
 }

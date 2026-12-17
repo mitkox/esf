@@ -55,10 +55,6 @@ const (
 	v2PlanningGrantDomain      = "esf.order.planning.grant.v2\x00"
 	v2PlanningGrantMaxLifetime = 15 * time.Minute
 	v2PlanningGrantMaxBytes    = 16 << 10
-
-	// Order-prefixed aliases for the public planning grant contract names.
-	OrderV2PlanningGrantSchema = V2PlanningGrantSchema
-	OrderV2PlanningGrantPath   = V2PlanningGrantPath
 )
 
 // V2PlanningGrant is the only authority material delivered into a planning
@@ -1166,25 +1162,23 @@ func (p *V2ProgramPlanner) execute(ctx context.Context, orderID, stage, binding 
 		v2MetadataOrigin: v2OriginV2, v2MetadataOrder: orderID, v2MetadataEffect: effectID,
 		v2MetadataPurpose: V2PhasePlanning,
 	}
+	grant, err := p.v2PlanningGrant(orderID, stage, binding)
+	if err != nil {
+		p.recordUsage(effectID, stage, "held", OrderUsage{}, 0)
+		return nil, err
+	}
+	grantRaw, err := json.Marshal(grant)
+	if err != nil || len(grantRaw) == 0 || len(grantRaw) > v2PlanningGrantMaxBytes {
+		p.recordUsage(effectID, stage, "held", OrderUsage{}, 0)
+		return nil, errors.New("V2 planning grant exceeds its bound")
+	}
+	grantDigest := digestOfBytes(grantRaw)
 	adapter := V2CreationAdapter{Provider: p.provider, Authority: p.desk, Guard: p.guard, Account: policy.Account, Now: p.now}
 	sb, err := p.desk.OpenPlanningGuest(ctx, adapter, orderID, effectID, lease, spec)
 	if err != nil {
 		p.recordUsage(effectID, stage, "held", OrderUsage{}, 0)
 		return nil, err
 	}
-	grant, err := p.v2PlanningGrant(orderID, stage, binding)
-	if err != nil {
-		_ = p.cleanupGuest(ctx, sb)
-		p.recordUsage(effectID, stage, "held", OrderUsage{}, 0)
-		return nil, err
-	}
-	grantRaw, err := json.Marshal(grant)
-	if err != nil || len(grantRaw) == 0 || len(grantRaw) > v2PlanningGrantMaxBytes {
-		_ = p.cleanupGuest(ctx, sb)
-		p.recordUsage(effectID, stage, "held", OrderUsage{}, 0)
-		return nil, errors.New("V2 planning grant exceeds its bound")
-	}
-	grantDigest := digestOfBytes(grantRaw)
 	var output []byte
 	run := func(runCtx context.Context) error {
 		if err := writeV2PlanningGrant(runCtx, sb, grantRaw, grantDigest); err != nil {

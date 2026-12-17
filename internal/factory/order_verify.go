@@ -896,9 +896,7 @@ func orderV2QualifPrepareWith(in *OrderV2QualifyInput, d *V2Desk, verifySeals bo
 	}
 	seenEnvironment := map[string]bool{}
 	for _, file := range in.EnvironmentManifests {
-		if !v2EnvironmentPathAllowed(file.GuestPath) || !orderV2QualifDigest(file.Digest) ||
-			len(file.Data) == 0 || int64(len(file.Data)) > OrderV2EnvironmentManifestMaxBytes ||
-			digestOfBytes(file.Data) != file.Digest || seenEnvironment[file.GuestPath] {
+		if !v2EnvironmentManifestValid(file) || seenEnvironment[file.GuestPath] {
 			return nil, fmt.Errorf("%w: invalid or tampered environment manifest", ErrOrderV2Qualification)
 		}
 		seenEnvironment[file.GuestPath] = true
@@ -1838,9 +1836,7 @@ func orderV2QualifTransferEnvironment(ctx context.Context, sb sandbox.Sandbox, p
 		return nil
 	}
 	for _, file := range plan.environment {
-		if !v2EnvironmentPathAllowed(file.GuestPath) || !orderV2QualifDigest(file.Digest) ||
-			len(file.Data) == 0 || int64(len(file.Data)) > OrderV2EnvironmentManifestMaxBytes ||
-			digestOfBytes(file.Data) != file.Digest {
+		if !v2EnvironmentManifestValid(file) {
 			return fmt.Errorf("%w: invalid or tampered environment manifest", ErrOrderV2Qualification)
 		}
 		if err := orderV2QualifWrite(ctx, sb, file.GuestPath, file.Data, file.Digest); err != nil {

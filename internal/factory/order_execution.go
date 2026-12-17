@@ -2433,7 +2433,6 @@ const (
 	v2HostMaxProjectionBytes = 128 << 20
 	v2HostMaxPacketBytes     = 4 << 20
 	v2HostMaxPatchBytes      = 64 << 20
-	v2AttemptEnvironmentPath = V2AttemptEnvironmentPath
 )
 
 // NewV2AttemptEnvironmentFactory validates every execution pin before a worker
@@ -2447,11 +2446,11 @@ func NewV2AttemptEnvironmentFactory(deps V2AttemptHostDeps) (V2AttemptEnvironmen
 		return nil, errors.New("V2 attempt execution requires protected V2 mode")
 	}
 	rt := deps.Desk.Policy().Runtime
-	allowOutConfigured := len(rt.AllowOut) > 0
-	if !allowOutConfigured && deps.Desk.profile != nil && deps.Desk.profile.Trial.egressSplitConfigured() {
-		allowOutConfigured = len(deps.Desk.profile.Trial.AllowOutExecution) > 0
+	allowOut := rt.AllowOut
+	if deps.Desk.profile != nil {
+		allowOut = deps.Desk.profile.ExecutionAllowOut(rt.AllowOut)
 	}
-	if rt.Template == "" || rt.TimeoutSeconds <= 0 || rt.TimeoutSeconds > 7200 || !allowOutConfigured ||
+	if rt.Template == "" || rt.TimeoutSeconds <= 0 || rt.TimeoutSeconds > 7200 || len(allowOut) == 0 ||
 		rt.Model == "" || !evidenceDigestShapePattern.MatchString(rt.AgentDigest) {
 		return nil, errors.New("invalid protected V2 execution settings")
 	}
@@ -2513,7 +2512,6 @@ type v2AttemptHost struct {
 	stage      V2StageResult
 	released   bool
 	releaseErr error
-	envDigest  string
 }
 
 // V2AttemptEnvironmentDatabase is the per-attempt database/schema view derived
@@ -2642,8 +2640,7 @@ func v2BuildAttemptEnvironmentView(attempt V2Attempt, files []V2EnvironmentManif
 	}
 	view.CredentialExpiresAt = now.UTC().Add(time.Duration(ttl) * time.Second)
 	for _, file := range files {
-		if !evidenceDigestShapePattern.MatchString(file.Digest) || len(file.Data) == 0 ||
-			int64(len(file.Data)) > OrderV2EnvironmentManifestMaxBytes || digestOfBytes(file.Data) != file.Digest {
+		if !v2EnvironmentManifestValid(file) {
 			return view, nil, errors.New("attempt environment manifest is missing or tampered")
 		}
 		var object map[string]json.RawMessage
@@ -2877,7 +2874,6 @@ func openV2AttemptHost(ctx context.Context, deps V2AttemptHostDeps, meter V2Atte
 			_ = host.V2Release(ctx)
 			return nil, writeErr
 		}
-		host.envDigest = envDigest
 	}
 	return host, nil
 }

@@ -321,9 +321,16 @@ func TestV2TrialGuestIdentityAndEnvironmentTransfer(t *testing.T) {
 		t.Fatal("missing trial environment accepted")
 	}
 	if err := installV2TrialEnvironment(t.Context(), guest, pins.Environment, map[string][]byte{
-		envDigest: append(bytes.Clone(envBytes), ' '), digestOfBytes([]byte("other")): envBytes,
+		envDigest: append(bytes.Clone(envBytes), ' '),
 	}); err == nil {
-		t.Fatal("tampered or unpinned trial environment accepted")
+		t.Fatal("tampered trial environment accepted")
+	}
+	// Valid pinned bytes plus an extra unpinned data entry exercises the
+	// unpinned-data guard rather than failing earlier on the pinned digest.
+	if err := installV2TrialEnvironment(t.Context(), guest, pins.Environment, map[string][]byte{
+		envDigest: envBytes, digestOfBytes([]byte("other")): []byte("other"),
+	}); err == nil || !strings.Contains(err.Error(), "unpinned") {
+		t.Fatalf("unpinned trial environment accepted = %v", err)
 	}
 	if err := guest.WriteFile(t.Context(), V2TrialIdentityPath, []byte("substituted")); err != nil {
 		t.Fatal(err)
@@ -372,5 +379,17 @@ func TestV2TrialGuestIdentityAndEnvironmentTransfer(t *testing.T) {
 		if err := bad.validate(); err == nil {
 			t.Fatalf("invalid trial guest pins %s accepted", name)
 		}
+	}
+
+	// The worker-level binding validator refuses valid pinned bytes plus an
+	// extra unpinned environment entry as well.
+	workerPins := pins
+	workerPins.IdentityDigest = ""
+	worker := &V2TrialWorker{
+		Job:         V2TrialJob{Pins: workerPins},
+		Environment: map[string][]byte{envDigest: envBytes, digestOfBytes([]byte("other")): []byte("other")},
+	}
+	if err := worker.validateGuestBindings(); err == nil || !strings.Contains(err.Error(), "unpinned") {
+		t.Fatalf("worker accepted unpinned environment data = %v", err)
 	}
 }

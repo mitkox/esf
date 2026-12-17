@@ -216,66 +216,45 @@ type OrderV2ProfileTrial struct {
 	AllowOutQualification []string `json:"allow_out_qualification,omitempty"`
 	AllowOutPlanning      []string `json:"allow_out_planning,omitempty"`
 	AllowOutExecution     []string `json:"allow_out_execution,omitempty"`
-	// Alias field names accepted for the same split lists.
-	QualificationAllowOut []string `json:"qualification_allow_out,omitempty"`
-	CaptureAllowOut       []string `json:"capture_allow_out,omitempty"`
-	PlanningAllowOut      []string `json:"planning_allow_out,omitempty"`
-	ExecutionAllowOut     []string `json:"execution_allow_out,omitempty"`
 	// FixtureAllowOut names the fixture service destinations explicitly. Cube
 	// enforces host granularity, so no fixture host may overlap a trial,
 	// planning or execution-attempt destination.
-	FixtureAllowOut     []string                          `json:"fixture_allow_out,omitempty"`
-	FixturesAllowOut    []string                          `json:"fixtures_allow_out,omitempty"`
-	FixtureDestinations []string                          `json:"fixture_destinations,omitempty"`
-	FixtureHosts        []string                          `json:"fixture_hosts,omitempty"`
-	FixtureHost         string                            `json:"fixture_host,omitempty"`
-	Immutable           []OrderV2ProgramPin               `json:"immutable"`
-	Origin              string                            `json:"origin"`
-	IdleSeconds         int                               `json:"idle_seconds"`
-	MaxMinutes          int                               `json:"max_minutes"`
-	AllowedInputs       []string                          `json:"allowed_inputs"`
-	Fixtures            []string                          `json:"fixtures"`
-	Assignments         []evidence.OrderV2TrialAssignment `json:"assignments"`
-	Verification        OrderV2ProfileTrialVerification   `json:"verification"`
+	FixtureAllowOut []string                          `json:"fixture_allow_out,omitempty"`
+	Immutable       []OrderV2ProgramPin               `json:"immutable"`
+	Origin          string                            `json:"origin"`
+	IdleSeconds     int                               `json:"idle_seconds"`
+	MaxMinutes      int                               `json:"max_minutes"`
+	AllowedInputs   []string                          `json:"allowed_inputs"`
+	Fixtures        []string                          `json:"fixtures"`
+	Assignments     []evidence.OrderV2TrialAssignment `json:"assignments"`
+	Verification    OrderV2ProfileTrialVerification   `json:"verification"`
 	// Identity is the operator-approved short-lived trial-scoped test identity
 	// delivered to the trial guest before the browser harness runs. It is
 	// optional for legacy profiles and must be complete when any field is set.
-	Identity      OrderV2ProfileTrialIdentity `json:"identity,omitempty"`
-	TestIdentity  OrderV2ProfileTrialIdentity `json:"test_identity,omitempty"`
-	TrialIdentity OrderV2ProfileTrialIdentity `json:"trial_identity,omitempty"`
-	// EnvironmentManifest is an accepted alias for a single pinned slice
-	// environment manifest; the top-level environment block is canonical.
-	EnvironmentManifest OrderV2ProgramPin `json:"environment_manifest,omitempty"`
+	Identity OrderV2ProfileTrialIdentity `json:"identity,omitempty"`
 }
 
 // OrderV2ProfileTrialIdentity is one bounded, trial-scoped test identity. It
 // never names a reviewer, coordinator or gateway secret and is expected to be
 // a disposable lab identity that expires with the trial window.
 type OrderV2ProfileTrialIdentity struct {
-	Username        string `json:"username,omitempty"`
-	Password        string `json:"password,omitempty"`
-	Role            string `json:"role,omitempty"`
-	Realm           string `json:"realm,omitempty"`
-	ClientID        string `json:"client_id,omitempty"`
-	TTLSeconds      int    `json:"ttl_seconds,omitempty"`
-	LifetimeSeconds int    `json:"lifetime_seconds,omitempty"`
+	Username   string `json:"username,omitempty"`
+	Password   string `json:"password,omitempty"`
+	Role       string `json:"role,omitempty"`
+	Realm      string `json:"realm,omitempty"`
+	ClientID   string `json:"client_id,omitempty"`
+	TTLSeconds int    `json:"ttl_seconds,omitempty"`
 }
 
 var v2TrialIdentityToken = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$`)
 
 func (i OrderV2ProfileTrialIdentity) configured() bool {
 	return i.Username != "" || i.Password != "" || i.Role != "" || i.Realm != "" ||
-		i.ClientID != "" || i.TTLSeconds != 0 || i.LifetimeSeconds != 0
+		i.ClientID != "" || i.TTLSeconds != 0
 }
 
 func (i OrderV2ProfileTrialIdentity) lifetime() (int, error) {
-	if i.TTLSeconds != 0 && i.LifetimeSeconds != 0 && i.TTLSeconds != i.LifetimeSeconds {
-		return 0, errors.New("trial identity declares two different lifetimes")
-	}
-	if i.TTLSeconds != 0 {
-		return i.TTLSeconds, nil
-	}
-	return i.LifetimeSeconds, nil
+	return i.TTLSeconds, nil
 }
 
 // validate checks a trial identity. A zero identity is valid for legacy
@@ -383,6 +362,18 @@ const (
 	V2AttemptEnvironmentViewSchema = "esf/order/attempt/environment/v2"
 )
 
+// v2EnvironmentManifestBytesValid reports whether one environment manifest's
+// bytes are non-empty, bounded, and match its digest-shaped pin.
+func v2EnvironmentManifestBytesValid(data []byte, digest string) bool {
+	return len(data) > 0 && int64(len(data)) <= OrderV2EnvironmentManifestMaxBytes &&
+		evidenceDigestShapePattern.MatchString(digest) && digestOfBytes(data) == digest
+}
+
+// v2EnvironmentManifestValid additionally requires the fixed guest path.
+func v2EnvironmentManifestValid(file V2EnvironmentManifestFile) bool {
+	return v2EnvironmentPathAllowed(file.GuestPath) && v2EnvironmentManifestBytesValid(file.Data, file.Digest)
+}
+
 // OrderV2Profile is the complete versioned operator profile.
 type OrderV2Profile struct {
 	Schema          string                               `json:"schema"`
@@ -400,13 +391,7 @@ type OrderV2Profile struct {
 	Programs        OrderV2ProfilePrograms               `json:"programs"`
 	Trial           OrderV2ProfileTrial                  `json:"trial"`
 	Environment     OrderV2ProfileEnvironment            `json:"environment,omitempty"`
-	// TrialIdentity and EnvironmentManifest are accepted aliases of the nested
-	// trial.identity and environment.manifest fields.
-	TrialIdentity       OrderV2ProfileTrialIdentity `json:"trial_identity,omitempty"`
-	EnvironmentManifest OrderV2ProgramPin           `json:"environment_manifest,omitempty"`
-	// EnvironmentManifestSet is an accepted alias for environment.manifests.
-	EnvironmentManifestSet map[string]OrderV2ProgramPin `json:"environment_manifests,omitempty"`
-	RequiredFiles          []string                     `json:"required_files,omitempty"`
+	RequiredFiles   []string                             `json:"required_files,omitempty"`
 
 	// fileDigest binds the loaded profile to its exact file bytes. A profile
 	// assembled programmatically (tests) falls back to its canonical digest.
@@ -678,10 +663,7 @@ func (p OrderV2Profile) ValidateTrialContract() error {
 	if err := p.validateEgressSplit(); err != nil {
 		return err
 	}
-	identity, err := p.trialIdentity()
-	if err != nil {
-		return err
-	}
+	identity := t.Identity
 	if err := identity.validate(); err != nil {
 		return err
 	}
@@ -694,11 +676,7 @@ func (p OrderV2Profile) ValidateTrialContract() error {
 			return errors.New("trial identity lifetime exceeds the trial session limit")
 		}
 	}
-	environment, err := p.environmentConfig()
-	if err != nil {
-		return err
-	}
-	if err := environment.validate(); err != nil {
+	if err := p.Environment.validate(); err != nil {
 		return err
 	}
 	if len(t.Immutable) == 0 {
@@ -777,95 +755,7 @@ func (p OrderV2Profile) ValidateTrialContract() error {
 // present. Partial split configuration fails closed.
 func (t OrderV2ProfileTrial) egressSplitConfigured() bool {
 	return len(t.AllowOutQualification) > 0 || len(t.AllowOutPlanning) > 0 ||
-		len(t.AllowOutExecution) > 0 || len(t.FixtureAllowOut) > 0 ||
-		len(t.QualificationAllowOut) > 0 || len(t.PlanningAllowOut) > 0 ||
-		len(t.ExecutionAllowOut) > 0 || len(t.FixturesAllowOut) > 0 ||
-		len(t.FixtureDestinations) > 0 || len(t.CaptureAllowOut) > 0 ||
-		len(t.FixtureHosts) > 0 || t.FixtureHost != ""
-}
-
-// egressLists resolves the canonical split allowlists and their accepted
-// alias spellings. Conflicting values fail closed.
-func (t OrderV2ProfileTrial) egressLists() (qualification, planning, execution, fixture []string, split bool, err error) {
-	pick := func(name string, values ...[]string) ([]string, error) {
-		var chosen []string
-		for _, value := range values {
-			if len(value) == 0 {
-				continue
-			}
-			if chosen == nil {
-				chosen = value
-				continue
-			}
-			if !slices.Equal(chosen, value) {
-				return nil, fmt.Errorf("profile %s allowlist is declared twice with different values", name)
-			}
-		}
-		return chosen, nil
-	}
-	if qualification, err = pick("qualification", t.AllowOutQualification, t.QualificationAllowOut, t.CaptureAllowOut); err != nil {
-		return
-	}
-	if planning, err = pick("planning", t.AllowOutPlanning, t.PlanningAllowOut); err != nil {
-		return
-	}
-	if execution, err = pick("execution", t.AllowOutExecution, t.ExecutionAllowOut); err != nil {
-		return
-	}
-	fixtureHosts := t.FixtureHosts
-	if t.FixtureHost != "" {
-		fixtureHosts = append(slices.Clone(fixtureHosts), t.FixtureHost)
-	}
-	if fixture, err = pick("fixture", t.FixtureAllowOut, t.FixturesAllowOut, t.FixtureDestinations, fixtureHosts); err != nil {
-		return
-	}
-	split = t.egressSplitConfigured()
-	return
-}
-
-// trialIdentity resolves the canonical trial.identity and its accepted aliases.
-func (p OrderV2Profile) trialIdentity() (OrderV2ProfileTrialIdentity, error) {
-	var chosen OrderV2ProfileTrialIdentity
-	for _, candidate := range []OrderV2ProfileTrialIdentity{p.Trial.Identity, p.Trial.TestIdentity, p.Trial.TrialIdentity, p.TrialIdentity} {
-		if !candidate.configured() {
-			continue
-		}
-		if chosen.configured() && chosen != candidate {
-			return OrderV2ProfileTrialIdentity{}, errors.New("profile trial identity is declared twice with different values")
-		}
-		chosen = candidate
-	}
-	return chosen, nil
-}
-
-// environmentConfig resolves the canonical environment block and accepted
-// single-manifest aliases.
-func (p OrderV2Profile) environmentConfig() (OrderV2ProfileEnvironment, error) {
-	env := p.Environment
-	for _, alias := range []OrderV2ProgramPin{p.EnvironmentManifest, p.Trial.EnvironmentManifest} {
-		if alias.isZero() {
-			continue
-		}
-		if !env.Manifest.isZero() && env.Manifest != alias {
-			return OrderV2ProfileEnvironment{}, errors.New("profile environment manifest is declared twice with different values")
-		}
-		if len(env.Manifests) != 0 {
-			return OrderV2ProfileEnvironment{}, errors.New("profile environment must pin either manifest or manifests, not both")
-		}
-		env.Manifest = alias
-	}
-	if len(p.EnvironmentManifestSet) != 0 {
-		if !env.Manifest.isZero() {
-			return OrderV2ProfileEnvironment{}, errors.New("profile environment must pin either manifest or manifests, not both")
-		}
-		if len(env.Manifests) != 0 && !maps.Equal(env.Manifests, p.EnvironmentManifestSet) {
-			return OrderV2ProfileEnvironment{}, errors.New("profile environment manifests are declared twice with different values")
-		}
-		if len(env.Manifests) == 0 {
-			env.Manifests = p.EnvironmentManifestSet
-		}
-	}
-	return env, nil
+		len(t.AllowOutExecution) > 0 || len(t.FixtureAllowOut) > 0
 }
 
 // validateEgressSplit validates the additive per-guest-class allowlists while
@@ -875,10 +765,7 @@ func (p OrderV2Profile) validateEgressSplit() error {
 	if !t.egressSplitConfigured() {
 		return nil
 	}
-	qualification, planning, execution, fixture, _, err := t.egressLists()
-	if err != nil {
-		return err
-	}
+	qualification, planning, execution, fixture := t.AllowOutQualification, t.AllowOutPlanning, t.AllowOutExecution, t.FixtureAllowOut
 	if len(qualification) == 0 || len(planning) == 0 || len(execution) == 0 || len(fixture) == 0 {
 		return errors.New("profile split egress requires qualification, planning, execution and fixture allowlists together")
 	}
@@ -952,40 +839,31 @@ func (p OrderV2Profile) validateEgressSplit() error {
 // TrialAllowOut returns the trial guest's approved allowlist.
 func (p OrderV2Profile) TrialAllowOut() []string { return slices.Clone(p.Trial.AllowOut) }
 
+// guestAllowOut selects one split guest-class allowlist with the legacy shared
+// fallback when the profile does not configure a split.
+func (p OrderV2Profile) guestAllowOut(split, legacy []string) []string {
+	if p.Trial.egressSplitConfigured() {
+		return slices.Clone(split)
+	}
+	return slices.Clone(legacy)
+}
+
 // QualificationAllowOut returns the qualification/capture allowlist. Legacy
 // profiles without the split fall back to the shared trial list.
 func (p OrderV2Profile) QualificationAllowOut() []string {
-	if p.Trial.egressSplitConfigured() {
-		qualification, _, _, _, _, err := p.Trial.egressLists()
-		if err == nil {
-			return slices.Clone(qualification)
-		}
-	}
-	return slices.Clone(p.Trial.AllowOut)
+	return p.guestAllowOut(p.Trial.AllowOutQualification, p.Trial.AllowOut)
 }
 
 // PlanningAllowOut returns the planning guest allowlist. Legacy profiles fall
 // back to the shared trial list.
 func (p OrderV2Profile) PlanningAllowOut() []string {
-	if p.Trial.egressSplitConfigured() {
-		_, planning, _, _, _, err := p.Trial.egressLists()
-		if err == nil {
-			return slices.Clone(planning)
-		}
-	}
-	return slices.Clone(p.Trial.AllowOut)
+	return p.guestAllowOut(p.Trial.AllowOutPlanning, p.Trial.AllowOut)
 }
 
 // ExecutionAllowOut returns the execution-attempt allowlist. Legacy profiles
 // keep the policy runtime allowlist; split profiles use the profile list.
 func (p OrderV2Profile) ExecutionAllowOut(legacy []string) []string {
-	if p.Trial.egressSplitConfigured() {
-		_, _, execution, _, _, err := p.Trial.egressLists()
-		if err == nil {
-			return slices.Clone(execution)
-		}
-	}
-	return slices.Clone(legacy)
+	return p.guestAllowOut(p.Trial.AllowOutExecution, legacy)
 }
 
 func (e OrderV2ProfileEnvironment) validate() error {
@@ -1037,10 +915,7 @@ func (a OrderV2ProfileAttemptEnvironment) validate() error {
 // its exact digest and returns the fixed guest paths to write it to. A missing,
 // changed, oversized or non-object manifest fails closed.
 func (p OrderV2Profile) EnvironmentManifests() ([]V2EnvironmentManifestFile, error) {
-	e, err := p.environmentConfig()
-	if err != nil {
-		return nil, err
-	}
+	e := p.Environment
 	if !e.configured() {
 		return nil, nil
 	}
@@ -1103,10 +978,7 @@ func (p OrderV2Profile) EnvironmentManifests() ([]V2EnvironmentManifestFile, err
 // guest path, digest and bound bytes) and resolves the bytes from the
 // read-only input mount.
 func (p OrderV2Profile) environmentPins() ([]V2TrialEnvironmentFile, error) {
-	e, err := p.environmentConfig()
-	if err != nil {
-		return nil, err
-	}
+	e := p.Environment
 	if !e.configured() {
 		return nil, nil
 	}
@@ -1138,39 +1010,13 @@ func v2ManifestStringField(object map[string]json.RawMessage, keys ...string) st
 	return ""
 }
 
-// readV2PinnedDataFile reads one bounded regular owner-only file after
-// verifying the opened file is the same inode as the lstat result.
+// readV2PinnedDataFile reads one bounded, owner-only, non-symlink pinned file
+// through the canonical secretfile reader.
 func readV2PinnedDataFile(pin OrderV2ProgramPin, limit int64) ([]byte, error) {
 	if err := pin.pinnedFile(); err != nil {
 		return nil, err
 	}
-	before, err := os.Lstat(pin.Path)
-	if err != nil {
-		return nil, fmt.Errorf("unavailable: %w", err)
-	}
-	if !before.Mode().IsRegular() || before.Mode().Perm()&0077 != 0 {
-		return nil, errors.New("must be an owner-only regular file")
-	}
-	if before.Size() <= 0 || before.Size() > limit {
-		return nil, errors.New("is empty or oversized")
-	}
-	f, err := os.Open(pin.Path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !os.SameFile(before, info) || !info.Mode().IsRegular() {
-		return nil, errors.New("changed while opening")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) == 0 || int64(len(data)) > limit {
-		return nil, errors.New("is empty or oversized")
-	}
-	return data, nil
+	return secretfile.Read(pin.Path, limit)
 }
 
 // TrialInstructions reads the operator-approved trial.md bytes, verifies the
