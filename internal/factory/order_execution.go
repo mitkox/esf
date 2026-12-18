@@ -1,14 +1,17 @@
 package factory
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -17,6 +20,7 @@ import (
 	"github.com/mitkox/esf/internal/evidence"
 	"github.com/mitkox/esf/internal/repository"
 	"github.com/mitkox/esf/internal/sandbox"
+	"github.com/mitkox/esf/internal/sandbox/cube"
 	"github.com/mitkox/esf/internal/spec"
 )
 
@@ -414,6 +418,10 @@ type V2TaskOutput struct {
 	Paths       []string             `json:"paths,omitempty"`
 	Packet      string               `json:"packet"`
 	Observation V2AttemptObservation `json:"observation"`
+	// Projection is the digest of the qualified attempt's materialized
+	// projection manifest. Qualification input derivation requires it; legacy
+	// tests and attempts without a projector leave it empty.
+	Projection string `json:"projection,omitempty"`
 }
 
 // V2ExecutionSpend is the attempt ledger. Reservations are taken at admission
@@ -1210,6 +1218,14 @@ type V2StageResult struct {
 	Staged     repository.OrderDelta
 }
 
+// V2AttemptProjector is an optional trusted staging seam that materializes the
+// captured attempt's final projection. Production hosts implement it so the
+// qualification coordinator can derive the exact builder projection from the
+// journal; test stagers may omit it.
+type V2AttemptProjector interface {
+	V2Projection(ctx context.Context, staged V2StageResult) ([]OrderV2ProjectedFile, error)
+}
+
 // V2Stager keeps StageOrder/CaptureOrder inside trusted staging. Implementations
 // run in a prepared staging guest; tests use a local Git peer.
 type V2Stager interface {
@@ -1235,7 +1251,7 @@ func (s V2SandboxStager) V2Stage(ctx context.Context, req V2StageRequest) (V2Sta
 	if delta.OutputTree == "" || delta.ConfigSHA256 == "" {
 		return V2StageResult{}, errors.New("V2 staging returned no proof")
 	}
-	return V2StageResult{Directory: s.Directory, InputTree: delta.OutputTree, Allowed: slices.Clone(req.Writes), Staged: delta}, nil
+	return V2StageResult{Directory: s.Directory, Base: req.Base, InputTree: delta.OutputTree, Allowed: slices.Clone(req.Writes), Staged: delta}, nil
 }
 
 func (s V2SandboxStager) V2Apply(ctx context.Context, staged V2StageResult, patch []byte) (repository.OrderDelta, error) {
@@ -1244,6 +1260,57 @@ func (s V2SandboxStager) V2Apply(ctx context.Context, staged V2StageResult, patc
 }
 
 func (s V2SandboxStager) V2Cleanup(context.Context, V2StageResult) error { return nil }
+
+// V2Projection materializes the local staging tree's final projection for
+// qualification input derivation. It excludes Git metadata and enforces the
+// same approved path and byte bounds as the worker host projector.
+func (s V2SandboxStager) V2Projection(_ context.Context, staged V2StageResult) ([]OrderV2ProjectedFile, error) {
+	if s.Directory == "" || staged.Directory != s.Directory {
+		return nil, errors.New("V2 staging projection is not configured")
+	}
+	var files []OrderV2ProjectedFile
+	var total int64
+	err := filepath.WalkDir(s.Directory, func(name string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			if entry.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(s.Directory, name)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if orderV2QualifProjectionPath(rel) != nil {
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return errors.New("V2 staging projection contains a non-regular file")
+		}
+		data, err := os.ReadFile(name)
+		if err != nil || len(data) == 0 || int64(len(data)) > v2HostMaxProjectionFile {
+			return errors.New("V2 staging projection file is unreadable or oversized")
+		}
+		total += int64(len(data))
+		if total > v2HostMaxProjectionBytes || len(files) >= v2HostMaxProjectionFiles {
+			return errors.New("V2 staging projection exceeds its bound")
+		}
+		files = append(files, OrderV2ProjectedFile{Path: rel, Digest: digestOfBytes(data), Data: data})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, errors.New("V2 staging projection is empty")
+	}
+	slices.SortFunc(files, func(a, b OrderV2ProjectedFile) int { return strings.Compare(a.Path, b.Path) })
+	return files, nil
+}
 
 // V2AttemptExecution is what a trusted executor receives. It contains the
 // worker packet and, for a sample task, the private probe request. Neither is
@@ -1269,6 +1336,7 @@ type V2AttemptResult struct {
 	FailureDetail string
 	Observation   V2AttemptObservation
 	Usage         V2AttemptUsage
+	Projection    string
 }
 
 // V2AttemptExecutor runs the installed harness in trusted staging and returns
@@ -1404,6 +1472,17 @@ func (d *V2Desk) V2RunAttempt(ctx context.Context, id, attemptID string, stager 
 			if captureErr != nil {
 				class, _ := v2DeltaFailure(captureErr)
 				return settleFailure(class, "", cleanup(staged))
+			}
+			if projector, ok := stager.(V2AttemptProjector); ok {
+				projection, projErr := projector.V2Projection(ctx, staged)
+				if projErr != nil {
+					return settleFailure("stage-failed", "projection unavailable", cleanup(staged))
+				}
+				projectionDigest, storeErr := d.storeQualificationProjection(projection, staged.Base, capture.OutputTree)
+				if storeErr != nil {
+					return settleFailure("stage-failed", "projection unavailable", cleanup(staged))
+				}
+				result.Projection = projectionDigest
 			}
 			capture.ItemID, capture.DependsOn, capture.AllowedPaths = task.ID, v2SameRepoAncestors(proposal.Frozen.Tasks, task), slices.Clone(task.Writes)
 			result.Capture = &capture
@@ -1787,6 +1866,7 @@ func (d *V2Desk) V2SettleAttempt(id string, ev V2Event, result V2AttemptResult) 
 				}
 				output.Delta, output.InputTree, output.OutputTree = deltaHash, capture.InputTree, capture.OutputTree
 				output.PatchSHA256, output.Paths = capture.PatchSHA256, slices.Clone(capture.Paths)
+				output.Projection = result.Projection
 				attempt.Delta, attempt.OutputTree, attempt.PatchSHA256 = deltaHash, capture.OutputTree, capture.PatchSHA256
 				attempt.Paths = slices.Clone(capture.Paths)
 			}
@@ -2368,7 +2448,11 @@ func NewV2AttemptEnvironmentFactory(deps V2AttemptHostDeps) (V2AttemptEnvironmen
 		return nil, errors.New("V2 attempt execution requires protected V2 mode")
 	}
 	rt := deps.Desk.Policy().Runtime
-	if rt.Template == "" || rt.TimeoutSeconds <= 0 || rt.TimeoutSeconds > 7200 || len(rt.AllowOut) == 0 ||
+	allowOut := rt.AllowOut
+	if deps.Desk.profile != nil {
+		allowOut = deps.Desk.profile.ExecutionAllowOut(rt.AllowOut)
+	}
+	if rt.Template == "" || rt.TimeoutSeconds <= 0 || rt.TimeoutSeconds > 7200 || len(allowOut) == 0 ||
 		rt.Model == "" || !evidenceDigestShapePattern.MatchString(rt.AgentDigest) {
 		return nil, errors.New("invalid protected V2 execution settings")
 	}
@@ -2398,14 +2482,17 @@ func NewV2AttemptEnvironmentFactory(deps V2AttemptHostDeps) (V2AttemptEnvironmen
 			!evidenceDigestShapePattern.MatchString(rt.PolicyDigest) || rt.Model == "" {
 			return nil, errors.New("V2 attempt execution needs a pinned observer meter")
 		}
-		meter = v2OrderRuntimeMeter(rt)
 	}
 	now := deps.Now
 	if now == nil {
 		now = deps.Desk.Now
 	}
 	return func(ctx context.Context, attempt V2Attempt) (V2AttemptEnvironment, error) {
-		return openV2AttemptHost(ctx, deps, meter, now, attempt)
+		attemptMeter := meter
+		if attemptMeter == nil {
+			attemptMeter = v2AdmittedAttemptMeter(deps.Desk, attempt)
+		}
+		return openV2AttemptHost(ctx, deps, attemptMeter, now, attempt)
 	}, nil
 }
 
@@ -2427,6 +2514,385 @@ type v2AttemptHost struct {
 	stage      V2StageResult
 	released   bool
 	releaseErr error
+}
+
+// V2AttemptEnvironmentDatabase is the per-attempt database/schema view derived
+// from the pinned slice environment manifest. Unrelated manifest fields and
+// secrets never enter this view.
+type V2AttemptEnvironmentDatabase struct {
+	Endpoint string `json:"endpoint,omitempty"`
+	Database string `json:"database,omitempty"`
+	Schema   string `json:"schema,omitempty"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+	CA       string `json:"ca_pem,omitempty"`
+}
+
+// V2AttemptEnvironmentView is the attempt-specific derived environment file
+// delivered only to the execution-attempt guest. It carries the per-attempt
+// database view and lab CA, never the verbatim source manifests or unrelated
+// manifest secrets, and never enters the model worker packet.
+type V2AttemptEnvironmentView struct {
+	Schema          string    `json:"schema"`
+	Order           string    `json:"order"`
+	Attempt         string    `json:"attempt"`
+	Task            string    `json:"task,omitempty"`
+	OrderGeneration uint64    `json:"order_generation,omitempty"`
+	IssuedAt        time.Time `json:"issued_at"`
+	// CredentialExpiresAt is metadata until the lab provisions the attempt
+	// database role and enforces the lifetime; ESF derives only the attempt
+	// identifier and credential template.
+	CredentialExpiresAt time.Time                               `json:"credential_expires_at,omitzero"`
+	Database            *V2AttemptEnvironmentDatabase           `json:"database,omitempty"`
+	Databases           map[string]V2AttemptEnvironmentDatabase `json:"databases,omitempty"`
+}
+
+var (
+	// v2AttemptIDPattern admits only lowercase attempt IDs whose full slug can
+	// be preserved inside a PostgreSQL identifier.
+	v2AttemptIDPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
+	// v2AttemptIdentifierPattern is a lowercase unquoted PostgreSQL identifier
+	// of at most 63 bytes.
+	v2AttemptIdentifierPattern = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+	// v2AttemptPrefixPattern is a safe shared identifier prefix. It is never
+	// normalized; malformed, padded or uppercase prefixes fail closed.
+	v2AttemptPrefixPattern = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+)
+
+// v2AttemptSlug derives the attempt-unique suffix. Attempt IDs are validated
+// strictly and hyphens become underscores; distinct valid IDs cannot collide
+// because underscores are not admitted in raw attempt IDs.
+func v2AttemptSlug(attemptID string) (string, error) {
+	if !v2AttemptIDPattern.MatchString(attemptID) {
+		return "", fmt.Errorf("attempt identifier %q is malformed or exceeds the database identifier bound", attemptID)
+	}
+	return strings.ReplaceAll(attemptID, "-", "_"), nil
+}
+
+// v2AttemptBoundIdentifier returns a strictly validated, attempt-bound
+// identifier of at most 63 bytes. Explicit names are rejected unless they are
+// already malformed-free lowercase identifiers bound to this attempt through
+// {{attempt}} or the complete attempt slug; explicit names are never rewritten
+// or truncated. A shared prefix is validated and, when necessary, truncated so
+// the complete attempt-unique suffix survives.
+func v2AttemptBoundIdentifier(explicit, prefix, fallback, slug string) (string, error) {
+	if len(slug) == 0 || len(slug) > 63 || !v2AttemptIdentifierPattern.MatchString(slug) {
+		return "", fmt.Errorf("attempt slug %q is malformed", slug)
+	}
+	if strings.Contains(explicit, "{{attempt}}") {
+		candidate := strings.ReplaceAll(explicit, "{{attempt}}", slug)
+		if len(candidate) > 63 || !v2AttemptIdentifierPattern.MatchString(candidate) || !strings.Contains(candidate, slug) {
+			return "", fmt.Errorf("explicit attempt identifier template is malformed, unbound or exceeds 63 characters")
+		}
+		return candidate, nil
+	}
+	if explicit != "" {
+		if len(explicit) > 63 || !v2AttemptIdentifierPattern.MatchString(explicit) {
+			return "", fmt.Errorf("explicit attempt identifier %q is malformed or exceeds 63 characters", explicit)
+		}
+		if !strings.Contains(explicit, slug) {
+			return "", fmt.Errorf("explicit attempt identifier %q is not bound to attempt %q", explicit, slug)
+		}
+		return explicit, nil
+	}
+	if prefix == "" {
+		prefix = fallback
+	}
+	if prefix != "" && (len(prefix) > 63 || !v2AttemptPrefixPattern.MatchString(prefix)) {
+		return "", fmt.Errorf("attempt identifier prefix %q is malformed or too long", prefix)
+	}
+	if len(prefix)+len(slug) > 63 {
+		keep := 63 - len(slug)
+		if keep == 0 {
+			prefix = ""
+		} else {
+			if keep < len(prefix) {
+				prefix = prefix[:keep]
+			}
+		}
+	}
+	value := prefix + slug
+	if len(value) == 0 || len(value) > 63 || !v2AttemptIdentifierPattern.MatchString(value) {
+		return "", fmt.Errorf("attempt identifier derived from prefix %q is invalid", prefix)
+	}
+	return value, nil
+}
+
+// v2AttemptBoundPassword substitutes {{attempt}} in a non-empty database
+// password template and refuses a static password that is not bound to the
+// attempt. Empty passwords remain absent.
+func v2AttemptBoundPassword(raw, slug string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if len(raw) > 512 || strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, "\x00\r\n") {
+		return "", errors.New("attempt database password is malformed or oversized")
+	}
+	if !strings.Contains(raw, "{{attempt}}") && !strings.Contains(raw, slug) {
+		return "", errors.New("attempt database password is not bound to the attempt; use {{attempt}}")
+	}
+	value := strings.ReplaceAll(raw, "{{attempt}}", slug)
+	if len(value) == 0 || len(value) > 512 || strings.TrimSpace(value) != value || strings.ContainsAny(value, "\x00\r\n") {
+		return "", errors.New("attempt database password template is malformed or oversized")
+	}
+	return value, nil
+}
+
+// v2ValidateExecutionAllowOut verifies a split-profile execution attempt's
+// allowlist against the database endpoint hosts derived from the pinned
+// environment manifests. Only those database hosts may overlap the trial
+// allowlist, every derived database host must be reachable, and a split
+// profile without a pinned database endpoint fails closed. Legacy profiles
+// keep their runtime-derived execution allowlist behavior.
+func v2ValidateExecutionAllowOut(profile OrderV2Profile, allowOut []string, view V2AttemptEnvironmentView) error {
+	if !profile.Trial.egressSplitConfigured() {
+		return nil
+	}
+	endpoints := map[string]bool{}
+	if view.Database != nil && view.Database.Endpoint != "" {
+		endpoints[view.Database.Endpoint] = true
+	}
+	for _, name := range slices.Sorted(maps.Keys(view.Databases)) {
+		if endpoint := view.Databases[name].Endpoint; endpoint != "" {
+			endpoints[endpoint] = true
+		}
+	}
+	if len(endpoints) == 0 {
+		return errors.New("split execution egress requires a pinned database endpoint")
+	}
+	dbHosts := map[string]bool{}
+	for endpoint := range endpoints {
+		host, err := cube.AllowOutHost(endpoint)
+		if err != nil {
+			return fmt.Errorf("V2 attempt database endpoint %q is invalid: %w", endpoint, err)
+		}
+		dbHosts[host] = true
+	}
+	trialHosts, err := cube.AllowOutHosts(profile.Trial.AllowOut)
+	if err != nil {
+		return fmt.Errorf("profile trial allowlist: %w", err)
+	}
+	trialSet := map[string]bool{}
+	for _, host := range trialHosts {
+		trialSet[host] = true
+	}
+	execHosts, err := cube.AllowOutHosts(allowOut)
+	if err != nil {
+		return fmt.Errorf("profile execution allowlist: %w", err)
+	}
+	execSet := map[string]bool{}
+	for _, host := range execHosts {
+		execSet[host] = true
+		if trialSet[host] && !dbHosts[host] {
+			return fmt.Errorf("execution allowlist host %s overlaps the trial guest allowlist but is not a pinned database endpoint", host)
+		}
+	}
+	for _, host := range slices.Sorted(maps.Keys(dbHosts)) {
+		if !execSet[host] {
+			return fmt.Errorf("execution allowlist must include pinned database endpoint host %s", host)
+		}
+	}
+	return nil
+}
+
+func v2StringField(object map[string]json.RawMessage, keys ...string) string {
+	for _, key := range keys {
+		raw, ok := object[key]
+		if !ok {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) == nil && strings.TrimSpace(value) != "" {
+			return value
+		}
+		var number json.Number
+		if json.Unmarshal(raw, &number) == nil && number.String() != "" {
+			return number.String()
+		}
+	}
+	return ""
+}
+
+// v2BuildAttemptEnvironmentView derives the attempt-specific environment view
+// from the pinned manifests. The view carries only the per-attempt database/
+// schema/username identifiers, the attempt-scoped credential and the lab CA.
+// Unrelated manifest fields (Keycloak/fixture credentials, tokens or other
+// service settings) are not copied into the view. It is written only into the
+// attempt guest, separately from the model worker packet.
+func v2BuildAttemptEnvironmentView(attempt V2Attempt, files []V2EnvironmentManifestFile, cfg OrderV2ProfileAttemptEnvironment, now time.Time) (V2AttemptEnvironmentView, []byte, error) {
+	view := V2AttemptEnvironmentView{
+		Schema: V2AttemptEnvironmentViewSchema, Order: attempt.Order, Attempt: attempt.ID,
+		Task: attempt.Task, OrderGeneration: attempt.Generation, IssuedAt: now.UTC(),
+	}
+	ttl := cfg.CredentialTTLSeconds
+	if ttl <= 0 {
+		ttl = 3600
+	}
+	if ttl < 1 || ttl > 86400 {
+		return view, nil, errors.New("attempt environment credential lifetime is invalid")
+	}
+	view.CredentialExpiresAt = now.UTC().Add(time.Duration(ttl) * time.Second)
+	for _, file := range files {
+		if !v2EnvironmentManifestValid(file) {
+			return view, nil, errors.New("attempt environment manifest is missing or tampered")
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(file.Data, &object); err != nil || len(object) == 0 || object == nil {
+			return view, nil, errors.New("attempt environment manifest is not a JSON object")
+		}
+		dbObject := map[string]json.RawMessage{}
+		if raw, ok := object["database"]; ok {
+			if json.Unmarshal(raw, &dbObject) != nil {
+				dbObject = map[string]json.RawMessage{}
+			}
+		}
+		attemptObject := map[string]json.RawMessage{}
+		for _, key := range []string{"attempt", "attempt_environment"} {
+			if raw, ok := object[key]; ok {
+				if json.Unmarshal(raw, &attemptObject) == nil {
+					break
+				}
+				attemptObject = map[string]json.RawMessage{}
+			}
+		}
+		credObject := map[string]json.RawMessage{}
+		for _, key := range []string{"attempt_credentials"} {
+			if raw, ok := object[key]; ok {
+				if json.Unmarshal(raw, &credObject) == nil {
+					break
+				}
+				credObject = map[string]json.RawMessage{}
+			}
+		}
+		slug, err := v2AttemptSlug(attempt.ID)
+		if err != nil {
+			return view, nil, err
+		}
+		databasePrefix := cfg.DatabasePrefix
+		if databasePrefix == "" {
+			databasePrefix = v2StringField(dbObject, "attempt_database_prefix", "database_prefix")
+		}
+		if databasePrefix == "" {
+			databasePrefix = v2StringField(attemptObject, "database_prefix")
+		}
+		schemaPrefix := cfg.SchemaPrefix
+		if schemaPrefix == "" {
+			schemaPrefix = v2StringField(dbObject, "attempt_schema_prefix", "schema_prefix")
+		}
+		if schemaPrefix == "" {
+			schemaPrefix = v2StringField(attemptObject, "schema_prefix")
+		}
+		usernamePrefix := cfg.UsernamePrefix
+		if usernamePrefix == "" {
+			usernamePrefix = v2StringField(dbObject, "attempt_username_prefix", "username_prefix")
+		}
+		if usernamePrefix == "" {
+			usernamePrefix = v2StringField(attemptObject, "username_prefix")
+		}
+		// Explicit per-attempt names must be valid lowercase identifiers bound
+		// to this attempt (contain its full slug or the {{attempt}} template).
+		explicitDatabase := v2StringField(dbObject, "attempt_database")
+		if explicitDatabase == "" {
+			explicitDatabase = v2StringField(attemptObject, "database")
+		}
+		explicitSchema := v2StringField(dbObject, "attempt_schema")
+		if explicitSchema == "" {
+			explicitSchema = v2StringField(attemptObject, "schema")
+		}
+		explicitUsername := v2StringField(dbObject, "attempt_username", "username")
+		if explicitUsername == "" {
+			explicitUsername = v2StringField(credObject, "attempt_username", "username")
+		}
+		if explicitUsername == "" {
+			explicitUsername = v2StringField(attemptObject, "username")
+		}
+		if explicitUsername == "" {
+			explicitUsername = v2StringField(object, "attempt_username")
+		}
+		databaseName, err := v2AttemptBoundIdentifier(explicitDatabase, databasePrefix, "esf_attempt_", slug)
+		if err != nil {
+			return view, nil, fmt.Errorf("attempt database identifier: %w", err)
+		}
+		schemaName, err := v2AttemptBoundIdentifier(explicitSchema, schemaPrefix, "esf_attempt_", slug)
+		if err != nil {
+			return view, nil, fmt.Errorf("attempt schema identifier: %w", err)
+		}
+		username, err := v2AttemptBoundIdentifier(explicitUsername, usernamePrefix, "esf_attempt_", slug)
+		if err != nil {
+			return view, nil, fmt.Errorf("attempt username identifier: %w", err)
+		}
+		database := V2AttemptEnvironmentDatabase{
+			Database: databaseName,
+			Schema:   schemaName,
+			Username: username,
+			CA:       v2StringField(object, "ca_pem", "ca", "lab_ca", "ca_bundle", "ca_bundle_pem", "lab_ca_pem", "certificate_pem", "tls_ca_pem"),
+		}
+		database.Endpoint = v2StringField(dbObject, "endpoint")
+		if database.Endpoint == "" {
+			host := v2StringField(dbObject, "host")
+			port := v2StringField(dbObject, "port")
+			if host != "" && port != "" {
+				database.Endpoint = host + ":" + port
+			} else if host != "" {
+				database.Endpoint = host
+			} else {
+				database.Endpoint = v2StringField(object, "database_endpoint", "db_endpoint")
+			}
+		}
+		if database.CA == "" {
+			database.CA = v2StringField(dbObject, "ca_pem", "ca", "lab_ca", "ca_bundle", "ca_bundle_pem", "lab_ca_pem", "certificate_pem", "tls_ca_pem")
+		}
+		if database.CA == "" {
+			database.CA = v2StringField(attemptObject, "ca_pem", "ca", "lab_ca")
+		}
+		// The attempt gets its own database/schema/username and an attempt-bound
+		// credential template. A generic top-level credentials object is never
+		// read: only database/attempt_credentials containers and the explicit
+		// top-level attempt_password/database_password fields are accepted.
+		passwordRaw := v2StringField(credObject, "attempt_password", "role_password", "password", "secret")
+		if passwordRaw == "" {
+			passwordRaw = v2StringField(dbObject, "attempt_password", "role_password", "password", "secret")
+		}
+		if passwordRaw == "" {
+			passwordRaw = v2StringField(object, "attempt_password", "database_password")
+		}
+		password, err := v2AttemptBoundPassword(passwordRaw, slug)
+		if err != nil {
+			return view, nil, err
+		}
+		database.Password = password
+		if file.Name != "" {
+			if view.Databases == nil {
+				view.Databases = map[string]V2AttemptEnvironmentDatabase{}
+			}
+			view.Databases[file.Name] = database
+		}
+		if view.Database == nil && (database.Endpoint != "" || database.Password != "" || database.CA != "" || database.Database != "") {
+			view.Database = &database
+		}
+	}
+	raw, err := json.Marshal(view)
+	if err != nil {
+		return view, nil, err
+	}
+	if len(raw) == 0 || len(raw) > 1<<20 {
+		return view, nil, errors.New("attempt environment view exceeds its bound")
+	}
+	return view, raw, nil
+}
+
+func writeV2AttemptEnvironment(ctx context.Context, guest sandbox.Sandbox, raw []byte, digest string) error {
+	if guest == nil || ctx == nil || ctx.Err() != nil || len(raw) == 0 || len(raw) > 1<<20 || digestOfBytes(raw) != digest {
+		return errors.New("attempt environment view requires a live guest and exact bytes")
+	}
+	if err := guest.WriteFile(ctx, V2AttemptEnvironmentPath, raw); err != nil {
+		return fmt.Errorf("write attempt environment view: %w", err)
+	}
+	got, err := guest.ReadFile(ctx, V2AttemptEnvironmentPath)
+	if err != nil || digestOfBytes(got) != digest {
+		return errors.New("attempt guest did not retain the exact environment view")
+	}
+	return nil
 }
 
 func openV2AttemptHost(ctx context.Context, deps V2AttemptHostDeps, meter V2AttemptMeter, now func() time.Time, attempt V2Attempt) (*v2AttemptHost, error) {
@@ -2470,14 +2936,50 @@ func openV2AttemptHost(ctx context.Context, deps V2AttemptHostDeps, meter V2Atte
 		return nil, err
 	}
 	rt := deps.Desk.Policy().Runtime
-	internet := false
+	allowOut := slices.Clone(rt.AllowOut)
+	var envFiles []V2EnvironmentManifestFile
+	var envCfg OrderV2ProfileAttemptEnvironment
+	var profile OrderV2Profile
+	hasProfile := deps.Desk.hasV2Profile()
+	if hasProfile {
+		var profileErr error
+		profile, profileErr = deps.Desk.V2Profile()
+		if profileErr != nil {
+			return nil, profileErr
+		}
+		allowOut = profile.ExecutionAllowOut(rt.AllowOut)
+		envFiles, err = profile.EnvironmentManifests()
+		if err != nil {
+			return nil, err
+		}
+		envCfg = profile.Environment.Attempt
+	}
+	network, err := cube.GuestNetwork(allowOut)
+	if err != nil {
+		return nil, fmt.Errorf("V2 attempt guest network: %w", err)
+	}
+	var envRaw []byte
+	envDigest := ""
+	var envView V2AttemptEnvironmentView
+	if len(envFiles) > 0 {
+		envView, envRaw, err = v2BuildAttemptEnvironmentView(attempt, envFiles, envCfg, now())
+		if err != nil {
+			return nil, err
+		}
+		envDigest = digestOfBytes(envRaw)
+	}
+	if hasProfile {
+		if err := v2ValidateExecutionAllowOut(profile, allowOut, envView); err != nil {
+			return nil, err
+		}
+	}
 	timeout := time.Duration(rt.TimeoutSeconds) * time.Second
 	adapter := V2CreationAdapter{Provider: deps.Provider, Authority: deps.Desk, Guard: deps.Guard, Account: budget.Account, Now: now}
 	guest, err := adapter.Create(ctx, attempt.Order, attempt.ID, deps.Desk.v2FlowAttemptPhase(attempt), attempt.Lease, sandbox.Spec{
 		Template:    rt.Template,
 		IdleTimeout: timeout,
 		Metadata:    map[string]string{v2MetadataPurpose: "attempt"},
-		Network:     sandbox.Network{AllowInternet: &internet, AllowOut: slices.Clone(rt.AllowOut)},
+		Network:     network,
 	})
 	if err != nil {
 		return nil, errors.New("V2 attempt guest was not admitted")
@@ -2487,10 +2989,26 @@ func openV2AttemptHost(ctx context.Context, deps V2AttemptHostDeps, meter V2Atte
 		harness: harness, agent: agent, guest: guest, dest: "/workspace/repo",
 	}
 	if guest.Template() != rt.Template {
-		_ = host.V2Release(ctx)
-		return nil, errors.New("V2 attempt guest came from the wrong template")
+		return nil, host.releaseWithError(ctx, errors.New("V2 attempt guest came from the wrong template"))
+	}
+	if len(envRaw) > 0 {
+		if writeErr := writeV2AttemptEnvironment(ctx, guest, envRaw, envDigest); writeErr != nil {
+			return nil, host.releaseWithError(ctx, writeErr)
+		}
 	}
 	return host, nil
+}
+
+// releaseWithError releases the attempt guest and joins an unconfirmed
+// cleanup failure into the refusal that triggered the release.
+func (h *v2AttemptHost) releaseWithError(ctx context.Context, cause error) error {
+	if cause == nil {
+		cause = errors.New("V2 attempt guest was refused")
+	}
+	if err := h.V2Release(ctx); err != nil {
+		return errors.Join(cause, err)
+	}
+	return cause
 }
 
 // V2Stage materializes the approved projection and stages the dependency
@@ -2530,6 +3048,55 @@ func (h *v2AttemptHost) V2Stage(ctx context.Context, req V2StageRequest) (V2Stag
 		Base: h.attempt.Base, Projection: base.Manifest, Staged: combined,
 	}
 	return h.stage, nil
+}
+
+// V2Projection materializes the attempt's final tree under the approved
+// projection roots after the captured patch has been applied. The qualification
+// coordinator stores these bytes as content-addressed journal blobs so a later
+// worker can rebuild the exact builder projection without host sources.
+func (h *v2AttemptHost) V2Projection(ctx context.Context, staged V2StageResult) ([]OrderV2ProjectedFile, error) {
+	if h.released || !h.staged || staged.Directory != h.dest {
+		return nil, errors.New("V2 attempt projection is unavailable")
+	}
+	ex, err := h.guest.Execute(ctx, sandbox.Command{Argv: []string{"find", h.dest, "-type", "f", "-print"}, Dir: "/workspace"})
+	if err != nil || !ex.Succeeded() {
+		return nil, errors.New("V2 attempt projection could not be listed")
+	}
+	roots, err := v2ProjectionRoots(h.proposal, h.attempt)
+	if err != nil {
+		return nil, errors.New("V2 attempt projection roots are unavailable")
+	}
+	prefix := h.dest + "/"
+	seen := map[string]bool{}
+	var files []OrderV2ProjectedFile
+	var total int64
+	for _, line := range bytes.Split(bytes.TrimSpace([]byte(ex.Stdout)), []byte("\n")) {
+		full := string(line)
+		if !strings.HasPrefix(full, prefix) {
+			continue
+		}
+		rel := strings.TrimPrefix(full, prefix)
+		if orderV2QualifProjectionPath(rel) != nil || seen[rel] || !slices.ContainsFunc(roots, func(root string) bool {
+			return root == "." || rel == root || strings.HasPrefix(rel, root+"/")
+		}) {
+			continue
+		}
+		data, readErr := h.guest.ReadFile(ctx, prefix+rel)
+		if readErr != nil || len(data) == 0 || int64(len(data)) > v2HostMaxProjectionFile {
+			return nil, errors.New("V2 attempt projection file is unreadable or oversized")
+		}
+		total += int64(len(data))
+		if total > v2HostMaxProjectionBytes || len(files) >= v2HostMaxProjectionFiles {
+			return nil, errors.New("V2 attempt projection exceeds its bound")
+		}
+		seen[rel] = true
+		files = append(files, OrderV2ProjectedFile{Path: rel, Digest: digestOfBytes(data), Data: data})
+	}
+	if len(files) == 0 {
+		return nil, errors.New("V2 attempt projection is empty")
+	}
+	slices.SortFunc(files, func(a, b OrderV2ProjectedFile) int { return strings.Compare(a.Path, b.Path) })
+	return files, nil
 }
 
 // projectedFiles reads the host projection through its verified manifest. It
@@ -2783,12 +3350,28 @@ func (h *v2AttemptHost) V2Release(ctx context.Context) error {
 	return nil
 }
 
-// v2OrderRuntimeMeter is the production meter seam: observe around the whole
-// guest workload and require the signed final measurement.
-func v2OrderRuntimeMeter(rt OrderRuntime) V2AttemptMeter {
+// v2AdmittedAttemptMeter is the production attempt meter seam. It binds one
+// attempt's lease and created guest to the coordinator desk, claims and commits
+// the metering right through OrderRuntime.MeterAdmitted, observes around the
+// whole guest workload and requires the signed final measurement.
+func v2AdmittedAttemptMeter(desk *V2Desk, attempt V2Attempt) V2AttemptMeter {
 	return func(ctx context.Context, guest sandbox.Sandbox, lease string, limit int64, run func(context.Context) error) (V2AttemptUsage, *OrderUsage, error) {
-		usage, err := rt.Meter(ctx, guest.ID(), lease, rt.Model, limit, run)
+		if desk == nil || guest == nil || lease == "" || lease != attempt.Lease {
+			return V2AttemptUsage{}, nil, errors.New("V2 attempt meter does not bind the admitted attempt")
+		}
+		reservation, err := desk.Reservation(attempt.Order, attempt.ID)
+		if err != nil {
+			return V2AttemptUsage{}, nil, err
+		}
+		if !slices.Contains([]string{V2PhaseAttempt, V2PhaseRepair, V2PhaseVerification}, reservation.Phase) ||
+			reservation.CubeID == "" || reservation.CubeID != guest.ID() || limit != reservation.Micros {
+			return V2AttemptUsage{}, nil, errors.New("V2 attempt meter does not bind the reserved guest or ceiling")
+		}
+		usage, err := desk.Policy().Runtime.MeterAdmitted(ctx, desk, attempt.Order, attempt.ID, lease, run)
 		if len(usage.Reservation.Signature) == 0 || len(usage.Completion.Signature) == 0 {
+			if err != nil {
+				return V2AttemptUsage{}, nil, err
+			}
 			return V2AttemptUsage{}, nil, errors.New("V2 attempt meter returned no signed measurement")
 		}
 		micros := usage.Completion.Report.SpentMicros

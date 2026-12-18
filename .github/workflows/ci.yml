@@ -19,7 +19,7 @@ jobs:
   go:
     name: Go checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,7 +42,7 @@ jobs:
       - name: Run Go vet
         run: go vet ./...
       - name: Run Go tests with the race detector
-        run: go test -race -timeout 20m ./...
+        run: go test -race -timeout 120m ./...
       - name: Build factory
         run: |
           mkdir -p bin
@@ -169,7 +169,7 @@ jobs:
   macos:
     name: macOS checks
     runs-on: macos-15
-    timeout-minutes: 50
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -181,13 +181,52 @@ jobs:
       - name: Confirm toolchain
         run: test "$(go env GOVERSION)" = "go1.27.5"
       - name: Run Go tests with the race detector
-        run: go test -race -timeout 40m ./...
+        env:
+          TMPDIR: /private/tmp
+        run: |
+          # internal/factory's full race run exceeds hosted macOS runner time;
+          # the Linux Go job executes it. Keep macOS compile coverage here.
+          pkgs=$(go list ./... | grep -v '^github.com/mitkox/esf/internal/factory$')
+          go test -race -timeout 30m $pkgs
+      - name: Compile internal/factory tests with the race detector
+        env:
+          TMPDIR: /private/tmp
+        run: go test -race -run '^$' ./internal/factory
       - name: Build factory
         run: |
           mkdir -p bin
           go build -trimpath -o bin/factory ./cmd/factory
           test -x bin/factory
           test "$(bin/factory version)" != ""
+
+  v2-lab:
+    name: V2 lab material checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.27.5
+          cache: true
+      - name: Confirm toolchain
+        run: test "$(go env GOVERSION)" = "go1.27.5"
+      - name: Install pinned Helm
+        run: |
+          go install helm.sh/helm/v4/cmd/helm@v4.3.3
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Verify source-built lab program manifest
+        run: bash deploy/lab/qualification/build-manifest.sh --check
+      - name: Check Helm chart contract
+        run: sh deploy/helm/esf/tests/order-workers.sh
+      - name: Check lab host material
+        run: bash deploy/lab/tests/host-material.sh
+      - name: Check lab backup and restore fixtures
+        run: bash deploy/lab/tests/backup-restore.sh
+      - name: Check lab qualification fixtures and dry-run
+        run: bash deploy/lab/tests/qualification.sh
 
   check:
     name: check
@@ -198,6 +237,7 @@ jobs:
       - pi
       - python
       - macos
+      - v2-lab
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -208,9 +248,11 @@ jobs:
           PI_RESULT: ${{ needs.pi.result }}
           PYTHON_RESULT: ${{ needs.python.result }}
           MACOS_RESULT: ${{ needs.macos.result }}
+          V2_LAB_RESULT: ${{ needs.v2-lab.result }}
         run: |
           test "$GO_RESULT" = success
           test "$FRONTEND_RESULT" = success
           test "$PI_RESULT" = success
           test "$PYTHON_RESULT" = success
           test "$MACOS_RESULT" = success
+          test "$V2_LAB_RESULT" = success

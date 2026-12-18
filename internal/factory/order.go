@@ -58,6 +58,47 @@ type OrderConfig struct {
 	V2Queue             string `toml:"v2_queue"`
 	V2ExecutionQueue    string `toml:"v2_execution_queue"`
 	V2VerificationQueue string `toml:"v2_verification_queue"`
+	// V2CommandSocket is the private coordinator command socket served beside
+	// the V2 coordinator worker. It stays restricted to the local gateway
+	// service by peer credentials and never authenticates human operators
+	// directly. Empty keeps coordinator startup unchanged; the standalone
+	// `order v2 serve` command remains available.
+	V2CommandSocket string `toml:"v2_command_socket"`
+	// V2TrialSocket is the private coordinator trial-check/control socket
+	// served beside the V2 coordinator worker. The local gateway and trial
+	// relay use it for signed begin/end, Check and signed control frames;
+	// journal-free verification workers only attach guests through it. Empty
+	// keeps coordinator startup unchanged and trial callers fail closed.
+	V2TrialSocket string `toml:"v2_trial_socket"`
+	// V2TrialRelay is the allowlisted relay endpoint pinned into trial grants
+	// and guest manifests. It must be listed in the profile trial contract's
+	// AllowOut destinations.
+	V2TrialRelay string `toml:"v2_trial_relay"`
+	// V2AdmissionSocket is the private coordinator admission socket served
+	// beside the V2 coordinator worker. Journal-free verification callers use
+	// it for narrow first-use and signed-settlement primitives; the client
+	// carries no journal signing key or writer desk. Empty keeps coordinator
+	// startup unchanged and verification callers fail closed.
+	V2AdmissionSocket string `toml:"v2_admission_socket"`
+	// V2ProfileFile is the owner-only, read-only V2 operator profile. It carries
+	// no operator, provider, coordinator, journal or gateway credentials; the
+	// optional bounded trial.identity lab test credential is the only exception.
+	// It is the sole source of truth for V2 program pins and the
+	// production source of repositories, checks, people, limits, budget, risk
+	// and the trial guest contract. Empty keeps legacy library seams usable;
+	// production coordinator startup requires it.
+	V2ProfileFile string `toml:"v2_profile_file"`
+	// V2VerificationConfigFile is the coordinator-owned path to the dedicated
+	// credential-free verification worker role configuration. U10 mounts it
+	// only into the verification Deployment; it carries the minimal role
+	// fields, Cube credentials, sockets and input/output directories.
+	V2VerificationConfigFile string `toml:"v2_verification_config_file"`
+	// V2VerificationInputDir and V2VerificationOutputDir are the coordinator's
+	// views of the verification worker's digest-addressed read-only input
+	// mount and separate output staging directory. The coordinator materializes
+	// inputs there before dispatch and imports verified outputs from staging.
+	V2VerificationInputDir  string `toml:"v2_verification_input_dir"`
+	V2VerificationOutputDir string `toml:"v2_verification_output_dir"`
 }
 
 func orderRepository(source string) (string, error) {
@@ -142,6 +183,11 @@ func (c Config) validateOrders() error {
 			return fmt.Errorf("invalid or duplicate enrolled repository %q", repo)
 		}
 		seen[k] = true
+	}
+	if o.V2ProfileFile != "" {
+		if _, err := LoadOrderV2Profile(o.V2ProfileFile); err != nil {
+			return err
+		}
 	}
 	if c.ForgeConnector.Enabled {
 		if err := c.AllowLegacy(c.ForgeConnector.Mapping.Repository, ""); err != nil {

@@ -58,6 +58,11 @@ const (
 	v2ImpactMaxDifferences = 32
 	v2ImpactMaxReuse       = 128
 	v2ImpactMaxText        = 2048
+
+	// v2ImpactDifferenceRework marks a replacement of returned or trial-defect
+	// work. Its replacement may repeat the same frozen proposal under a fresh
+	// authorization generation; a requested scope change may not.
+	v2ImpactDifferenceRework = "rework"
 )
 
 // appendUnique keeps attributed identifiers and examples in first-seen order
@@ -252,6 +257,29 @@ type V2FeedbackAdvice struct {
 	Team           string `json:"team,omitempty"`
 }
 
+// validate bounds owner-readable advice. A recommendation or consequence is
+// free text; the recipient and team are identifiers. Nothing here grants work.
+func (a V2FeedbackAdvice) validate() error {
+	for _, field := range []struct {
+		name  string
+		value string
+		max   int
+	}{
+		{"recommendation", a.Recommendation, v2ImpactMaxText},
+		{"consequence", a.Consequence, v2ImpactMaxText},
+		{"recipient", a.Recipient, 200},
+		{"team", a.Team, 200},
+	} {
+		if len(field.value) > field.max || strings.ContainsAny(field.value, "\x00\r\n") {
+			return fmt.Errorf("V2 feedback advice %s is invalid", field.name)
+		}
+		if field.value != "" && strings.TrimSpace(field.value) != field.value {
+			return fmt.Errorf("V2 feedback advice %s is not canonical", field.name)
+		}
+	}
+	return nil
+}
+
 // V2ImpactNode is one checked mapping member.
 type V2ImpactNode struct {
 	Kind string `json:"kind"`
@@ -419,10 +447,14 @@ type V2ReusableOutput struct {
 // intact. It shows reusable outputs, rework and a cost range; the replacement
 // digest and the new generation appear only after fresh authorization.
 type V2ScopeDifference struct {
-	Schema          string             `json:"schema"`
-	ID              string             `json:"id"`
-	Order           string             `json:"order"`
-	Report          string             `json:"report"`
+	Schema string `json:"schema"`
+	ID     string `json:"id"`
+	Order  string `json:"order"`
+	Report string `json:"report"`
+	// Kind distinguishes a replacement for returned/trial-defect work (which
+	// may reuse the same frozen proposal under a new authorization generation)
+	// from a requested scope change that needs a different frozen proposal.
+	Kind            string             `json:"kind,omitempty"`
 	PriorScope      string             `json:"prior_scope"`
 	PriorGeneration uint64             `json:"prior_generation"`
 	PriorGrant      string             `json:"prior_grant,omitempty"`
@@ -1311,6 +1343,9 @@ func (d *V2Desk) V2ReconcileFeedback(id string, ev V2Event, claim V2FeedbackClai
 	if err := claim.validate(); err != nil {
 		return V2FeedbackOutcome{}, err
 	}
+	if err := advice.validate(); err != nil {
+		return V2FeedbackOutcome{}, err
+	}
 	classification, err := d.V2ClassifyFeedback(id, claim)
 	if err != nil {
 		return V2FeedbackOutcome{}, err
@@ -1319,9 +1354,10 @@ func (d *V2Desk) V2ReconcileFeedback(id string, ev V2Event, claim V2FeedbackClai
 		return d.v2FeedbackOutcomeFor(id, classification.Contributions[0].ID)
 	}
 	if classification.Class == V2FeedbackClosedCandidate {
+		closedOrder, _, _ := d.Load(id)
 		return V2FeedbackOutcome{
-			Schema: v2ImpactSchema, Order: id, Class: classification.Class,
-			Reason: classification.Reason, Impact: classification.Impact,
+			Schema: v2ImpactSchema, Order: id, Stage: closedOrder.Stage, Hold: closedOrder.Hold,
+			Class: classification.Class, Reason: classification.Reason, Impact: classification.Impact,
 		}, nil
 	}
 	reportID := v2ImpactReportID(ev.ID)
@@ -1456,9 +1492,10 @@ func (d *V2Desk) V2ReconcileFeedback(id string, ev V2Event, claim V2FeedbackClai
 	out, err := d.v2FeedbackOutcomeFor(id, claim.Contributions[0])
 	if err != nil {
 		if classification.Class == V2FeedbackClosedCandidate {
+			closedOrder, _, _ := d.Load(id)
 			return V2FeedbackOutcome{
-				Schema: v2ImpactSchema, Order: id, Class: V2FeedbackClosedCandidate,
-				Reason: classification.Reason,
+				Schema: v2ImpactSchema, Order: id, Stage: closedOrder.Stage, Hold: closedOrder.Hold,
+				Class: V2FeedbackClosedCandidate, Reason: classification.Reason,
 			}, nil
 		}
 		return out, err
@@ -1675,6 +1712,23 @@ func v2MirrorImpactHold(state *V2DecisionState, id, text string, at time.Time) {
 	}
 }
 
+// v2DifferencePins returns the model/tool digest pair recorded on a rework or
+// scope-difference binding. The validated V2 operator profile is the sole
+// V2 pin source; legacy runtime pins are only a fallback for profile-less
+// library fixtures.
+func (d *V2Desk) v2DifferencePins() (string, string) {
+	if d != nil && d.profile != nil {
+		p := d.profile.Programs
+		model := digestOf(d.policy.Runtime.Model + "\x00" + d.policy.Runtime.Harness + "\x00" + p.Planning.Digest + "\x00" + p.Feedback.Digest)
+		tools := digestOf([]string{p.Planning.Digest, p.Feedback.Digest, p.Builder.Digest, p.Installer.Digest, p.Verifier.Digest, p.Observer.Digest, p.Sanitizer.Digest})
+		return model, tools
+	}
+	return digestOf(d.policy.Runtime.Model + "\x00" + d.policy.Runtime.Harness), digestOf([]string{
+		d.policy.Runtime.Builder.Digest, d.policy.Runtime.Installer.Digest,
+		d.policy.Runtime.Verifier.Digest, d.policy.Runtime.Planner.Digest,
+	})
+}
+
 // v2FreezeDifference records the requested change against the intact prior
 // scope, the reusable confirmed outputs, the rework and a cost range.
 func (d *V2Desk) v2FreezeDifference(order V2Order, state *V2ImpactState, report string, cls V2FeedbackClassification, claim V2FeedbackClaim, now time.Time) (V2ScopeDifference, error) {
@@ -1700,11 +1754,7 @@ func (d *V2Desk) v2FreezeDifference(order V2Order, state *V2ImpactState, report 
 	if grantErr == nil {
 		difference.PriorGrant = grant.ID
 	}
-	difference.Model = digestOf(d.policy.Runtime.Model + "\x00" + d.policy.Runtime.Harness)
-	difference.Tools = digestOf([]string{
-		d.policy.Runtime.Builder.Digest, d.policy.Runtime.Installer.Digest,
-		d.policy.Runtime.Verifier.Digest, d.policy.Runtime.Planner.Digest,
-	})
+	difference.Model, difference.Tools = d.v2DifferencePins()
 	for _, taskID := range cls.Impact.Independent {
 		output, ok := execution.Outputs[taskID]
 		if !ok {
@@ -1925,6 +1975,43 @@ func (d *V2Desk) V2ResolveFeedback(id string, ev V2Event, res V2FeedbackResoluti
 		}
 	}
 	return out, nil
+}
+
+// V2ResolveFeedbackAs applies an owner resolution only when person is the
+// report's mapped owner under the current policy and still holds a role. A
+// different local principal, an unenrolled/revoked owner, an unknown report or
+// a closed/unknown mapping is refused; no resolution is silently recorded.
+func (d *V2Desk) V2ResolveFeedbackAs(id string, ev V2Event, person string, res V2FeedbackResolution) (V2FeedbackOutcome, error) {
+	var out V2FeedbackOutcome
+	if err := ev.Validate(); err != nil {
+		return out, err
+	}
+	if ev.Project != d.policy.Project || ev.Action != v2ImpactResolve || ev.Principal != person || person == "" || person != strings.TrimSpace(person) {
+		return out, errors.New("invalid V2 feedback resolution event")
+	}
+	registered, ok := d.policy.Approvals.People[person]
+	if !ok || registered.GitHub == "" || registered.Teams == "" || len(registered.Roles) == 0 {
+		return out, errV2DecisionIneligible
+	}
+	order, _, err := d.Load(id)
+	if err != nil {
+		return out, err
+	}
+	if v2ClosedStage(order.Stage) {
+		return out, errV2GatewayClosed
+	}
+	state, err := v2ImpactStateFor(&order)
+	if err != nil {
+		return out, err
+	}
+	record, ok := state.Reports[res.Report]
+	if !ok {
+		return out, errors.New("unknown V2 feedback report")
+	}
+	if record.Owner == "" || record.Owner != person {
+		return out, errV2DecisionIneligible
+	}
+	return d.V2ResolveFeedback(id, ev, res)
 }
 
 func (d *V2Desk) v2FeedbackState(id string) (V2ImpactState, error) {
@@ -2165,7 +2252,7 @@ func (d *V2Desk) V2AdvanceDifference(id string, ev V2Event) (V2ScopeDifference, 
 		if !ok {
 			return "", errors.New("V2 order has no sealed replacement scope")
 		}
-		if frozen.Digest == difference.PriorScope {
+		if frozen.Digest == difference.PriorScope && difference.Kind != v2ImpactDifferenceRework {
 			return "", errors.New("the replacement scope is not frozen yet")
 		}
 		order.Generation++
@@ -2258,7 +2345,10 @@ func (d *V2Desk) V2ReuseOutput(id string, ev V2Event, req V2ReuseRequest) (V2Reu
 		if !ok {
 			return "", errors.New("V2 reuse needs the sealed replacement scope")
 		}
-		if difference.Replacement != frozen.Digest || frozen.Digest == difference.PriorScope {
+		if difference.Replacement != frozen.Digest {
+			return "", errV2ReuseUnproven
+		}
+		if frozen.Digest == difference.PriorScope && difference.Kind != v2ImpactDifferenceRework {
 			return "", errV2ReuseUnproven
 		}
 		grant, err := v2CurrentGrant(*order, d.Now())

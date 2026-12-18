@@ -31,6 +31,12 @@ func v2TestDesk(t *testing.T) (*V2Desk, Config) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// V2 policies require an explicit dedicated proof key distinct from the
+	// console read key (KTD6).
+	proofPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	keyFile := filepath.Join(root, "order.key")
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
@@ -53,6 +59,10 @@ func v2TestDesk(t *testing.T) (*V2Desk, Config) {
 	}
 	policy := OrderPolicy{
 		Project: "proj",
+		Approvals: OrderApprovals{
+			ProofKey:     proofPub,
+			ProofKeyMode: ProofKeyModeDedicated,
+		},
 		Repositories: map[string]OrderRepository{
 			"api": {Source: "local:" + repo, Base: strings.Repeat("a", 40), Slug: "acme/api"},
 		},

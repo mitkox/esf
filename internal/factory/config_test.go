@@ -3,6 +3,8 @@ package factory
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2605,8 +2607,7 @@ func TestV2ActivationDerivesCoordinatorQueue(t *testing.T) {
 	if err := protected.ValidateV2Worker(V2RoleCoordinator); err != nil {
 		t.Fatalf("coordinator rejected with derived queues: %v", err)
 	}
-	execution := protected
-	execution.Orders.KeyFile = ""
+	execution := v2ExecutionWorkerConfig(protected)
 	if err := execution.ValidateV2Worker(V2RoleExecution); err != nil {
 		t.Fatalf("execution rejected with derived queues: %v", err)
 	}
@@ -2726,25 +2727,72 @@ func TestV2ActivationWorkerCredentials(t *testing.T) {
 		},
 		"execution with key":   func(c *Config) { c.Orders.KeyFile = cfg.Orders.KeyFile },
 		"execution with token": func(c *Config) { c.Orders.KeyFile = ""; c.Orders.PermissionTokenFile = "permission.token" },
+		"verification with key": func(c *Config) {
+			c.Orders.KeyFile = cfg.Orders.KeyFile
+		},
+		"verification with token": func(c *Config) {
+			c.Orders.KeyFile = ""
+			c.Orders.PermissionTokenFile = "permission.token"
+		},
+		"verification with harness": func(c *Config) {
+			c.Orders.KeyFile = ""
+			c.Orders.PermissionTokenFile = ""
+			c.Harnesses = map[string]HarnessConfig{"agent": {Type: "generic", Executable: "/opt/esf/agent"}}
+		},
+		"verification with forge": func(c *Config) {
+			c.Orders.KeyFile = ""
+			c.Orders.PermissionTokenFile = ""
+			c.ForgeConnector.Enabled = true
+		},
+		"verification with github": func(c *Config) {
+			c.Orders.KeyFile = ""
+			c.Orders.PermissionTokenFile = ""
+			c.ForgeConnector.GitHub.Enabled = true
+		},
+		"verification with policy": func(c *Config) {
+			c.Orders.KeyFile = ""
+			c.Orders.PermissionTokenFile = ""
+		},
 	} {
 		bad := cfg
 		mutate(&bad)
 		role := V2RoleCoordinator
-		if strings.HasPrefix(name, "execution") {
+		if strings.HasPrefix(name, "execution") || strings.HasPrefix(name, "verification") {
 			role = strings.Fields(name)[0]
 		}
 		if err := bad.ValidateV2Worker(role); err == nil {
 			t.Fatalf("%s: unsafe V2 worker was accepted", name)
 		}
 	}
-	execution := cfg
-	execution.Orders.KeyFile = ""
-	execution.Orders.PermissionTokenFile = ""
+	execution := v2ExecutionWorkerConfig(cfg)
 	if err := execution.ValidateV2Worker(V2RoleExecution); err != nil {
 		t.Fatalf("valid execution worker rejected: %v", err)
 	}
-	if err := execution.ValidateV2Worker("verification"); err == nil {
-		t.Fatal("verification role was accepted as a V2 worker role")
+	for name, mutate := range map[string]func(*Config){
+		"policy":           func(c *Config) { c.Orders.PolicyFile = cfg.Orders.PolicyFile },
+		"journal":          func(c *Config) { c.Orders.Root = cfg.Orders.Root },
+		"trust":            func(c *Config) { c.Orders.PublicKey = cfg.Orders.PublicKey },
+		"enrollment":       func(c *Config) { c.Orders.Repositories = cfg.Orders.Repositories },
+		"profile":          func(c *Config) { c.Orders.V2ProfileFile = "/etc/esf/v2-profile.json" },
+		"command socket":   func(c *Config) { c.Orders.V2CommandSocket = "/run/esf/command.sock" },
+		"admission socket": func(c *Config) { c.Orders.V2AdmissionSocket = "/run/esf/admission.sock" },
+		"trial socket":     func(c *Config) { c.Orders.V2TrialSocket = "/run/esf/trial.sock" },
+		"trial relay":      func(c *Config) { c.Orders.V2TrialRelay = "relay.example:7443" },
+		"v1 mode":          func(c *Config) { c.Orders.Mode = "protected" },
+	} {
+		bad := v2ExecutionWorkerConfig(cfg)
+		mutate(&bad)
+		if err := bad.ValidateV2Worker(V2RoleExecution); err == nil {
+			t.Fatalf("execution worker accepted %s authority", name)
+		}
+	}
+	// Verification rejects the shared policy/model/gateway authority that the
+	// coordinator configuration carries.
+	if err := cfg.ValidateV2Worker(V2RoleVerification); err == nil || !strings.Contains(err.Error(), "policy authority") {
+		t.Fatalf("verification accepted the shared policy file: %v", err)
+	}
+	if err := execution.ValidateV2Worker(V2RoleVerification); err == nil || !strings.Contains(err.Error(), "V2 verification") {
+		t.Fatalf("credential-free verification without its dedicated role config was accepted: %v", err)
 	}
 	if err := execution.ValidateV2Worker("staging"); err == nil {
 		t.Fatal("journal worker accepted a non-worker role")
@@ -2825,43 +2873,266 @@ func TestV2ConfigValidateWiresActivation(t *testing.T) {
 	}
 }
 
-func TestV2WorkerEntrypointsFailFast(t *testing.T) {
+func TestV2WorkerEntrypointsValidateUnsafeConfigBeforeStart(t *testing.T) {
 	ctx := context.Background()
 	_, cfg := v2TestDesk(t)
-	for name, entrypoint := range map[string]error{
-		"coordinator":       RunV2OrderWorker(ctx, cfg, V2RoleCoordinator),
-		"execution":         RunV2OrderWorker(ctx, cfg, V2RoleExecution),
-		"verification":      RunV2OrderWorker(ctx, cfg, "verification"),
-		"group-coordinator": RunOrderWorkerGroup(ctx, cfg, V2RoleCoordinator),
-		"group-execution":   RunOrderWorkerGroup(ctx, cfg, V2RoleExecution),
-	} {
-		if !errors.Is(entrypoint, ErrV2LifecycleUnavailable) {
-			t.Fatalf("%s: got %v, want ErrV2LifecycleUnavailable", name, entrypoint)
-		}
-		if !strings.Contains(entrypoint.Error(), "V2 lifecycle wiring is not available in this build; V2 is a library preview") {
-			t.Fatalf("%s: unclear lifecycle error: %v", name, entrypoint)
-		}
+	// A verification role with the shared policy authority fails closed before
+	// any Temporal client or poller exists. The credential-free role config and
+	// activity registration arrive with the verification unit.
+	sharedPolicy := cfg
+	sharedPolicy.Orders.KeyFile = ""
+	sharedPolicy.Orders.PermissionTokenFile = ""
+	if err := RunV2OrderWorker(ctx, sharedPolicy, V2RoleVerification); err == nil || !strings.Contains(err.Error(), "policy authority") {
+		t.Fatalf("verification accepted shared policy authority: %v", err)
 	}
-	// The fail-fast path runs before environment, credential or delivery
-	// validation, so a stale Deployment or mixed configuration still reports
-	// the lifecycle preview error instead of opening a desk or starting a
-	// worker.
+	credentialFree := cfg
+	credentialFree.Orders.KeyFile = ""
+	credentialFree.Orders.PermissionTokenFile = ""
+	credentialFree.Orders.PolicyFile = ""
+	credentialFree.Orders.PublicKey = ""
+	if err := RunV2OrderWorker(ctx, credentialFree, V2RoleVerification); err == nil ||
+		!strings.Contains(err.Error(), "V2 verification") {
+		t.Fatalf("verification did not fail closed on its missing config/profile seam: %v", err)
+	}
+	// Delivery capabilities are refused before the Temporal dial.
 	delivery := cfg
 	delivery.Lifecycle.Enabled = true
-	delivery.Orders.PermissionTokenFile = "permission.token"
-	t.Setenv("ESF_EXPECT_V2_MODE", V2Drain)
-	if err := RunV2OrderWorker(ctx, delivery, V2RoleCoordinator); !errors.Is(err, ErrV2LifecycleUnavailable) {
-		t.Fatalf("delivery/mixed V2 worker got %v, want ErrV2LifecycleUnavailable", err)
+	if err := RunV2OrderWorker(ctx, delivery, V2RoleCoordinator); err == nil || !strings.Contains(err.Error(), "delivery capabilities") {
+		t.Fatalf("V2 worker accepted delivery capabilities: %v", err)
 	}
+	// Expected mode/queue/project checks fail before a worker is created.
+	t.Setenv("ESF_EXPECT_V2_MODE", V2Drain)
+	if err := RunV2OrderWorker(ctx, cfg, V2RoleCoordinator); err == nil || !strings.Contains(err.Error(), "unexpected V2 orders mode") {
+		t.Fatalf("V2 worker did not check ESF_EXPECT_V2_MODE: %v", err)
+	}
+	t.Setenv("ESF_EXPECT_V2_MODE", cfg.Orders.V2Mode)
 	t.Setenv("ESF_EXPECT_ORDER_PROJECT", "other")
-	if err := RunOrderWorkerGroup(ctx, delivery, V2RoleExecution); !errors.Is(err, ErrV2LifecycleUnavailable) {
-		t.Fatalf("mixed V2 worker group got %v, want ErrV2LifecycleUnavailable", err)
+	if err := RunV2OrderWorker(ctx, cfg, V2RoleCoordinator); err == nil || !strings.Contains(err.Error(), "unexpected order project") {
+		t.Fatalf("V2 worker did not check ESF_EXPECT_ORDER_PROJECT: %v", err)
 	}
 	// V1 behavior is unchanged: disabled V2 routes to the V1 role checks and
-	// never reports the V2 lifecycle preview error.
+	// never reports the V2 lifecycle seam error.
 	disabled := cfg
 	disabled.Orders.V2Mode = V2Disabled
 	if err := RunOrderWorkerGroup(ctx, disabled, "verification"); err == nil || errors.Is(err, ErrV2LifecycleUnavailable) {
 		t.Fatalf("disabled V2 did not take the V1 path: %v", err)
+	}
+	if err := RunOrderWorkerGroup(ctx, disabled, "coordinator"); err == nil || strings.Contains(err.Error(), "V2 ") {
+		t.Fatalf("disabled V2 coordinator did not take the V1 path: %v", err)
+	}
+}
+
+// ── U3: explicit proof key mode and strict policy decoding ──────────────────
+
+func TestOrderApprovalsProofKeyResolution(t *testing.T) {
+	readPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		approvals OrderApprovals
+		want      ed25519.PublicKey
+		wantErr   string
+	}{
+		{
+			name:      "dedicated",
+			approvals: OrderApprovals{ProofKeyMode: ProofKeyModeDedicated, ProofKey: proofPub},
+			want:      proofPub,
+		},
+		{
+			name:      "legacy-read",
+			approvals: OrderApprovals{ProofKeyMode: ProofKeyModeLegacyRead},
+			want:      readPub,
+		},
+		{
+			name:      "unset",
+			approvals: OrderApprovals{},
+			wantErr:   "explicitly dedicated",
+		},
+		{
+			name:      "invalid mode",
+			approvals: OrderApprovals{ProofKeyMode: "read"},
+			wantErr:   "explicitly dedicated",
+		},
+		{
+			name:      "dedicated without key even with read key",
+			approvals: OrderApprovals{ProofKeyMode: ProofKeyModeDedicated},
+			wantErr:   "dedicated proof key is missing",
+		},
+		{
+			name:      "dedicated malformed key",
+			approvals: OrderApprovals{ProofKeyMode: ProofKeyModeDedicated, ProofKey: []byte("short")},
+			wantErr:   "dedicated proof key has length",
+		},
+		{
+			name:      "dedicated reuses read key",
+			approvals: OrderApprovals{ProofKeyMode: ProofKeyModeDedicated, ProofKey: readPub},
+			wantErr:   "must differ from the read key",
+		},
+		{
+			name:      "dedicated with another key",
+			approvals: OrderApprovals{ProofKeyMode: ProofKeyModeDedicated, ProofKey: otherPub},
+			want:      otherPub,
+		},
+		{
+			name:      "legacy-read pins proof key",
+			approvals: OrderApprovals{ProofKeyMode: ProofKeyModeLegacyRead, ProofKey: proofPub},
+			wantErr:   "must not pin a dedicated proof key",
+		},
+		{
+			name:      "legacy-read without read key",
+			approvals: OrderApprovals{ProofKeyMode: ProofKeyModeLegacyRead},
+			want:      readPub,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.approvals.ProofVerificationKey(readPub)
+			if tc.name == "legacy-read without read key" {
+				got, err = tc.approvals.ProofVerificationKey(nil)
+				if err == nil || !strings.Contains(err.Error(), "needs a valid read public key") {
+					t.Fatalf("legacy-read without read key = %v", err)
+				}
+				return
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ProofVerificationKey = %v, want error containing %q", err, tc.wantErr)
+				}
+				if got != nil {
+					t.Fatalf("failed resolution returned a key")
+				}
+				return
+			}
+			if err != nil || !bytes.Equal(got, tc.want) {
+				t.Fatalf("ProofVerificationKey = %x, %v; want %x", got, err, tc.want)
+			}
+			clone := ed25519.PublicKey(tc.approvals.ProofKey)
+			if tc.approvals.ProofKeyMode == ProofKeyModeLegacyRead {
+				clone = readPub
+			}
+			got[0] ^= 0xff
+			if bytes.Equal(got, clone) {
+				t.Fatal("resolved proof key was not cloned")
+			}
+		})
+	}
+	// A dedicated policy must not accept read-key reuse even though a valid read
+	// key exists; policy-level validation enforces the same rule.
+	policy := OrderPolicy{
+		Project: "power", ReadPublicKey: readPub,
+		Approvals: OrderApprovals{ProofKeyMode: ProofKeyModeDedicated, ProofKey: readPub},
+	}
+	if err := policy.ValidateDedicatedProofPolicy(); err == nil || !strings.Contains(err.Error(), "must differ from the read key") {
+		t.Fatalf("dedicated policy reused the read key: %v", err)
+	}
+	policy.Approvals.ProofKey = proofPub
+	if err := policy.ValidateDedicatedProofPolicy(); err != nil {
+		t.Fatalf("dedicated policy with a distinct proof key: %v", err)
+	}
+	policy.Approvals.ProofKeyMode = ProofKeyModeLegacyRead
+	policy.Approvals.ProofKey = nil
+	if err := policy.ValidateDedicatedProofPolicy(); err == nil || !strings.Contains(err.Error(), "requires proof key mode dedicated") {
+		t.Fatalf("legacy-read policy passed dedicated validation: %v", err)
+	}
+	policy.Approvals.ProofKeyMode = ""
+	if err := policy.ValidateDedicatedProofPolicy(); err == nil {
+		t.Fatal("unset proof key mode passed dedicated validation")
+	}
+}
+
+func TestOrderPolicyProofKeyJSONDecodeIsStrict(t *testing.T) {
+	readPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readB64 := base64.StdEncoding.EncodeToString(readPub)
+	proofB64 := base64.StdEncoding.EncodeToString(proofPub)
+	people := `"People":{"ana":{"Teams":"ana-teams","GitHub":"ana-gh","Roles":["reviewer"]}}`
+	raw := func(proofFields string) []byte {
+		return []byte(`{"Project":"power","ReadPublicKey":"` + readB64 + `","Approvals":{"Tenant":"11111111-1234-4321-8123-123456789012",` + people + proofFields + `}}`)
+	}
+	decode := func(t *testing.T, body []byte) (OrderPolicy, error) {
+		t.Helper()
+		var policy OrderPolicy
+		err := decodeOrder(body, &policy)
+		return policy, err
+	}
+	// Both documented snake_case names and Go field names are accepted.
+	for _, tc := range []struct {
+		name        string
+		proofFields string
+		wantMode    string
+		wantKey     []byte
+	}{
+		{"snake case", `,"proof_key":"` + proofB64 + `","proof_key_mode":"dedicated"`, ProofKeyModeDedicated, proofPub},
+		{"go field names", `,"ProofKey":"` + proofB64 + `","ProofKeyMode":"dedicated"`, ProofKeyModeDedicated, proofPub},
+		{"legacy read", `,"proof_key_mode":"legacy-read"`, ProofKeyModeLegacyRead, nil},
+		{"unset legacy policy", ``, "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy, err := decode(t, raw(tc.proofFields))
+			if err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if policy.Approvals.ProofKeyMode != tc.wantMode || !bytes.Equal(policy.Approvals.ProofKey, tc.wantKey) {
+				t.Fatalf("decoded proof settings = %q %x, want %q %x", policy.Approvals.ProofKeyMode, policy.Approvals.ProofKey, tc.wantMode, tc.wantKey)
+			}
+			if policy.Project != "power" || !bytes.Equal(policy.ReadPublicKey, readPub) || policy.Approvals.People["ana"].GitHub != "ana-gh" {
+				t.Fatalf("decode lost existing policy fields: %+v", policy)
+			}
+		})
+	}
+	// JSON marshaling uses the documented proof_key/proof_key_mode names and
+	// round-trips through the strict decoder.
+	encoded, err := json.Marshal(OrderPolicy{
+		Project: "power", ReadPublicKey: readPub,
+		Approvals: OrderApprovals{
+			ProofKey: proofPub, ProofKeyMode: ProofKeyModeDedicated,
+			People: map[string]OrderPerson{"ana": {Teams: "ana-teams", GitHub: "ana-gh", Roles: []string{"reviewer"}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"proof_key"`) || !strings.Contains(string(encoded), `"proof_key_mode":"dedicated"`) {
+		t.Fatalf("marshaled policy does not use proof_key names: %s", encoded)
+	}
+	roundTrip, err := decode(t, encoded)
+	if err != nil || !bytes.Equal(roundTrip.Approvals.ProofKey, proofPub) || roundTrip.Approvals.ProofKeyMode != ProofKeyModeDedicated {
+		t.Fatalf("proof policy round-trip = %+v, %v", roundTrip.Approvals, err)
+	}
+	for _, tc := range []struct {
+		name        string
+		proofFields string
+		wantErr     string
+	}{
+		{"dedicated missing key even with read key", `,"proof_key_mode":"dedicated"`, "dedicated proof key is missing"},
+		{"dedicated malformed key", `,"proof_key":"` + base64.StdEncoding.EncodeToString([]byte("short")) + `","proof_key_mode":"dedicated"`, "dedicated proof key has length"},
+		{"dedicated read-key reuse", `,"proof_key":"` + readB64 + `","proof_key_mode":"dedicated"`, "must differ from the read key"},
+		{"legacy-read pins proof key", `,"proof_key":"` + proofB64 + `","proof_key_mode":"legacy-read"`, "must not pin a dedicated proof key"},
+		{"unset mode with proof key", `,"proof_key":"` + proofB64 + `"`, "requires the dedicated proof key mode"},
+		{"invalid mode", `,"proof_key_mode":"read"`, "must be dedicated or legacy-read"},
+		{"unknown proof field", `,"proof_key_mod":"dedicated"`, "unknown field"},
+		{"duplicate proof key names", `,"proof_key":"` + proofB64 + `","ProofKey":"` + proofB64 + `"`, "duplicate order approval proof field"},
+		{"unknown approval field", `,"proof_socket":"/run/proof.sock"`, "unknown field"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := decode(t, raw(tc.proofFields)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("strict policy decode = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
 	}
 }

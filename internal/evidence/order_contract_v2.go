@@ -256,7 +256,11 @@ type OrderV2Scope struct {
 	Phases        []string                     `json:"phases"`
 	Files         []string                     `json:"files"`
 	Trials        []OrderV2TrialAssignment     `json:"trial_assignments"`
-	Supersessions []OrderSupersession          `json:"supersessions,omitempty"`
+	// TrialInstructionsDigest binds the exact operator-approved trial.md bytes
+	// authorized with this scope revision. Candidate and trial receipts must
+	// carry the same digest and the exported manifest must hash to it.
+	TrialInstructionsDigest string              `json:"trial_instructions_digest"`
+	Supersessions           []OrderSupersession `json:"supersessions,omitempty"`
 }
 
 // OrderV2Attempt is the captured change for one authorized task. ID equals the
@@ -574,6 +578,9 @@ func (s OrderV2Scope) validate() error {
 	if orderV2Digest("policy", s.PolicyDigest) != nil || orderV2Digest("context", s.ContextDigest) != nil {
 		return orderV2Invalid("scope policy or context digest is invalid")
 	}
+	if orderV2Digest("trial instructions digest", s.TrialInstructionsDigest) != nil {
+		return orderV2Invalid("scope does not authorize trial instructions")
+	}
 	if len(s.Repositories) == 0 || len(s.Tasks) == 0 || len(s.Checks) == 0 || len(s.Obligations) == 0 {
 		return orderV2Invalid("scope is missing repositories, tasks, checks or obligations")
 	}
@@ -724,6 +731,10 @@ func (s OrderV2Scope) validate() error {
 	}
 	return nil
 }
+
+// ValidateOrderV2Scope checks the structural scope contract. The coordinator
+// uses it after building a scope and before sealing it.
+func ValidateOrderV2Scope(scope OrderV2Scope) error { return scope.validate() }
 
 // validate checks one trial receipt against the sealed candidate and its
 // assignment. A receipt never contributes to machine readiness.
@@ -1275,6 +1286,9 @@ func (c OrderV2Candidate) verify(scope OrderV2Scope, scopeSeal, candidateSeal Or
 	}
 	if orderV2Digest("candidate package", c.PackageDigest) != nil || orderV2Digest("trial instructions", c.TrialInstructions) != nil {
 		return false, false, orderV2Invalid("candidate is missing its package or trial instructions digest")
+	}
+	if c.TrialInstructions != scope.TrialInstructionsDigest {
+		return false, false, orderV2Invalid("candidate trial instructions differ from the authorized scope")
 	}
 	if files == nil {
 		files = map[string][]byte{}

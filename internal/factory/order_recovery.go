@@ -104,6 +104,41 @@ type V2ResumePoint struct {
 	Review           bool     `json:"review,omitempty"`
 }
 
+// V2InventoryRecoveryProbe is the production recovery probe. It reads the
+// private health surface with authenticated provider guest inventory (when
+// supplied) and reports only compact counts and alert codes. Unavailable or
+// uncertain inventory and observer/creation stalls are recovery-blocking.
+type V2InventoryRecoveryProbe struct {
+	Desk       *V2Desk
+	Guests     func() ([]sandbox.Info, error)
+	StaleAfter time.Duration
+}
+
+// V2ProbeFlow implements V2FlowRecoveryProbe without mutating any state.
+func (p V2InventoryRecoveryProbe) V2ProbeFlow(ctx context.Context, order string) (V2FlowRecovery, error) {
+	recovery := V2FlowRecovery{Order: order}
+	if p.Desk == nil || ctx == nil || ctx.Err() != nil {
+		return recovery, errV2FlowUnavailable
+	}
+	stale := p.StaleAfter
+	if stale <= 0 {
+		stale = v2FlowRecoveryStale
+	}
+	health, err := p.Desk.HealthV2(order, V2HealthQuery{StaleAfter: stale, Guests: p.Guests})
+	if err != nil {
+		return recovery, errV2FlowUnavailable
+	}
+	recovery.Configured = true
+	recovery.Anchored = health.Anchored
+	recovery.OpenClaims = health.OpenClaims
+	recovery.OwnedGuests = health.OwnedGuests
+	recovery.OpenCharges = health.OpenReservations
+	recovery.AvailableMicros = health.AvailableMicros
+	recovery.Alerts = slices.Clone(health.Alerts)
+	recovery.Healthy = len(v2FlowCriticalAlerts(health.Alerts)) == 0
+	return recovery, nil
+}
+
 // V2ResumePoint derives the first unfinished or invalid step from the sealed
 // scope and the execution and impact units. It never restarts confirmed work.
 func (d *V2Desk) V2ResumePoint(id string) (V2ResumePoint, error) {

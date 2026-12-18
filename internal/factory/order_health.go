@@ -2,6 +2,7 @@ package factory
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,7 +10,10 @@ import (
 	"time"
 
 	"github.com/mitkox/esf/internal/chat"
+	"github.com/mitkox/esf/internal/evidence"
+	"github.com/mitkox/esf/internal/httpsecurity"
 	"github.com/mitkox/esf/internal/sandbox"
+	"github.com/mitkox/esf/internal/secretfile"
 )
 
 // OrderHealth is a private polling result for an operator's alert manager.
@@ -198,24 +202,129 @@ func (c Config) ValidateV2Activation() error {
 		!filepath.IsAbs(o.Root) || !filepath.IsAbs(o.AuditRoot) || o.Root == o.AuditRoot {
 		return errors.New("V2 orders enabled without enrollment, policy or independent trust roots")
 	}
+	if o.V2ProfileFile != "" {
+		if _, profileErr := LoadOrderV2Profile(o.V2ProfileFile); profileErr != nil {
+			return profileErr
+		}
+	}
+	if err = validateV2CommandSocket(o.V2CommandSocket); err != nil {
+		return err
+	}
+	if err = validateV2AdmissionSocket(o.V2AdmissionSocket); err != nil {
+		return err
+	}
 	_, err = c.V2Queues()
 	return err
 }
 
-// V2 worker roles. The independent verification role is not part of this
-// build; qualification remains a library preview with no production worker.
-// Staging and guest creation are separate site services and never receive a
-// journal worker role; the chart documents that boundary.
+// V2 worker roles. Staging and guest creation are separate site services and
+// never receive a journal worker role; the chart documents that boundary.
 const (
-	V2RoleCoordinator = "coordinator"
-	V2RoleExecution   = "execution"
+	V2RoleCoordinator  = "coordinator"
+	V2RoleExecution    = "execution"
+	V2RoleVerification = "verification"
 )
 
-// ValidateV2Worker checks one role's credential split. The coordinator signs
-// journal transitions; execution must not carry the signing key or the
-// permission token, so a stolen worker configuration cannot act as the
-// coordinator or read human permissions. This is a library validation seam;
-// the shipped worker entrypoints fail fast without V2 lifecycle wiring.
+// ── activation capabilities ─────────────────────────────────────────────────
+
+// V2ActivationCapability names one runtime effect that an activation row
+// permits or refuses. Worker wiring, admission and the coordinator activities
+// all consult the same matrix so shadow, protected and drain differ by an
+// explicit capability rather than a nil seam.
+type V2ActivationCapability string
+
+const (
+	V2CapabilityNewOrder         V2ActivationCapability = "new-order"
+	V2CapabilityPlanning         V2ActivationCapability = "planning-draft"
+	V2CapabilityProtectedAttempt V2ActivationCapability = "protected-attempt"
+	V2CapabilityQualification    V2ActivationCapability = "qualification"
+	V2CapabilityTrial            V2ActivationCapability = "trial"
+	V2CapabilityGuestCreation    V2ActivationCapability = "guest-creation"
+	V2CapabilityDecision         V2ActivationCapability = "decision"
+	V2CapabilityCleanup          V2ActivationCapability = "cleanup"
+	V2CapabilityCancellation     V2ActivationCapability = "cancellation"
+	V2CapabilityReconciliation   V2ActivationCapability = "reconciliation"
+	V2CapabilityTrialRetirement  V2ActivationCapability = "trial-retirement"
+	V2CapabilitySettlement       V2ActivationCapability = "settlement"
+	V2CapabilityExport           V2ActivationCapability = "export"
+)
+
+// ErrV2ActivationRefused marks a mode-aware refusal: the activation row does
+// not permit the requested effect. It is distinct from an unavailable seam.
+var ErrV2ActivationRefused = errors.New("V2 activation refuses this effect")
+
+// V2ActivationCapabilities is the resolved runtime matrix for one mode.
+type V2ActivationCapabilities struct {
+	Mode    string
+	allowed map[V2ActivationCapability]bool
+}
+
+// V2ActivationCapabilitiesFor resolves the activation mode into explicit
+// capabilities. Unknown modes fail closed.
+func V2ActivationCapabilitiesFor(mode string) (V2ActivationCapabilities, error) {
+	row, err := V2ActivationRowFor(mode)
+	if err != nil {
+		return V2ActivationCapabilities{}, err
+	}
+	caps := V2ActivationCapabilities{Mode: row.Mode, allowed: map[V2ActivationCapability]bool{}}
+	add := func(items ...V2ActivationCapability) {
+		for _, item := range items {
+			caps.allowed[item] = true
+		}
+	}
+	switch row.Mode {
+	case V2Shadow:
+		// Shadow permits planning and draft work only. It explicitly refuses
+		// protected attempts, qualification, trials and guest creation.
+		add(V2CapabilityNewOrder, V2CapabilityPlanning, V2CapabilityDecision,
+			V2CapabilityCleanup, V2CapabilityCancellation, V2CapabilityReconciliation,
+			V2CapabilityTrialRetirement, V2CapabilitySettlement, V2CapabilityExport)
+	case V2Protected:
+		add(V2CapabilityNewOrder, V2CapabilityPlanning, V2CapabilityProtectedAttempt,
+			V2CapabilityQualification, V2CapabilityTrial, V2CapabilityGuestCreation,
+			V2CapabilityDecision, V2CapabilityCleanup, V2CapabilityCancellation,
+			V2CapabilityReconciliation, V2CapabilityTrialRetirement,
+			V2CapabilitySettlement, V2CapabilityExport)
+	case V2Drain:
+		// Drain refuses new orders, attempts, qualification, trials and guest
+		// creation while still serving decisions, cleanup, cancellation,
+		// reconciliation, trial retirement, settlement and exports.
+		add(V2CapabilityDecision, V2CapabilityCleanup, V2CapabilityCancellation,
+			V2CapabilityReconciliation, V2CapabilityTrialRetirement,
+			V2CapabilitySettlement, V2CapabilityExport)
+	}
+	return caps, nil
+}
+
+// Allows reports whether the mode permits one effect.
+func (c V2ActivationCapabilities) Allows(capability V2ActivationCapability) bool {
+	return c.allowed[capability]
+}
+
+// Require returns ErrV2ActivationRefused when the mode does not permit one
+// effect. Callers use it instead of treating a nil seam as the mode behavior.
+func (c V2ActivationCapabilities) Require(capability V2ActivationCapability) error {
+	if c.allowed[capability] {
+		return nil
+	}
+	return fmt.Errorf("%w: %s mode does not permit %s", ErrV2ActivationRefused, c.Mode, capability)
+}
+
+// ActivationCapabilities resolves the capabilities of the desk's activation
+// row. A nil desk fails closed.
+func (d *V2Desk) ActivationCapabilities() (V2ActivationCapabilities, error) {
+	if d == nil {
+		return V2ActivationCapabilities{}, errors.New("V2 desk is unavailable")
+	}
+	return V2ActivationCapabilitiesFor(d.cfg.Orders.V2Mode)
+}
+
+// ValidateV2Worker checks one role's activation, queues and credential split.
+// The coordinator signs journal transitions and needs the journal key and any
+// permission input kept separate. Execution must not carry the signing key or
+// the permission token, so a stolen worker configuration cannot act as the
+// coordinator or read human permissions. Verification additionally rejects
+// journal, permission, model/harness, gateway/proof and policy authority.
 func (c Config) ValidateV2Worker(role string) error {
 	row, err := V2ActivationRowFor(c.Orders.V2Mode)
 	if err != nil {
@@ -224,8 +333,29 @@ func (c Config) ValidateV2Worker(role string) error {
 	if !row.Enabled {
 		return errors.New("V2 work orders are disabled")
 	}
-	if err = c.ValidateV2Activation(); err != nil {
-		return err
+	switch role {
+	case V2RoleCoordinator:
+		if err = c.ValidateV2Activation(); err != nil {
+			return err
+		}
+	case V2RoleExecution:
+		// The execution role is a journal-free Temporal worker that registers
+		// only V2AttemptWorkflow. It carries Temporal and its V2 role config;
+		// policy, trust roots, journal/auth credentials, the profile, model
+		// pins and private coordinator sockets stay on the coordinator or
+		// verification role.
+		if err = c.validateV2ExecutionWorker(); err != nil {
+			return err
+		}
+	case V2RoleVerification:
+		// The verification role is journal-free and credential-free. Its
+		// dedicated role config/profile lands with the verification worker;
+		// until then validate the activation row and queue split it does use.
+		if _, err = c.V2Queues(); err != nil {
+			return err
+		}
+	default:
+		return errors.New("unknown V2 worker role")
 	}
 	switch role {
 	case V2RoleCoordinator:
@@ -236,12 +366,128 @@ func (c Config) ValidateV2Worker(role string) error {
 			(c.Orders.PermissionTokenFile != "" && c.Orders.PermissionTokenFile == c.Orders.PublicKey) {
 			return errors.New("V2 worker credential files must stay separate")
 		}
-	case V2RoleExecution:
-		if c.Orders.KeyFile != "" || c.Orders.PermissionTokenFile != "" {
-			return errors.New("V2 execution must not carry signing or permission credentials")
+		if err = c.validateV2WorkerPreflight(V2RoleCoordinator); err != nil {
+			return err
 		}
-	default:
-		return errors.New("unknown V2 worker role")
+	case V2RoleExecution:
+		// Already validated by validateV2ExecutionWorker above.
+	case V2RoleVerification:
+		// The verification worker loads only its dedicated credential-free
+		// role configuration and shared read-only profile. Every shared
+		// credential, policy, model/harness, gateway/proof, journal root,
+		// lifecycle, forge or delivery field is rejected before a poller is
+		// registered.
+		if _, _, err = c.LoadV2VerificationRole(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateV2ExecutionWorker enforces the journal-free execution role boundary.
+// The execution worker never opens a V2 desk, derives an order project or
+// holds policy, trust-root, profile, signing, permission, model or private
+// socket material.
+func (c Config) validateV2ExecutionWorker() error {
+	o := c.Orders
+	if o.KeyFile != "" || o.PermissionTokenFile != "" || o.PublicKey != "" {
+		return errors.New("V2 execution must not carry signing, permission or trust credentials")
+	}
+	if o.PolicyFile != "" || o.Root != "" || o.AuditRoot != "" || len(o.Repositories) != 0 || o.V2ProfileFile != "" {
+		return errors.New("V2 execution must not carry policy, journal, enrollment or profile authority")
+	}
+	if o.V2CommandSocket != "" || o.V2AdmissionSocket != "" || o.V2TrialSocket != "" || o.V2TrialRelay != "" {
+		return errors.New("V2 execution must not carry coordinator sockets or relay configuration")
+	}
+	if o.V2VerificationConfigFile != "" || o.V2VerificationInputDir != "" || o.V2VerificationOutputDir != "" {
+		return errors.New("V2 execution must not carry verification role configuration or staging paths")
+	}
+	if o.Mode != "" && o.Mode != "disabled" {
+		return errors.New("V2 execution must not carry V1 order authority")
+	}
+	if len(c.Harnesses) != 0 || len(c.Models) != 0 || c.Cube.APIURL != "" || c.Cube.APIKey != "" ||
+		c.Cube.TemplateID != "" || c.Cube.ProxyNodeIP != "" || c.Cube.ProxyPortHTTP != 0 || c.Cube.ProxyScheme != "" ||
+		c.Cube.SandboxDomain != "" {
+		return errors.New("V2 execution must not carry model, harness or Cube provider authority")
+	}
+	if c.Forge.Enabled || c.ForgeConnector.Enabled || c.ForgeConnector.GitHub.Enabled || c.ForgeConnector.CI.Enabled ||
+		c.ForgeConnector.Outbox.Enabled || c.ForgeConnector.MergeExecutor.Enabled || c.ForgeConnector.RepositorySlug != "" {
+		return errors.New("V2 execution must not carry forge or delivery authority")
+	}
+	if c.Lifecycle.Enabled || c.Evidence.Enabled || c.Evidence.SigningKeyFile != "" ||
+		len(c.Evidence.PublicKeyFiles) != 0 || c.Evidence.VerificationKeyFile != "" {
+		return errors.New("V2 execution must not carry lifecycle or evidence authority")
+	}
+	if c.Identity.Enabled || c.Identity.OperatorTokenFile != "" || c.Identity.PipelineTokenFile != "" ||
+		c.Identity.ReadOnlyTokenFile != "" || c.Identity.AutomationSponsor != "" {
+		return errors.New("V2 execution must not carry identity credentials")
+	}
+	if c.Chat.Teams.Enabled || c.Chat.Teams.CredentialFile != "" || c.Chat.Teams.InboundCredentialFile != "" ||
+		c.Chat.Teams.SigningKeyFile != "" || c.Chat.Teams.LinksFile != "" {
+		return errors.New("V2 execution must not carry gateway credentials")
+	}
+	for name, target := range c.Deploy {
+		if target.Enabled || target.TokenFile != "" {
+			return fmt.Errorf("V2 execution must not carry deploy authority (%s)", name)
+		}
+	}
+	if c.Intake.Enabled || c.Intake.KeyFile != "" || c.Intake.Model != "" || c.Intake.ProgramPath != "" {
+		return errors.New("V2 execution must not carry intake authority")
+	}
+	if _, err := c.V2Queues(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateV2WorkerPreflight checks the durable roots, policy, trust root and
+// credential files a coordinator or execution worker needs before it registers
+// a Temporal poller. Missing, world-readable or short credential files fail
+// here instead of after a worker has polled.
+func (c Config) validateV2WorkerPreflight(role string) error {
+	if err := validateV2OrdersFor(c, role == V2RoleCoordinator); err != nil {
+		return err
+	}
+	if err := validateV2OrderRoots(c); err != nil {
+		return err
+	}
+	raw, err := secretfile.Read(c.Orders.PolicyFile, 2<<20)
+	if err != nil {
+		return errors.New("V2 worker policy file is unavailable")
+	}
+	var policy OrderPolicy
+	if err = decodeOrder(raw, &policy); err != nil {
+		return fmt.Errorf("order policy: %w", err)
+	}
+	if !orderName.MatchString(policy.Project) || len(policy.Teams) == 0 {
+		return errors.New("missing project or planning team registry")
+	}
+	keys, err := evidence.LoadPublicKeys(c.Orders.PublicKey)
+	if err != nil || len(keys) != 1 {
+		return errors.New("need exactly one trusted order public key")
+	}
+	if c.Orders.V2ProfileFile != "" {
+		profile, profileErr := LoadOrderV2Profile(c.Orders.V2ProfileFile)
+		if profileErr != nil {
+			return profileErr
+		}
+		if err = profile.ValidateAgainstPolicy(policy, c); err != nil {
+			return fmt.Errorf("V2 profile: %w", err)
+		}
+	}
+	if role == V2RoleCoordinator {
+		if _, err = evidence.LoadSigningKey(c.Orders.KeyFile); err != nil {
+			return errors.New("V2 coordinator journal signing key is unusable")
+		}
+		if c.Orders.PermissionTokenFile != "" {
+			token, tokenErr := secretfile.Read(c.Orders.PermissionTokenFile, 1<<20)
+			if tokenErr != nil {
+				return errors.New("V2 coordinator permission token file is unusable")
+			}
+			if !httpsecurity.ValidServiceToken(strings.TrimSpace(string(token))) {
+				return fmt.Errorf("V2 coordinator permission token is too short; need at least %d characters", httpsecurity.ServiceTokenMinLength)
+			}
+		}
 	}
 	return nil
 }
@@ -816,6 +1062,15 @@ func (d *V2Desk) CheckRestore(baseline V2RestoreBaseline, guests func() ([]sandb
 				alert(V2AlertBalanceMismatch)
 			}
 		}
+	}
+	// A bound opening balance that no longer reconciles (mismatched account,
+	// stale evidence or unreadable bytes) keeps admission closed on a restored
+	// pair even when the ledger itself cannot be summed.
+	if cutover, cutErr := d.CutoverStatus(); cutErr != nil ||
+		cutover.State == V2CutoverStateMismatched || cutover.State == V2CutoverStateStale ||
+		cutover.State == V2CutoverStateInvalid || cutover.Bound && !cutover.Valid {
+		report.BalanceMismatch = true
+		alert(V2AlertBalanceMismatch)
 	}
 	if err := d.checkRestoreGuests(current, guests, &report, alert); err != nil {
 		alert(V2AlertGuestUnknown)

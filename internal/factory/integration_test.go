@@ -5,6 +5,7 @@ package factory
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -549,4 +550,239 @@ func TestOrderV2TemporalLiveGate(t *testing.T) {
 		t.Skip("recorded live gate: the operator must run the procedure in docs/order-deployment.md, retain the run, worker identities and queue evidence separately, and review it as its own result; this test never reports a live pass")
 	}
 	t.Skip("live V2 Temporal evidence is a separate operator gate: set ESF_V2_TEMPORAL_LIVE=1 only under an authorized isolated cluster")
+}
+
+// TestV2OrderTemporal is the deterministic real-Temporal V2 integration test.
+// Without a reachable Temporal service it reports an explicit skip gate and
+// never a live pass. With Temporal it starts real coordinator, execution and
+// verification worker registrations on isolated queues and asserts poller
+// registration, coordinator -> execution -> coordinator attempt routing,
+// duplicate-start reconciliation, wake signalling and worker restart recovery
+// through the production workflow and activities with fixture programs.
+func TestV2OrderTemporal(t *testing.T) {
+	hostPort := envOr("TEMPORAL_HOST_PORT", "127.0.0.1:7233")
+	namespace := envOr("TEMPORAL_NAMESPACE", "default")
+	dialCtx, dialCancel := context.WithTimeout(t.Context(), 3*time.Second)
+	probe, dialErr := client.DialContext(dialCtx, client.Options{
+		HostPort: hostPort, Namespace: namespace,
+		Logger: newTemporalLogger(slog.New(slog.DiscardHandler)),
+	})
+	dialCancel()
+	if dialErr != nil {
+		t.Skipf("V2 Temporal gate: Temporal at %s is unreachable (%v); start the service and set TEMPORAL_HOST_PORT to run this gate. It is never reported as a live pass without a reachable service.", hostPort, dialErr)
+	}
+	probe.Close()
+
+	nonce := time.Now().UnixNano()
+	base := fmt.Sprintf("v2-temporal-%d", nonce)
+	coordQueue, execQueue, verifyQueue := base, base+"-execution", base+"-verification"
+
+	j := newV2ProductionJourney(t, fmt.Sprintf("temporal-request-%d", nonce), nil)
+	// Hold the first attempt inside the fixture harness until duplicate-start,
+	// wake and execution-worker restart behaviour have been observed.
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	releaseGate := func() { gateOnce.Do(func() { close(gate) }) }
+	t.Cleanup(releaseGate)
+	originalPatch := j.attemptHarness.patch
+	j.attemptHarness.patch = func(task string) []byte {
+		<-gate
+		return originalPatch(task)
+	}
+
+	coordCfg := j.f.cfg
+	coordCfg.Temporal.HostPort = hostPort
+	coordCfg.Temporal.Namespace = namespace
+	coordCfg.Temporal.IdentityPrefix = base + "-coordinator"
+	coordCfg.Orders.V2Queue = coordQueue
+	coordCfg.Orders.V2ExecutionQueue = execQueue
+	coordCfg.Orders.V2VerificationQueue = verifyQueue
+	execCfg := v2ExecutionWorkerConfig(coordCfg)
+	execCfg.Temporal.HostPort = hostPort
+	execCfg.Temporal.Namespace = namespace
+	execCfg.Temporal.IdentityPrefix = base + "-execution"
+	execCfg.Orders.V2Queue = coordQueue
+	execCfg.Orders.V2ExecutionQueue = execQueue
+	execCfg.Orders.V2VerificationQueue = verifyQueue
+
+	verifyFixture := v2VerificationFixtureFor(t)
+	verifyRole := verifyFixture.role
+	verifyRole.Queue = verifyQueue
+	verifyRolePath := filepath.Join(verifyFixture.root, "temporal-verification.json")
+	roleRaw, err := json.Marshal(verifyRole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(verifyRolePath, roleRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	verifyCfg := verifyFixture.workerCfg
+	verifyCfg.Temporal.HostPort = hostPort
+	verifyCfg.Temporal.Namespace = namespace
+	verifyCfg.Temporal.IdentityPrefix = base + "-verification"
+	verifyCfg.Orders.V2Mode = V2Protected
+	verifyCfg.Orders.V2Queue = coordQueue
+	verifyCfg.Orders.V2ExecutionQueue = execQueue
+	verifyCfg.Orders.V2VerificationQueue = verifyQueue
+	verifyCfg.Orders.V2VerificationConfigFile = verifyRolePath
+
+	baseCtx := t.Context()
+	type workerHandle struct {
+		name   string
+		cancel context.CancelFunc
+		done   chan error
+	}
+	var workers []*workerHandle
+	startWorker := func(name string, run func(context.Context) error) *workerHandle {
+		ctx, cancel := context.WithCancel(baseCtx)
+		handle := &workerHandle{name: name, cancel: cancel, done: make(chan error, 1)}
+		go func() { handle.done <- run(ctx) }()
+		workers = append(workers, handle)
+		return handle
+	}
+	stopWorker := func(t *testing.T, handle *workerHandle) {
+		t.Helper()
+		handle.cancel()
+		select {
+		case err := <-handle.done:
+			if err != nil {
+				t.Fatalf("%s worker stopped with error: %v", handle.name, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s worker did not stop", handle.name)
+		}
+	}
+	// Coordinator uses the production registration with the fixture attempt
+	// host injected (the same seam the unit worker wiring test uses).
+	coordWorker := startWorker("coordinator", func(ctx context.Context) error {
+		return runV2OrderWorker(ctx, coordCfg, V2RoleCoordinator, j.acts)
+	})
+	execWorker := startWorker("execution", func(ctx context.Context) error {
+		return RunV2OrderWorker(ctx, execCfg, V2RoleExecution)
+	})
+	verifyWorker := startWorker("verification", func(ctx context.Context) error {
+		return RunV2OrderWorker(ctx, verifyCfg, V2RoleVerification)
+	})
+	t.Cleanup(func() {
+		releaseGate()
+		for _, handle := range workers {
+			handle.cancel()
+		}
+	})
+
+	c, err := NewTemporalClient(coordCfg, nil)
+	if err != nil {
+		t.Fatalf("create Temporal client: %v", err)
+	}
+	t.Cleanup(c.Close)
+
+	waitPollers := func(queue string, kind enumspb.TaskQueueType, handles ...*workerHandle) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			for _, handle := range handles {
+				select {
+				case err := <-handle.done:
+					t.Fatalf("%s worker stopped before registering on %s: %v", handle.name, queue, err)
+				default:
+				}
+			}
+			resp, descErr := c.DescribeTaskQueue(t.Context(), queue, kind)
+			if descErr == nil && len(resp.GetPollers()) > 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("no %s poller registered on isolated queue %s: %v", kind, queue, descErr)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	waitPollers(coordQueue, enumspb.TASK_QUEUE_TYPE_WORKFLOW, coordWorker)
+	waitPollers(coordQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY, coordWorker)
+	waitPollers(execQueue, enumspb.TASK_QUEUE_TYPE_WORKFLOW, execWorker)
+	waitPollers(verifyQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY, verifyWorker)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	first, err := StartV2Flow(ctx, coordCfg, j.orderID)
+	if err != nil || !first.Started || first.Order != j.orderID || first.Run == "" {
+		t.Fatalf("StartV2Flow: %+v %v", first, err)
+	}
+	// Wait until the execution worker has driven the child attempt workflow
+	// through the coordinator control activity and the fixture guest exists.
+	deadline := time.Now().Add(30 * time.Second)
+	for j.attemptProv.liveCount() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("coordinator/execution attempt routing did not start a fixture guest: workflow=%+v", first)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	duplicate, err := StartV2Flow(ctx, coordCfg, j.orderID)
+	if err != nil || !duplicate.Reconciled || duplicate.Started || duplicate.Run != first.Run {
+		t.Fatalf("duplicate StartV2Flow reconciliation: first=%+v duplicate=%+v err=%v", first, duplicate, err)
+	}
+	if err = WakeV2Flow(ctx, coordCfg, j.orderID); err != nil {
+		t.Fatalf("WakeV2Flow: %v", err)
+	}
+	signaled := false
+	signalDeadline := time.Now().Add(10 * time.Second)
+	for !signaled && time.Now().Before(signalDeadline) {
+		history := c.GetWorkflowHistory(ctx, V2OrderFlowID(j.orderID), first.Run, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for history.HasNext() {
+			event, nextErr := history.Next()
+			if nextErr != nil {
+				break
+			}
+			if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED &&
+				event.GetWorkflowExecutionSignaledEventAttributes().GetSignalName() == V2FlowSignalName {
+				signaled = true
+				break
+			}
+		}
+		if !signaled {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if !signaled {
+		t.Fatal("wake signal was not recorded on the running coordinator workflow")
+	}
+
+	// Worker restart recovery: stop the execution worker while the child
+	// workflow is in flight, restart it on the same isolated queue, then let
+	// the fixture attempt complete and settle.
+	stopWorker(t, execWorker)
+	execWorker2 := startWorker("execution-restarted", func(ctx context.Context) error {
+		return RunV2OrderWorker(ctx, execCfg, V2RoleExecution)
+	})
+	waitPollers(execQueue, enumspb.TASK_QUEUE_TYPE_WORKFLOW, execWorker2)
+	releaseGate()
+	outputsDeadline := time.Now().Add(45 * time.Second)
+	for {
+		status, statusErr := j.f.desk.V2ExecutionStatusFor(j.orderID)
+		if statusErr == nil && len(status.Outputs) == 2 && j.attemptProv.liveCount() == 0 {
+			break
+		}
+		if time.Now().After(outputsDeadline) {
+			t.Fatalf("attempts did not complete through restarted execution worker: status=%+v err=%v live=%d",
+				status, statusErr, j.attemptProv.liveCount())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	// Stop the coordinator workflow cleanly after the attempt routing proof.
+	_ = c.CancelWorkflow(ctx, V2OrderFlowID(j.orderID), first.Run)
+	workflowDone := time.Now().Add(10 * time.Second)
+	for time.Now().Before(workflowDone) {
+		info, descErr := c.DescribeWorkflowExecution(ctx, V2OrderFlowID(j.orderID), first.Run)
+		if descErr != nil || info.GetWorkflowExecutionInfo().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	stopWorker(t, coordWorker)
+	stopWorker(t, execWorker2)
+	stopWorker(t, verifyWorker)
+	if j.attemptProv.liveCount() != 0 {
+		t.Fatalf("temporal attempt routing leaked guests: %d", j.attemptProv.liveCount())
+	}
 }

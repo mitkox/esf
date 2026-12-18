@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ESF reviewer trial</title>
+  <link rel="stylesheet" href="/gateway/trial/viewer.css">
+</head>
+<body>
+  <header>
+    <h1>Reviewer trial</h1>
+    <dl id="binding">
+      <dt>Order</dt><dd id="order"></dd>
+      <dt>Assignment</dt><dd id="assignment"></dd>
+      <dt>Session</dt><dd id="session"></dd>
+      <dt>Candidate</dt><dd id="candidate"></dd>
+    </dl>
+    <button id="end" type="button">End trial session</button>
+  </header>
+  <main>
+    <section aria-label="Candidate display">
+      <pre id="display" tabindex="0">Waiting for the disposable guest display…</pre>
+      <pre id="export" hidden></pre>
+      <form id="keys">
+        <label for="text">Keyboard input</label>
+        <input id="text" name="text" autocomplete="off" maxlength="32">
+        <button type="submit">Send key text</button>
+      </form>
+      <p id="status" role="status"></p>
+    </section>
+  </main>
+  <script src="/gateway/trial/viewer.js"></script>
+</body>
+</html>

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -269,13 +270,16 @@ func (p *Provider) Create(ctx context.Context, spec sandbox.Spec) (sandbox.Sandb
 	// Network is only applied when the caller explicitly asked for something.
 	// A zero-value Network leaves the deployment default untouched.
 	if len(spec.Network.AllowOut) > 0 {
-		opts.Network.AllowOut = spec.Network.AllowOut
+		opts.Network.AllowOut = normalizeCubeAllowOut(spec.Network.AllowOut)
 	}
 	if len(spec.Network.DenyOut) > 0 {
 		opts.Network.DenyOut = spec.Network.DenyOut
 	}
 	if spec.Network.AllowInternet != nil {
 		opts.AllowInternetAccess = spec.Network.AllowInternet
+		if !*spec.Network.AllowInternet && len(opts.Network.DenyOut) == 0 {
+			opts.Network.DenyOut = []string{"0.0.0.0/0"}
+		}
 	}
 	opts.Network.Rules = cubeNetworkRules(spec.Network.Rules)
 	opts = ApplyCreateCompatibility(opts)
@@ -406,16 +410,206 @@ func RelayNetwork(relay string) (sandbox.Network, error) {
 	return sandbox.Network{AllowInternet: &deny, AllowOut: []string{relay}}, nil
 }
 
+// GuestNetwork returns the deny-by-default egress policy for one V2 guest
+// class. Unlike RelayNetwork it carries every approved destination, still
+// explicitly denying public internet. Wildcard, URL, path, scoped-protocol and
+// malformed entries are refused so an operator typo cannot widen the boundary.
+func GuestNetwork(allowOut []string) (sandbox.Network, error) {
+	if err := ValidateAllowOut(allowOut); err != nil {
+		return sandbox.Network{}, err
+	}
+	deny := false
+	return sandbox.Network{AllowInternet: &deny, AllowOut: append([]string(nil), allowOut...)}, nil
+}
+
+// ValidateAllowOut checks an outbound allowlist entry by entry. The list must
+// be non-empty and bounded; exact duplicate entries are refused. Entries that
+// name the same host on different ports stay valid because Cube normalizes
+// them to one host-granular rule (the power lab profile lists both the proxy
+// and relay ports on one host).
+func ValidateAllowOut(entries []string) error {
+	if len(entries) == 0 || len(entries) > 64 {
+		return fmt.Errorf("%w: allowlist must have one to sixty-four destinations", ErrInvalidSpec)
+	}
+	seen := map[string]bool{}
+	for _, raw := range entries {
+		if _, err := AllowOutHost(raw); err != nil {
+			return err
+		}
+		if seen[raw] {
+			return fmt.Errorf("%w: allowlist repeats destination %q", ErrInvalidSpec, raw)
+		}
+		seen[raw] = true
+	}
+	return nil
+}
+
+// AllowOutHost validates one outbound destination and returns the host
+// granularity CubeSandbox enforces for it. Cube normalizes host:port entries to
+// their host, so host-port pairs compare equal; IPv4 host and /32 forms compare
+// equal and hostnames are case-folded. The key is used only for comparison, not
+// as a Cube destination by itself.
+func AllowOutHost(raw string) (string, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw || len(raw) > 512 ||
+		strings.ContainsAny(raw, " \t\r\n\x00*?@\\#") || strings.Contains(raw, "://") {
+		return "", fmt.Errorf("%w: invalid outbound destination %q", ErrInvalidSpec, raw)
+	}
+	// CIDR ranges are accepted only in canonical form and never as a default or
+	// unspecified route.
+	if strings.Contains(raw, "/") {
+		ip, network, err := net.ParseCIDR(raw)
+		if err != nil || network.String() != raw || ip.IsUnspecified() {
+			return "", fmt.Errorf("%w: invalid outbound destination %q", ErrInvalidSpec, raw)
+		}
+		ones, bits := network.Mask.Size()
+		if ones < 1 || bits == 0 {
+			return "", fmt.Errorf("%w: wildcard outbound destination %q", ErrInvalidSpec, raw)
+		}
+		if ones == bits {
+			return allowOutIPKey(ip), nil
+		}
+		return network.String(), nil
+	}
+	if ip := net.ParseIP(raw); ip != nil {
+		if ip.IsUnspecified() {
+			return "", fmt.Errorf("%w: wildcard outbound destination %q", ErrInvalidSpec, raw)
+		}
+		return allowOutIPKey(ip), nil
+	}
+	if host, port, err := net.SplitHostPort(raw); err == nil {
+		if host == "" {
+			return "", fmt.Errorf("%w: invalid outbound destination %q", ErrInvalidSpec, raw)
+		}
+		number, portErr := strconv.Atoi(port)
+		if portErr != nil || number < 1 || number > 65535 || strconv.Itoa(number) != port {
+			return "", fmt.Errorf("%w: invalid outbound destination port %q", ErrInvalidSpec, raw)
+		}
+		return allowOutHostKey(host, raw)
+	}
+	// Legacy Cube form host:port:tcp|udp keeps the host and validates the port.
+	if parts := strings.Split(raw, ":"); len(parts) == 3 && (parts[2] == "tcp" || parts[2] == "udp") {
+		number, portErr := strconv.Atoi(parts[1])
+		if parts[0] == "" || portErr != nil || number < 1 || number > 65535 || strconv.Itoa(number) != parts[1] {
+			return "", fmt.Errorf("%w: invalid outbound destination %q", ErrInvalidSpec, raw)
+		}
+		return allowOutHostKey(parts[0], raw)
+	}
+	return allowOutHostKey(raw, raw)
+}
+
+func allowOutHostKey(host, raw string) (string, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsUnspecified() {
+			return "", fmt.Errorf("%w: wildcard outbound destination %q", ErrInvalidSpec, raw)
+		}
+		return allowOutIPKey(ip), nil
+	}
+	name := strings.ToLower(strings.TrimSuffix(host, "."))
+	if name == "" || len(name) > 253 || strings.ContainsAny(name, "*/@\\?#_") {
+		return "", fmt.Errorf("%w: invalid outbound destination %q", ErrInvalidSpec, raw)
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", fmt.Errorf("%w: invalid outbound destination %q", ErrInvalidSpec, raw)
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+				return "", fmt.Errorf("%w: invalid outbound destination %q", ErrInvalidSpec, raw)
+			}
+		}
+	}
+	return name, nil
+}
+
+// allowOutIPKey normalizes an IP destination to a canonical single-host key.
+// IPv4 host and /32 forms compare as host/32; IPv6 host and /128 forms compare
+// as host/128 so a full host key can be tested against a broader CIDR.
+func allowOutIPKey(ip net.IP) string {
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String() + "/32"
+	}
+	return ip.String() + "/128"
+}
+
+// AllowOutHosts returns the sorted unique host-granular keys for an
+// allowlist. A malformed destination fails the whole list.
+func AllowOutHosts(entries []string) ([]string, error) {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(entries))
+	for _, raw := range entries {
+		key, err := AllowOutHost(raw)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, key)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// AllowOutOverlap returns the sorted destinations that intersect at Cube's
+// host granularity. CIDR containment counts as overlap because Cube would
+// admit the more specific destination through the broader rule.
+func AllowOutOverlap(left, right []string) ([]string, error) {
+	leftKeys, err := AllowOutHosts(left)
+	if err != nil {
+		return nil, err
+	}
+	rightKeys, err := AllowOutHosts(right)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, a := range leftKeys {
+		for _, b := range rightKeys {
+			overlap := a == b
+			if !overlap {
+				overlap = allowOutKeysOverlap(a, b)
+			}
+			if !overlap {
+				continue
+			}
+			key := a
+			if len(b) < len(key) {
+				key = b
+			}
+			seen[key] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for key := range seen {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func allowOutKeysOverlap(left, right string) bool {
+	_, leftNet, leftErr := net.ParseCIDR(left)
+	_, rightNet, rightErr := net.ParseCIDR(right)
+	if leftErr != nil || rightErr != nil {
+		return false
+	}
+	return leftNet.Contains(rightNet.IP) || rightNet.Contains(leftNet.IP)
+}
+
 func (s *cubeSandbox) ID() string       { return s.id }
 func (s *cubeSandbox) Template() string { return s.template }
 
 // UpdateNetwork atomically replaces the live sandbox's egress policy.
 func (s *cubeSandbox) UpdateNetwork(ctx context.Context, network sandbox.Network) error {
+	denyOut := network.DenyOut
+	if network.AllowInternet != nil && !*network.AllowInternet && len(denyOut) == 0 {
+		denyOut = []string{"0.0.0.0/0"}
+	}
 	err := s.sb.UpdateNetwork(ctx, cubesandbox.UpdateNetworkOptions{
 		AllowInternetAccess: network.AllowInternet,
 		NetworkOptions: cubesandbox.NetworkOptions{
-			AllowOut: network.AllowOut,
-			DenyOut:  network.DenyOut,
+			AllowOut: normalizeCubeAllowOut(network.AllowOut),
+			DenyOut:  denyOut,
 			Rules:    cubeNetworkRules(network.Rules),
 		},
 	})
@@ -423,6 +617,47 @@ func (s *cubeSandbox) UpdateNetwork(ctx context.Context, network sandbox.Network
 		return fmt.Errorf("update network for sandbox %s: %w", s.id, classify(err))
 	}
 	return nil
+}
+
+// normalizeCubeAllowOut maps operator endpoint entries to Cube's network
+// allowlist syntax. ESF profiles name outbound endpoints as host:port (for
+// example an allowlisted trial relay) and may also carry plain IPs or
+// port-scoped host:port:tcp entries; Cube 0.8 accepts IP/CIDR and domain
+// targets without ports. A bare IPv4 endpoint becomes /32 and a host:port
+// endpoint keeps its host. Entries already in Cube form pass through.
+func normalizeCubeAllowOut(entries []string) []string {
+	out := make([]string, 0, len(entries))
+	seen := map[string]bool{}
+	for _, raw := range entries {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil {
+				entry = ip4.String() + "/32"
+			}
+		} else if strings.HasSuffix(entry, ":tcp") || strings.HasSuffix(entry, ":udp") {
+			parts := strings.Split(entry, ":")
+			if len(parts) == 3 && parts[0] != "" && parts[1] != "" {
+				entry = parts[0]
+				if ip := net.ParseIP(entry); ip != nil && ip.To4() != nil {
+					entry = ip.To4().String() + "/32"
+				}
+			}
+		} else if host, _, err := net.SplitHostPort(entry); err == nil && host != "" {
+			entry = host
+			if ip := net.ParseIP(entry); ip != nil && ip.To4() != nil {
+				entry = ip.To4().String() + "/32"
+			}
+		}
+		if entry == "" || seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		out = append(out, entry)
+	}
+	return out
 }
 
 func cubeNetworkRules(rules []sandbox.NetworkRule) []cubesandbox.Rule {

@@ -41,3 +41,7 @@ payload-keys*.json
 /.github/workflows/pages.yml
 /dist/
 /dist-repeat/
+
+# Generated ESF V2 lab program binaries; rebuild from the committed source.
+/deploy/lab/qualification/observer/bin/
+/deploy/lab/qualification/programs/bin/

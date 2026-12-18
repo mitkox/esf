@@ -304,38 +304,65 @@ Changing a producer retires the sample and the decision that approved it, so the
 integration task waits for a fresh sample and a fresh owner response. V1 work
 orders keep their existing execution and join behavior.
 
-### V2 library preview wiring
+### V2 worker and flow wiring
 
-V2 attempt execution wiring exists as a library preview seam, not a shipped
-worker. The coordinator-oriented library wiring in `order_workflow_v2.go`
-builds an attempt runner with an injected provider, harness registry, local Git
-mirror projection source and observer meter; the library tests exercise it with
-fake providers and meters. In that design the attempt host runs in the
-coordinator role: one `V2FlowRunAttempt` activity claims the journal attempt,
-binds the packet, stages, executes and settles it, so claim, bind and settlement
-remain journal transitions under the coordinator's signing key. The execution
-role is a journal-free attempt-workflow host; its compromise cannot sign a
-transition, create a guest or read approved sources.
+V2 is deployed as three opt-in roles through `orders.v2Mode` (`disabled` by
+default, or `shadow`, `protected` or `drain`):
 
-The shipped chart does not render V2 workers. `RunV2OrderWorker`,
-`RunOrderWorkerGroup` with a non-disabled V2 mode, `StartV2Flow`,
-`ScanV2FlowStarts` and `WakeV2Flow` fail fast with `V2 lifecycle wiring is not
-available in this build; V2 is a library preview`. Nothing in the shipped
-binary registers the V2 coordinator or execution workflows, and there is no
-production verification role, qualification caller or trial launcher. V2
-discovery, planning, qualification, trial, package review and feedback are
-library-only; the internal exported APIs are library seams without production
-callers.
+- the **coordinator** runs `order v2 worker coordinator` on the V2 coordinator
+  queue. It holds the journal signing key, permission token, policy/trust
+  roots and shared read-only profile, registers `V2OrderWorkflow`,
+  `V2AttemptWorkflow` and coordinator journal/lifecycle activities, and in
+  `protected` mode wires the guarded attempt host (guarded Cube provider,
+  pinned harness registry, admitted observer meter and authenticated provider
+  guest inventory). The `V2FlowRunAttempt` activity claims the journal attempt,
+  stages and executes it inside a disposable guard-created guest, meters it,
+  settles from the signed final measurement and records the outcome; claim,
+  bind and settlement remain coordinator journal transitions.
+- the **execution** worker runs `order v2 worker execution` on the isolated V2
+  execution queue. It is journal-free: it registers only the attempt workflow,
+  holds no journal key, permission token, policy, profile, observer or socket
+  capability, and cannot sign a transition, create a guest or read approved
+  sources.
+- the **verification** worker runs `order v2 worker verification` on the
+  isolated V2 verification queue. It is journal-free and credential-free for
+  application authority: it loads only its owner-only role config
+  (`esf/order/verification/config/v2`), the shared read-only
+  `orders.v2_profile_file` and its own Cube credentials, registers
+  `V2VerificationQualify` and `V2VerificationTrial`, reads only its read-only
+  digest input, writes only its separate output staging and claims single-use
+  creation/metering rights through the narrow admission socket. It never seals
+  a candidate or writes the journal; the coordinator verifies returned outputs
+  and records/publishes only from verified results.
 
-Projection in the library wiring requires a registered local staging mirror
-for each enrolled repository: an enrollment whose source is a remote URL fails
-closed until the operator registers a mirror path in
-`[repositories].local_paths`. Read-only and capture task kinds also have no
-production executor yet. Dependency deltas replay against the full repository
-tree recorded at capture time, so a projection that intentionally omits
-unrelated files fences the dependent attempt instead of crediting an unproven
-patch; widening capture to projection-relative proofs is a follow-up. An empty
-attempt seam in the library wiring means "not configured", never "best effort".
+The chart renders the coordinator, execution and verification Deployments when
+`orders.v2Mode` is non-disabled, with distinct queues, Secrets, claims,
+profile/verification mounts, shared `orders.hostSocketRoot` sockets and
+NetworkPolicies. The separate host services are the local operator gateway
+(per-principal identity, sessions, signed actions, read-only console proxy and
+gateway-hosted reviewer viewer), the read-only console, the local proof service
+with a dedicated proof key and the allowlisted TLS trial relay. Reviewer trials
+are asynchronous: the gateway starts a reviewer-bound grant through
+`v2_trial_socket`, the workflow dispatches only an opaque digest job to the
+verification queue, and the worker starts the pinned guest-side
+`trial_client`/`trial_browser` runtime and template contract with signed
+usage, cleanup and a sealed receipt. See
+[order-deployment.md](order-deployment.md) and
+[deploy/lab/README.md](../deploy/lab/README.md) for the full deployment
+contract.
+
+Projection materializes only the approved repository projection through the
+configured repository provider; local fixtures register their repository paths
+in `[repositories].local_paths`. An empty attempt seam is "not configured",
+never "best effort", and any missing/mismatched profile or runtime pin fails
+before a worker advertises work. Deterministic coverage lives in the
+[production journey test](../internal/factory/order_v2_production_test.go) and
+the [tagged Temporal test](../internal/factory/integration_test.go)
+(`TestV2OrderTemporal`; it skips with an explicit gate when no Temporal service
+is reachable and never claims a live pass). Those fixture tests are not a lab
+qualification pass: the mandatory real-path gates are exercised and recorded
+on the dedicated host as described in
+[order-qualification.md](order-qualification.md).
 
 ## Monitor and roll back
 
@@ -354,32 +381,24 @@ while preserving the registry everywhere. Restore only compatible binaries
 and verify checkpoints before reopening. Never start an older delivery
 worker that ignores enrollment.
 
-## Operate V2 preview records, health and restore
+## Operate V2 records, health and restore
 
-V2 is a library preview in this release. `[orders].v2_mode` defaults to
-`disabled`. The activation rows (`shadow`, `protected`, `drain`) and three V2
-queue names remain in configuration validation as library seams for the V2
-library tests, but the chart refuses any non-disabled `orders.v2Mode` with the
-explicit lifecycle message and no shipped worker consumes them. The independent
-verification role is not part of this build: configuration validation, the
-chart, values and operator commands no longer advertise or accept it.
-
-With a non-disabled `[orders].v2_mode`, `order worker`
-(`RunOrderWorkerGroup`) and the hidden `order v2 worker` entrypoint
-(`RunV2OrderWorker`) fail fast with `V2 lifecycle wiring is not available in
-this build; V2 is a library preview`. The hidden `order v2 dispatch`, `scan`
-and `wake` commands call the fail-fast flow entrypoints and return the same
-error. The retained and advertised V2 operator commands are intake and
-inspection (`order v2 serve`, `submit`, `contribute`, `inspect`,
-`team-import`), `cutover`, `health`, `restore` and offline `verify`. The
-lifecycle-only V2 package review, export, stop and worker commands stay hidden
-and are not part of the shipped operator flow.
+`[orders].v2_mode` defaults to `disabled`. With a non-disabled
+`[orders].v2_mode` the chart renders the coordinator, execution and
+verification workers and the operator uses the visible production commands:
+`order v2 worker coordinator|execution|verification`, `order v2 dispatch`,
+`order v2 scan`, `order v2 wake`, `order v2 stop`, `order v2 health`,
+`order v2 cutover`, `order v2 restore`, `order v2 inventory`,
+`order v2 reconcile-creation`, `order v2 reconcile-trial`,
+`order v2 cleanup-guests`, package review/export commands and offline
+`order v2 verify`, plus the `order gateway` serve/session/proof/trial family
+and `order export`/`order verify`. The [CLI reference](order-cli.md) lists
+their options.
 
 The `order v2 health`, `restore` and `cutover` commands open the local V2
-journal, so their `--config` file must be a local library-preview reader
-configuration with a non-disabled `[orders].v2_mode` and explicit V2 queues; the
-chart intentionally refuses every non-disabled `orders.v2Mode`. Commands with an
-empty or `disabled` `v2_mode` fail with `V2 work orders disabled`. See the
+journal, so their `--config` file must be a local reader configuration with a
+non-disabled `[orders].v2_mode` and explicit V2 queues. Commands with an empty
+or `disabled` `v2_mode` fail with `V2 work orders disabled`. See the
 [example reader configuration](order-deployment.md#monitor-v2-orders).
 
 Run the health probe from a trusted scheduler with a read-only configuration:
@@ -392,22 +411,22 @@ factory --config /etc/esf/v2-reader.toml order v2 health ORDER 45m --guests gues
 The JSON contains the stage, mode, timestamps, counts and alert codes only; it
 never carries prompts, people, account names, leases, guest identities or raw
 evidence. The `--guests` inventory must be a regular, non-symlinked, owner-only
-file (`chmod 600`). It exits nonzero whenever an alert remains. These alerts
-describe V2 journal records produced by the library seams; the chart deploys no
-V2 worker to act on them. Route `stale_dispatch`, `notification_dropped` and
-`observer_stalled` separately: a stale start request needs workflow recovery,
-an unacknowledged invitation needs redelivery, and a stalled observer needs the
-signed final bill. Block admission on
+file (`chmod 600`) produced from authenticated provider inventory. It exits
+nonzero whenever an alert remains. Route `stale_dispatch`,
+`notification_dropped` and `observer_stalled` separately: a stale start request
+needs workflow recovery, an unacknowledged invitation needs redelivery, and a
+stalled observer needs the signed final bill. Block admission on
 `inventory_mismatch`, `budget_unavailable`, `budget_unbalanced`,
 `charges_unknown`, `orphan_lease` or any guest alert, and keep the order held
 until the private record is reconciled. A healthy probe grants no authority.
 
-Before restoring V2 library records, quiesce any library process that writes
-the journal, reconcile the Cube inventory and snapshot both order volumes
-together with Temporal state and the keys. V2 is not deployed by the chart in
-this release, so restore operations apply to V2 journal data produced by the
-library and tests. Capture the baseline from the fenced state and keep it
-outside the snapshots:
+Before restoring V2 records, drain/fence protected admission, stop the
+coordinator/execution/verification workers, reconcile the authenticated Cube
+inventory and snapshot both order volumes together with Temporal state,
+configuration, public keys and host service configuration using
+`deploy/lab/backup.sh`; validate and run the dry-run restore check with
+admission closed using `deploy/lab/restore-check.sh`. Capture the baseline from
+the fenced state and keep it outside the snapshots:
 
 ```sh
 umask 077
@@ -423,3 +442,14 @@ order separately from an older decision or grant, and exits nonzero unless
 everything matches or advanced beyond the baseline. Reconcile every mismatch
 and revalidate current human authority before reopening admission. Restore and
 replay alone never recreate an expired authorization.
+
+Lab qualification is a separate mandatory-gate exercise on the dedicated host:
+`scripts/esf-v2-lab-qualification.sh --dry-run` is only a repository/CI
+preflight and always reports `not passed` with protected admission closed.
+Only a retained dedicated-host batch recorded with
+[v2-lab-qualification.md](v2-lab-qualification.md) and every mandatory
+real-path gate passing in `scripts/esf-v2-lab-qualification.sh --record` yields
+`pass`. Missing, failed or unproven gates keep the result not passed and
+protected admission closed; legitimate deferrals are listed separately and
+full ESF 1.0 release qualification remains out of scope. See
+[order-qualification.md](order-qualification.md).

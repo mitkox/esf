@@ -259,6 +259,19 @@ func (d *V2Desk) validateV2Envelope(env *spec.V2Envelope, evidence spec.V2Eviden
 	if env.Project != d.policy.Project {
 		return errors.New("V2 envelope names another project")
 	}
+	if d.profile != nil {
+		expected, profileErr := d.profile.Envelope()
+		if profileErr != nil {
+			return fmt.Errorf("V2 profile envelope: %w", profileErr)
+		}
+		base := *env
+		base.Schema, base.Project, base.Digest = expected.Schema, expected.Project, ""
+		want := expected
+		want.Digest = ""
+		if digestOf(base) != digestOf(want) {
+			return errors.New("V2 envelope differs from the authorized profile")
+		}
+	}
 	if err := spec.ValidateV2Envelope(*env); err != nil {
 		return fmt.Errorf("V2 envelope: %w", err)
 	}
@@ -330,7 +343,7 @@ func (d *V2Desk) validateV2Envelope(env *spec.V2Envelope, evidence spec.V2Eviden
 			}
 			continue
 		}
-		if !evidenceDigestShapePattern.MatchString(check.FixtureDigest) || check.ToolDigest != d.policy.Runtime.Verifier.Digest ||
+		if !evidenceDigestShapePattern.MatchString(check.FixtureDigest) || check.ToolDigest != d.v2VerifierDigest() ||
 			!evidenceDigestShapePattern.MatchString(check.ToolDigest) {
 			return fmt.Errorf("check family %q has no trusted pinned fixture and verifier", name)
 		}
@@ -379,7 +392,7 @@ func (d *V2Desk) validateV2CheckBindings(env spec.V2Envelope, checks map[string]
 			binding.Measure != family.Measure {
 			return fmt.Errorf("example %q: check binding does not match the operator catalog", example)
 		}
-		if binding.ManualRole == "" && binding.ToolDigest != d.policy.Runtime.Verifier.Digest {
+		if binding.ManualRole == "" && binding.ToolDigest != d.v2VerifierDigest() {
 			return fmt.Errorf("example %q: check binding uses an unapproved verifier", example)
 		}
 	}

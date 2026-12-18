@@ -88,3 +88,91 @@ func TestCreateGuardRefusesBeforeProviderCall(t *testing.T) {
 		t.Fatalf("provider called the Cube API %d times despite the refused guard", requests.Load())
 	}
 }
+
+func TestGuestNetworkValidatesAllowListAtHostGranularity(t *testing.T) {
+	network, err := GuestNetwork([]string{"candidate.lab.example:8443", "keycloak.lab.example:443", "db.lab.example:5432", "relay.lab.example:7443"})
+	if err != nil {
+		t.Fatalf("valid guest network refused: %v", err)
+	}
+	if network.AllowsInternet() || network.AllowInternet == nil || *network.AllowInternet {
+		t.Fatalf("guest network leaves public egress open: %+v", network)
+	}
+	if len(network.AllowOut) != 4 || network.AllowOut[0] != "candidate.lab.example:8443" {
+		t.Fatalf("guest destinations = %v", network.AllowOut)
+	}
+	// Two ports on one host are valid entries (the power profile lists proxy
+	// and relay ports on the same host); both normalize to one host key.
+	if hosts, err := AllowOutHosts([]string{"192.168.0.16:80", "192.168.0.16:7443"}); err != nil || len(hosts) != 1 || hosts[0] != "192.168.0.16/32" {
+		t.Fatalf("host normalization = %v %v", hosts, err)
+	}
+	for _, bad := range [][]string{
+		nil, {},
+		{"*"},
+		{"*.lab.example:443"},
+		{"0.0.0.0/0"},
+		{"::/0"},
+		{"0.0.0.0"},
+		{"https://candidate.lab.example:8443"},
+		{"candidate.lab.example:8443/path"},
+		{"user@candidate.lab.example:443"},
+		{"candidate.lab.example:0"},
+		{"candidate.lab.example:65536"},
+		{"candidate.lab.example:https"},
+		{"candidate.lab.example:443", "candidate.lab.example:443"},
+		{"bad host:443"},
+	} {
+		if _, err := GuestNetwork(bad); !errors.Is(err, ErrInvalidSpec) {
+			t.Fatalf("GuestNetwork(%v) = %v, want ErrInvalidSpec", bad, err)
+		}
+	}
+}
+
+func TestAllowOutOverlapDetectsSharedHostAndCIDRContainment(t *testing.T) {
+	overlap, err := AllowOutOverlap(
+		[]string{"candidate.lab.example:8443", "192.168.0.16:7443"},
+		[]string{"fixture.lab.example:8080", "192.168.0.16:80"},
+	)
+	if err != nil || len(overlap) != 1 || overlap[0] != "192.168.0.16/32" {
+		t.Fatalf("shared-host overlap = %v %v", overlap, err)
+	}
+	if overlap, err = AllowOutOverlap([]string{"candidate.lab.example:8443"}, []string{"fixture.lab.example:8080"}); err != nil || len(overlap) != 0 {
+		t.Fatalf("distinct hosts reported overlap = %v %v", overlap, err)
+	}
+	if overlap, err = AllowOutOverlap([]string{"10.0.0.0/24"}, []string{"10.0.0.7:5432"}); err != nil || len(overlap) != 1 {
+		t.Fatalf("CIDR containment overlap = %v %v", overlap, err)
+	}
+}
+
+func TestAllowOutIPv6KeysNormalizeAndDetectCIDRContainment(t *testing.T) {
+	hosts, err := AllowOutHosts([]string{"[::1]:80", "::1", "::1/128"})
+	if err != nil || len(hosts) != 1 || hosts[0] != "::1/128" {
+		t.Fatalf("IPv6 host normalization = %v %v", hosts, err)
+	}
+	for _, right := range []string{"::1", "[::1]:9443", "::1/128", "2001:db8::/32", "fd00::/64"} {
+		overlap, err := AllowOutOverlap([]string{"[::1]:80"}, []string{right})
+		if err != nil {
+			t.Fatalf("IPv6 overlap with %q: %v", right, err)
+		}
+		want := right == "::1" || right == "[::1]:9443" || right == "::1/128"
+		if (len(overlap) > 0) != want {
+			t.Fatalf("IPv6 overlap with %q = %v, want overlap=%v", right, overlap, want)
+		}
+	}
+	if overlap, err := AllowOutOverlap([]string{"fd00::/64"}, []string{"fd00::1:1"}); err != nil || len(overlap) != 1 {
+		t.Fatalf("IPv6 host inside broader CIDR = %v %v", overlap, err)
+	}
+	if overlap, err := AllowOutOverlap([]string{"2001:db8::/32"}, []string{"2001:db8::1:1"}); err != nil || len(overlap) != 1 {
+		t.Fatalf("IPv6 host inside documentation CIDR = %v %v", overlap, err)
+	}
+	// Exact duplicates fail ValidateAllowOut; two spellings of one IPv6 host
+	// on different ports stay valid and compare as one host-granular rule.
+	if err := ValidateAllowOut([]string{"::1", "::1"}); err == nil {
+		t.Fatal("exact duplicate IPv6 destination accepted")
+	}
+	if err := ValidateAllowOut([]string{"::1", "[::1]:80"}); err != nil {
+		t.Fatalf("two spellings of one IPv6 host refused: %v", err)
+	}
+	if err := ValidateAllowOut([]string{"fd00::/64", "fd00::/64"}); err == nil {
+		t.Fatal("exact duplicate IPv6 CIDR accepted")
+	}
+}

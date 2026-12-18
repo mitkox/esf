@@ -70,6 +70,7 @@ const (
 	v2TrialControlClose     = "control.close"
 	v2TrialControlPing      = "control.ping"
 	v2TrialControlAck       = "control.ack"
+	v2TrialControlDomain    = "esf/order/trial/control/v2\x00"
 
 	// Bounds are deliberately small: a display frame is a sanitized text or
 	// image payload, an input is a keystroke or pointer event, and a CSV export
@@ -155,6 +156,8 @@ type V2TrialGrant struct {
 	Project            string    `json:"project"`
 	Order              string    `json:"order"`
 	Session            string    `json:"session"`
+	Assignment         string    `json:"assignment,omitempty"`
+	Generation         uint64    `json:"generation,omitempty"`
 	Principal          string    `json:"principal"`
 	Role               string    `json:"role"`
 	PackageDigest      string    `json:"package_digest"`
@@ -223,6 +226,9 @@ func (g V2TrialGrant) validate() error {
 		!orderName.MatchString(g.Session) || strings.TrimSpace(g.Principal) == "" || len(g.Principal) > 200 ||
 		g.Role != V2TrialRole {
 		return errors.New("invalid V2 trial grant identity")
+	}
+	if g.Assignment != "" && !orderName.MatchString(g.Assignment) {
+		return errors.New("invalid V2 trial grant assignment")
 	}
 	for _, digest := range []string{g.PackageDigest, g.InstructionsDigest, g.EvidenceDigest, g.TicketDigest} {
 		if !evidenceDigestShapePattern.MatchString(digest) {
@@ -375,21 +381,23 @@ func v2TrialPlainText(text string, maxBytes int) bool {
 // fields and trailing data so a peer cannot smuggle a second decision into one
 // frame.
 type v2TrialFrame struct {
-	Version            string `json:"version"`
-	Type               string `json:"type"`
-	Session            string `json:"session,omitempty"`
-	Guest              string `json:"guest,omitempty"`
-	Ticket             string `json:"ticket,omitempty"`
-	Origin             string `json:"origin,omitempty"`
-	Fixture            string `json:"fixture,omitempty"`
-	Principal          string `json:"principal,omitempty"`
-	PackageDigest      string `json:"package_digest,omitempty"`
-	InstructionsDigest string `json:"instructions_digest,omitempty"`
-	EvidenceDigest     string `json:"evidence_digest,omitempty"`
-	Text               string `json:"text,omitempty"`
-	X                  int    `json:"x,omitempty"`
-	Y                  int    `json:"y,omitempty"`
-	Reason             string `json:"reason,omitempty"`
+	Version            string                  `json:"version"`
+	Type               string                  `json:"type"`
+	Session            string                  `json:"session,omitempty"`
+	Guest              string                  `json:"guest,omitempty"`
+	Ticket             string                  `json:"ticket,omitempty"`
+	Origin             string                  `json:"origin,omitempty"`
+	Fixture            string                  `json:"fixture,omitempty"`
+	Principal          string                  `json:"principal,omitempty"`
+	Assignment         string                  `json:"assignment,omitempty"`
+	PackageDigest      string                  `json:"package_digest,omitempty"`
+	InstructionsDigest string                  `json:"instructions_digest,omitempty"`
+	EvidenceDigest     string                  `json:"evidence_digest,omitempty"`
+	ViewerAssertion    *V2TrialViewerAssertion `json:"viewer_assertion,omitempty"`
+	Text               string                  `json:"text,omitempty"`
+	X                  int                     `json:"x,omitempty"`
+	Y                  int                     `json:"y,omitempty"`
+	Reason             string                  `json:"reason,omitempty"`
 }
 
 // V2TrialGuestHello opens the outbound browser channel.
@@ -410,17 +418,26 @@ func (h V2TrialGuestHello) validate() error {
 
 // V2TrialViewerHello binds the reviewer's viewer to the launch-time entitlement.
 type V2TrialViewerHello struct {
-	Session            string `json:"session"`
-	Origin             string `json:"origin"`
-	Fixture            string `json:"fixture"`
-	PackageDigest      string `json:"package_digest"`
-	InstructionsDigest string `json:"instructions_digest"`
-	EvidenceDigest     string `json:"evidence_digest"`
+	Session            string                 `json:"session"`
+	Origin             string                 `json:"origin"`
+	Fixture            string                 `json:"fixture"`
+	Principal          string                 `json:"principal,omitempty"`
+	Assignment         string                 `json:"assignment,omitempty"`
+	PackageDigest      string                 `json:"package_digest"`
+	InstructionsDigest string                 `json:"instructions_digest"`
+	EvidenceDigest     string                 `json:"evidence_digest"`
+	ViewerAssertion    V2TrialViewerAssertion `json:"viewer_assertion"`
 }
 
 func (h V2TrialViewerHello) validate() error {
 	if !orderName.MatchString(h.Session) || v2TrialRef(h.Fixture) != nil {
 		return errors.New("invalid V2 trial viewer channel")
+	}
+	if h.Principal != "" && (strings.TrimSpace(h.Principal) == "" || h.Principal != strings.TrimSpace(h.Principal) || len(h.Principal) > 200) {
+		return errors.New("invalid V2 trial viewer principal")
+	}
+	if h.Assignment != "" && !orderName.MatchString(h.Assignment) {
+		return errors.New("invalid V2 trial viewer assignment")
 	}
 	if _, err := v2TrialOrigin(h.Origin); err != nil {
 		return err
@@ -429,6 +446,9 @@ func (h V2TrialViewerHello) validate() error {
 		if !evidenceDigestShapePattern.MatchString(digest) {
 			return errors.New("invalid V2 trial viewer evidence binding")
 		}
+	}
+	if err := h.ViewerAssertion.validate(); err != nil {
+		return errors.New("invalid V2 trial viewer assertion")
 	}
 	return nil
 }
@@ -507,14 +527,53 @@ func JoinV2TrialReceipt(access V2TrialAccessRecord, teardown V2TrialTeardownReco
 	return V2TrialReceipt{Schema: V2TrialSchema, Session: access.Session, Access: access, Teardown: teardown}
 }
 
-// v2TrialControlFrame is accepted only on the private coordinator connection.
-type v2TrialControlFrame struct {
-	Version string        `json:"version"`
-	Type    string        `json:"type"`
-	Grant   *V2TrialGrant `json:"grant,omitempty"`
-	Session string        `json:"session,omitempty"`
-	Reason  string        `json:"reason,omitempty"`
+// V2TrialControlFrame is accepted only on the private coordinator connection.
+// Open, renewal, revoke and close frames carry the coordinator's Ed25519
+// signature when the relay requires signed control (production).
+type V2TrialControlFrame struct {
+	Version   string        `json:"version"`
+	Type      string        `json:"type"`
+	Grant     *V2TrialGrant `json:"grant,omitempty"`
+	Session   string        `json:"session,omitempty"`
+	Reason    string        `json:"reason,omitempty"`
+	Signature []byte        `json:"signature,omitempty"`
 }
+
+func (f V2TrialControlFrame) payload() ([]byte, error) {
+	f.Signature = nil
+	return json.Marshal(f)
+}
+
+// Sign signs one control frame with the coordinator key.
+func (f *V2TrialControlFrame) Sign(key ed25519.PrivateKey) error {
+	if f == nil || len(key) != ed25519.PrivateKeySize {
+		return errors.New("trial control requires a coordinator signing key")
+	}
+	raw, err := f.payload()
+	if err != nil {
+		return err
+	}
+	f.Signature = ed25519.Sign(key, append([]byte(v2TrialControlDomain), raw...))
+	return nil
+}
+
+// VerifyV2TrialControlFrame authenticates a signed control frame against the
+// pinned coordinator public key and rejects unsigned or wrong-key frames.
+func VerifyV2TrialControlFrame(f V2TrialControlFrame, key ed25519.PublicKey) error {
+	if len(key) != ed25519.PublicKeySize || len(f.Signature) != ed25519.SignatureSize {
+		return errors.New("unauthenticated trial control frame")
+	}
+	raw, err := f.payload()
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(key, append([]byte(v2TrialControlDomain), raw...), f.Signature) {
+		return errors.New("unauthenticated trial control frame")
+	}
+	return nil
+}
+
+type v2TrialControlFrame = V2TrialControlFrame
 
 // V2TrialRelayConfig configures the trusted relay.
 type V2TrialRelayConfig struct {
@@ -525,7 +584,21 @@ type V2TrialRelayConfig struct {
 	// Check performs fresh permission, lease and entitlement checks. It runs
 	// at authorization, attachment, every forwarded frame and every renewal.
 	Check func(context.Context, V2TrialGrant) error
-	Now   func() time.Time
+	// CheckStage names the stage of a check (authorize, attach, renew,
+	// frame) for production coordinator Check RPCs. Check still runs.
+	CheckStage func(context.Context, V2TrialGrant, string) error
+	// AttachGuest records the actual disposable guest identity on the durable
+	// trial lease before guest checks run. The production coordinator binds
+	// the ticket-authenticated guest by its real Cube ID.
+	AttachGuest func(context.Context, V2TrialGrant, string) error
+	// CheckGuest validates the attached guest identity when non-nil. The
+	// production coordinator confirms the guest against its durable lease;
+	// library callers without it fall back to grant.Guests.
+	CheckGuest func(context.Context, V2TrialGrant, string) error
+	// RequireSignedControl makes the private control connection require the
+	// coordinator's signature on every open/renew/revoke/close frame.
+	RequireSignedControl bool
+	Now                  func() time.Time
 }
 
 // V2TrialRelay passes display and input between one authenticated viewer and
@@ -594,6 +667,13 @@ func NewV2TrialRelay(cfg V2TrialRelayConfig) (*V2TrialRelay, error) {
 
 func (r *V2TrialRelay) now() time.Time { return r.cfg.Now().UTC() }
 
+func (r *V2TrialRelay) checkStage(ctx context.Context, grant V2TrialGrant, stage string) error {
+	if r == nil || r.cfg.CheckStage == nil {
+		return nil
+	}
+	return r.cfg.CheckStage(ctx, grant, stage)
+}
+
 func (r *V2TrialRelay) limitsOr() V2TrialLimits { return r.limits }
 
 // ServeControl serves the private coordinator connection. The first frame
@@ -622,6 +702,16 @@ func (r *V2TrialRelay) ServeControl(ctx context.Context, conn net.Conn) error {
 			return ctx.Err()
 		}
 		reply := v2TrialControlFrame{Version: v2TrialControlVersion, Type: v2TrialControlAck}
+		if r.cfg.RequireSignedControl {
+			if err := VerifyV2TrialControlFrame(frame, r.cfg.PublicKey); err != nil {
+				reply.Type = v2TrialRefused
+				reply.Reason = err.Error()
+				if err := writeV2TrialControl(conn, reply, r.limits.MaxFrameBytes); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		if err := r.handleControl(ctx, frame); err != nil {
 			reply.Type = v2TrialRefused
 			reply.Reason = err.Error()
@@ -635,6 +725,19 @@ func (r *V2TrialRelay) ServeControl(ctx context.Context, conn net.Conn) error {
 			return err
 		}
 	}
+}
+
+// ApplyControlFrame verifies a coordinator-signed control frame and applies it
+// to the relay. The caller (for example the lab relay service) forwards only
+// frames received on the private coordinator connection.
+func (r *V2TrialRelay) ApplyControlFrame(ctx context.Context, frame V2TrialControlFrame) error {
+	if r == nil {
+		return errors.New("trial relay is unavailable")
+	}
+	if err := VerifyV2TrialControlFrame(frame, r.cfg.PublicKey); err != nil {
+		return err
+	}
+	return r.handleControl(ctx, frame)
 }
 
 func (r *V2TrialRelay) handleControl(ctx context.Context, frame v2TrialControlFrame) error {
@@ -675,6 +778,9 @@ func (r *V2TrialRelay) authorize(ctx context.Context, grant V2TrialGrant) error 
 	}
 	if !v2TrialContains(r.cfg.AllowedRelays, grant.Relay) || !v2TrialContains(r.cfg.AllowedOrigins, grant.Origin) {
 		return errors.New("trial grant is outside the relay allowlist")
+	}
+	if err := r.checkStage(ctx, grant, "authorize"); err != nil {
+		return fmt.Errorf("trial authorization check: %w", err)
 	}
 	if r.cfg.Check != nil {
 		if err := r.cfg.Check(ctx, grant); err != nil {
@@ -738,6 +844,10 @@ func (r *V2TrialRelay) renew(ctx context.Context, grant V2TrialGrant) error {
 	}
 	// Fresh checks must pass before the extension takes effect. A failed check
 	// closes the stream rather than silently keeping the old grant alive.
+	if err := r.checkStage(ctx, grant, "renew"); err != nil {
+		_ = r.revoke(grant.Session, "renewal denied")
+		return fmt.Errorf("trial renewal check: %w", err)
+	}
 	if r.cfg.Check != nil {
 		if err := r.cfg.Check(ctx, grant); err != nil {
 			_ = r.revoke(grant.Session, "renewal denied")
@@ -756,6 +866,7 @@ func (r *V2TrialRelay) renew(ctx context.Context, grant V2TrialGrant) error {
 
 func v2TrialSameBinding(a, b V2TrialGrant) bool {
 	return a.Version == b.Version && a.Project == b.Project && a.Order == b.Order && a.Session == b.Session &&
+		a.Assignment == b.Assignment && a.Generation == b.Generation &&
 		a.Principal == b.Principal && a.Role == b.Role && a.PackageDigest == b.PackageDigest &&
 		a.InstructionsDigest == b.InstructionsDigest && a.EvidenceDigest == b.EvidenceDigest &&
 		a.Relay == b.Relay && a.Origin == b.Origin && a.TicketDigest == b.TicketDigest &&
@@ -867,6 +978,10 @@ func (r *V2TrialRelay) ServeGuest(ctx context.Context, conn net.Conn) error {
 	if err != nil {
 		return err
 	}
+	return r.serveGuestFrame(ctx, conn, frame)
+}
+
+func (r *V2TrialRelay) serveGuestFrame(ctx context.Context, conn net.Conn, frame v2TrialFrame) error {
 	if frame.Type != v2TrialGuestHello {
 		_ = r.refuseHandshake(conn, frame.Session, "guest channel requires the guest handshake")
 		return fmt.Errorf("%w: guest channel requires the guest handshake", errV2TrialRefused)
@@ -909,6 +1024,10 @@ func (r *V2TrialRelay) ServeViewer(ctx context.Context, conn net.Conn) error {
 	if err != nil {
 		return err
 	}
+	return r.serveViewerFrame(ctx, conn, frame)
+}
+
+func (r *V2TrialRelay) serveViewerFrame(ctx context.Context, conn net.Conn, frame v2TrialFrame) error {
 	if frame.Type != v2TrialViewerHello {
 		_ = r.refuseHandshake(conn, frame.Session, "viewer channel requires the viewer handshake")
 		return fmt.Errorf("%w: viewer channel requires the viewer handshake", errV2TrialRefused)
@@ -939,6 +1058,32 @@ func (r *V2TrialRelay) ServeViewer(ctx context.Context, conn net.Conn) error {
 	return r.pump(ctx, state, conn, false)
 }
 
+// ServeConnection reads the first handshake frame and routes it to the guest
+// or viewer handler. The lab relay accepts every allowlisted TLS channel
+// through this single dispatch.
+func (r *V2TrialRelay) ServeConnection(ctx context.Context, conn net.Conn) error {
+	if conn == nil {
+		return errors.New("trial relay connection is nil")
+	}
+	frame, err := v2TrialReadHandshake(conn, r.limits.MaxFrameBytes)
+	if err != nil {
+		_ = conn.Close()
+		return err
+	}
+	switch frame.Type {
+	case v2TrialGuestHello:
+		defer func() { _ = conn.Close() }()
+		return r.serveGuestFrame(ctx, conn, frame)
+	case v2TrialViewerHello:
+		defer func() { _ = conn.Close() }()
+		return r.serveViewerFrame(ctx, conn, frame)
+	default:
+		_ = r.refuseHandshake(conn, frame.Session, "unknown trial channel handshake")
+		_ = conn.Close()
+		return fmt.Errorf("%w: unknown trial channel handshake", errV2TrialRefused)
+	}
+}
+
 func (r *V2TrialRelay) admitGuest(ctx context.Context, state *v2TrialRelaySession, hello v2TrialFrame, conn net.Conn) error {
 	state.mu.Lock()
 	grant := state.grant
@@ -954,7 +1099,7 @@ func (r *V2TrialRelay) admitGuest(ctx context.Context, state *v2TrialRelaySessio
 	if hello.Version != v2TrialFrameVersion || !orderName.MatchString(hello.Session) || hello.Session != grant.Session {
 		return errors.New("guest channel is for another session")
 	}
-	if !v2TrialContains(grant.Guests, hello.Guest) {
+	if r.cfg.CheckGuest == nil && !v2TrialContains(grant.Guests, hello.Guest) {
 		return errors.New("guest channel names an unbound guest")
 	}
 	if v2TrialRef(hello.Fixture) != nil || !v2TrialContains(grant.Fixtures, hello.Fixture) {
@@ -967,9 +1112,22 @@ func (r *V2TrialRelay) admitGuest(ctx context.Context, state *v2TrialRelaySessio
 	if err := VerifyV2TrialGrant(grant, r.cfg.PublicKey, r.now()); err != nil {
 		return err
 	}
+	if r.cfg.AttachGuest != nil {
+		if err := r.cfg.AttachGuest(ctx, grant, hello.Guest); err != nil {
+			return fmt.Errorf("trial guest attach refused: %w", err)
+		}
+	}
+	if err := r.checkStage(ctx, grant, "attach"); err != nil {
+		return fmt.Errorf("trial entitlement check: %w", err)
+	}
 	if r.cfg.Check != nil {
 		if err := r.cfg.Check(ctx, grant); err != nil {
 			return fmt.Errorf("trial entitlement check: %w", err)
+		}
+	}
+	if r.cfg.CheckGuest != nil {
+		if err := r.cfg.CheckGuest(ctx, grant, hello.Guest); err != nil {
+			return fmt.Errorf("trial guest check: %w", err)
 		}
 	}
 	state.mu.Lock()
@@ -1010,8 +1168,32 @@ func (r *V2TrialRelay) admitViewer(ctx context.Context, state *v2TrialRelaySessi
 		hello.EvidenceDigest != grant.EvidenceDigest {
 		return errors.New("viewer channel is bound to another package or evidence")
 	}
+	if hello.Principal == "" || hello.Principal != grant.Principal {
+		return errors.New("viewer channel names another reviewer")
+	}
+	if grant.Assignment != "" && hello.Assignment != grant.Assignment {
+		return errors.New("viewer channel names another assignment")
+	}
+	if hello.ViewerAssertion == nil {
+		return errors.New("viewer channel requires the coordinator viewer assertion")
+	}
+	assertion := *hello.ViewerAssertion
+	if err := VerifyV2TrialViewerAssertion(assertion, r.cfg.PublicKey, r.now()); err != nil {
+		return fmt.Errorf("viewer channel assertion: %w", err)
+	}
+	if assertion.Project != grant.Project || assertion.Order != grant.Order ||
+		assertion.Session != grant.Session || assertion.Assignment != grant.Assignment ||
+		assertion.Reviewer != grant.Principal ||
+		assertion.Generation != grant.Generation || assertion.PackageDigest != grant.PackageDigest ||
+		assertion.InstructionsDigest != grant.InstructionsDigest || assertion.EvidenceDigest != grant.EvidenceDigest ||
+		assertion.Relay != grant.Relay || assertion.Origin != grant.Origin {
+		return errors.New("viewer channel assertion does not bind the current grant")
+	}
 	if err := VerifyV2TrialGrant(grant, r.cfg.PublicKey, r.now()); err != nil {
 		return err
+	}
+	if err := r.checkStage(ctx, grant, "attach"); err != nil {
+		return fmt.Errorf("trial entitlement check: %w", err)
 	}
 	if r.cfg.Check != nil {
 		if err := r.cfg.Check(ctx, grant); err != nil {
@@ -1103,6 +1285,9 @@ func (r *V2TrialRelay) forward(ctx context.Context, state *v2TrialRelaySession, 
 	}
 	if err := v2TrialValidateFrame(frame, fromGuest, grant, r.limits); err != nil {
 		return err
+	}
+	if err := r.checkStage(ctx, grant, "frame"); err != nil {
+		return fmt.Errorf("trial entitlement check: %w", err)
 	}
 	if r.cfg.Check != nil {
 		if err := r.cfg.Check(ctx, grant); err != nil {
@@ -1209,6 +1394,87 @@ type V2TrialTransport struct {
 
 	launchWired bool
 	launch      func(context.Context, V2TrialLaunchRequest) (V2TrialReceipt, error)
+}
+
+// V2TrialViewerTransport is the gateway-side viewer bridge client. It opens
+// one allowlisted relay channel, enforces TLS for non-loopback relays and
+// performs the reviewer-bound viewer handshake.
+type V2TrialViewerTransport struct {
+	RelayAddress   string
+	AllowedRelays  []string
+	AllowedOrigins []string
+	Limits         V2TrialLimits
+	TLS            *tls.Config
+	Dial           func(context.Context, string, string) (net.Conn, error)
+}
+
+// OpenViewer dials the allowlisted relay and completes the viewer handshake.
+func (t *V2TrialViewerTransport) OpenViewer(ctx context.Context, hello V2TrialViewerHello) (*V2TrialViewerConn, error) {
+	if t == nil {
+		return nil, errors.New("trial viewer transport is unavailable")
+	}
+	limits := t.Limits
+	if limits == (V2TrialLimits{}) {
+		limits = defaultV2TrialLimits()
+	}
+	if err := limits.validate(); err != nil {
+		return nil, err
+	}
+	relay, err := v2TrialRelayAddress(t.RelayAddress)
+	if err != nil {
+		return nil, err
+	}
+	if len(t.AllowedRelays) == 0 || !v2TrialContains(t.AllowedRelays, relay) {
+		return nil, fmt.Errorf("%w: relay is not allowlisted", errV2TrialRefused)
+	}
+	origin, err := v2TrialOrigin(hello.Origin)
+	if err != nil || origin != hello.Origin {
+		return nil, errV2TrialRefused
+	}
+	if len(t.AllowedOrigins) != 0 && !v2TrialContains(t.AllowedOrigins, origin) {
+		return nil, fmt.Errorf("%w: viewer origin is not allowlisted", errV2TrialRefused)
+	}
+	if err := hello.validate(); err != nil {
+		return nil, err
+	}
+	dial := t.Dial
+	if dial == nil {
+		host, _, splitErr := net.SplitHostPort(relay)
+		if splitErr != nil {
+			return nil, splitErr
+		}
+		if !v2TrialLoopback(host) && t.TLS == nil {
+			return nil, errors.New("non-loopback trial relay requires TLS")
+		}
+		dial = (&net.Dialer{}).DialContext
+	}
+	conn, err := dial(ctx, "tcp", relay)
+	if err != nil {
+		return nil, fmt.Errorf("open viewer trial channel: %w", err)
+	}
+	if t.Dial == nil && t.TLS != nil {
+		host, _, splitErr := net.SplitHostPort(relay)
+		if splitErr != nil {
+			_ = conn.Close()
+			return nil, splitErr
+		}
+		config := t.TLS.Clone()
+		if config.ServerName == "" {
+			config.ServerName = host
+		}
+		tlsConn := tls.Client(conn, config)
+		if err = tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("authenticate trial relay: %w", err)
+		}
+		conn = tlsConn
+	}
+	viewer := NewV2TrialViewerConn(conn, hello.Session, limits)
+	if err := viewer.Handshake(hello); err != nil {
+		_ = viewer.Close()
+		return nil, err
+	}
+	return viewer, nil
 }
 
 // V2TrialLaunchRequest is reserved for the production trial launch wiring.
@@ -1489,8 +1755,9 @@ func (c *V2TrialViewerConn) Handshake(hello V2TrialViewerHello) error {
 	if err := writeV2TrialFrame(c.conn, v2TrialFrame{
 		Version: v2TrialFrameVersion, Type: v2TrialViewerHello,
 		Session: hello.Session, Origin: hello.Origin, Fixture: hello.Fixture,
+		Principal: hello.Principal, Assignment: hello.Assignment,
 		PackageDigest: hello.PackageDigest, InstructionsDigest: hello.InstructionsDigest,
-		EvidenceDigest: hello.EvidenceDigest,
+		EvidenceDigest: hello.EvidenceDigest, ViewerAssertion: &hello.ViewerAssertion,
 	}, c.limits.MaxFrameBytes); err != nil {
 		return err
 	}
@@ -1563,6 +1830,7 @@ func (c *V2TrialViewerConn) Close() error {
 type V2TrialControlClient struct {
 	conn   net.Conn
 	limits V2TrialLimits
+	key    ed25519.PrivateKey
 }
 
 // NewV2TrialControlClient wraps the private coordinator connection.
@@ -1573,9 +1841,23 @@ func NewV2TrialControlClient(conn net.Conn, limits V2TrialLimits) *V2TrialContro
 	return &V2TrialControlClient{conn: conn, limits: limits}
 }
 
+// NewSignedV2TrialControlClient signs every frame with the coordinator key.
+// Only the coordinator process holds this private key; the relay receives the
+// corresponding public key in its pinned configuration.
+func NewSignedV2TrialControlClient(conn net.Conn, key ed25519.PrivateKey, limits V2TrialLimits) *V2TrialControlClient {
+	client := NewV2TrialControlClient(conn, limits)
+	client.key = key
+	return client
+}
+
 func (c *V2TrialControlClient) send(frame v2TrialControlFrame) error {
 	if c == nil || c.conn == nil {
 		return errors.New("trial control channel is closed")
+	}
+	if len(c.key) == ed25519.PrivateKeySize {
+		if err := frame.Sign(c.key); err != nil {
+			return err
+		}
 	}
 	_ = c.conn.SetDeadline(time.Now().Add(v2TrialWriteTimeout))
 	defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
@@ -1781,4 +2063,26 @@ func v2TrialValidateFrame(frame v2TrialFrame, fromGuest bool, grant V2TrialGrant
 		return fmt.Errorf("%w: unsupported trial frame type %q", errV2TrialRefused, frame.Type)
 	}
 	return nil
+}
+
+// ValidateV2TrialRelayAddress exposes the relay address grammar to the lab
+// relay configuration without exporting the internal frame types.
+func ValidateV2TrialRelayAddress(raw string) error {
+	_, err := v2TrialRelayAddress(raw)
+	return err
+}
+
+// ValidateV2TrialOrigin exposes the trial origin grammar (HTTPS, no query,
+// fragment or userinfo) to the lab relay and gateway configuration.
+func ValidateV2TrialOrigin(raw string) error {
+	_, err := v2TrialOrigin(raw)
+	return err
+}
+
+// ValidateV2TrialLimits validates relay frame/session bounds.
+func ValidateV2TrialLimits(limits V2TrialLimits) error {
+	if limits == (V2TrialLimits{}) {
+		return defaultV2TrialLimits().validate()
+	}
+	return limits.validate()
 }

@@ -34,30 +34,125 @@ factory:
 # configuration and credentials, and their own egress allowlists.
 orders:
   enabled: false
-  # V2 is a library preview in this build. The chart renders only the V1
-  # coordinator and execution workers and refuses any other value with the
-  # explicit lifecycle-unavailable message. Leave this disabled.
+  # V2 activation row: disabled, shadow, protected or drain. It must match
+  # [orders].v2_mode in every mounted order configuration. The default keeps V2
+  # inactive even when the V1 order workers run.
   v2Mode: disabled
+  # Dedicated proof mode is required for the chart and the dedicated lab host.
+  # The proof public key lives in the operator policy (Approvals.ProofKey with
+  # ProofKeyMode dedicated); the chart holds no proof key material. legacy-read
+  # and any other value are refused per KTD6.
+  proofKeyMode: dedicated
   project: "" # must match the operator policy Project
   # V1 coordinator queue ([orders].queue); V1 execution appends -execution.
   taskQueue: factory-orders
+  # V2 queues ([orders].v2_queue and friends). An empty v2Queue derives
+  # <taskQueue>-v2; empty execution/verification queues derive
+  # <v2Queue>-execution and <v2Queue>-verification. Config.V2Queues applies
+  # the same defaults to empty [orders].v2_*_queue fields; explicit names
+  # override them. Chart and config both reject collisions with the V1,
+  # factory and lifecycle queues.
+  v2Queue: ""
+  v2ExecutionQueue: ""
+  v2VerificationQueue: ""
+  # V2 operator profile Secret (no operator/provider/coordinator/journal or
+  # gateway credentials; the optional bounded trial.identity lab test
+  # credential is the only exception). It must contain the key
+  # `v2-profile.json` (schema esf/order/profile/v2). A restricted init container
+  # stages it owner-only from the read-only Secret into a bounded memory volume;
+  # the coordinator and verification workers mount only that staged copy
+  # read-only at /etc/esf/v2-profile.json. Required when v2Mode is not disabled;
+  # distinct from every role and factory Secret. No operator/provider/
+  # coordinator/journal or gateway credentials go here; only the optional
+  # bounded trial.identity lab test credential may be present.
+  # The profile pins the planning/feedback, builder, installer, verifier,
+  # observer and sanitizer programs, the profile-pinned guest-side trial
+  # browser/client (programs.trial_client/programs.trial_browser), the approved
+  # trial.md pin, and the trial guest template contract (trial.template,
+  # trial.timeout_seconds, trial.allow_out, trial.immutable and limits).
+  # Optional additive indOS guest-boundary fields: split guest-class allowlists
+  # (allow_out_qualification, allow_out_planning, allow_out_execution,
+  # fixture_allow_out), the short-lived trial.identity test identity and the
+  # pinned slice environment manifest(s) under environment. Legacy profiles
+  # without them keep the previous behavior.
+  v2ProfileSecret: ""
+  # Shared private host socket root for the same-node dedicated lab host, for
+  # example /run/esf-v2. Required when v2Mode is not disabled. The operator
+  # creates the root and its 0700 subdirectories on the node (same UID 10001):
+  # command, proof, admission and trial. The coordinator mounts command,
+  # admission and trial read-write and proof read-only; verification mounts
+  # admission read-only. Host gateway, proof and trial relay services use the
+  # same root. hostPath volumes keep this same-node lab only.
+  hostSocketRoot: ""
   nodeHostname: "" # node for the RWO claims and observer socket volumes
   dataClaim: ""
   auditClaim: ""
   coordinator:
+    # Config Secret (key factory.toml) with the V2 mode/queues, profile and
+    # verification paths, command/admission socket paths and journal/verification
+    # directories. The credential Secret stages separate owner-only policy,
+    # trusted journal public key, journal signing key and permission-token files
+    # at /etc/esf/credentials. Neither is shared with another role.
     configSecret: ""
     credentialSecret: ""
-    # Temporal and OTLP only for the V1 coordinator.
+    # V2-only attempt-host observer socket volume, mounted read-only at
+    # /run/esf-observer. Leave empty when v2Mode is disabled; a V1 installation
+    # uses orders.execution.observerClaim instead.
+    observerClaim: ""
+    # V2-only read-only approved local source mirrors or Git projection volume,
+    # mounted read-only at /var/lib/esf/sources. Register paths under this
+    # mount in [repositories].local_paths.
+    sourceClaim: ""
+    # Cube control/data, Temporal, OTLP and GitHub permission facts. Empty
+    # allows only cluster DNS.
     egress: []
+    # V2-only private trial relay destinations. Kept separate from egress so a
+    # relay origin cannot be confused with a source or control origin.
+    relayEgress: []
   execution:
+    # Execution mounts only its factory.toml Secret: Temporal and [orders]
+    # v2_mode/queues (plus a V1 mode when intentionally kept). No policy,
+    # journal roots, profile, credentials, observer/Cube or private sockets.
     configSecret: ""
+    # V1-only (orders.v2Mode disabled): credential Secret staging the policy
+    # and trusted journal public key for the protected V1 execution worker.
+    # Rejected while V2 is active; V2 execution holds no credential material.
     credentialSecret: ""
-    # A protected V1 installation (v2Mode disabled) runs the V1 execution
-    # worker, which creates Cube guests, measures isolation and metering
-    # through the observer socket and clones enrolled sources. It requires
-    # this pre-provisioned socket volume (mounted read-only at
-    # /run/esf-observer) and Cube/source destinations in egress below.
-    observerClaim: "" # V1 execution socket volume, mounted read-only
+    # V1-only execution observer claim, mounted read-only at /run/esf-observer.
+    # A protected V1 installation (orders.v2Mode disabled) keeps this claim:
+    # the V1 execution worker hosts Cube guests, measures isolation and metering
+    # through the observer socket and clones enrolled sources. Rejected when a
+    # V2 activation is enabled; the V2 execution role is journal-free and mounts
+    # no observer, Cube or V2 socket surface.
+    observerClaim: ""
+    egress: []
+  # V2-only independent verification worker. Every field must stay empty while
+  # orders.v2Mode is disabled.
+  verification:
+    # Minimal verification factory.toml (key factory.toml): Temporal, V2 mode
+    # and queues, v2_profile_file and v2_verification_config_file only. No
+    # policy, journal root/key, permission token, model/harness, gateway/proof
+    # or delivery authority. Staged owner-only at /etc/esf/credentials.
+    configSecret: ""
+    # Dedicated verification role JSON (key v2-verification.json, schema
+    # esf/order/verification/config/v2) plus its own Cube credentials, staged
+    # owner-only at /etc/esf/credentials under the chart credential limits
+    # (files up to 64 KiB, 1 MiB total). Never contains journal data/audit,
+    # command/proof socket, model/harness, policy or gateway secrets.
+    credentialSecret: ""
+    # Digest-addressed verification input claim. The coordinator mounts it
+    # read-write to materialize sealed job manifests/blobs; verification mounts
+    # it read-only at /var/lib/esf/verification/input.
+    inputClaim: ""
+    # Separate verification output staging claim. Verification mounts it
+    # read-write at /var/lib/esf/verification/output; the coordinator mounts it
+    # read-only at the same path to import verified results.
+    outputClaim: ""
+    # V2-only read-only observer socket claim mounted at /run/esf-observer in
+    # the verification worker. Distinct from the coordinator observer claim.
+    observerClaim: ""
+    # Temporal, Cube control/data and any permitted relay destinations. Empty
+    # allows only cluster DNS.
     egress: []
 
 networkPolicy:

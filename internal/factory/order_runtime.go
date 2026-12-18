@@ -18,9 +18,13 @@ import (
 // Content is delivered in a file and cannot affect command selection.
 type OrderProgram struct{ Path, Digest string }
 type OrderRuntime struct {
-	Template, PolicyDigest, ControlURL, SocketPath            string
-	UID, TimeoutSeconds                                       int
-	AllowOut                                                  []string
+	Template, PolicyDigest, ControlURL, SocketPath string
+	UID, TimeoutSeconds                            int
+	AllowOut                                       []string
+	// TrialSplitEgress is set only when the trial contract explicitly
+	// configured the four split guest-class allowlists. Otherwise trial guests
+	// keep the relay-only legacy boundary regardless of AllowOut.
+	TrialSplitEgress                                          bool
 	ObserverKey                                               []byte
 	Planner, Builder, Installer, Verifier                     OrderProgram
 	Model, Harness, HarnessDigest, PromptVersion, AgentDigest string
@@ -29,10 +33,12 @@ type OrderRuntime struct {
 	SampleProbe OrderProgram
 }
 
-// V2TrialGuestSpec builds the disposable browser guest for one trial. The only
-// outbound destination is the allowlisted relay and public internet is
-// explicitly denied. The specification carries no gateway credential or
-// coordinator key; the guest receives its one-time channel ticket separately.
+// V2TrialGuestSpec builds the disposable browser guest for one trial. Legacy
+// profiles and profile-less callers keep the relay-only egress boundary. Only
+// when TrialSplitEgress is explicitly set does the guest receive AllowOut
+// (which must include the relay); public internet is explicitly denied in
+// both cases. The specification carries no gateway credential or coordinator
+// key; the guest receives its one-time channel ticket separately.
 //
 // The production launch path is V2Desk.LaunchOrderV2Trial (order_trial.go),
 // which verifies the sealed candidate, instructions and assignment before it
@@ -46,9 +52,43 @@ func (r OrderRuntime) V2TrialGuestSpec(relay, orderID, effectID string) (sandbox
 	if !orderName.MatchString(orderID) || !v2EffectIDShape.MatchString(effectID) {
 		return spec, errors.New("invalid trial order or effect")
 	}
-	network, err := cube.RelayNetwork(relay)
-	if err != nil {
-		return spec, err
+	var network sandbox.Network
+	if !r.TrialSplitEgress {
+		// Legacy profiles and runtime-only callers keep the relay-only trial
+		// boundary even if trial.allow_out carries broader destinations.
+		var err error
+		network, err = cube.RelayNetwork(relay)
+		if err != nil {
+			return spec, err
+		}
+	} else {
+		if len(r.AllowOut) == 0 {
+			return spec, errors.New("split trial egress requires an allowlist")
+		}
+		// The profile trial allowlist includes the relay plus only the approved
+		// candidate, identity and slice database endpoints. Internet remains
+		// explicitly denied and every entry is validated at host granularity.
+		relayHost, err := cube.AllowOutHost(relay)
+		if err != nil {
+			return spec, err
+		}
+		allowed := false
+		for _, entry := range r.AllowOut {
+			host, hostErr := cube.AllowOutHost(entry)
+			if hostErr != nil {
+				return spec, hostErr
+			}
+			if host == relayHost {
+				allowed = true
+			}
+		}
+		if !allowed {
+			return spec, errors.New("trial relay is not in the configured trial allowlist")
+		}
+		network, err = cube.GuestNetwork(r.AllowOut)
+		if err != nil {
+			return spec, err
+		}
 	}
 	return sandbox.Spec{
 		Template:    r.Template,

@@ -84,10 +84,11 @@ func newOrderV2Fixture(t *testing.T) *orderV2Fixture {
 			Builder: testDigest("builder"), Installer: testDigest("installer"), Verifier: testDigest("verifier"),
 			Observer: testDigest("observer"), Sanitizer: testDigest("sanitizer"),
 		},
-		Limits: OrderV2Limits{AttachmentBytes: 16 << 20, AttachmentFiles: 64, SpendMicros: 1_000_000, RepairAttempts: 2, TrialMinutes: 30},
-		Phases: []string{OrderV2PhaseBuilder, OrderV2PhaseTarget, OrderV2PhaseVerifier, OrderV2PhaseCapture},
-		Files:  []string{"package.bin", "sbom.json", "provenance.json", "reproduction.json", "runbook.md", "rollback.md", OrderV2TrialInstructionsFile},
-		Trials: []OrderV2TrialAssignment{{ID: "trial-ana", Reviewer: "ana", Role: "reviewer"}},
+		Limits:                  OrderV2Limits{AttachmentBytes: 16 << 20, AttachmentFiles: 64, SpendMicros: 1_000_000, RepairAttempts: 2, TrialMinutes: 30},
+		Phases:                  []string{OrderV2PhaseBuilder, OrderV2PhaseTarget, OrderV2PhaseVerifier, OrderV2PhaseCapture},
+		Files:                   []string{"package.bin", "sbom.json", "provenance.json", "reproduction.json", "runbook.md", "rollback.md", OrderV2TrialInstructionsFile},
+		Trials:                  []OrderV2TrialAssignment{{ID: "trial-ana", Reviewer: "ana", Role: "reviewer"}},
+		TrialInstructionsDigest: digestOfBytes(trialDocument),
 	}
 	candidate := OrderV2Candidate{
 		Generation: 2,
@@ -567,6 +568,39 @@ func TestOrderV2RequiresBoundEvidence(t *testing.T) {
 			f.mustRefuse(t)
 		})
 	}
+}
+
+func TestOrderV2ScopeBindsTrialInstructions(t *testing.T) {
+	// The scope must carry the exact authorized trial.md digest.
+	missing := newOrderV2Fixture(t)
+	missing.scope.TrialInstructionsDigest = ""
+	missing.seal(t)
+	if err := missing.mustRefuse(t); !strings.Contains(err.Error(), "trial instructions") {
+		t.Fatalf("missing authorized trial digest = %v", err)
+	}
+	if err := ValidateOrderV2Scope(missing.scope); err == nil {
+		t.Fatal("ValidateOrderV2Scope accepted a scope without the trial digest")
+	}
+
+	// A candidate cannot substitute instructions the scope did not authorize.
+	substituted := newOrderV2Fixture(t)
+	substituted.scope.TrialInstructionsDigest = testDigest("other-instructions")
+	substituted.seal(t)
+	if err := substituted.mustRefuse(t); err == nil || !strings.Contains(err.Error(), "candidate trial instructions differ") {
+		t.Fatalf("substituted trial instructions = %v", err)
+	}
+
+	// The authorized digest, candidate and exported manifest agree in a
+	// complete bundle.
+	complete := newOrderV2Fixture(t)
+	instructions := []byte("review the export and quote row one\n")
+	digest := digestOfBytes(instructions)
+	complete.scope.TrialInstructionsDigest = digest
+	complete.candidate.TrialInstructions = digest
+	complete.attachments[OrderV2TrialInstructionsFile] = instructions
+	complete.refreshManifest()
+	complete.seal(t)
+	complete.mustVerify(t)
 }
 
 func TestOrderV2RefusesContradictoryAndStaleEvidence(t *testing.T) {

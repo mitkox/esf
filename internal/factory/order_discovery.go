@@ -592,6 +592,48 @@ type V2DiscoveryState struct {
 	Draft    V2DiscoveryDraft     `json:"draft"`
 	Discards []V2DiscoveryDiscard `json:"discards,omitempty"`
 	Failures []V2DiscoveryFailure `json:"failures,omitempty"`
+	// Usage binds the signed planning measurement to the sealed discovery and
+	// draft result. The budget ledger remains authoritative for settlement.
+	Usage []V2PlanningUsage `json:"usage,omitempty"`
+}
+
+// V2PlanningUsage is the compact usage binding recorded with a discovery,
+// draft or proposal result. UsageDigest is the digest of the signed OrderUsage
+// measurement reported by the observer meter.
+type V2PlanningUsage struct {
+	EffectID      string    `json:"effect_id"`
+	Stage         string    `json:"stage"`
+	Status        string    `json:"status"`
+	UsageDigest   string    `json:"usage_digest,omitempty"`
+	SettledMicros int64     `json:"settled_micros,omitempty"`
+	At            time.Time `json:"at"`
+}
+
+// V2DiscoveryUsageReporter is implemented by a planning adapter that records
+// signed usage for its program run. Discover and PublishDiscoveryDraft copy
+// the bounded report into the durable result state.
+type V2DiscoveryUsageReporter interface {
+	PlanningUsage() []V2PlanningUsage
+}
+
+func appendPlanningUsage(list []V2PlanningUsage, usage []V2PlanningUsage) []V2PlanningUsage {
+	for _, entry := range usage {
+		replaced := false
+		for i := range list {
+			if list[i].EffectID == entry.EffectID {
+				list[i] = entry
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			list = append(list, entry)
+		}
+	}
+	if len(list) > 16 {
+		list = list[len(list)-16:]
+	}
+	return list
 }
 
 type v2DiscoveryInput struct {
@@ -767,6 +809,10 @@ func (d *V2Desk) Discover(ctx context.Context, id string, ev V2Event, opts V2Dis
 		d.settleDiscoveryFailure(id, ev, state, err)
 		return result, receipt, err
 	}
+	var usage []V2PlanningUsage
+	if reporter, ok := planner.(V2DiscoveryUsageReporter); ok {
+		usage = appendPlanningUsage(nil, reporter.PlanningUsage())
+	}
 	result, err = d.sealDiscoveryResult(order, state.Envelope, state.InputDigest, views, proposal)
 	if err != nil {
 		d.settleDiscoveryFailure(id, ev, state, err)
@@ -810,6 +856,9 @@ func (d *V2Desk) Discover(ctx context.Context, id string, ev V2Event, opts V2Dis
 			return "", ErrV2DiscoveryEvidence
 		}
 		stored.Result = result
+		if len(usage) > 0 {
+			stored.Usage = appendPlanningUsage(stored.Usage, usage)
+		}
 		stored.Pending = ""
 		if putErr := o.PutUnit(v2DiscoveryUnit, stored); putErr != nil {
 			return "", putErr
@@ -917,6 +966,9 @@ func (d *V2Desk) PublishDiscoveryDraft(ctx context.Context, id string, ev V2Even
 			return "superseded", nil
 		}
 		stored.Draft = compiled
+		if reporter, ok := planner.(V2DiscoveryUsageReporter); ok {
+			stored.Usage = appendPlanningUsage(stored.Usage, reporter.PlanningUsage())
+		}
 		if putErr := o.PutUnit(v2DiscoveryUnit, stored); putErr != nil {
 			return "", putErr
 		}

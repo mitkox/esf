@@ -639,8 +639,14 @@ func (p *qualifyV2Provider) installer(ctx context.Context, guest *qualifyV2Guest
 	}
 	workspace := filepath.Join(guest.root, "workspace")
 	entries, err := os.ReadDir(workspace)
-	if err != nil || len(entries) != 2 {
-		p.t.Fatalf("target must receive only the package and installer input, got %v (%v)", entries, err)
+	if err != nil {
+		p.t.Fatalf("target workspace is unreadable: %v", err)
+	}
+	allowed := map[string]bool{".esf-input.json": true, "package.bin": true, "environment.json": true}
+	for _, entry := range entries {
+		if !allowed[entry.Name()] {
+			p.t.Fatalf("target must receive only the package, installer input and pinned environment manifest, got %v", entries)
+		}
 	}
 	p.targetSaw = nil
 	for _, entry := range entries {
@@ -806,6 +812,8 @@ func qualifyV2RiskPolicy(allowCode bool) RiskPolicy {
 func newQualifyV2Fixture(t *testing.T) *qualifyV2Fixture {
 	t.Helper()
 	desk, _ := v2TestDesk(t)
+	observer := startV2PlanMeterObserver(t, 5)
+	desk.policy.Runtime = observer.runtime
 	desk.cfg.Policies = map[string]RiskPolicy{"v2-test": qualifyV2RiskPolicy(true)}
 	desk.policy.RiskPolicy = "v2-test"
 	desk.policy.WorkType = "feature"
@@ -881,10 +889,11 @@ func newQualifyV2Fixture(t *testing.T) *qualifyV2Fixture {
 			Builder: pins.Builder.Digest, Installer: pins.Installer.Digest, Verifier: pins.Verifier.Digest,
 			Observer: pins.Observer.Digest, Sanitizer: pins.Sanitizer.Digest,
 		},
-		Limits: evidence.OrderV2Limits{AttachmentBytes: 16 << 20, AttachmentFiles: 64, SpendMicros: 1_000_000, RepairAttempts: 2, TrialMinutes: 30},
-		Phases: []string{evidence.OrderV2PhaseBuilder, evidence.OrderV2PhaseTarget, evidence.OrderV2PhaseVerifier, evidence.OrderV2PhaseCapture},
-		Files:  []string{"package.bin", "sbom.json", "provenance.json", "reproduction.json", "runbook.md", "rollback.md", evidence.OrderV2TrialInstructionsFile},
-		Trials: []evidence.OrderV2TrialAssignment{{ID: "trial-ana", Reviewer: "ana", Role: "reviewer"}},
+		Limits:                  evidence.OrderV2Limits{AttachmentBytes: 16 << 20, AttachmentFiles: 64, SpendMicros: 1_000_000, RepairAttempts: 2, TrialMinutes: 30},
+		Phases:                  []string{evidence.OrderV2PhaseBuilder, evidence.OrderV2PhaseTarget, evidence.OrderV2PhaseVerifier, evidence.OrderV2PhaseCapture},
+		Files:                   []string{"package.bin", "sbom.json", "provenance.json", "reproduction.json", "runbook.md", "rollback.md", evidence.OrderV2TrialInstructionsFile},
+		Trials:                  []evidence.OrderV2TrialAssignment{{ID: "trial-ana", Reviewer: "ana", Role: "reviewer"}},
+		TrialInstructionsDigest: digestOfBytes(trialDocument),
 	}
 	attempts := []OrderV2AttemptCapture{
 		{

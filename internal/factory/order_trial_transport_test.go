@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,7 +60,8 @@ func newV2TrialFixture(t *testing.T, adjust func(*V2TrialGrant)) *v2TrialFixture
 	}
 	grant := V2TrialGrant{
 		Version: V2TrialSchema, Project: "proj", Order: "v2-order-trial", Session: "trial-session-1",
-		Principal: "reviewer@example", Role: V2TrialRole,
+		Assignment: "assignment-1",
+		Principal:  "reviewer@example", Role: V2TrialRole,
 		PackageDigest:      digestOfBytes([]byte("trial-package")),
 		InstructionsDigest: digestOfBytes([]byte("trial-instructions")),
 		EvidenceDigest:     digestOfBytes([]byte("trial-evidence")),
@@ -109,9 +111,26 @@ func (f *v2TrialFixture) guestHello() V2TrialGuestHello {
 func (f *v2TrialFixture) viewerHello() V2TrialViewerHello {
 	return V2TrialViewerHello{
 		Session: f.grant.Session, Origin: f.grant.Origin, Fixture: f.grant.Fixtures[0],
+		Principal: f.grant.Principal, Assignment: f.grant.Assignment,
 		PackageDigest: f.grant.PackageDigest, InstructionsDigest: f.grant.InstructionsDigest,
-		EvidenceDigest: f.grant.EvidenceDigest,
+		EvidenceDigest: f.grant.EvidenceDigest, ViewerAssertion: f.viewerAssertion(),
 	}
+}
+
+func (f *v2TrialFixture) viewerAssertion() V2TrialViewerAssertion {
+	assertion := V2TrialViewerAssertion{
+		Schema: V2TrialViewerAssertionSchema, Project: f.grant.Project, Order: f.grant.Order,
+		Session: f.grant.Session, Assignment: f.grant.Assignment, Reviewer: f.grant.Principal,
+		Role: f.grant.Role, CandidateDigest: digestOfBytes([]byte("trial-candidate")),
+		Generation: f.grant.Generation, PackageDigest: f.grant.PackageDigest,
+		InstructionsDigest: f.grant.InstructionsDigest, EvidenceDigest: f.grant.EvidenceDigest,
+		Relay: f.grant.Relay, Origin: f.grant.Origin,
+		IssuedAt: f.now.Add(-time.Minute), ExpiresAt: f.now.Add(5 * time.Minute),
+	}
+	if err := SignV2TrialViewerAssertion(&assertion, f.key); err != nil {
+		panic(err)
+	}
+	return assertion
 }
 
 // v2TrialControl connects the private coordinator channel and authorizes the
@@ -798,5 +817,209 @@ func TestV2TrialTransportMeasureRelayBoundary(t *testing.T) {
 	if len(record.Report.Observations) != 3 || record.Report.Observations[0].Verdict != "allow" ||
 		record.Report.Observations[1].Verdict != "deny" || record.Report.Observations[2].Verdict != "deny" {
 		t.Fatalf("trial boundary evidence = %+v", record.Report.Observations)
+	}
+}
+
+func TestV2TrialRelayRequiresSignedControlAndStageChecks(t *testing.T) {
+	var mu sync.Mutex
+	var stages, guests []string
+	f := newV2TrialFixture(t, func(grant *V2TrialGrant) {
+		grant.Assignment = "trial-ana"
+		grant.Generation = 1
+	})
+	negRelay := f.relay(t, func(cfg *V2TrialRelayConfig) { cfg.RequireSignedControl = true })
+	// Unsigned and wrong-key control frames are refused on the private
+	// coordinator control channel.
+	unsignedConn, unsignedExec := net.Pipe()
+	t.Cleanup(func() { _ = unsignedExec.Close() })
+	go func() { _ = negRelay.ServeControl(t.Context(), unsignedConn) }()
+	unsigned := NewV2TrialControlClient(unsignedExec, f.limits)
+	if err := unsigned.Authorize(f.grant); err == nil {
+		t.Fatal("unsigned trial control frame was accepted")
+	}
+	_ = unsignedExec.Close()
+	foreignPub, foreignKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = foreignPub
+	wrongRelayConn, wrongClientConn := net.Pipe()
+	go func() { _ = negRelay.ServeControl(t.Context(), wrongRelayConn) }()
+	wrongKeyClient := NewSignedV2TrialControlClient(wrongClientConn, foreignKey, f.limits)
+	if err := wrongKeyClient.Authorize(f.grant); err == nil {
+		t.Fatal("wrong-key trial control frame was accepted")
+	}
+	_ = wrongClientConn.Close()
+	relay := f.relay(t, func(cfg *V2TrialRelayConfig) {
+		cfg.RequireSignedControl = true
+		cfg.CheckStage = func(_ context.Context, _ V2TrialGrant, stage string) error {
+			mu.Lock()
+			stages = append(stages, stage)
+			mu.Unlock()
+			return nil
+		}
+		cfg.CheckGuest = func(_ context.Context, _ V2TrialGrant, guest string) error {
+			mu.Lock()
+			guests = append(guests, guest)
+			mu.Unlock()
+			if guest != "guest-ok" {
+				return errors.New("guest does not match the coordinator lease")
+			}
+			return nil
+		}
+	})
+	relayConn, clientConn := net.Pipe()
+	go func() { _ = relay.ServeControl(t.Context(), relayConn) }()
+	authorized := NewSignedV2TrialControlClient(clientConn, f.key, f.limits)
+	if err := authorized.Authorize(f.grant); err != nil {
+		t.Fatalf("coordinator-signed control frame refused: %v", err)
+	}
+	t.Cleanup(func() { _ = authorized.Close() })
+	// Direct ApplyControlFrame verifies signatures too.
+	unsignedFrame := V2TrialControlFrame{
+		Version: v2TrialControlVersion, Type: v2TrialControlRevoke, Session: f.grant.Session, Reason: "withdraw",
+	}
+	if err := relay.ApplyControlFrame(t.Context(), unsignedFrame); err == nil {
+		t.Fatal("unsigned ApplyControlFrame was accepted")
+	}
+	if err := VerifyV2TrialControlFrame(func() V2TrialControlFrame {
+		frame := V2TrialControlFrame{Version: v2TrialControlVersion, Type: v2TrialControlRevoke, Session: f.grant.Session, Reason: "withdraw"}
+		if signErr := frame.Sign(foreignKey); signErr != nil {
+			t.Fatal(signErr)
+		}
+		return frame
+	}(), f.pub); err == nil {
+		t.Fatal("wrong-key ApplyControlFrame verified")
+	}
+	// The guest channel is checked against the coordinator's bound guest:
+	// another guest is refused, the checked guest attaches and is recorded.
+	openGuest := func(guestID string) (*V2TrialGuestConn, error) {
+		guestRelay, guestExec := net.Pipe()
+		go func() { _ = relay.ServeGuest(t.Context(), guestRelay) }()
+		hello := f.guestHello()
+		hello.Guest = guestID
+		transport := &V2TrialTransport{
+			RelayAddress: f.grant.Relay, AllowedRelays: []string{f.grant.Relay},
+			Dial: func(context.Context, string, string) (net.Conn, error) { return guestExec, nil },
+		}
+		conn, err := transport.OpenGuest(context.Background(), hello)
+		if err != nil {
+			_ = guestExec.Close()
+		}
+		return conn, err
+	}
+	if _, err := openGuest("guest-unbound"); err == nil {
+		t.Fatal("guest channel with another guest was accepted")
+	}
+	guest, err := openGuest("guest-ok")
+	if err != nil {
+		t.Fatalf("coordinator-checked guest was refused: %v", err)
+	}
+	t.Cleanup(func() { _ = guest.Close() })
+	mu.Lock()
+	saw := slices.Clone(stages)
+	checkedGuests := slices.Clone(guests)
+	mu.Unlock()
+	if !slices.Contains(saw, "authorize") || !slices.Contains(saw, "attach") {
+		t.Fatalf("trial channel stages did not call the coordinator check: %v", saw)
+	}
+	if !slices.Equal(checkedGuests, []string{"guest-unbound", "guest-ok"}) {
+		t.Fatalf("CheckGuest calls = %v", checkedGuests)
+	}
+	// Wrong viewer principal/assignment is refused on its handshake.
+	f2 := newV2TrialFixture(t, func(grant *V2TrialGrant) {
+		grant.Assignment = "trial-ana"
+	})
+	relay2 := f2.relay(t, nil)
+	_ = f2.control(t, relay2)
+	viewerRelay, viewerExec := net.Pipe()
+	t.Cleanup(func() { _ = viewerExec.Close() })
+	go func() { _ = relay2.ServeViewer(context.Background(), viewerRelay) }()
+	wrong := f2.viewerHello()
+	wrong.Principal = "another-reviewer"
+	viewer := NewV2TrialViewerConn(viewerExec, f2.grant.Session, f2.limits)
+	if err := viewer.Handshake(wrong); err == nil {
+		t.Fatal("viewer handshake for another reviewer was accepted")
+	}
+	_ = viewerExec.Close()
+	viewerRelay, viewerExec = net.Pipe()
+	t.Cleanup(func() { _ = viewerExec.Close() })
+	go func() { _ = relay2.ServeViewer(context.Background(), viewerRelay) }()
+	wrong = f2.viewerHello()
+	wrong.Assignment = "trial-other"
+	viewer = NewV2TrialViewerConn(viewerExec, f2.grant.Session, f2.limits)
+	if err := viewer.Handshake(wrong); err == nil {
+		t.Fatal("viewer handshake for another assignment was accepted")
+	}
+	_ = viewerExec.Close()
+}
+
+func TestV2TrialViewerTransportTLSAllowlistAndViewerBinding(t *testing.T) {
+	f := newV2TrialFixture(t, func(grant *V2TrialGrant) {
+		grant.Assignment = "trial-ana"
+	})
+	relay := f.relay(t, nil)
+	_ = f.control(t, relay)
+	base := V2TrialViewerTransport{
+		RelayAddress: f.grant.Relay, AllowedRelays: []string{f.grant.Relay},
+		AllowedOrigins: []string{f.grant.Origin}, Limits: f.limits,
+	}
+	hello := f.viewerHello()
+	// A relay outside the allowlist is refused before any dial.
+	bad := base
+	bad.AllowedRelays = []string{"other.example:9443"}
+	if _, err := bad.OpenViewer(t.Context(), hello); err == nil {
+		t.Fatal("viewer transport dialed a non-allowlisted relay")
+	}
+	// A non-loopback relay without TLS is refused.
+	bad = base
+	bad.RelayAddress = "203.0.113.10:9443"
+	bad.AllowedRelays = []string{bad.RelayAddress}
+	if _, err := bad.OpenViewer(t.Context(), hello); err == nil || !strings.Contains(err.Error(), "TLS") {
+		t.Fatalf("plaintext non-loopback relay was accepted: %v", err)
+	}
+	// A viewer origin outside the allowlist is refused.
+	bad = base
+	bad.AllowedOrigins = []string{"https://other.example"}
+	if _, err := bad.OpenViewer(t.Context(), hello); err == nil {
+		t.Fatal("viewer transport accepted a non-allowlisted origin")
+	}
+	// Successful viewer handshake over an allowlisted relay transport with the
+	// bound reviewer/assignment, and cross-session input from the same viewer
+	// is refused by the session frame checks.
+	viewerRelay, viewerExec := net.Pipe()
+	t.Cleanup(func() { _ = viewerExec.Close() })
+	go func() { _ = relay.ServeViewer(context.Background(), viewerRelay) }()
+	// The relay pairs channels only after a guest attaches; attach in parallel.
+	guestRelay, guestExec := net.Pipe()
+	t.Cleanup(func() { _ = guestExec.Close() })
+	go func() { _ = relay.ServeGuest(context.Background(), guestRelay) }()
+	guestTransport := &V2TrialTransport{
+		RelayAddress: f.grant.Relay, AllowedRelays: []string{f.grant.Relay},
+		Dial: func(context.Context, string, string) (net.Conn, error) { return guestExec, nil },
+	}
+	guestDone := make(chan error, 1)
+	go func() {
+		guest, err := guestTransport.OpenGuest(context.Background(), f.guestHello())
+		if err == nil {
+			_ = guest.SendDisplay("bound display")
+		}
+		guestDone <- err
+	}()
+	good := base
+	good.Dial = func(context.Context, string, string) (net.Conn, error) { return viewerExec, nil }
+	viewer, err := good.OpenViewer(t.Context(), hello)
+	if err != nil {
+		t.Fatalf("allowlisted viewer transport refused: %v", err)
+	}
+	display, err := viewer.ReadDisplay()
+	if err != nil || display.Text != "bound display" {
+		t.Fatalf("viewer did not receive the bound display: %+v %v", display, err)
+	}
+	if err := viewer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-guestDone; err != nil {
+		t.Fatalf("guest channel: %v", err)
 	}
 }

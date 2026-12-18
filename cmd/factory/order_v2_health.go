@@ -16,9 +16,11 @@ import (
 
 // V2 operational commands. The private health probe and the restore checks are
 // operator-only surfaces: they emit counts, codes and anchors, never prompts,
-// people, account names, leases or raw evidence. The worker command is hidden
-// and always fails fast: this build ships V2 as a library preview with no
-// production V2 worker wiring and no independent verification role.
+// people, account names, leases or raw evidence. The worker command serves one
+// V2 role on its isolated queue after validating role, activation, queues,
+// credentials, durable roots and expected environment values; a verification
+// role whose credential-free config/profile and activity registration are not
+// configured fails closed before a poller starts.
 const (
 	v2OpsFileMax     = 8 << 20
 	v2OpsGuestMax    = 10_000
@@ -41,6 +43,10 @@ func addOrderV2Operations(order *cobra.Command, path *string) {
 		newOrderV2WorkerCommand(path),
 		newOrderV2HealthCommand(path),
 		newOrderV2RestoreCommand(path),
+		newOrderV2InventoryCommand(path),
+		newOrderV2ReconcileCreationCommand(path),
+		newOrderV2ReconcileTrialCommand(path),
+		newOrderV2CleanupGuestsCommand(path),
 	} {
 		if existing, _, findErr := v2.Find([]string{command.Name()}); findErr == nil && existing.Name() == command.Name() {
 			continue
@@ -51,13 +57,24 @@ func addOrderV2Operations(order *cobra.Command, path *string) {
 
 func newOrderV2WorkerCommand(path *string) *cobra.Command {
 	return &cobra.Command{
-		Use:       "worker coordinator|execution",
-		Short:     "V2 worker entrypoint (unavailable: V2 is a library preview)",
-		Hidden:    true,
-		ValidArgs: []string{factory.V2RoleCoordinator, factory.V2RoleExecution},
+		Use:   "worker coordinator|execution|verification",
+		Short: "Serve one V2 worker role on its isolated queue",
+		Long: `Serve one opt-in V2 worker role on its dedicated Temporal queue.
+
+The coordinator holds the journal signing key and registers the V2 order
+workflow, the attempt workflow and all journal/lifecycle activities. The
+journal-free execution worker registers only the attempt workflow and must not
+receive the journal key, permission token or delivery capabilities. The
+verification worker validates its credential-free role configuration and fails
+closed until its activity registration is supplied.
+
+Role, activation, queue split, credential files, durable roots and the
+ESF_EXPECT_V2_* / ESF_EXPECT_ORDER_PROJECT environment values are validated
+before any Temporal poller is registered.`,
+		ValidArgs: []string{factory.V2RoleCoordinator, factory.V2RoleExecution, factory.V2RoleVerification},
 		Args:      cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := loadConfig(*path)
+			cfg, err := factory.LoadV2WorkerConfig(*path, args[0])
 			if err != nil {
 				return err
 			}
@@ -203,25 +220,13 @@ func v2OpsGuests(path string) (func() ([]sandbox.Info, error), error) {
 	if err != nil {
 		return nil, err
 	}
-	var records []struct {
-		ID       string            `json:"id"`
-		Metadata map[string]string `json:"metadata"`
-	}
-	if err = v2OpsDecode(raw, &records); err != nil {
+	records, err := factory.DecodeV2GuestInventory(raw)
+	if err != nil {
 		return nil, err
 	}
-	if len(records) > v2OpsGuestMax {
-		return nil, errors.New("oversized V2 guest inventory")
-	}
 	infos := make([]sandbox.Info, 0, len(records))
-	seen := map[string]bool{}
 	for _, record := range records {
-		id := strings.TrimSpace(record.ID)
-		if id == "" || id != record.ID || len(id) > v2OpsIdentityMax || seen[id] {
-			return nil, errors.New("invalid V2 guest inventory record")
-		}
-		seen[id] = true
-		infos = append(infos, sandbox.Info{ID: id, Metadata: record.Metadata})
+		infos = append(infos, sandbox.Info{ID: record.ID, Metadata: record.Metadata})
 	}
 	return func() ([]sandbox.Info, error) { return infos, nil }, nil
 }

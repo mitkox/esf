@@ -1,0 +1,9 @@
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+body { margin: 0; padding: 1rem; }
+header { display: flex; flex-wrap: wrap; gap: 1rem; align-items: baseline; }
+dl#binding { display: grid; grid-template-columns: max-content 1fr; gap: .25rem .75rem; margin: 0; }
+dl#binding dt { font-weight: 600; }
+#display, #export { min-height: 12rem; padding: 1rem; border: 1px solid currentColor; border-radius: .25rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+#export[hidden] { display: none; }
+#keys { display: flex; gap: .5rem; align-items: center; margin-top: .75rem; }
+#status { min-height: 1.5rem; }

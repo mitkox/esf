@@ -188,7 +188,8 @@ func newTrialV2Fixture(t *testing.T, assignments []evidence.OrderV2TrialAssignme
 	}
 	desk.policy.Runtime = OrderRuntime{
 		Template: "trial-template", TimeoutSeconds: 600, AllowOut: []string{trialV2Relay},
-		ObserverKey: observerPub,
+		ObserverKey: observerPub, PolicyDigest: digestOfBytes([]byte("trial-policy")),
+		Model: "trial-model",
 	}
 	people := map[string]OrderPerson{}
 	for _, assignment := range qf.input.Scope.Trials {
@@ -297,8 +298,52 @@ func (f *trialV2Fixture) runner() V2TrialRunner {
 		if err != nil || digestOfBytes(instructions) != s.InstructionsDigest {
 			return V2TrialUse{}, errors.New("the guest did not receive the exact trial instructions")
 		}
-		return V2TrialUse{Access: f.accessRecord(s), Inputs: slices.Clone(s.AllowedInputs)}, nil
+		usage := f.signedUsage(s, s.ReserveMicros)
+		return V2TrialUse{Access: f.accessRecord(s), Inputs: slices.Clone(s.AllowedInputs), Usage: &usage}, nil
 	}
+}
+
+// signedUsage produces the observer-signed final measurement pair bound to
+// the session's reservation ceiling, mirroring the production observer.
+func (f *trialV2Fixture) signedUsage(s V2TrialSession, spent int64) OrderUsage {
+	f.t.Helper()
+	r := f.desk.policy.Runtime
+	limit := s.ReserveMicros
+	if limit <= 0 {
+		limit = 1
+	}
+	if spent < 0 || spent > limit {
+		spent = limit
+	}
+	req, err := r.meterRequest(s.Guest, s.Session, r.Model, limit)
+	if err != nil {
+		f.t.Fatalf("trial meter request: %v", err)
+	}
+	now := time.Now().UTC()
+	req.Deadline = now.Add(time.Duration(r.TimeoutSeconds) * time.Second)
+	req.Nonce = meterNonce()
+	reservationReport := meterReport{
+		Request: req, At: now, ReservedMicros: limit, Cost: "reserved", Integrity: "armed", Behavior: "armed",
+	}
+	reservationRaw, err := json.Marshal(reservationReport)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	reservation := meterProof{Report: reservationReport, Signature: ed25519.Sign(f.observerKey, reservationRaw)}
+	nonce := meterNonce()
+	if err = req.finish(reservation, nonce); err != nil {
+		f.t.Fatalf("finish trial meter request: %v", err)
+	}
+	completionReport := meterReport{
+		Request: req, At: time.Now().UTC(), ReservedMicros: limit, SpentMicros: spent,
+		Cost: "reconciled", Integrity: "pass", Behavior: "pass",
+	}
+	completionRaw, err := json.Marshal(completionReport)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	completion := meterProof{Report: completionReport, Signature: ed25519.Sign(f.observerKey, completionRaw)}
+	return OrderUsage{Reservation: reservation, Completion: completion}
 }
 
 func (f *trialV2Fixture) mustLaunch(assignment, eventID string) OrderV2TrialLaunchResult {
@@ -420,7 +465,8 @@ func TestV2TrialLaunchKeepsReviewersIndependent(t *testing.T) {
 		access := f.accessRecord(s)
 		access.Session = first.Lease.Session
 		access.Guest = first.Lease.Guest
-		return V2TrialUse{Access: access, Inputs: slices.Clone(s.AllowedInputs)}, nil
+		usage := f.signedUsage(s, s.ReserveMicros)
+		return V2TrialUse{Access: access, Inputs: slices.Clone(s.AllowedInputs), Usage: &usage}, nil
 	}
 	before := len(f.provider.Created())
 	if _, err := f.launch("trial-ana", "launch-ana-forged", forged); !errors.Is(err, ErrOrderV2TrialLaunch) {
@@ -493,7 +539,8 @@ func TestV2TrialObserverCannotWriteVerifierEvidence(t *testing.T) {
 	forged := func(ctx context.Context, s V2TrialSession) (V2TrialUse, error) {
 		access := f.accessRecord(s)
 		access.EvidenceDigest = digestOfBytes([]byte("forged verifier evidence"))
-		return V2TrialUse{Access: access, Inputs: slices.Clone(s.AllowedInputs)}, nil
+		usage := f.signedUsage(s, s.ReserveMicros)
+		return V2TrialUse{Access: access, Inputs: slices.Clone(s.AllowedInputs), Usage: &usage}, nil
 	}
 	result, err := f.launch("trial-ana", "launch-forged-evidence", forged)
 	if !errors.Is(err, ErrOrderV2TrialLaunch) {
@@ -1125,12 +1172,11 @@ func TestV2TrialPostCreationFailureKeepsTeardown(t *testing.T) {
 				t.Fatalf("stored trial lease lost the teardown fields: %+v lease=%+v", stored, result.Lease)
 			}
 			reservation, rerr := f.desk.Reservation(f.orderID, result.Lease.Effect)
-			if testCase.destroyFails {
-				if rerr != nil || reservation.Status != V2ReservationOpen {
-					t.Fatalf("uncertain teardown did not hold its reservation: %v %+v", rerr, reservation)
-				}
-			} else if rerr != nil || reservation.Status != V2ReservationSettled {
-				t.Fatalf("confirmed teardown did not settle its reservation: %v %+v", rerr, reservation)
+			// Teardown confirmation alone is not a signed measurement: both a
+			// confirmed and an uncertain post-creation failure keep the
+			// reservation held for reconciliation or signed no-start usage.
+			if rerr != nil || reservation.Status != V2ReservationOpen || reservation.SettledMicros != 0 {
+				t.Fatalf("teardown-only record changed the held reservation: %v %+v", rerr, reservation)
 			}
 		})
 	}
@@ -1221,7 +1267,7 @@ func TestV2TrialTeardownSettlementRecoversAfterFailure(t *testing.T) {
 		failed := true
 		successful := 0
 		v2TrialSettle = func(d *V2Desk, settlement V2Settlement) (V2SettlementResult, error) {
-			if settlement.Teardown != nil {
+			if settlement.Final && settlement.Usage != nil {
 				if failed {
 					return V2SettlementResult{}, errors.New("injected settle failure")
 				}

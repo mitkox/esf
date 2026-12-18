@@ -34,10 +34,151 @@ rotating credentials; running pods retain their staged credential snapshot.
 
 Leave `orders.enabled` false for direct runs and lifecycle work. Enabling
 orders adds separate coordinator and execution Deployments, service accounts
-and egress policies. See [work order deployment](../../../docs/order-deployment.md)
-for the required private volumes, worker credentials, observer socket and
-recovery checks. Run `sh deploy/helm/esf/tests/order-workers.sh` to lint and
-render the chart with synthetic settings.
+and egress policies. With `orders.v2Mode: disabled` (the default), the chart
+renders the V1 pair exactly as before, including the V1 execution worker's
+read-only `orders.execution.observerClaim` mount, and rejects unrelated V2
+values. See [work order deployment](../../../docs/order-deployment.md) and the
+host material in [`deploy/lab`](../../lab/README.md).
+
+### V2 activation and the three worker roles
+
+V2 is opt-in through `orders.v2Mode`: `disabled` (default), `shadow`,
+`protected` or `drain`. The value must match `[orders].v2_mode` in the mounted
+configuration. A non-disabled row renders exactly three order Deployments
+(coordinator, execution and verification), each with one replica, `Recreate`
+strategy, a single `nodeSelector` hostname, `automountServiceAccountToken:
+false`, its own ServiceAccount and its own NetworkPolicy with `ingress: []`:
+
+| Row | Accepts new orders | Protected dispatch | Serves decisions | Runtime meaning |
+| --- | --- | --- | --- | --- |
+| `disabled` | false | false | false | V1 coordinator and execution workers only |
+| `shadow` | true | false | true | Planning/draft work only; no protected execution |
+| `protected` | true | true | true | Authorized protected work, qualification and trials |
+| `drain` | false | false | true | Refuses new work; serves decisions, cleanup, reconciliation and exports |
+
+All three V2 Deployments run
+`factory --config /etc/esf/factory.toml order v2 worker <role>` with
+`ESF_EXPECT_V2_MODE`, `ESF_EXPECT_V2_QUEUE`,
+`ESF_EXPECT_V2_EXECUTION_QUEUE`, `ESF_EXPECT_V2_VERIFICATION_QUEUE` and
+`ESF_EXPECT_ORDER_PROJECT`; they do not set the V1 `ESF_EXPECT_ORDER_QUEUE`.
+Their annotations expose `esf.io/order-v2-mode`, the activation matrix
+(`accepts-new-orders`, `protected-dispatch`, `serves-decisions`),
+`esf.io/order-v2-role`, the three V2 queue names, journal-signing ownership and
+the verifier flag. V2 queues default to `<taskQueue>-v2`,
+`<v2Queue>-execution` and `<v2Queue>-verification` (matching
+`Config.V2Queues`) and are validated distinct from each other and from the V1,
+factory and lifecycle queues.
+
+The chart requires distinct config and credential Secrets for every active role
+plus a distinct `orders.v2ProfileSecret`; it contains no proof key material and
+requires `orders.proofKeyMode: dedicated` (the default). `legacy-read`, empty
+or any other value fails the render. The operator policy pins the dedicated
+proof key (`proof_key`/`ProofKey`, distinct from `ReadPublicKey`), selects
+`proof_key_mode`/`ProofKeyMode: "dedicated"`, and names the socket in
+`Approvals.ProofSocket`; the separate local proof service holds the proof
+private key.
+
+- **Coordinator**: mounts its config/credentials, journals data and audit
+  read-write, the V2 operator profile (no operator/provider/coordinator/journal
+  or gateway credentials; the optional bounded `trial.identity` lab test
+  credential is the only exception) (staged owner-only from the read-only
+  `v2-profile.json` Secret by a restricted init container, then mounted read-only
+  at `/etc/esf/v2-profile.json`), its own observer claim and approved-source
+  claim read-only, the verification input claim read-write and output staging
+  claim read-only, and the shared `orders.hostSocketRoot` subdirectories
+  `command`/`admission`/`trial` read-write and `proof` read-only. It holds the
+  journal signing key and permission token; it never shares them with the
+  other roles. Its `[orders]` config serves `v2_command_socket`,
+  `v2_admission_socket` and the optional `v2_trial_socket`
+  (`<hostSocketRoot>/trial/trial.sock`), and pins `v2_trial_relay` (an
+  allowlisted `host:port` such as `relay.lab.example:7443`) into trial grants;
+  `v2_trial_relay` must appear verbatim in the profile `trial.allow_out` and
+  the relay `allowed_relays`.
+- **Execution**: journal-free; mounts only its config/credentials and
+  read-only data/audit roots for startup validation. It mounts no observer,
+  profile, source, verification input/output or host socket root. A configured
+  `orders.execution.observerClaim` is V1-only and is rejected when V2 is active;
+  it remains required and mounted read-only for a V1 protected installation
+  (`v2Mode: disabled`).
+- **Verification**: mounts only its minimal `verification.configSecret`
+  (`factory.toml`), its dedicated `verification.credentialSecret`
+  (`v2-verification.json` role configuration plus its own Cube credentials,
+  staged owner-only under the chart credential limits), the staged shared
+  profile read-only, the digest-addressed input claim
+  read-only at `/var/lib/esf/verification/input`, the separate output staging
+  claim read-write at `/var/lib/esf/verification/output`, its own observer
+  claim read-only, and the shared admission socket directory read-only. It
+  mounts no journal data/audit, command/proof/trial socket, policy, model/
+  harness or coordinator/execution Secret. The coordinator mounts the same
+  input claim read-write and output claim read-only.
+
+The `v2-profile.json` operator profile is the sole source of V2 program pins:
+it contains no operator/provider/coordinator/journal or gateway credentials
+(the optional bounded `trial.identity` lab test credential is the only
+exception) and includes the guest-side trial browser/client pins
+(`programs.trial_client`/`programs.trial_browser`), the approved `trial.md` pin
+and the trial guest template contract (`trial.template`, timeout, outbound
+allowlist, `trial.origin`, idle/session limits, digest-shaped
+`trial.allowed_inputs`, fixtures, assignments and verification settings). The
+outbound allowlist must contain the coordinator `v2_trial_relay` and the
+profile `trial.origin` must be an allowlisted HTTPS origin in the relay config.
+The profile may additionally carry the additive indOS guest-boundary fields:
+the split guest-class allowlists (`trial.allow_out_qualification`,
+`trial.allow_out_planning`, `trial.allow_out_execution`,
+`trial.fixture_allow_out`), the optional bounded `trial.identity` lab test
+identity, and the pinned slice environment manifest(s) under `environment`.
+Those fields are validated at Cube host granularity and fail closed on partial
+or shared-host configuration; profiles without them keep the legacy behavior.
+No operator, provider, coordinator, journal or gateway credential belongs in
+the profile.
+That contract gives the lab trial relay a pinned guest runtime as well as the
+gateway-hosted reviewer viewer. A restricted init container stages the profile
+Secret owner-only before the coordinator and verification workers mount it
+read-only.
+
+`orders.hostSocketRoot` is required when V2 is active: an absolute canonical
+same-node path such as `/run/esf-v2`, rendered as `hostPath` `Directory`
+volumes. The operator pre-creates `command`, `proof`, `admission` and `trial`
+as mode `0700` directories owned by the service UID 10001, with sockets mode
+`0600` (the gateway operator socket is group-owned `0660` in its `0750`
+directory). This layout is for the dedicated single-node lab host only; it is
+not multi-node or HA material. The local gateway, proof service, read-only
+console and trial relay run as host systemd services using the same root and
+owner-only configuration. The gateway config names `trial_socket`
+(`<root>/trial/trial.sock`), required `coordinator_public_key_file` (required
+whenever `trial_socket` is set) and
+`trial_relay_ca_file`, and hosts `/gateway/trial/viewer` plus the
+`viewer.js`/`viewer.css` assets and `/gateway/trial/session`, `/stream`,
+`/input` and `/end` routes; `factory order gateway trial begin|end` and
+`factory order gateway trial relay` use the coordinator trial socket and the
+strict relay config (`allowed_relays`, `allowed_origins`, TLS for non-loopback
+listeners, `coordinator_trial_socket`, `coordinator_public_key_file`, optional
+`limits` and `check_timeout_seconds`). See
+[`deploy/lab/README.md`](../../lab/README.md) and
+[`docs/order-deployment.md`](../../../docs/order-deployment.md) for the full
+config examples and host socket layout.
+
+Per-role NetworkPolicies deny all ingress and allow only DNS plus the explicit
+`egress` CIDRs/ports for that role; `coordinator.relayEgress` is rendered only
+on the coordinator. No order Service or Ingress is rendered. The chart cannot
+verify Secret contents, effective permissions, storage/CNI enforcement or real
+Temporal/Cube/program behavior: keep merge/deploy/release authority out of all
+worker Secrets, and treat the mandatory real-path lab gates and a real
+backup/restore rehearsal recorded by unit U11 as operator evidence recorded with
+[docs/v2-lab-qualification.md](../../../docs/v2-lab-qualification.md) and
+verified by `scripts/esf-v2-lab-qualification.sh --record`. `deploy/lab/backup.sh`
+and `deploy/lab/restore-check.sh` provide bounded owner-only snapshots and a
+dry-run restore check; the synthetic tests do not qualify the lab.
+
+Run `sh deploy/helm/esf/tests/order-workers.sh` to lint and render the chart
+with synthetic settings (default/V1 disabled, shadow/protected/drain, roles,
+queues, Secrets/claims, mounts, policies and refusal cases). Real lab
+qualification is separate: if any mandatory site gate is unproven or failed,
+lab qualification is **not passed** and protected admission stays closed; the
+template lists legitimate deferrals separately (full ESF 1.0 release
+qualification, HA/multi-node, IEC audit/certification, Teams/enterprise IdP,
+indOS product implementation/acceptance and V2 merge/deploy/release
+automation), none of which a lab pass covers.
 
 ## Change lifecycle
 
@@ -135,6 +276,13 @@ Rollback after a schema migration means scaling down, restoring the matching
 PVC and Temporal snapshots, and reinstalling the matching earlier images
 and chart. A binary downgrade against migrated state is unsupported. Perform a
 restore drill in an isolated namespace and storage set before production use.
+For a V2 installation, drain/fence protected admission and stop the order
+workers before snapshotting the data/audit volumes, Temporal state, config,
+public keys and host service config with `deploy/lab/backup.sh`; run
+`deploy/lab/restore-check.sh` against a copied data set with the admission gate
+closed. The real lab backup/restore rehearsal is mandatory operator evidence in the
+[v2-lab-qualification record](../../../docs/v2-lab-qualification.md); synthetic
+fixture tests do not qualify the lab.
 
 Production qualification needs the matching attested companion manifest,
 including Kubernetes acceptance, restore, performance, and 24-hour soak
