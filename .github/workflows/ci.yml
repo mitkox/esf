@@ -19,7 +19,7 @@ jobs:
   go:
     name: Go checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,7 +42,7 @@ jobs:
       - name: Run Go vet
         run: go vet ./...
       - name: Run Go tests with the race detector
-        run: go test -race -timeout 90m ./...
+        run: go test -race -timeout 120m ./...
       - name: Build factory
         run: |
           mkdir -p bin
@@ -169,7 +169,7 @@ jobs:
   macos:
     name: macOS checks
     runs-on: macos-15
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -183,7 +183,15 @@ jobs:
       - name: Run Go tests with the race detector
         env:
           TMPDIR: /private/tmp
-        run: go test -race -timeout 90m ./...
+        run: |
+          # internal/factory's full race run exceeds hosted macOS runner time;
+          # the Linux Go job executes it. Keep macOS compile coverage here.
+          pkgs=$(go list ./... | grep -v '^github.com/mitkox/esf/internal/factory$')
+          go test -race -timeout 30m $pkgs
+      - name: Compile internal/factory tests with the race detector
+        env:
+          TMPDIR: /private/tmp
+        run: go test -race -run '^$' ./internal/factory
       - name: Build factory
         run: |
           mkdir -p bin
