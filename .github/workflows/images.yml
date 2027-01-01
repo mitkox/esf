@@ -92,7 +92,7 @@ jobs:
         with:
           subject-path: ${{ matrix.component }}-image.oci.tar
       - name: Generate linux/amd64 image SBOM
-        uses: anchore/sbom-action@cbc38865ddc58538a945a03d89c790e960422bf2 # v0.24.4
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         env:
           SYFT_PLATFORM: linux/amd64
         with:
@@ -117,7 +117,7 @@ jobs:
           sbom-path: image-sbom-linux-amd64.cdx.json
       - name: Generate linux/arm64 image SBOM
         if: matrix.component != 'cube-template'
-        uses: anchore/sbom-action@cbc38865ddc58538a945a03d89c790e960422bf2 # v0.24.4
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         env:
           SYFT_PLATFORM: linux/arm64
         with:
